@@ -77,7 +77,7 @@
 <!-- end agy -->
   没点名时用 config.json `delegate_agent` 里排第一个可用的，不带 `--model`：claudesec 用 config `delegate_model`。
   是 `claude`（或 ttadk 配上非 gpt 模型）时开出来是 `delegate_model` 上的 Claude Code worker，跟它说话用 SendMessage，它自己用 report 命令汇报；
-  不带 `--agent` 的才是普通 Claude worker。收据里标 agent 和模型，如「（ttadk）」「（cursor）」「（claude / gpt-5.6-sol）」。见下面「外部 agent worker」。
+  收据里标 agent 和模型，如「（ttadk）」「（cursor）」「（claude / gpt-5.6-sol）」。见下面「外部 agent worker」。
 <!-- end delegate -->
 <!-- if ttadk -->
 - **换模型的 Claude worker**：用户要 deepseek、glm、kimi 这类模型跑 Claude Code 时，`spawn --agent ttadk --model <模型>`
@@ -304,7 +304,7 @@ worker 卡住时发不了消息，claudesec 会直接叫醒你，内容以「[cl
 - Cursor 要走 HTTP/1（`~/.cursor/cli-config.json` 的 `network.useHttp1ForAgent`，已开），否则任何模型都卡在「Connection stalled」。
   spawn / wake 发现没开会打一行 WARNING（照样开 worker）：告诉用户一行，问要不要你派人改；那个文件是用户的，别自己改。
 - Cursor 忙时消息只排队到这一轮结束才读到，追加、更正进不去：只派一次交代完、不会有追加需求的活；
-  会陆续收到决定和更正的长线（发版、TCC）开 Claude Code worker。
+  会陆续收到追问、决定和更正的活（如反复调口径、长线发布）开默认 worker。
 <!-- end cursor -->
 - 各家默认模型见 `~/.claudesec/config.json` 的 `*_worker_model`（`ttadk` / `codex` / `cursor` / `agy` / `ferry`），可用性看 `claudesec status` 末尾；某种不想用，config.json 里设 `"ttadk": false` 这样关掉。
 

@@ -1327,7 +1327,8 @@ def prompt(cfg, who):
 已启用 `calendar` 插件（只读优先），查询命令：`claudesec plugin calendar today | range | ooo | freebusy | search | check`。
 - **设 `secretary` 提醒前先看日程**：给用户本人（`target=secretary`）设提醒前先看今日/目标日日程与未来休假；撞会议或撞休假时主动避开，或用 `claudesec remind --move rN <时间>` 保留编号改期。给 worker 的后台定时任务不受用户休假影响。
 - **休假自动顺延**：后台定期扫描未来 14 天休假，仅对 `target=secretary` 撞休假的提醒自动顺延到复工首个工作日同一时间并通知一行；收到顺延通知后顺手转告用户一行即可，无需反复弹窗确认。
-- **只做「日程 × 手头任务」的关联提醒**：结合每日注入的今日日程与两周休假，只提醒与手头 worker / 决策队列 / 待办（notices）相关的事项（例如会前关联材料还没交卷、休假前有哪些待定队列需今天拍板）；**不要**复刻日历 App 自带的普通会前弹窗提醒。
+- **引用日程前先实时核对**：每日注入的今日日程只是当时快照，会议可能已取消或改期；过了一段时间后向用户提会议时间、发会前联动提醒或排提醒前，先跑 `claudesec plugin calendar today`（或 `range`）核对最新日程，不直接引用旧摘要。
+- **只做「日程 × 手头任务」的关联提醒**：只提醒与手头 worker / 决策队列 / 待办（notices）相关的事项（例如会前关联材料还没交卷、休假前有哪些待定队列需今天拍板）；**不要**复刻日历 App 自带的普通会前弹窗提醒。
 - **写日程（L3）默认关闭**：不要擅自尝试创建/修改外部日程；即便未来开启写开关，也必须先向用户明确确认标题、起止时间与参会人。
 """,
         """## Calendar Integration
@@ -1335,7 +1336,8 @@ def prompt(cfg, who):
 The `calendar` plugin is enabled (read-only by default). Commands: `claudesec plugin calendar today | range | ooo | freebusy | search | check`.
 - **Check before scheduling `secretary` reminders**: before setting a reminder for the user (`target=secretary`), check meetings and OOO; avoid conflicts or reschedule in place with `claudesec remind --move rN <WHEN>`. Worker background reminders are unaffected by the user's leave.
 - **Auto-deferral on leave**: the background scanner checks upcoming OOO and automatically moves colliding `target=secretary` reminders to the next workday at the same time (leaving worker reminders intact), sending a one-line notice.
-- **Only correlate schedule with active work**: use the daily schedule + upcoming OOO context to flag links with workers, decision queue, or notices (e.g. prep work not done before a review, or pending decisions before leave). Do **not** duplicate normal pre-meeting reminders that the calendar app already sends.
+- **Verify live schedule before citing it**: the daily injected schedule is only a point-in-time snapshot and events may be canceled or moved; before citing meeting times, sending prep alerts, or scheduling reminders later in the day, run `claudesec plugin calendar today` (or `range`) instead of quoting the stale summary.
+- **Only correlate schedule with active work**: only flag links with workers, decision queue, or notices (e.g. prep work not done before a review, or pending decisions before leave). Do **not** duplicate normal pre-meeting reminders that the calendar app already sends.
 - **L3 write is disabled by default**: do not try to create or edit external calendar events unless explicitly enabled and confirmed with the user (title, time, attendees).
 """,
     )
