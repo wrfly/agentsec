@@ -42,6 +42,9 @@ class Cursor(Agent):
         return (tr(f" · 在跑 {len(cursor_busy())}/{cursor_limit()}", f" · at work {len(cursor_busy())}/{cursor_limit()}")
                 if cursor_limit() else "")
 
+    def short_status(self):
+        return f"{self.name}({len(cursor_busy())}/{cursor_limit()})" if cursor_limit() else self.name
+
     def command(self, name, model, d, cfg, resume=None, prompt=True):
         return cursor_command(name, model, *(["--resume", resume] if resume else []), d=d if prompt else None)
 

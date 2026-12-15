@@ -260,7 +260,7 @@ class QueueMultiline(unittest.TestCase):
                     groups, source = self.seed(count, active=False)
                     buf = io.StringIO()
                     with contextlib.redirect_stdout(buf):
-                        self.cs.cmd_queue(SimpleNamespace(action="list", older=None))
+                        self.cs.cmd_queue(SimpleNamespace(action="list", older=None, all=True))
                     rows = [line for line in buf.getvalue().splitlines() if re.match(r"#\d+\s", line)]
                     self.assertEqual(len(rows), 2 * count)
                     for section in ("backlog", "ideas"):
