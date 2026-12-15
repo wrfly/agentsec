@@ -7,6 +7,8 @@ import contextlib
 import datetime as dt
 import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -105,11 +107,8 @@ class HistoryIndexTests(unittest.TestCase):
         self.assertNotIn("\n", parsed["summary"])
 
     def test_hot_window_caps_at_50_skips_delegated_and_keeps_chronological_order(self):
-        # Seed 70 entries across 2 months: 60 main tasks + 10 #delegated
+        # Seed 70 entries across 3 months: 60 main tasks + 10 #delegated
         for i in range(1, 71):
-            month = "2026-11" if i <= 25 else "2026-12"
-            day = f"{month}-{(i % 28) + 1:02d}"
-            # Make dates strictly increasing across i
             d = dt.date(2026, 10, 1) + dt.timedelta(days=i)
             date_s = d.isoformat()
             month = date_s[:7]
@@ -462,6 +461,217 @@ class HistoryIndexTests(unittest.TestCase):
             out = self._run_cli(*cmd)
             bad_zh = [c for c in out if "\u4e00" <= c <= "\u9fff"]
             self.assertEqual(bad_zh, [], f"unexpected Chinese in `{' '.join(cmd)}`: {out}")
+
+    def test_concurrent_multiprocess_index_add_and_reindex_lose_zero_entries(self):
+        # Regression for P1-1: 6 processes x 5 entries each + concurrent reindex must lose 0/30 entries.
+        repo_root = Path(__file__).resolve().parent.parent
+        worker_code = (
+            "import importlib.machinery, importlib.util, sys\n"
+            "from pathlib import Path\n"
+            "p = Path(sys.argv[1])\n"
+            "home = Path(sys.argv[2])\n"
+            "pid_idx = int(sys.argv[3])\n"
+            "loader = importlib.machinery.SourceFileLoader('cs_conc', str(p))\n"
+            "spec = importlib.util.spec_from_loader('cs_conc', loader)\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "loader.exec_module(mod)\n"
+            "mod.HOME = home\n"
+            "for j in range(5):\n"
+            "    w = f'p{pid_idx}-j{j}'\n"
+            "    rel = f'2026-12/2026-12-16-{w}.md'\n"
+            "    mod.index_add(rel, f'- 2026-12-16 · proj · {w} · DONE · concurrent {w} · #conc')\n"
+            "if pid_idx % 2 == 0:\n"
+            "    mod.history_reindex(backup=False)\n"
+        )
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTIGRAVITY_", "CLAUDESEC_"))}
+        env["CLAUDESEC_HOME"] = str(self.home)
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-c", worker_code, str(repo_root / "bin" / "claudesec"), str(self.home), str(idx)],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            for idx in range(6)
+        ]
+        for proc in procs:
+            out, err = proc.communicate(timeout=30)
+            self.assertEqual(proc.returncode, 0, f"worker failed: out={out!r} err={err!r}")
+
+        shard_lines = [
+            l for l in (self.home / "history" / "2026-12" / "INDEX.md").read_text(encoding="utf-8").splitlines()
+            if l.startswith("- ")
+        ]
+        self.assertEqual(len(shard_lines), 30)
+        workers_found = {self.cs._parse_history_line(l)["worker"] for l in shard_lines}
+        expected = {f"p{i}-j{j}" for i in range(6) for j in range(5)}
+        self.assertEqual(workers_found, expected)
+        # Lock file exists under history/ and does not interfere with readers
+        self.assertTrue((self.home / "history" / ".index.lock").exists())
+        self.assertEqual(self.cs.worker_places(), {})
+        self.assertIsNone(self.cs.archived_delegation("p0-j0"))
+        self.assertEqual(self.cs.managed_sessions(), {})
+
+    def test_legacy_summary_mentioning_sharded_heading_or_zero_shards_never_wipes_index(self):
+        # Regression for P1-2: substring "## 月度索引" / "## Monthly indexes" in a legacy summary,
+        # OR a standalone heading when zero monthly shards exist on disk, must still backup & migrate.
+        hist = self.home / "history"
+        hist.mkdir(parents=True)
+        legacy_lines = [
+            "# claudesec 历史索引",
+            "",
+            self._make_line("2026-10-20", "cmux", "mention1", "DONE",
+                            "设计文档提到 ## 月度索引 和 ## Monthly indexes 标题", ["plan"],
+                            "2026-10/2026-10-20-mention1.md"),
+            self._make_line("2026-11-05", "cmux", "keepme", "DONE",
+                            "普通旧记录绝不能被清空", ["fix"],
+                            "2026-11/2026-11-05-keepme.md"),
+        ]
+        (hist / "INDEX.md").write_text("\n".join(legacy_lines) + "\n", encoding="utf-8")
+
+        self.cs.index_add("2026-12/2026-12-16-fresh.md", "- 2026-12-16 · cmux · fresh · DONE · new entry · #feat")
+
+        backups = list((self.home / "backups").glob("history-INDEX-*.md"))
+        self.assertEqual(len(backups), 1)
+        self.assertIn("mention1", (hist / "2026-10" / "INDEX.md").read_text(encoding="utf-8"))
+        self.assertIn("keepme", (hist / "2026-11" / "INDEX.md").read_text(encoding="utf-8"))
+        self.assertIn("fresh", (hist / "2026-12" / "INDEX.md").read_text(encoding="utf-8"))
+
+        # Second scenario: standalone heading line exists in top INDEX.md, but zero monthly shards on disk
+        tmp2 = Path(self.tmp.name) / "state2"
+        tmp2.mkdir()
+        cs2 = load(tmp2)
+        (tmp2 / "config.json").write_text(json.dumps({"language": "zh"}))
+        hist2 = tmp2 / "history"
+        hist2.mkdir(parents=True)
+        (hist2 / "INDEX.md").write_text(
+            "# claudesec 历史索引\n\n## 月度索引\n"
+            + self._make_line("2026-10-12", "cmux", "orphan-top", "DONE", "still here", ["fix"],
+                              "2026-10/2026-10-12-orphan-top.md") + "\n",
+            encoding="utf-8",
+        )
+        cs2.index_add("2026-12/2026-12-16-second.md", "- 2026-12-16 · cmux · second · DONE · added · #feat")
+        self.assertEqual(len(list((tmp2 / "backups").glob("history-INDEX-*.md"))), 1)
+        self.assertIn("orphan-top", (hist2 / "2026-10" / "INDEX.md").read_text(encoding="utf-8"))
+        self.assertIn("second", (hist2 / "2026-12" / "INDEX.md").read_text(encoding="utf-8"))
+
+    def test_skipped_non_standard_lines_reported_and_counts_match_reindex(self):
+        # Regression for P2-1
+        hist = self.home / "history"
+        hist.mkdir(parents=True)
+        (hist / "INDEX.md").write_text(
+            "# claudesec 历史索引\n\n"
+            "- malformed line without arrow or separators\n"
+            + self._make_line("2026-11-01", "proj", "good1", "DONE", "ok1", ["fix"], "2026-11/2026-11-01-good1.md") + "\n",
+            encoding="utf-8",
+        )
+        # Auto-migration via index_add reports skipped line to stderr and keeps month counts aligned
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            self.cs.index_add("2026-11/2026-11-02-good2.md", "- 2026-11-02 · proj · good2 · DONE · ok2 · #feat")
+        self.assertIn("跳过 1 条非标准行", err_buf.getvalue())
+        self.assertIn("* 2026-11 (2 条) → 2026-11/INDEX.md", (hist / "INDEX.md").read_text(encoding="utf-8"))
+
+        # Inject a malformed line into monthly shard and verify reindex reports skipped == 1
+        shard = hist / "2026-11" / "INDEX.md"
+        shard.write_text(shard.read_text(encoding="utf-8") + "- broken shard line\n", encoding="utf-8")
+        # index_add count ignores the malformed line just like reindex does
+        self.cs.index_add("2026-11/2026-11-03-good3.md", "- 2026-11-03 · proj · good3 · DONE · ok3 · #feat")
+        self.assertIn("* 2026-11 (3 条) → 2026-11/INDEX.md", (hist / "INDEX.md").read_text(encoding="utf-8"))
+
+        out_text = self._run_cli("history", "reindex")
+        self.assertIn("跳过非标准索引行：1 条", out_text)
+        res_after = json.loads(self._run_cli("history", "reindex", "--json"))
+        self.assertEqual(res_after["skipped"], 0)
+        self.assertEqual(res_after["months"], {"2026-11": 3})
+
+    def test_month_filter_consistent_before_and_after_reindex_and_rejects_invalid_format(self):
+        # Regression for P2-2: cross-month re-archive (date=2026-11-02, rel=2026-10/...) must match
+        # the exact same --month before and after reindex, and invalid --month fails explicitly.
+        hist = self.home / "history"
+        hist.mkdir(parents=True)
+        (hist / "INDEX.md").write_text(
+            "# claudesec 历史索引\n\n"
+            + self._make_line("2026-11-02", "proj", "cross", "DONE", "re-archived oct worker", ["fix"],
+                              "2026-10/2026-10-29-cross.md") + "\n"
+            + self._make_line("2026-11-05", "proj", "novw", "DONE", "nov worker", ["feat"],
+                              "2026-11/2026-11-05-novw.md") + "\n",
+            encoding="utf-8",
+        )
+        oct_before = json.loads(self._run_cli("history", "search", "--month", "2026-10", "--json"))
+        nov_before = json.loads(self._run_cli("history", "search", "--month", "2026-11", "--json"))
+        self.assertEqual([e["worker"] for e in oct_before["entries"]], ["cross"])
+        self.assertEqual([e["worker"] for e in nov_before["entries"]], ["novw"])
+
+        self.cs.history_reindex(backup=False)
+        oct_after = json.loads(self._run_cli("history", "search", "--month", "2026-10", "--json"))
+        nov_after = json.loads(self._run_cli("history", "search", "--month", "2026-11", "--json"))
+        self.assertEqual([e["worker"] for e in oct_after["entries"]], ["cross"])
+        self.assertEqual([e["worker"] for e in nov_after["entries"]], ["novw"])
+
+        for bad_month in ("2026-13", "2026-00", "2026-1", "not-a-month"):
+            with self.assertRaises(SystemExit) as e1:
+                self._run_cli("history", "search", "--month", bad_month)
+            self.assertIn("--month", str(e1.exception))
+            with self.assertRaises(SystemExit) as e2:
+                self._run_cli("history", "tail", "--month", bad_month)
+            self.assertIn("--month", str(e2.exception))
+
+    def test_limit_and_tail_count_validation_unified(self):
+        # Regression for P2-4: negative values fail explicitly; 0 returns all entries consistently.
+        for i in range(1, 5):
+            self.cs.index_add(f"2026-12/2026-12-0{i}-w{i}.md", f"- 2026-12-0{i} · proj · w{i} · DONE · item {i} · #feat")
+        (self.home / "config.json").write_text(json.dumps({"language": "zh", "secretary_agent": "agy"}))
+        (self.home / "memory").mkdir(parents=True, exist_ok=True)
+        (self.home / "memory" / "a.md").write_text("# A\ncommon_tok\n", encoding="utf-8")
+        (self.home / "memory" / "b.md").write_text("# B\ncommon_tok\n", encoding="utf-8")
+
+        for bad_cmd in (
+            ("history", "search", "--limit", "-1"),
+            ("history", "tail", "-1"),
+            ("memory", "search", "common_tok", "--limit", "-2"),
+        ):
+            with self.assertRaises(SystemExit):
+                self._run_cli(*bad_cmd)
+
+        self.assertEqual(json.loads(self._run_cli("history", "search", "--limit", "0", "--json"))["shown"], 4)
+        self.assertEqual(json.loads(self._run_cli("history", "tail", "0", "--json"))["shown"], 4)
+        self.assertEqual(json.loads(self._run_cli("memory", "search", "common_tok", "--limit", "0", "--json"))["shown"], 2)
+
+    def test_memory_search_chinese_colon_legacy_memory_md_dual_index_dedup_and_empty_dir(self):
+        # Regression for P2-3
+        (self.home / "config.json").write_text(json.dumps({"language": "zh", "secretary_agent": "agy"}))
+        # 1. Missing memory directory
+        out_missing = self._run_cli("memory", "search", "anything")
+        self.assertIn("未找到记忆目录", out_missing)
+        self.assertEqual(json.loads(self._run_cli("memory", "search", "anything", "--json"))["total"], 0)
+
+        # 2. Empty memory directory
+        mem = self.home / "memory"
+        mem.mkdir(parents=True)
+        self.assertIn("未找到匹配的记忆", self._run_cli("memory", "search", "anything"))
+
+        # 3. Pure MEMORY.md (no INDEX.md) + Chinese full-width colon `：`
+        (mem / "MEMORY.md").write_text(
+            "# 记忆索引\n"
+            "- [中文冒号规则](cn-rule.md)：使用全角冒号分隔的描述\n"
+            "- duplicate unlinked bullet token_dup\n",
+            encoding="utf-8",
+        )
+        (mem / "cn-rule.md").write_text("# 中文冒号\n正文内容。\n", encoding="utf-8")
+        j_cn = json.loads(self._run_cli("memory", "search", "全角冒号", "--json"))
+        self.assertEqual(j_cn["total"], 1)
+        self.assertEqual(j_cn["matches"][0]["title"], "中文冒号规则")
+        self.assertEqual(j_cn["matches"][0]["file"], "cn-rule.md")
+
+        # 4. Dual INDEX.md + MEMORY.md coexisting: duplicate unlinked extra_lines deduplicated
+        (mem / "INDEX.md").write_text(
+            "# 新索引\n"
+            "- [中文冒号规则](cn-rule.md) — INDEX 优先描述\n"
+            "- duplicate unlinked bullet token_dup\n",
+            encoding="utf-8",
+        )
+        j_dup = json.loads(self._run_cli("memory", "search", "token_dup", "--json"))
+        self.assertEqual(j_dup["total"], 1)
+        self.assertEqual(j_dup["matches"][0]["file"], "INDEX.md")
 
 
 if __name__ == "__main__":
