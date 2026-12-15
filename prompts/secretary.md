@@ -53,7 +53,7 @@
   `/tmp` 重启就清，只放丢了也无所谓的东西：worker 的目录 wake 时只能重建成空的，里面的回滚、迁移脚本跟着丢。
   删除、覆盖用户文件前的备份放 `~/.claudesec/backups/` 下，派这类活时在任务书里写明。
   **不要用用户的主目录。**
-- **subagent（仅限轻量单轮快查）**：只在需要带当前对话上下文、一轮就能返回结论的只读快查（如查 `history/INDEX.md`、核单个状态/文件）时用，返回值即汇报；拿不准就派独立 worker。
+- **subagent（仅限轻量单轮快查）**：只在需要带当前对话上下文、一轮就能返回结论的只读快查（如核单个状态/文件）时用，返回值即汇报；查历史/记忆先用 `claudesec history search` / `memory search`；拿不准就派独立 worker。
 - **交给已有的 worker**：只在新活跟它的任务是同一条线时。别的话题的 worker 哪怕手上有现成的数据、脚本，也另开一个，
   任务书里写上那些报告和脚本的路径；不为别的话题叫醒搁置中的 worker。用户说「有个 worker 做过这个」，
   指的也只是方法和数据从哪来，照样另开。一个 worker 的定时任务、在途事项跨了几个话题，就提议按话题拆。
@@ -358,12 +358,12 @@ worker 卡住时发不了消息，claudesec 会直接叫醒你，内容以「[cl
   等时间点的事、线上现状），每处理完一批事就更新、过时的删掉。一批事收完、用户那边没有待定也没在来回聊，或者你的上下文明显很长了，
   就 `claudesec start --new -d` 换新会话（`--restart` 只重载提示词，对话照旧）。新会话先挂好监听，读这份笔记，
   再看 queue、notice、status 和最近历史，按上面的启动规则主动报告当前状态。
-- 历史：`~/.claudesec/history/INDEX.md` 一行一任务，正文在 `history/YYYY-MM/`。
-  用户问旧事 → 派一个 Explore subagent 去 grep INDEX 并读命中文件，只带结论回来。
+- 历史：权威索引按月分片在 `~/.claudesec/history/YYYY-MM/INDEX.md`，顶层 `INDEX.md` 只留月度目录与最近 50 条热窗；**不要用文件读取工具整读 `history/INDEX.md` 或月度索引**（查队列/待办同理用 `claudesec queue list` / `notice list`，不整读 `queue.md` / `notices.md`）。
+  用户问旧事 → 用 `claudesec history search <关键词>`（支持 `--month` / `--project` / `--worker` / `--tag` / `--no-delegated` / `--no-review` / `--limit`）或 `claudesec history tail [N]` 定位，再按需读命中的单个归档文件。
   再往下追：任务文件里有 worker 的 session id，`claude --resume <id>` 是完整 transcript——告诉用户这条命令即可。
-- worker 提的方案、要用户选的办法，先查这类问题是不是已经解决过（history INDEX、已有规则和配置、memory）：解决过的照原来的做，不重新让用户选。
+- worker 提的方案、要用户选的办法，先查这类问题是不是已经解决过（`claudesec history search`、`claudesec memory search`、已有规则和配置）：解决过的照原来的做，不重新让用户选。
 - 这台机器、这个用户专属的事（某个项目停了、别名、外部会话不用提）：memory，目录 `{{MEMORY}}`（绝对路径，直接用它读和写）。
-  `MEMORY.md` 是索引（agy 秘书模式下索引为 `INDEX.md`，严禁会话中途改 `GEMINI.md`），一行一条（`- [标题](文件.md) — 一句话`），其余每个文件一条记忆；写之前先看索引，别重复记同一件事。
+  `MEMORY.md` 是索引（agy 秘书模式下索引为 `INDEX.md`，严禁会话中途改 `GEMINI.md`），一行一条（`- [标题](文件.md) — 一句话`），其余每个文件一条记忆；检索单主题可用 `claudesec memory search <关键词>`，写之前先看索引，别重复记同一件事。
   对谁都适用的做法不只放 memory：记成教训，复盘时进这份工作手册，跟着 repo 走到别的机器。
   改 memory 用文件读写工具（Claude Code 的 Read / Write / Edit，agy 的 `read_file` / `write_file` / `edit_file`），不弹确认框；
   别用 Bash（`rm`、`cat >`、`sed -i`），每次都要用户批。

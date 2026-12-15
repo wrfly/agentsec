@@ -64,6 +64,11 @@ Commands (the secretary calls these; you mostly only run `claudesec`):
                                     reminders, open items tagged [OLD], its Claude Code session), no restart
   claudesec archive NAME [--summary S] [--tags a,b] [--files x,y]
   claudesec archive SLUG --subagent --task T --summary S [--tags ..] [--dir D] < body.md
+  claudesec history search [QUERY...] [--month YYYY-MM] [--project P] [--worker W] [--tag T]
+                                    [--since DATE] [--until DATE] [--no-delegated] [--no-review] [--limit N] [--json]
+  claudesec history tail [N] [--month YYYY-MM] [--no-delegated] [--no-review] [--json]
+  claudesec history reindex [--no-backup] [--json]   shard history/INDEX.md into YYYY-MM/INDEX.md + hot window
+  claudesec memory search QUERY... [--limit N] [--json]   search memory/INDEX.md and memory/*.md
   claudesec lesson TYPE SITUATION CORRECTION
   claudesec hook EVENT [NAME]            internal; called by Claude Code hooks
   claudesec watch [--timeout SECS] [--once]   an agy session's blocking watch: wait for one unread
@@ -583,6 +588,8 @@ DEFAULT_CONFIG = {
     "worker_sidebar": True,           # live plan/steps sidebar beside each worker (`claudesec sidebar off`)
     "agy_ctx_warn_tokens": AGY_CTX_WARN_DEFAULT,    # soft context reminder for agy secretary (statusline + PreInvocation); 0: off
     "agy_overnight_ctx_warn_tokens": AGY_OVERNIGHT_CTX_WARN_DEFAULT,  # soft reminder on first wake after midnight if ctx >= this; 0: off
+    "history_index_recent": 50,       # max recent main-task entries kept in top-level history/INDEX.md hot window
+    "history_summary_max": 80,        # max characters for summary in history index lines (0: unlimited)
     "language": None,                 # what the panes, status and queue say: "zh", "en"; None = see lang()
 }
 TERMINAL = {"DONE", "FAILED", "BLOCKED", "NEED_DECISION"}
@@ -7436,7 +7443,7 @@ def managed_sessions():
                 with contextlib.suppress(OSError):
                     with os.scandir(day_entry.path) as file_it:
                         for f in file_it:
-                            if not f.name.endswith(".md"):
+                            if not f.name.endswith(".md") or f.name == "INDEX.md":
                                 continue
                             try:
                                 st = f.stat()
@@ -9383,11 +9390,795 @@ def cmd_close(args):
 
 # ---------- history ----------
 
+HISTORY_INDEX_RECENT_DEFAULT = 50
+HISTORY_SUMMARY_MAX_DEFAULT = 80
+HISTORY_SEARCH_LIMIT_DEFAULT = 20
+HISTORY_SEARCH_LINE_MAX = 140
+HISTORY_TAIL_DEFAULT = 15
+MEMORY_SEARCH_LIMIT_DEFAULT = 10
+MEMORY_SNIPPET_MAX = 110
+MONTH_DIR_RE = re.compile(r"^\d{4}-\d{2}$")
+SHARD_DIR_BULLET_RE = re.compile(r"^\* \d{4}-\d{2}\s+\(\d+\s+(?:条|entries)\)\s+→\s+\d{4}-\d{2}/INDEX\.md$")
+MEMORY_LINK_RE = re.compile(r"^-\s+\[([^\]]+)\]\(([^)]+)\)(?:\s*[—\-–:：]\s*(.*))?$")
+
+
+def _write_atomic(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
+@contextlib.contextmanager
+def _history_index_lock():
+    hist_dir = HOME / "history"
+    hist_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = hist_dir / ".index.lock"
+    with open(lock_path, "a+", encoding="utf-8") as lock_f:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+
+
+def _validate_month_arg(month):
+    if month is None:
+        return None
+    m = month.strip()
+    if not MONTH_DIR_RE.match(m) or not (1 <= int(m[5:7]) <= 12):
+        sys.exit(tr(f"无效的 --month 参数：{month!r}（需要 YYYY-MM，例如 2026-12）",
+                    f"invalid --month value: {month!r} (expected YYYY-MM, e.g. 2026-12)"))
+    return m
+
+
+def _history_summary_max():
+    raw = config().get("history_summary_max", HISTORY_SUMMARY_MAX_DEFAULT)
+    try:
+        return int(raw) if raw is not None else HISTORY_SUMMARY_MAX_DEFAULT
+    except (TypeError, ValueError):
+        return HISTORY_SUMMARY_MAX_DEFAULT
+
+
+def _history_recent_limit():
+    raw = config().get("history_index_recent", HISTORY_INDEX_RECENT_DEFAULT)
+    try:
+        return max(0, int(raw)) if raw is not None else HISTORY_INDEX_RECENT_DEFAULT
+    except (TypeError, ValueError):
+        return HISTORY_INDEX_RECENT_DEFAULT
+
+
+def _normalize_history_summary(summary, max_len=None):
+    s = " ".join((summary or "").split())
+    limit = _history_summary_max() if max_len is None else max_len
+    if limit and limit > 0 and len(s) > limit:
+        return s[:max(1, limit - 1)].rstrip() + "…"
+    return s
+
+
+def _history_month_for(rel, date=""):
+    first = (rel or "").split("/", 1)[0] if "/" in (rel or "") else ""
+    if MONTH_DIR_RE.match(first):
+        return first
+    if date and len(date) >= 7 and MONTH_DIR_RE.match(date[:7]):
+        return date[:7]
+    return dt.date.today().isoformat()[:7]
+
+
+def _parse_history_line(line):
+    raw = " ".join((line or "").splitlines()).strip()
+    if not raw.startswith("- "):
+        return None
+    body, sep, rel = raw.rpartition(" → ")
+    rel = rel.strip()
+    if not sep or not rel:
+        return None
+    fields = body[2:].split(" · ", 4)
+    if len(fields) < 5:
+        return None
+    date, project, worker, status, rest = fields
+    summary, tags_part = rest, ""
+    if rest.rstrip().endswith(" ·"):
+        summary, tags_part = rest.rstrip()[:-2], ""
+    elif " · " in rest:
+        cand_summary, _, cand_tags = rest.rpartition(" · ")
+        tokens = cand_tags.split()
+        if not tokens or all(t.startswith("#") for t in tokens):
+            summary, tags_part = cand_summary, cand_tags
+    tags = [t.lstrip("#") for t in tags_part.split() if t.startswith("#")]
+    return {
+        "raw": raw,
+        "date": date.strip(),
+        "project": project.strip(),
+        "worker": worker.strip(),
+        "status": status.strip(),
+        "summary": " ".join(summary.split()),
+        "tags": tags,
+        "rel": rel,
+        "month": _history_month_for(rel, date.strip()),
+    }
+
+
+def _format_history_entry(entry, *, max_summary=None):
+    if max_summary is None and entry.get("raw") and "\n" not in entry["raw"]:
+        return entry["raw"]
+    summary = _normalize_history_summary(entry.get("summary", ""), max_len=max_summary)
+    tags_str = " ".join(f"#{t}" for t in (entry.get("tags") or []))
+    return (f"- {entry['date']} · {entry['project']} · {entry['worker']} · {entry['status']} · "
+            f"{summary} · {tags_str} → {entry['rel']}")
+
+
+def _is_delegated_entry(entry):
+    return "delegated" in {t.lower() for t in (entry.get("tags") or [])}
+
+
+def _history_top_is_sharded(text, hist_dir=None):
+    lines = text.splitlines()
+    has_header = any(l.strip() in ("## 月度索引", "## Monthly indexes") for l in lines)
+    has_dir_bullet = any(SHARD_DIR_BULLET_RE.match(l.strip()) for l in lines)
+    if not (has_header or has_dir_bullet):
+        return False
+    # Defense-in-depth: if top-level still holds `- ` entries while zero monthly shards exist on disk,
+    # never treat it as already sharded (prevents skipping backup & migration).
+    if hist_dir is not None and not _history_month_shards(hist_dir):
+        if any(l.startswith("- ") for l in lines):
+            return False
+    return True
+
+
+def _backup_history_index(index_path):
+    backups = HOME / "backups"
+    backups.mkdir(parents=True, exist_ok=True)
+    ts = dt.datetime.now().astimezone().strftime("%Y%m%d-%H%M%S")
+    dst = backups / f"history-INDEX-{ts}.md"
+    n = 2
+    while dst.exists():
+        dst = backups / f"history-INDEX-{ts}-{n}.md"
+        n += 1
+    shutil.copy2(index_path, dst)
+    return dst
+
+
+def _history_month_shards(hist_dir=None):
+    root = hist_dir or (HOME / "history")
+    if not root.is_dir():
+        return []
+    out = []
+    for p in sorted(root.iterdir()):
+        if p.is_dir() and MONTH_DIR_RE.match(p.name):
+            idx = p / "INDEX.md"
+            if idx.is_file():
+                out.append((p.name, idx))
+    return out
+
+
+def _render_month_index(month, entries):
+    header = tr(f"# claudesec 历史索引（{month}）", f"# claudesec history index ({month})")
+    lines = [header, ""]
+    lines.extend(_format_history_entry(e) for e in entries)
+    return "\n".join(lines) + "\n"
+
+
+def _render_top_history_index(month_counts, hot_entries, recent_limit):
+    max_sum = _history_summary_max()
+    lines = [
+        tr("# claudesec 历史索引", "# claudesec history index"),
+        "",
+        tr(f"> 权威全量索引按月分片在 `YYYY-MM/INDEX.md`；本文件仅保留月度目录与最近 {recent_limit} 条主任务热窗（不含 `#delegated`）。"
+           "检索旧事用 `claudesec history search <关键词>` 或 `claudesec history tail`。",
+           f"> Authoritative full indexes live in `YYYY-MM/INDEX.md`; this file keeps only the monthly directory and the latest "
+           f"{recent_limit} main-task window (excluding `#delegated`). Use `claudesec history search <query>` or `claudesec history tail`."),
+        "",
+        tr("## 月度索引", "## Monthly indexes"),
+    ]
+    for month in sorted(month_counts.keys(), reverse=True):
+        cnt = month_counts[month]
+        lines.append(tr(f"* {month} ({cnt} 条) → {month}/INDEX.md",
+                        f"* {month} ({cnt} entries) → {month}/INDEX.md"))
+    lines += [
+        "",
+        tr(f"## 最近主任务（{len(hot_entries)} 条，正序）",
+           f"## Recent tasks ({len(hot_entries)}, oldest first)"),
+    ]
+    for e in hot_entries:
+        lines.append(_format_history_entry(e, max_summary=max_sum))
+    return "\n".join(lines) + "\n"
+
+
+def _rebuild_top_history_index(newest_rel=None):
+    hist_dir = HOME / "history"
+    shards = _history_month_shards(hist_dir)
+    month_counts = {}
+    candidates = []
+    for m_idx, (month, shard_path) in enumerate(shards):
+        raw_lines = [l for l in shard_path.read_text(encoding="utf-8").splitlines() if l.startswith("- ")]
+        valid_count = 0
+        for l_idx, line in enumerate(raw_lines):
+            entry = _parse_history_line(line)
+            if not entry:
+                continue
+            valid_count += 1
+            if _is_delegated_entry(entry):
+                continue
+            is_newest = 1 if (newest_rel and entry["rel"] == newest_rel) else 0
+            candidates.append((entry["date"], is_newest, m_idx, l_idx, entry))
+        month_counts[month] = valid_count
+    candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    recent_limit = _history_recent_limit()
+    hot_entries = [item[4] for item in candidates[-recent_limit:]] if recent_limit > 0 else []
+    rendered = _render_top_history_index(month_counts, hot_entries, recent_limit)
+    top = hist_dir / "INDEX.md"
+    if not top.exists() or top.read_text(encoding="utf-8") != rendered:
+        _write_atomic(top, rendered)
+    return len(hot_entries)
+
+
+def _migrate_legacy_top_index_if_needed():
+    """If top-level history/INDEX.md is still a pre-sharding monolithic file, copy its entries
+    into monthly YYYY-MM/INDEX.md shards (backing up the original first) so no history is lost.
+    Caller must hold _history_index_lock()."""
+    hist_dir = HOME / "history"
+    top = hist_dir / "INDEX.md"
+    if not top.is_file():
+        return 0
+    text = top.read_text(encoding="utf-8")
+    if _history_top_is_sharded(text, hist_dir=hist_dir):
+        return 0
+    legacy_entries = []
+    skipped = 0
+    for l in text.splitlines():
+        if not l.startswith("- "):
+            continue
+        parsed = _parse_history_line(l)
+        if parsed:
+            legacy_entries.append(parsed)
+        else:
+            skipped += 1
+    if not legacy_entries:
+        if skipped:
+            backup_path = _backup_history_index(top)
+            print(tr(f"注意：旧 history/INDEX.md 含 {skipped} 条非标准行已跳过（原文件已备份至 {backup_path}）。",
+                     f"Note: skipped {skipped} non-standard lines in legacy history/INDEX.md (backed up to {backup_path})."),
+                  file=sys.stderr)
+        return skipped
+    backup_path = _backup_history_index(top)
+    if skipped:
+        print(tr(f"注意：迁移旧 history/INDEX.md 时跳过 {skipped} 条非标准行（原文件已备份至 {backup_path}）。",
+                 f"Note: skipped {skipped} non-standard lines migrating legacy history/INDEX.md (backed up to {backup_path})."),
+              file=sys.stderr)
+    by_month = {}
+    for e in legacy_entries:
+        by_month.setdefault(e["month"], []).append(e)
+    for month, entries in by_month.items():
+        shard = hist_dir / month / "INDEX.md"
+        existing_lines = [l for l in shard.read_text(encoding="utf-8").splitlines() if l.startswith("- ")] if shard.is_file() else []
+        existing = [e for l in existing_lines for e in (_parse_history_line(l),) if e]
+        seen = {e["rel"] for e in existing}
+        merged = list(existing)
+        for e in entries:
+            if e["rel"] not in seen:
+                merged.append(e)
+                seen.add(e["rel"])
+        _write_atomic(shard, _render_month_index(month, merged))
+    return skipped
+
+
 def index_add(rel, line):
-    index = HOME / "history" / "INDEX.md"
-    lines = index.read_text().splitlines() if index.exists() else [tr("# claudesec 历史索引", "# claudesec history index"), ""]
-    lines = [l for l in lines if f"→ {rel}" not in l] + [f"{line} → {rel}"]
-    index.write_text("\n".join(lines) + "\n")
+    with _history_index_lock():
+        hist_dir = HOME / "history"
+        _migrate_legacy_top_index_if_needed()
+        clean_line = re.sub(r"[\r\n]+", " ", line or "").lstrip()
+        full_line = f"{clean_line} → {rel}"
+        parsed = _parse_history_line(full_line)
+        if parsed:
+            full_line = _format_history_entry(parsed, max_summary=_history_summary_max())
+            month = parsed["month"]
+        else:
+            month = _history_month_for(rel)
+        shard = hist_dir / month / "INDEX.md"
+        if shard.is_file():
+            lines = shard.read_text(encoding="utf-8").splitlines()
+        else:
+            lines = [tr(f"# claudesec 历史索引（{month}）", f"# claudesec history index ({month})"), ""]
+        lines = [l for l in lines if not (l.startswith("- ") and l.rstrip().endswith(f"→ {rel}"))]
+        lines.append(full_line)
+        _write_atomic(shard, "\n".join(lines) + "\n")
+        _rebuild_top_history_index(newest_rel=rel)
+
+
+def _synthesize_history_entry_from_file(path, hist_dir):
+    with contextlib.suppress(OSError):
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if not text.startswith("---\n"):
+            return None
+        head, sep, body = text.partition("\n---\n")
+        if not sep:
+            return None
+        meta = {}
+        for line in head.splitlines()[1:]:
+            key, _, value = line.partition(": ")
+            with contextlib.suppress(ValueError):
+                meta[key] = json.loads(value)
+        if not meta.get("worker") and not meta.get("date"):
+            return None
+        date = str(meta.get("date") or path.name[:10])[:10]
+        project = Path(meta.get("project") or "").name if meta.get("project") else ""
+        worker = str(meta.get("worker") or path.stem)
+        status = str(meta.get("status") or "DONE")
+        tags = [str(t) for t in (meta.get("tags") or []) if t]
+        summary = ""
+        for heading in ("## 结果", "## Result", "## 任务", "## Task"):
+            marker = f"\n{heading}\n"
+            idx = ("\n" + body).find(marker)
+            if idx == -1:
+                continue
+            section = ("\n" + body)[idx + len(marker):].split("\n## ", 1)[0]
+            for sline in section.splitlines():
+                cand = sline.strip()
+                if not cand or cand in ("（worker 未给出 RESULT）", "(the worker gave no RESULT)", "无", "none"):
+                    continue
+                summary = cand
+                break
+            if summary:
+                break
+        rel = str(path.relative_to(hist_dir))
+        entry = {
+            "date": date,
+            "project": project,
+            "worker": worker,
+            "status": status,
+            "summary": _normalize_history_summary(summary),
+            "tags": tags,
+            "rel": rel,
+            "month": _history_month_for(rel, date),
+        }
+        entry["raw"] = _format_history_entry(entry, max_summary=_history_summary_max())
+        return entry
+    return None
+
+
+def history_reindex(*, backup=True):
+    with _history_index_lock():
+        hist_dir = HOME / "history"
+        top = hist_dir / "INDEX.md"
+        top_before_text = top.read_text(encoding="utf-8") if top.is_file() else ""
+        top_bytes_before = len(top_before_text.encode("utf-8")) if top.is_file() else 0
+        top_was_sharded = _history_top_is_sharded(top_before_text, hist_dir=hist_dir) if top_before_text else False
+
+        by_rel = {}
+        seq = 0
+        skipped = 0
+        # 1. Existing monthly shards (authoritative full lines)
+        for _month, shard_path in _history_month_shards(hist_dir):
+            for line in shard_path.read_text(encoding="utf-8").splitlines():
+                if not line.startswith("- "):
+                    continue
+                entry = _parse_history_line(line)
+                if not entry:
+                    skipped += 1
+                    continue
+                by_rel[entry["rel"]] = (seq, entry)
+                seq += 1
+
+        # 2. Top-level INDEX.md (merge any entries not yet in monthly shards; prefer un-truncated legacy lines)
+        if top_before_text:
+            for line in top_before_text.splitlines():
+                if not line.startswith("- "):
+                    continue
+                entry = _parse_history_line(line)
+                if not entry:
+                    skipped += 1
+                    continue
+                prev = by_rel.get(entry["rel"])
+                if prev is None:
+                    by_rel[entry["rel"]] = (seq, entry)
+                    seq += 1
+                elif not top_was_sharded:
+                    prev_seq, prev_e = prev
+                    if entry["date"] > prev_e["date"] or (
+                        entry["date"] == prev_e["date"] and len(entry["summary"]) > len(prev_e["summary"])
+                    ):
+                        by_rel[entry["rel"]] = (prev_seq, entry)
+
+        # 3. Scan disk archives history/YYYY-MM/*.md for frontmatter files absent from indexes
+        recovered = 0
+        for mdir in sorted(p for p in hist_dir.iterdir() if p.is_dir() and MONTH_DIR_RE.match(p.name)):
+            for path in sorted(mdir.glob("*.md")):
+                if path.name == "INDEX.md":
+                    continue
+                rel = str(path.relative_to(hist_dir))
+                if rel in by_rel:
+                    continue
+                synth = _synthesize_history_entry_from_file(path, hist_dir)
+                if synth:
+                    by_rel[rel] = (seq, synth)
+                    seq += 1
+                    recovered += 1
+
+        # Group by month, preserving chronological order stably
+        by_month = {}
+        for order_idx, entry in by_rel.values():
+            by_month.setdefault(entry["month"], []).append((entry["date"], order_idx, entry))
+
+        month_counts = {}
+        hot_candidates = []
+        rendered_shards = {}
+        for m_idx, month in enumerate(sorted(by_month.keys())):
+            items = sorted(by_month[month], key=lambda it: (it[0], it[1]))
+            entries = [it[2] for it in items]
+            month_counts[month] = len(entries)
+            rendered_shards[month] = _render_month_index(month, entries)
+            for l_idx, entry in enumerate(entries):
+                if not _is_delegated_entry(entry):
+                    hot_candidates.append((entry["date"], m_idx, l_idx, entry))
+
+        hot_candidates.sort(key=lambda it: (it[0], it[1], it[2]))
+        recent_limit = _history_recent_limit()
+        hot_entries = [it[3] for it in hot_candidates[-recent_limit:]] if recent_limit > 0 else []
+        rendered_top = _render_top_history_index(month_counts, hot_entries, recent_limit)
+
+        backup_path = None
+        if backup and top.is_file() and top_before_text != rendered_top:
+            backup_path = _backup_history_index(top)
+
+        changed_files = 0
+        for month, content in rendered_shards.items():
+            shard = hist_dir / month / "INDEX.md"
+            if not shard.is_file() or shard.read_text(encoding="utf-8") != content:
+                _write_atomic(shard, content)
+                changed_files += 1
+
+        if not top.is_file() or top_before_text != rendered_top:
+            _write_atomic(top, rendered_top)
+            changed_files += 1
+
+        return {
+            "months": dict(sorted(month_counts.items())),
+            "total": len(by_rel),
+            "hot_count": len(hot_entries),
+            "recovered": recovered,
+            "skipped": skipped,
+            "top_bytes_before": top_bytes_before,
+            "top_bytes_after": len(rendered_top.encode("utf-8")),
+            "backup": str(backup_path) if backup_path else None,
+            "changed_files": changed_files,
+        }
+
+
+def _load_history_entries(month=None):
+    """Load history entries in chronological order from monthly shards (falling back to top-level
+    history/INDEX.md when no monthly shards exist yet)."""
+    month = _validate_month_arg(month)
+    hist_dir = HOME / "history"
+    shards = _history_month_shards(hist_dir)
+    by_rel = {}
+    order = 0
+    if shards:
+        targets = [(m, p) for m, p in shards if not month or m == month]
+        for m_idx, (_m, shard_path) in enumerate(targets):
+            for line in shard_path.read_text(encoding="utf-8").splitlines():
+                entry = _parse_history_line(line)
+                if not entry:
+                    continue
+                by_rel[entry["rel"]] = (entry["date"], m_idx, order, entry)
+                order += 1
+    else:
+        top = hist_dir / "INDEX.md"
+        if top.is_file():
+            for line in top.read_text(encoding="utf-8").splitlines():
+                entry = _parse_history_line(line)
+                if not entry:
+                    continue
+                if month and entry["month"] != month:
+                    continue
+                by_rel[entry["rel"]] = (entry["date"], 0, order, entry)
+                order += 1
+    items = sorted(by_rel.values(), key=lambda it: (it[0], it[1], it[2]))
+    return [it[3] for it in items]
+
+
+def _format_search_line(entry, max_len=HISTORY_SEARCH_LINE_MAX):
+    prefix = f"- {entry['date']} · {entry['project']} · {entry['worker']} · {entry['status']} · "
+    suffix = f" → {entry['rel']}"
+    tags_str = " ".join(f"#{t}" for t in (entry.get("tags") or []))
+    summary = " ".join((entry.get("summary") or "").split())
+    full = f"{prefix}{summary}" + (f" · {tags_str}" if tags_str else "") + suffix
+    if len(full) <= max_len:
+        return full
+    # Preserve ` → rel` strictly; keep tags if enough room remains for a useful summary snippet.
+    budget = max_len - len(prefix) - len(suffix)
+    if tags_str and budget - (len(tags_str) + 3) >= 20:
+        sum_budget = budget - (len(tags_str) + 3)
+        short_sum = summary if len(summary) <= sum_budget else summary[:max(1, sum_budget - 1)].rstrip() + "…"
+        return f"{prefix}{short_sum} · {tags_str}{suffix}"
+    if budget <= 1:
+        return f"{prefix}…{suffix}"
+    short_sum = summary if len(summary) <= budget else summary[:max(1, budget - 1)].rstrip() + "…"
+    return f"{prefix}{short_sum}{suffix}"
+
+
+def _filter_history_entries(entries, *, query=None, project=None, worker=None, tags=None,
+                            since=None, until=None, no_delegated=False, no_review=False):
+    terms = [q.lower() for q in (query or []) if q]
+    proj_q = (project or "").lower()
+    worker_q = (worker or "").lower()
+    want_tags = []
+    for raw_t in (tags or []):
+        for part in raw_t.split(","):
+            t = part.strip().lstrip("#").lower()
+            if t:
+                want_tags.append(t)
+    matched = []
+    for e in entries:
+        etags = {t.lower() for t in (e.get("tags") or [])}
+        if no_delegated and "delegated" in etags:
+            continue
+        if no_review and "review" in etags:
+            continue
+        if proj_q and proj_q not in (e.get("project") or "").lower():
+            continue
+        if worker_q and worker_q not in (e.get("worker") or "").lower():
+            continue
+        if want_tags and not all(t in etags for t in want_tags):
+            continue
+        if since and e["date"] < since:
+            continue
+        if until and e["date"][:len(until)] > until:
+            continue
+        if terms:
+            haystack = (e.get("raw") or _format_history_entry(e)).lower()
+            if not all(t in haystack for t in terms):
+                continue
+        matched.append(e)
+    return matched
+
+
+def _entry_json(entry):
+    return {
+        "date": entry["date"],
+        "project": entry["project"],
+        "worker": entry["worker"],
+        "status": entry["status"],
+        "summary": entry["summary"],
+        "tags": entry["tags"],
+        "rel": entry["rel"],
+        "path": str(HOME / "history" / entry["rel"]),
+    }
+
+
+def cmd_history_search(args):
+    limit = args.limit if args.limit is not None else HISTORY_SEARCH_LIMIT_DEFAULT
+    if limit < 0:
+        sys.exit(tr(f"无效的 --limit 参数：{limit}（需要 >= 0，0 表示不限）",
+                    f"invalid --limit value: {limit} (expected >= 0; 0 = all)"))
+    entries = _load_history_entries(month=args.month)
+    matched = _filter_history_entries(
+        entries,
+        query=args.query,
+        project=args.project,
+        worker=args.worker,
+        tags=args.tag,
+        since=args.since,
+        until=args.until,
+        no_delegated=args.no_delegated,
+        no_review=args.no_review,
+    )
+    matched.reverse()  # newest first
+    total = len(matched)
+    shown = matched[:limit] if limit > 0 else matched
+    if args.json:
+        print(json.dumps({"total": total, "shown": len(shown), "entries": [_entry_json(e) for e in shown]},
+                         ensure_ascii=False, indent=2))
+        return
+    if not total:
+        print(tr("未找到匹配的历史记录。", "No matching history entries."))
+        return
+    if total == len(shown):
+        print(tr(f"命中 {total} 条：", f"{total} matches:"))
+    else:
+        print(tr(f"命中 {total} 条（显示最新 {len(shown)} 条）：",
+                 f"{total} matches (showing latest {len(shown)}):"))
+    for e in shown:
+        print(_format_search_line(e))
+    if total > len(shown):
+        print(tr(f"… 其余 {total - len(shown)} 条略；加 --limit N 或更精确条件缩小范围。",
+                 f"... {total - len(shown)} more omitted; use --limit N or narrower filters."))
+
+
+def cmd_history_tail(args):
+    n = HISTORY_TAIL_DEFAULT if args.n is None else args.n
+    if n < 0:
+        sys.exit(tr(f"无效的条数 N：{n}（需要 >= 0，0 表示全部）",
+                    f"invalid count N: {n} (expected >= 0; 0 = all)"))
+    entries = _load_history_entries(month=args.month)
+    filtered = _filter_history_entries(
+        entries,
+        no_delegated=args.no_delegated,
+        no_review=args.no_review,
+    )
+    shown = filtered[-n:] if n > 0 else filtered
+    if args.json:
+        print(json.dumps({"total": len(filtered), "shown": len(shown), "entries": [_entry_json(e) for e in shown]},
+                         ensure_ascii=False, indent=2))
+        return
+    if not shown:
+        print(tr("暂无历史记录。", "No history entries."))
+        return
+    print(tr(f"最近 {len(shown)} 条历史记录（共 {len(filtered)} 条，正序）：",
+             f"Latest {len(shown)} history entries ({len(filtered)} total, oldest first):"))
+    for e in shown:
+        print(_format_search_line(e))
+
+
+def cmd_history_reindex(args):
+    res = history_reindex(backup=not args.no_backup)
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+    months_desc = ", ".join(f"{m}:{c}" for m, c in sorted(res["months"].items(), reverse=True)) or "-"
+    print(tr(f"历史索引重建完成：共 {res['total']} 条（{len(res['months'])} 个月：{months_desc}），"
+             f"顶层热窗 {res['hot_count']} 条，顶层体积 {res['top_bytes_before']} B → {res['top_bytes_after']} B。",
+             f"History reindex complete: {res['total']} entries ({len(res['months'])} months: {months_desc}), "
+             f"top-level hot window {res['hot_count']} entries, top-level size {res['top_bytes_before']} B -> {res['top_bytes_after']} B."))
+    if res["recovered"]:
+        print(tr(f"从归档文件补录：{res['recovered']} 条。", f"Recovered from archive files: {res['recovered']}."))
+    if res.get("skipped"):
+        print(tr(f"跳过非标准索引行：{res['skipped']} 条。", f"Skipped non-standard index lines: {res['skipped']}."))
+    if res["backup"]:
+        print(tr(f"原索引已备份：{res['backup']}", f"Original index backed up to: {res['backup']}"))
+
+
+def cmd_history(args):
+    {"search": cmd_history_search, "tail": cmd_history_tail, "reindex": cmd_history_reindex}[args.action](args)
+
+
+def _memory_index_entries(mem_dir):
+    """Parse memory INDEX.md (and legacy MEMORY.md if present) into
+    (by_filename: {name: (title, line)}, extra_lines: [line])."""
+    by_file = {}
+    extra = []
+    seen_extra = set()
+    for idx_name in ("INDEX.md", "MEMORY.md"):
+        idx_path = mem_dir / idx_name
+        if not idx_path.is_file():
+            continue
+        for raw in idx_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = raw.strip()
+            if not s.startswith("- "):
+                continue
+            m = MEMORY_LINK_RE.match(s)
+            if m:
+                title, target, desc = m.group(1).strip(), m.group(2).strip(), (m.group(3) or "").strip()
+                fname = Path(target).name
+                if fname not in by_file:
+                    by_file[fname] = (title, desc or s)
+            else:
+                if s not in seen_extra:
+                    seen_extra.add(s)
+                    extra.append((idx_name, s))
+    return by_file, extra
+
+
+def _memory_file_title(path, text, index_meta):
+    if path.name in index_meta:
+        return index_meta[path.name][0]
+    if text.startswith("---\n"):
+        head = text.split("\n---\n", 1)[0]
+        for line in head.splitlines()[1:]:
+            if line.startswith("name:"):
+                val = line.split(":", 1)[1].strip().strip('"').strip("'")
+                if val:
+                    return val
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("# "):
+            return s[2:].strip()
+    return path.stem
+
+
+def _trim_snippet(line, max_len=MEMORY_SNIPPET_MAX):
+    s = " ".join(line.split())
+    return s if len(s) <= max_len else s[:max(1, max_len - 1)].rstrip() + "…"
+
+
+def cmd_memory_search(args):
+    limit = args.limit if args.limit is not None else MEMORY_SEARCH_LIMIT_DEFAULT
+    if limit < 0:
+        sys.exit(tr(f"无效的 --limit 参数：{limit}（需要 >= 0，0 表示不限）",
+                    f"invalid --limit value: {limit} (expected >= 0; 0 = all)"))
+    mem_dir = secretary_memory_dir()
+    if not mem_dir.is_dir():
+        if args.json:
+            print(json.dumps({"dir": str(mem_dir), "total": 0, "shown": 0, "matches": []}, ensure_ascii=False, indent=2))
+        else:
+            print(tr(f"未找到记忆目录：{mem_dir}", f"Memory directory not found: {mem_dir}"))
+        return
+    terms = [q.lower() for q in (args.query or []) if q]
+    index_meta, extra_lines = _memory_index_entries(mem_dir)
+    matches = []
+    seen_files = set()
+    for path in sorted(mem_dir.glob("*.md")):
+        if path.name in ("INDEX.md", "MEMORY.md"):
+            continue
+        seen_files.add(path.name)
+        with contextlib.suppress(OSError):
+            text = path.read_text(encoding="utf-8", errors="replace")
+            title = _memory_file_title(path, text, index_meta)
+            idx_desc = index_meta.get(path.name, ("", ""))[1]
+            header_blob = f"{path.name}\n{title}\n{idx_desc}".lower()
+            full_blob = f"{header_blob}\n{text.lower()}"
+            if terms and not all(t in full_blob for t in terms):
+                continue
+            header_hit = 1 if (terms and any(t in header_blob for t in terms)) else 0
+            snippets = []
+            if idx_desc and (not terms or any(t in idx_desc.lower() for t in terms)):
+                snippets.append(_trim_snippet(idx_desc))
+            in_fm = False
+            for i, raw_line in enumerate(text.splitlines()):
+                stripped = raw_line.strip()
+                if i == 0 and stripped == "---":
+                    in_fm = True
+                    continue
+                if in_fm:
+                    if stripped == "---":
+                        in_fm = False
+                    continue
+                if not stripped:
+                    continue
+                if not terms or any(t in stripped.lower() for t in terms):
+                    snip = _trim_snippet(stripped)
+                    if snip not in snippets:
+                        snippets.append(snip)
+                    if len(snippets) >= 2:
+                        break
+            if not snippets and idx_desc:
+                snippets.append(_trim_snippet(idx_desc))
+            matches.append((
+                -header_hit,
+                -len(snippets),
+                path.name,
+                {"file": path.name, "path": str(path), "title": title, "snippets": snippets},
+            ))
+    # Also surface any index entries whose linked target file is missing or unlinked lines in INDEX.md
+    for fname, (title, desc) in sorted(index_meta.items()):
+        if fname in seen_files:
+            continue
+        blob = f"{fname}\n{title}\n{desc}".lower()
+        if not terms or all(t in blob for t in terms):
+            matches.append((0, -1, fname, {
+                "file": fname, "path": str(mem_dir / fname), "title": title,
+                "snippets": [_trim_snippet(desc)] if desc else [],
+            }))
+    for idx_name, line in extra_lines:
+        if not terms or all(t in line.lower() for t in terms):
+            matches.append((1, -1, idx_name, {
+                "file": idx_name, "path": str(mem_dir / idx_name), "title": idx_name,
+                "snippets": [_trim_snippet(line)],
+            }))
+    matches.sort(key=lambda it: (it[0], it[1], it[2]))
+    total = len(matches)
+    limit = args.limit if args.limit is not None else MEMORY_SEARCH_LIMIT_DEFAULT
+    shown = [it[3] for it in (matches[:limit] if limit > 0 else matches)]
+    if args.json:
+        print(json.dumps({"dir": str(mem_dir), "total": total, "shown": len(shown), "matches": shown},
+                         ensure_ascii=False, indent=2))
+        return
+    if not total:
+        print(tr("未找到匹配的记忆。", "No matching memory entries."))
+        return
+    if total == len(shown):
+        print(tr(f"命中 {total} 条记忆（{mem_dir}）：", f"{total} memory matches ({mem_dir}):"))
+    else:
+        print(tr(f"命中 {total} 条记忆（显示前 {len(shown)} 条，{mem_dir}）：",
+                 f"{total} memory matches (showing first {len(shown)}, {mem_dir}):"))
+    for m in shown:
+        print(f"- {m['file']} — {m['title']}")
+        for snip in m["snippets"]:
+            print(f"  > {snip}")
+
+
+def cmd_memory(args):
+    {"search": cmd_memory_search}[args.action](args)
 
 
 def history_file(date, name, previous):
@@ -9467,7 +10258,8 @@ def cmd_archive(args):
                      f"report what it cleaned:\n{show_leftovers(found)}"))
     rel = str(path.relative_to(HOME / "history"))
     project = Path(args.dir or (read_registry()[1].get(args.name, {}).get("dir", ""))).name
-    index_add(rel, f"- {date} · {project} · {args.name} · {status} · {args.summary or ''} · "
+    idx_summary = _normalize_history_summary(args.summary or "")
+    index_add(rel, f"- {date} · {project} · {args.name} · {status} · {idx_summary} · "
                    + " ".join(f"#{t}" for t in tags))
     print(f"archived → {path}")
 
@@ -10542,6 +11334,8 @@ def worker_places():
     out = {}
     with contextlib.suppress(OSError):
         for path in sorted((HOME / "history").glob("*/*.md")):
+            if path.name == "INDEX.md":
+                continue
             text = path.read_text()
             if not text.startswith("---\n"):
                 continue
@@ -11173,6 +11967,8 @@ def archived_delegation(name):
     delegated it; their index line starts the summary with 为 <worker>：."""
     found = []
     for path in (HOME / "history").glob("*/*.md"):
+        if path.name == "INDEX.md":
+            continue
         with contextlib.suppress(OSError, ValueError):
             text = path.read_text()
             if not text.startswith("---\n"):
@@ -11187,9 +11983,14 @@ def archived_delegation(name):
         return None
     _, path, meta = max(found, key=lambda f: f[0])
     if not meta.get("delegated_by"):
-        index = HOME / "history" / "INDEX.md"
         rel = str(path.relative_to(HOME / "history"))
-        line = next((l for l in (index.read_text().splitlines() if index.exists() else []) if rel in l), "")
+        line = ""
+        for index in (path.parent / "INDEX.md", HOME / "history" / "INDEX.md"):
+            if index.exists():
+                line = next((l for l in index.read_text().splitlines()
+                             if l.startswith("- ") and (l.rstrip().endswith(f"→ {rel}") or rel in l)), "")
+                if line:
+                    break
         m = re.search(rf"· {re.escape(name)} · \w+ · (?:为 ([a-z0-9-]+)：|for ([a-z0-9-]+): )", line)
         meta["delegated_by"] = (m[1] or m[2]) if m else None
     return {**meta, "path": path}
@@ -11925,8 +12726,8 @@ def secretary_startup_briefing(watchdog_note=""):
         if lines:
             recent = [l if len(l) <= BRIEFING_HISTORY_LINE_MAX else l[:BRIEFING_HISTORY_LINE_MAX - 1].rstrip() + "…"
                       for l in lines[-BRIEFING_HISTORY_LIMIT:]]
-            out += ["", tr(f"历史索引最近 {len(recent)} 条（全部见 {index}）：",
-                           f"The last {len(recent)} lines of the history index (all of it: {index}):"), *recent]
+            out += ["", tr(f"历史索引最近 {len(recent)} 条（检索旧事用 `claudesec history search` / `tail`）：",
+                           f"The last {len(recent)} lines of the history index (older: `claudesec history search` / `tail`):"), *recent]
     for snippet in plugin_daily_context("session_start"):
         out += ["", snippet]
     return "\n".join(out)[:9500]
@@ -14077,6 +14878,40 @@ def main():
     s = sub.add_parser("archive"); s.add_argument("name"); s.add_argument("--summary")
     s.add_argument("--tags"); s.add_argument("--files"); s.add_argument("--subagent", action="store_true")
     s.add_argument("--task"); s.add_argument("--dir"); s.set_defaults(fn=cmd_archive)
+    s = sub.add_parser("history", help="search, tail, or reindex archived history")
+    s.set_defaults(fn=cmd_history)
+    hist_sub = s.add_subparsers(dest="action", required=True)
+    hs = hist_sub.add_parser("search", help="search monthly history indexes (newest first)")
+    hs.add_argument("query", nargs="*", help="case-insensitive AND keywords")
+    hs.add_argument("--project", help="filter by project name substring")
+    hs.add_argument("--worker", help="filter by worker name substring")
+    hs.add_argument("--tag", action="append", default=[], help="filter by tag (repeatable or comma-separated)")
+    hs.add_argument("--since", metavar="YYYY-MM-DD", help="include entries on or after this date")
+    hs.add_argument("--until", metavar="YYYY-MM-DD", help="include entries on or before this date")
+    hs.add_argument("--month", metavar="YYYY-MM", help="restrict scan to a single month shard")
+    hs.add_argument("--no-delegated", action="store_true", help="exclude #delegated entries")
+    hs.add_argument("--no-review", action="store_true", help="exclude #review entries")
+    hs.add_argument("--limit", type=int, default=HISTORY_SEARCH_LIMIT_DEFAULT, metavar="N",
+                    help=f"max results to show (default {HISTORY_SEARCH_LIMIT_DEFAULT}; 0 = all)")
+    hs.add_argument("--json", action="store_true", help="output structured JSON")
+    ht = hist_sub.add_parser("tail", help="show the latest N archived history entries")
+    ht.add_argument("n", nargs="?", type=int, default=HISTORY_TAIL_DEFAULT,
+                    help=f"number of entries (default {HISTORY_TAIL_DEFAULT}; 0 = all)")
+    ht.add_argument("--month", metavar="YYYY-MM", help="restrict to a single month shard")
+    ht.add_argument("--no-delegated", action="store_true", help="exclude #delegated entries")
+    ht.add_argument("--no-review", action="store_true", help="exclude #review entries")
+    ht.add_argument("--json", action="store_true", help="output structured JSON")
+    hr = hist_sub.add_parser("reindex", help="rebuild monthly history/YYYY-MM/INDEX.md shards and top-level hot window")
+    hr.add_argument("--no-backup", action="store_true", help="skip backing up previous top-level history/INDEX.md")
+    hr.add_argument("--json", action="store_true", help="output structured JSON")
+    s = sub.add_parser("memory", help="search secretary memory files")
+    s.set_defaults(fn=cmd_memory)
+    mem_sub = s.add_subparsers(dest="action", required=True)
+    ms = mem_sub.add_parser("search", help="search memory/INDEX.md and memory/*.md")
+    ms.add_argument("query", nargs="+", help="case-insensitive AND keywords")
+    ms.add_argument("--limit", type=int, default=MEMORY_SEARCH_LIMIT_DEFAULT, metavar="N",
+                    help=f"max results to show (default {MEMORY_SEARCH_LIMIT_DEFAULT}; 0 = all)")
+    ms.add_argument("--json", action="store_true", help="output structured JSON")
     s = sub.add_parser("lesson"); s.add_argument("type"); s.add_argument("situation")
     s.add_argument("correction"); s.set_defaults(fn=cmd_lesson)
     s = sub.add_parser("hook"); s.add_argument("event", choices=HOOKS); s.add_argument("name", nargs="?")
