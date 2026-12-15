@@ -4,7 +4,7 @@
 - 秘书的 memory：`{{MEMORY}}`，`MEMORY.md`（agy 秘书为 `INDEX.md`）是索引（一行一条），其余每个文件一条记忆；不要把具体记忆条目写进 `GEMINI.md`。
 - 教训：`{{LESSONS}}`。「已处理」一节以上是待复盘的，格式「日期 · 类型 · 情况 · 用户原话」。
 - 提示词：claudesec 仓库 `{{REPO}}` 里的 `prompts/secretary.md`、`prompts/worker.md`、`prompts/worker-external.md`。
-- 决策队列 `{{QUEUE}}`、历史索引 `{{INDEX}}`：判断哪些记忆已经过时时参考，不要改它们。
+- 决策队列 `{{QUEUE}}`、历史索引 `{{INDEX}}`（按月分片在 `history/YYYY-MM/INDEX.md`，优先用 `claudesec history search` / `tail` 查，不要整读大索引）：判断哪些记忆已经过时时参考，不要改它们。
 
 ## 一、整理记忆（直接落盘，不用问）
 
