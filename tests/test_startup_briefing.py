@@ -1,7 +1,8 @@
 """Startup briefing compression: active workers stay in full, shelved workers are capped to
-the most recent N with total count and a hint to run `claudesec status`, manual `claudesec status`
-still prints every shelved worker, and `secretary-notes.md` summary + queue + notices are preserved
-without being truncated away by a huge shelved table.
+the most recent N with total count and a hint to run `claudesec status --shelved`, default
+`claudesec status` folds shelved workers (with `--shelved`/`--all` printing every shelved worker),
+and `secretary-notes.md` summary + queue + notices are preserved without being truncated away by
+a huge shelved table.
 
     PYTHONPATH=tests python3 -m unittest tests/test_startup_briefing.py
 """
@@ -88,16 +89,29 @@ class StartupBriefing(unittest.TestCase):
         self.assertEqual(brief.count("#1 验收新功能"), 1)
         self.assertLess(len(brief), 9500)
 
-    def test_manual_cmd_status_still_prints_all_shelved(self):
+    def test_manual_cmd_status_folds_by_default_and_all_prints_all_shelved(self):
         self._seed_many_shelved(15)
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             self.cs.cmd_status(None)
-        out = buf.getvalue()
-        self.assertIn("active-w", out)
-        for idx in range(1, 16):
-            self.assertIn(f"old-{idx:03d}", out)
-        self.assertNotIn("仅列最近", out)
+        default_out = buf.getvalue()
+        self.assertIn("active-w", default_out)
+        self.assertIn("共 15 个", default_out)
+        self.assertIn("claudesec status --shelved", default_out)
+        self.assertIn("old-015", default_out)
+        self.assertNotIn("old-001", default_out)
+
+        from types import SimpleNamespace
+        for flags in (SimpleNamespace(all=True, shelved=False, active=False, shelved_limit=None),
+                      SimpleNamespace(all=False, shelved=True, active=False, shelved_limit=None)):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.cs.cmd_status(flags)
+            out = buf.getvalue()
+            self.assertIn("active-w", out)
+            for idx in range(1, 16):
+                self.assertIn(f"old-{idx:03d}", out)
+            self.assertNotIn("仅列最近", out)
 
     def test_notes_summary_truncates_large_notes_cleanly(self):
         self._seed_many_shelved(2)

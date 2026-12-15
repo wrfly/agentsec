@@ -1009,6 +1009,9 @@ class Agy(Agent):
             note += tr(f" · 额度 {q}", f" · quota {q}")
         return note
 
+    def short_status(self):
+        return f"{self.name}({len(agy_busy())}/{agy_limit()})" if agy_limit() else self.name
+
     def command(self, name, model, d, cfg, resume=None, prompt=True, remote=None):
         args = ["agy"]
         if model not in (None, "default"):

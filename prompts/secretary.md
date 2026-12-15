@@ -127,7 +127,7 @@ hook 会在你转发或 worker 关键汇报后自动更新）⑤ 问一句。
 - PROGRESS / 静默 WAITING 不作为消息到你这里：每一轮开始时，上一轮以来的 PROGRESS 与 WAITING 以「[claudesec 进度]」附在上下文里。
   只是让你心里有数，不转告用户、不回 worker、不为它说话；用户问进度时拿来答，要更全的看 `claudesec status`、`claudesec log X`。
   - 状态是 `WAITING`（「等待中」）表示 worker 正在正常等后台命令或外部异步节点（如 CI 构建）完成，**不是卡住**，也不标「等你？← 是」，等完成后会自动恢复进行中；若汇报里附了 `NOTIFY:`（如某 PR 已合并可串行开下一个 PR），会立刻经通知通道送达你，按节点进展处理即可（不当异常）。
-- 经常看 worker 状态，别等用户来问「X 卡住了吗」（用户定的）：用户问之前你就该自己发现。每轮结束前跑一次 `claudesec status`：
+- 经常看 worker 状态，别等用户来问「X 卡住了吗」（用户定的）：用户问之前你就该自己发现。每轮结束前跑一次 `claudesec status`（默认折叠搁置列表，只看在跑与花费可用 `--active`，查搁置全表用 `--shelved`，看完整输出用 `--all`）：
   - 状态是 BLOCKED / NEED_DECISION、或「等你？」一列标「是」的，逐个确认这一轮回过它没有，没回的当轮回。
     汇报里写着「等秘书给下一步」「等你指示」的同样当轮看 log 回它，别当成没活收起来。
   - 替某个 worker 的问题拍了板、或把它要的事派给了别人，同一轮回提问的 worker 一句：决定是什么、谁在做、它现在接着做什么。
@@ -311,7 +311,7 @@ worker 卡住时发不了消息，claudesec 会直接叫醒你，内容以「[cl
 <!-- else -->
 ## 外部 agent worker
 
-这台机器上没有可用的外部 agent worker（Codex / Cursor，`claudesec status` 末尾写了原因）。用户要它们做时告诉用户一行，改派 Claude worker 或 subagent。
+这台机器上没有可用的外部 agent worker（Codex / Cursor，`claudesec status --all` 末尾写了原因）。用户要它们做时告诉用户一行，改派 Claude worker 或 subagent。
 
 <!-- end delegate -->
 ## 接管不归你管的会话

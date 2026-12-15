@@ -20,7 +20,7 @@ Commands (the secretary calls these; you mostly only run `claudesec`):
                                     --asked: in 待答 (asked, waiting), --later: in 搁置 (put off)
   claudesec queue move N backlog|todo|doing|done|ideas [--note T]   item #N to 搁置 / 待问 / 待答 / 已处理 / 记录
                                     (queue add --idea: a note the user wants kept, not a question)
-  claudesec queue list [--older DAYS]    open items with how long they have waited
+  claudesec queue list [--older DAYS] [--all]   open items (--all includes backlog/ideas)
   claudesec queue doctor [--fix]         check queue.md (line-number prefixes, doubled sections, …)
   claudesec queue number                 number the open queue items written without one
   claudesec notice add [--from W] TEXT   a to-do (待办事项): something for the user to do, not decide;
@@ -42,7 +42,7 @@ Commands (the secretary calls these; you mostly only run `claudesec`):
   claudesec delegate ME --name N [--dir D] [--agent A] [--ack WHY] < task.txt   a worker hands a small job
                                     to an external agent (config delegate_agent: the first available)
   claudesec wait N                       the delegator waits for N's final report (background Bash)
-  claudesec status                       one-screen table of workers
+  claudesec status [--active|--shelved|--all]   compact worker status (--shelved/--all expand folded sections)
   claudesec budget --until T [--usd N] [--from T] | --add N | --off   a spending window for all workers;
                                     wrap-up notice at 85%, frozen at 100%; no options: show it
   claudesec budget --worker NAME --usd N | --add N | --off   one worker's budget (spawn --budget N sets it)
@@ -51,7 +51,7 @@ Commands (the secretary calls these; you mostly only run `claudesec`):
   claudesec log NAME [-n N]              last N report entries of a worker
   claudesec interrupt NAME               send Escape to a worker's window
   claudesec close NAME                   kill a worker's window, drop it from the registry
-  claudesec peek NAME [-n N]             last lines of a worker's window and whether it is busy
+  claudesec peek NAME [-n N] [--raw]     last lines of a worker's window (drops TUI dividers unless --raw)
   claudesec sessions                     Claude sessions on this machine that claudesec does not manage
   claudesec adopt SESSION [--as NAME] [--wait]   take over an idle session (name, bg job id or session id;
                                             keeps its history); an exited session by its session id
@@ -589,8 +589,8 @@ TERMINAL = {"DONE", "FAILED", "BLOCKED", "NEED_DECISION"}
 # Reports that legitimately end a turn: WAITING satisfies the stop hook and resumes to PROGRESS
 # on the next turn, without acting as a terminal result for `claudesec wait`, focus, or shelve.
 TURN_ENDED = TERMINAL | {"WAITING"}
-CURSOR_REPORT = "（通知）{} worker 的汇报，经通知通道送达，按普通汇报处理"
-CURSOR_REPORT_EN = "(a notice, not an error) {} worker report, come by the notice channel; handle it as an ordinary report"
+CURSOR_REPORT = "（通知）{} worker 的汇报"
+CURSOR_REPORT_EN = "(a notice) {} worker report"
 NEEDS_USER = {"BLOCKED", "NEED_DECISION", "WAITING_PERMISSION"}
 WAITING = NEEDS_USER  # backward-compatible alias; distinct from the "WAITING" worker status
 LABELS = {"WAITING_PERMISSION": "等你批权限", "API_ERROR": "API 出错", "WAITING": "等待中"}  # English: STATUS_LOOK
@@ -3281,11 +3281,17 @@ def take_queue_number(text=""):
     return n
 
 
-def queue_list(older=None):
-    """The open items, one line each: number, section, how long it has waited, text."""
+def queue_list(older=None, include_all=False):
+    """The open items, one line each: number, section, how long it has waited, text.
+    By default folds passive sections (backlog, ideas) into a count summary; --all prints all."""
     meta, rows, unknown = queue_meta(), [], 0
+    folded = {"backlog": 0, "ideas": 0}
     for section, num, tag, body, note in queue_items(queue_text()):
         age = item_age(num, section, note, meta)
+        if not include_all and section in folded:
+            if older is None or (age is not None and age >= older):
+                folded[section] += 1
+            continue
         if older is not None and (age is None or age < older):
             unknown += age is None
             continue
@@ -3293,11 +3299,21 @@ def queue_list(older=None):
                      (f"[{tag}] " if tag else "") + " ".join(body.split())[:90]))
     if rows:
         print_rows([tr(("编号", "分区", "等了", "内容"), ("#", "section", "waited", "text")), *rows])
+    elif any(folded.values()):
+        print(tr("没有待问 / 待答的条目。", "No To ask / Waiting items."))
     else:
         print(tr("没有符合的条目。", "No such items."))
     if unknown:
         print(tr(f"另有 {unknown} 条不知道放了多久（记日期之前加的）。",
                  f"And {unknown} of unknown age (added before dates were kept)."))
+    if any(folded.values()):
+        parts = []
+        if folded["backlog"]:
+            parts.append(tr(f"搁置 {folded['backlog']} 条", f"{folded['backlog']} backlog"))
+        if folded["ideas"]:
+            parts.append(tr(f"记录 {folded['ideas']} 条", f"{folded['ideas']} ideas"))
+        print(tr(f"另有：{' · '.join(parts)}（全部用 `claudesec queue list --all` 查看）",
+                 f"Also: {' · '.join(parts)} (run `claudesec queue list --all` for all)"))
 
 
 def queue_doctor(raw, problems, fix):
@@ -3347,7 +3363,7 @@ def cmd_queue(args):
             if not args.fix:
                 return
         else:
-            queue_list(args.older)
+            queue_list(args.older, include_all=bool(getattr(args, "all", False)))
             return
     if problems:  # repaired below; keep the damaged one, and say so
         backups = HOME / "backups"
@@ -6318,8 +6334,12 @@ class Agent:
         """Warnings before its agent starts."""
 
     def status_note(self):
-        """More for its line in `claudesec status`."""
+        """More for its line in `claudesec status --all`."""
         return ""
+
+    def short_status(self):
+        """Compact token for the default `claudesec status` summary line."""
+        return self.name
 
     def running_model(self, w):
         """The model its window shows it running, when it shows one, else None."""
@@ -8512,9 +8532,9 @@ def cmd_shelve(args):
     settle_rename(name)  # nothing of it runs now
     (worker_dir(name) / "waiting-permission").unlink(missing_ok=True)
     append_log(name, "shelved", f"session {sid}, {cwd}\n{summary}")
-    print(f"shelved {label} as {name}: nothing is running for it now. Session {sid} in {cwd}. "
-          f"`claudesec wake {name}` resumes it, or `claudesec wake {name} --brief` starts fresh from "
-          f"{brief or brief_path(name)}.")
+    who = f"{label} as {name}" if label != name else name
+    brief_note = f"; brief {brief}" if brief else ""
+    print(f"shelved {who} (session {sid}; `claudesec wake {name}`{brief_note})")
 
 
 def cmd_wake(args):
@@ -9097,9 +9117,50 @@ BRIEFING_SHELVED_LIMIT = 5
 BRIEFING_NOTES_MAX = 1200
 BRIEFING_HISTORY_LIMIT = 8
 BRIEFING_HISTORY_LINE_MAX = 140
+STATUS_SHELVED_RECENT = 3
+STATUS_REMINDERS_LIMIT = 3
+
+
+def _print_agents_status(verbose=False):
+    if verbose:
+        for agent in AGENTS.values():
+            if agent.name != "claude":
+                ok, why = agent.available()
+                print(tr(f"{agent.label} worker：", f"{agent.label} workers: ") + why + (agent.status_note() if ok else ""))
+        return
+    avail, off, missing = [], [], []
+    for agent in AGENTS.values():
+        if agent.name == "claude":
+            continue
+        ok, _ = agent.available()
+        if ok:
+            avail.append(agent.short_status())
+        elif setting_off(config().get(agent.name, "auto")):
+            off.append(agent.name)
+        else:
+            missing.append(agent.name)
+    avail_text = " · ".join(avail) if avail else tr("无", "none")
+    notes = []
+    if off:
+        notes.append(tr(f"已关：{'、'.join(off)}", f"off: {', '.join(off)}"))
+    if missing:
+        notes.append(tr(f"不可用：{'、'.join(missing)}", f"unavailable: {', '.join(missing)}"))
+    notes.append(tr("详情 `claudesec status --all`", "details: `claudesec status --all`"))
+    print(tr(f"可用 agent：{avail_text}（{'；'.join(notes)}）",
+             f"Agents: {avail_text} ({'; '.join(notes)})"))
 
 
 def cmd_status(args, *, shelved_limit=None, include_notices=True):
+    show_all = bool(getattr(args, "all", False))
+    show_shelved = bool(getattr(args, "shelved", False))
+    active_only = bool(getattr(args, "active", False))
+    cli_limit = getattr(args, "shelved_limit", None)
+    if cli_limit is not None and cli_limit < 0:
+        sys.exit("status: --shelved-limit must be >= 0")
+    if active_only and (show_all or show_shelved or cli_limit is not None):
+        sys.exit("status: --active cannot be combined with --all, --shelved, or --shelved-limit")
+    if shelved_limit is None and cli_limit is not None and not show_all and not show_shelved:
+        shelved_limit = cli_limit
     focus, workers = read_registry()
     active = {n: w for n, w in workers.items() if w["status"] != "SHELVED"}
     shelved = {n: w for n, w in workers.items() if w["status"] == "SHELVED"}
@@ -9107,28 +9168,48 @@ def cmd_status(args, *, shelved_limit=None, include_notices=True):
         print_workers(focus, active)
     else:
         print(tr("没有 worker。", "No workers."))
+    if active_only:
+        spend = spend_today_line(blocking_quota=not (HOME / "agy-quota.json").exists())
+        if spend:
+            print("\n" + spend)
+        return
     if shelved:
-        if shelved_limit is not None:
-            ordered = sorted(
-                shelved.items(),
-                key=lambda kv: (kv[1].get("shelved_at") or kv[1].get("last_report_at") or kv[1].get("started_at") or "", kv[0]),
-                reverse=True,
-            )
-            shown_items = ordered[:max(0, int(shelved_limit))]
+        ordered = sorted(
+            shelved.items(),
+            key=lambda kv: (kv[1].get("shelved_at") or kv[1].get("last_report_at") or kv[1].get("started_at") or "", kv[0]),
+            reverse=True,
+        )
+        if shelved_limit is not None and int(shelved_limit) > 0:
+            shown_items = ordered[:int(shelved_limit)]
             shown_map = dict(shown_items)
             total = len(shelved)
             if total > len(shown_items):
                 print(tr(
-                    f"\n搁置（共 {total} 个，仅列最近 {len(shown_items)} 个；其余用 `claudesec status` 查，唤醒用 `claudesec wake`）：",
-                    f"\nShelved ({total} total, showing {len(shown_items)} most recent; run `claudesec status` for the rest, `claudesec wake` to resume):",
+                    f"\n搁置（共 {total} 个，仅列最近 {len(shown_items)} 个；其余用 `claudesec status --shelved` 查，唤醒用 `claudesec wake`）：",
+                    f"\nShelved ({total} total, showing {len(shown_items)} most recent; run `claudesec status --shelved` for the rest, `claudesec wake` to resume):",
                 ))
             else:
                 print(tr("\n搁置（没有进程在跑；claudesec wake 唤醒）：",
                          "\nShelved (no process running; claudesec wake brings one back):"))
-        else:
+        elif show_all or show_shelved:
             shown_items = list(shelved.items())
             shown_map = shelved
             print(tr("\n搁置（没有进程在跑；claudesec wake 唤醒）：", "\nShelved (no process running; claudesec wake brings one back):"))
+        else:
+            shown_items = []
+            shown_map = {}
+            total = len(shelved)
+            recent = [n for n, _ in ordered[:STATUS_SHELVED_RECENT]]
+            if total > len(recent):
+                print(tr(
+                    f"\n搁置：共 {total} 个（最近：{'、'.join(recent)}；完整列表 `claudesec status --shelved`，唤醒 `claudesec wake`）",
+                    f"\nShelved: {total} total (recent: {', '.join(recent)}; full list `claudesec status --shelved`, `claudesec wake` to resume)",
+                ))
+            else:
+                print(tr(
+                    f"\n搁置：{total} 个（{'、'.join(recent)}；详情 `claudesec status --shelved`，唤醒 `claudesec wake`）",
+                    f"\nShelved: {total} ({', '.join(recent)}; details `claudesec status --shelved`, `claudesec wake` to resume)",
+                ))
         if shown_items:
             rows = [tr(("名字", "目录", "搁置于", "token", "备注 / 最后一轮"), ("name", "dir", "shelved", "tokens", "note / last turn"))]
             usage = worker_usage(shown_map)
@@ -9139,7 +9220,7 @@ def cmd_status(args, *, shelved_limit=None, include_notices=True):
     spend = spend_today_line(blocking_quota=not (HOME / "agy-quota.json").exists())
     if spend:
         print("\n" + spend)
-    print_reminders()
+    print_reminders(limit=None if show_all else STATUS_REMINDERS_LIMIT)
     if include_notices:
         items = open_notices()
         if items:
@@ -9147,10 +9228,7 @@ def cmd_status(args, *, shelved_limit=None, include_notices=True):
             for n, t, text in items:
                 print(f"  #{n} " + (f"[{t}] " if t else "") + text)
     print()
-    for agent in AGENTS.values():
-        if agent.name != "claude":
-            ok, why = agent.available()
-            print(tr(f"{agent.label} worker：", f"{agent.label} workers: ") + why + (agent.status_note() if ok else ""))
+    _print_agents_status(verbose=show_all)
     sessions = external_sessions()
     if sessions:
         print(tr("\n不归 claudesec 管的 Claude 会话（空闲的可以 claudesec adopt 接管）：",
@@ -9222,6 +9300,9 @@ def cmd_interrupt(args):
     print(f"sent {key} to {args.name}")
 
 
+PEEK_NOISE_RE = re.compile(r"^(?:[─━═┄┈╌╍⎯\-_=·•\s]{4,}|[▀▄█▌▐░▒▓\s]+)$")
+
+
 def cmd_peek(args):
     """The last lines of a worker's window, and whether its Claude is busy: look before you close."""
     w = read_registry()[1].get(args.name) or sys.exit(f"no worker {args.name}")
@@ -9244,7 +9325,10 @@ def cmd_peek(args):
         state = status_label(holder) if holder else "no live claude"
     host_tag = f" [{w['host']}]" if w.get("host") else ""
     print(f"{args.name}{host_tag}: {state}")
-    lines = [l for l in h.capture_screen(w["window"], lines=0).splitlines() if l.strip()]
+    raw = bool(getattr(args, "raw", False))
+    lines = [l.rstrip() for l in h.capture_screen(w["window"], lines=0).splitlines() if l.strip()]
+    if not raw:
+        lines = [l for l in lines if not PEEK_NOISE_RE.match(l.strip())]
     print("\n".join(lines[-args.n:]))
 
 
@@ -10270,16 +10354,25 @@ def restart_if_updated(stamp, run_pid):
     os.execv(sys.executable, [sys.executable, str(SELF), "lifecycle", "reminders", str(run_pid)])
 
 
-def print_reminders():
+def print_reminders(limit=None):
     pending = sorted((r for r in read_reminders() if r["status"] == "pending"), key=by_due)
     if pending:
-        print(tr("\n定时任务（未到点；claudesec remind --cancel ID 取消）：",
-                 "\nScheduled (not due yet; claudesec remind --cancel ID drops one):"))
-        rows = [("id", *tr(("时间", "重复", "给", "内容"), ("when", "repeat", "for", "text")))]
-        for r in pending:
-            rows.append((r["id"], show_time(r["due"]), show_every(r["every"]) if r.get("every") else "",
-                         r["target"], r["text"][:60]))
-        print_rows(rows)
+        total = len(pending)
+        shown = pending[:max(0, int(limit))] if limit is not None else pending
+        if limit is not None and total > len(shown):
+            print(tr(
+                f"\n定时任务（共 {total} 条，仅列最近 {len(shown)} 条；全部 `claudesec remind --list` 或 `claudesec status --all`）：",
+                f"\nScheduled ({total} total, showing next {len(shown)}; all: `claudesec remind --list` or `claudesec status --all`):",
+            ))
+        else:
+            print(tr("\n定时任务（未到点；claudesec remind --cancel ID 取消）：",
+                     "\nScheduled (not due yet; claudesec remind --cancel ID drops one):"))
+        if shown:
+            rows = [("id", *tr(("时间", "重复", "给", "内容"), ("when", "repeat", "for", "text")))]
+            for r in shown:
+                rows.append((r["id"], show_time(r["due"]), show_every(r["every"]) if r.get("every") else "",
+                             r["target"], r["text"][:60]))
+            print_rows(rows)
 
 
 # ---------- idle: ask the user rather than wait to be chased ----------
@@ -11515,11 +11608,8 @@ def agy_worker_watch_parts(name, first_turn=True, conv=None):
             "Arm `claudesec watch` in the background before this turn ends (don't wait on it), or the next "
             "message reaches nobody:"))]
     if first_turn:
-        return [tr("[claudesec] 现在没有 `claudesec watch` 在等（给完上一条它就退出了）。这一轮结束前用后台命令"
-                   "再挂一次 `claudesec watch`，否则秘书的下一条消息没人送；它阻塞到你有一条消息，打印出来就退出。",
-                   "[claudesec] No `claudesec watch` is waiting (the one that brought the last message exited with "
-                   "it). Arm another `claudesec watch` in the background before this turn ends, or the secretary's "
-                   "next message reaches nobody; it blocks until you have one, prints it and exits.")]
+        return [tr("[claudesec] 没有 `claudesec watch` 在等；本轮结束前用后台命令重挂 `claudesec watch`。",
+                   "[claudesec] No `claudesec watch` waiting; re-arm `claudesec watch` in background before ending this turn.")]
     return []
 
 
@@ -11772,8 +11862,8 @@ def _briefing_queue_lines(items, max_chars=600):
         used += len(line) + 1
     more = len(items) - len(out)
     if more:
-        out.append(tr(f"…（另有 {more} 条，用 `claudesec queue list` 查看）",
-                      f"… ({more} more; see `claudesec queue list` for the full list)"))
+        out.append(tr(f"…（另有 {more} 条，用 `claudesec queue list --all` 查看）",
+                      f"… ({more} more; see `claudesec queue list --all` for the full list)"))
     return out
 
 
@@ -12144,11 +12234,8 @@ def hook_agy_secretary_prompt():
         with contextlib.suppress(Exception):
             progress = take_progress()
             if progress:
-                context.append("\n".join([tr("[claudesec 进度] 上一轮以来 worker 的 PROGRESS。只给你掌握进度：不用转告用户，"
-                                             "不用回复 worker，也不用为它说话；用户问起进度时用得上。",
-                                             "[claudesec progress] The workers' PROGRESS since your last turn. Only for you to "
-                                             "know how they're doing: don't pass it on to the user, don't answer the workers, "
-                                             "don't say anything about it; it's for when the user asks."), *progress]))
+                context.append("\n".join([tr("[claudesec 进度] 仅同步进度（不用转告用户、不用回复 worker）：",
+                                             "[claudesec progress] Status only (don't pass it on to the user or answer workers):"), *progress]))
         prev_user_seen_date = ""
         if by_user:
             with contextlib.suppress(OSError):
@@ -12172,11 +12259,8 @@ def hook_agy_secretary_prompt():
             if leaked:
                 context.append(format_events_for_turn(leaked))
             else:
-                context.append(tr("[claudesec] 现在没有 `claudesec watch` 在等（给完上一条它就退出了）。这一轮结束前用后台命令"
-                                  "再挂一次 `claudesec watch`，否则下一条汇报 / 告警没人送。",
-                                  "[claudesec] No event watch is waiting (the one that brought the last event exited "
-                                  "with it). Arm another `claudesec watch` in the background before this turn ends, or "
-                                  "the next report / alert reaches nobody."))
+                context.append(tr("[claudesec] 没有 `claudesec watch` 在等；本轮结束前用后台命令重挂 `claudesec watch`。",
+                                  "[claudesec] No event watch waiting; re-arm `claudesec watch` in background before ending this turn."))
         with contextlib.suppress(Exception):
             overdue = overdue_ask_note()
             if overdue:
@@ -12286,7 +12370,9 @@ def take_progress():
         parts = [r.get(k, "").replace("\n", " ") for k in ("DID", "NEXT")]
         body = tr("；下一步：", "; next: ").join(p for p in parts if p) or str(e.get("text", "")).replace("\n", " ")
         tag = tr("（等待中）", "(waiting) ") if typ == "WAITING" else ""
-        lines.append(f"- [{e.get('name')} {str(e.get('at', ''))[11:16]}] {tag}{body[:300]}")
+        if len(body) > PROGRESS_LINE_MAX:
+            body = body[:PROGRESS_LINE_MAX - 1].rstrip() + "…"
+        lines.append(f"- [{e.get('name')} {str(e.get('at', ''))[11:16]}] {tag}{body}")
     if len(lines) > PROGRESS_KEEP:
         lines = [tr(f"- （更早的 {len(lines) - PROGRESS_KEEP} 条略，见 `claudesec log 名字`）",
                     f"- ({len(lines) - PROGRESS_KEEP} earlier ones left out; see `claudesec log NAME`)"),
@@ -12295,6 +12381,7 @@ def take_progress():
 
 
 PROGRESS_KEEP = 20
+PROGRESS_LINE_MAX = 160
 
 
 @secretary_hook
@@ -12312,11 +12399,8 @@ def hook_secretary_prompt():
     with contextlib.suppress(Exception):  # a broken inbox mustn't hold up the message
         progress = take_progress()
         if progress:
-            context.append("\n".join([tr("[claudesec 进度] 上一轮以来 worker 的 PROGRESS。只给你掌握进度：不用转告用户，"
-                                          "不用回复 worker，也不用为它说话；用户问起进度时用得上。",
-                                          "[claudesec progress] The workers' PROGRESS since your last turn. Only for you to "
-                                          "know how they're doing: don't pass it on to the user, don't answer the workers, "
-                                          "don't say anything about it; it's for when the user asks."), *progress]))
+            context.append("\n".join([tr("[claudesec 进度] 仅同步进度（不用转告用户、不用回复 worker）：",
+                                          "[claudesec progress] Status only (don't pass it on to the user or answer workers):"), *progress]))
     if not str(data.get("prompt", "")).lstrip().startswith(NOT_USER):
         try:
             (HOME / USER_TURN).write_text(now())  # the user is at the keyboard: a choice box may be shown
@@ -13889,7 +13973,13 @@ def main():
     s = sub.add_parser("view", aliases=["attach"],
                        help="open or focus a worker's window (reopens local mirror tab for remote workers)")
     s.add_argument("name"); s.set_defaults(fn=cmd_view)
-    s = sub.add_parser("status"); s.set_defaults(fn=cmd_status)
+    s = sub.add_parser("status")
+    s.add_argument("-a", "--all", action="store_true", help="show all shelved workers, all reminders, and verbose agent details")
+    s.add_argument("--shelved", action="store_true", help="expand the full shelved workers table")
+    s.add_argument("--shelved-limit", type=int, default=None, metavar="N",
+                   help="show at most N most recent shelved workers (default: folded 1-line summary)")
+    s.add_argument("--active", action="store_true", help="show only active workers and today's spend/quota")
+    s.set_defaults(fn=cmd_status)
     s = sub.add_parser("budget"); s.add_argument("--until"); s.add_argument("--from", dest="start")
     s.add_argument("--usd", type=float); s.add_argument("--add", type=float); s.add_argument("--off", action="store_true")
     s.add_argument("--worker", metavar="NAME"); s.set_defaults(fn=cmd_budget)
@@ -13903,6 +13993,7 @@ def main():
     s = sub.add_parser("leftovers"); s.add_argument("name", nargs="?"); s.add_argument("--kill", action="store_true")
     s.set_defaults(fn=cmd_leftovers)
     s = sub.add_parser("peek"); s.add_argument("name"); s.add_argument("-n", type=int, default=15)
+    s.add_argument("--raw", action="store_true", help="keep unfiltered pane lines including TUI dividers")
     s.set_defaults(fn=cmd_peek)
     s = sub.add_parser("sessions"); s.set_defaults(fn=cmd_sessions)
     s = sub.add_parser("adopt"); s.add_argument("session"); s.add_argument("--as", dest="as_name")
@@ -13959,6 +14050,7 @@ def main():
     s = queue.add_parser("add"); s.add_argument("words", nargs="+"); s.add_argument("--asked", action="store_true")
     s.add_argument("--later", action="store_true"); s.add_argument("--idea", action="store_true")
     s = queue.add_parser("list"); s.add_argument("--older", type=int, metavar="DAYS")
+    s.add_argument("-a", "--all", action="store_true", help="include backlog and ideas sections")
     s = queue.add_parser("doctor"); s.add_argument("--fix", action="store_true")
     s = queue.add_parser("move"); s.add_argument("number")
     s.add_argument("to", choices=[*QUEUE_SECTIONS, *(w for ws in QUEUE_SECTIONS.values() for w in ws)])
