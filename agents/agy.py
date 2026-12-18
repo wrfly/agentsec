@@ -1012,6 +1012,13 @@ class Agy(Agent):
     def short_status(self):
         return f"{self.name}({len(agy_busy())}/{agy_limit()})" if agy_limit() else self.name
 
+    def env(self, name):
+        prefix = super().env(name)
+        opt = agy_mac_option_env_value()
+        if opt is not None:
+            prefix += f"{AGY_MAC_OPTION_ENV}={shlex.quote(opt)} "
+        return prefix
+
     def command(self, name, model, d, cfg, resume=None, prompt=True, remote=None):
         args = ["agy"]
         if model not in (None, "default"):

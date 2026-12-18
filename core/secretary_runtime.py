@@ -6,6 +6,8 @@ behind a single symmetrical interface instead of scattering `if secretary_agent(
 """
 from __future__ import annotations
 
+import os
+import sys
 from types import SimpleNamespace
 from typing import Any, Callable, Mapping, Optional, Protocol, Sequence, runtime_checkable
 
@@ -187,7 +189,11 @@ class AgySecretaryRuntime:
     def build_env(self, cfg: Mapping[str, Any]) -> dict[str, str]:
         if self._cs is not None:
             return dict(self._cs.agy_secretary_env())
-        return {"CLAUDESEC_SECRETARY": "1"}
+        env = {"CLAUDESEC_SECRETARY": "1"}
+        if sys.platform != "darwin":
+            val = os.environ.get("AGY_CLI_MAC_OPTION_AS_ALT")
+            env["AGY_CLI_MAC_OPTION_AS_ALT"] = val if val else "0"
+        return env
 
     def run_loop(
         self,

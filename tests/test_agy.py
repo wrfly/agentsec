@@ -223,6 +223,61 @@ class AgyWorker(AgyBase):
         finally:
             sys.stdin = old_in
 
+    def test_worker_mac_option_as_alt_env_by_platform(self):
+        cfg = self.cs.config()
+        d = self.root / "work-opt"
+        d.mkdir()
+        agy = self.cs.AGENTS["agy"]
+        claude = self.cs.AGENTS["claude"]
+        key = "AGY_CLI_MAC_OPTION_AS_ALT"
+
+        def clean_env(**extra):
+            base = {k: v for k, v in os.environ.items() if k != key}
+            base.update(extra)
+            return base
+
+        # Linux: unset or empty defaults to 0; explicit non-empty value is preserved (and forwarded).
+        with mock.patch.object(self.cs.sys, "platform", "linux"):
+            with mock.patch.dict(os.environ, clean_env(), clear=True):
+                cmd = agy.command("w", "gemini-4-hydrogen-high", d, cfg, prompt=False)
+                self.assertTrue(cmd.startswith("CLAUDESEC_WORKER=w "))
+                self.assertIn(f"{key}=0 ", cmd)
+                self.assertIn(f"{key}=0 ", agy.spawn_command("w", "gemini-4-hydrogen-high", d, cfg))
+                # Remote agy extra env also defaults to 0, while host_env overrides win.
+                extra = self.cs._remote_agy_extra_env(cfg, agy)
+                self.assertEqual(extra.get(key), "0")
+                merged_default = self.cs._merge_remote_worker_env({}, "w", "/tmp/b.sock", extra_env=extra)
+                self.assertEqual(merged_default[key], "0")
+                merged_override = self.cs._merge_remote_worker_env({key: "1"}, "w", "/tmp/b.sock", extra_env=extra)
+                self.assertEqual(merged_override[key], "1")
+                self.assertIsNone(self.cs._remote_agy_extra_env(cfg, claude))
+
+            with mock.patch.dict(os.environ, clean_env(**{key: ""}), clear=True):
+                cmd_empty = agy.command("w", "gemini-4-hydrogen-high", d, cfg, prompt=False)
+                self.assertIn(f"{key}=0 ", cmd_empty)
+
+            with mock.patch.dict(os.environ, clean_env(**{key: "1"}), clear=True):
+                cmd_one = agy.command("w", "gemini-4-hydrogen-high", d, cfg, prompt=False)
+                self.assertIn(f"{key}=1 ", cmd_one)
+                self.assertNotIn(f"{key}=0 ", cmd_one)
+                self.assertEqual(self.cs._remote_agy_extra_env(cfg, agy).get(key), "1")
+
+            with mock.patch.dict(os.environ, clean_env(**{key: "0"}), clear=True):
+                cmd_zero = agy.command("w", "gemini-4-hydrogen-high", d, cfg, prompt=False)
+                self.assertIn(f"{key}=0 ", cmd_zero)
+
+        # macOS: never inject AGY_CLI_MAC_OPTION_AS_ALT.
+        with mock.patch.object(self.cs.sys, "platform", "darwin"):
+            with mock.patch.dict(os.environ, clean_env(), clear=True):
+                cmd_mac = agy.command("w", "gemini-4-hydrogen-high", d, cfg, prompt=False)
+                self.assertNotIn(key, cmd_mac)
+                self.assertIsNone(self.cs._remote_agy_extra_env(cfg, agy))
+
+            with mock.patch.dict(os.environ, clean_env(**{key: "1"}), clear=True):
+                cmd_mac_set = agy.command("w", "gemini-4-hydrogen-high", d, cfg, prompt=False)
+                self.assertNotIn(key, cmd_mac_set)
+                self.assertIsNone(self.cs._remote_agy_extra_env(cfg, agy))
+
 
 class DualModeSecretary(AgyBase):
     def setUp(self):
@@ -403,6 +458,40 @@ class DualModeSecretary(AgyBase):
         # Clean exit removes state file and shelves workers
         self.assertFalse((self.home / cs.AGY_SEC_STATE).exists())
         self.assertEqual(detached, ["wake-all", "reminders", "shelve-all"])
+
+    def test_agy_secretary_env_mac_option_as_alt_by_platform(self):
+        key = "AGY_CLI_MAC_OPTION_AS_ALT"
+        cfg = self.cs.config()
+        standalone = self.cs.AgySecretaryRuntime(cs=None)
+
+        def clean_env(**extra):
+            base = {k: v for k, v in os.environ.items() if k != key}
+            base.update(extra)
+            return base
+
+        # Non-macOS: unset / empty defaults to "0"; explicit non-empty values are never overwritten.
+        with mock.patch.object(self.cs.sys, "platform", "linux"):
+            with mock.patch.dict(os.environ, clean_env(), clear=True):
+                self.assertEqual(self.cs.agy_secretary_env().get(key), "0")
+                self.assertEqual(standalone.build_env(cfg).get(key), "0")
+            with mock.patch.dict(os.environ, clean_env(**{key: ""}), clear=True):
+                self.assertEqual(self.cs.agy_secretary_env().get(key), "0")
+                self.assertEqual(standalone.build_env(cfg).get(key), "0")
+            with mock.patch.dict(os.environ, clean_env(**{key: "1"}), clear=True):
+                self.assertEqual(self.cs.agy_secretary_env().get(key), "1")
+                self.assertEqual(standalone.build_env(cfg).get(key), "1")
+            with mock.patch.dict(os.environ, clean_env(**{key: "0"}), clear=True):
+                self.assertEqual(self.cs.agy_secretary_env().get(key), "0")
+                self.assertEqual(standalone.build_env(cfg).get(key), "0")
+
+        # macOS: zero impact (unset stays unset; explicit user setting passes through untouched).
+        with mock.patch.object(self.cs.sys, "platform", "darwin"):
+            with mock.patch.dict(os.environ, clean_env(), clear=True):
+                self.assertNotIn(key, self.cs.agy_secretary_env())
+                self.assertNotIn(key, standalone.build_env(cfg))
+            with mock.patch.dict(os.environ, clean_env(**{key: "0"}), clear=True):
+                self.assertEqual(self.cs.agy_secretary_env().get(key), "0")
+                self.assertNotIn(key, standalone.build_env(cfg))
 
     def test_start_new_detached_agy_passes_auto_watch_and_cleans_stale_watches(self):
         # 1) cmd_start --new -d with secretary_agent=agy stops stale watches and passes --auto-watch

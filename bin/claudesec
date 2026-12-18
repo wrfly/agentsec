@@ -4917,11 +4917,32 @@ def requeue_inflight_alerts(backoff=15, mark_again=True):
     inflight.unlink(missing_ok=True)
     return True
 
+AGY_MAC_OPTION_ENV = "AGY_CLI_MAC_OPTION_AS_ALT"
+
+
+def agy_mac_option_env_value(env=None, platform=None):
+    """Value for AGY_CLI_MAC_OPTION_AS_ALT on non-macOS hosts, or None on macOS.
+    agy 1.6.0 enables macOS Option-as-Alt mapping by default everywhere, which intercepts UTF-8
+    Chinese left quotes (“/‘) as Agent View shortcuts (alt+[/alt+]). Preserves an explicit
+    non-empty user setting and defaults to '0' otherwise."""
+    plat = sys.platform if platform is None else platform
+    if plat == "darwin":
+        return None
+    src = os.environ if env is None else env
+    val = src.get(AGY_MAC_OPTION_ENV)
+    if val is not None and val != "":
+        return val
+    return "0"
+
+
 def agy_secretary_env():
     env = {k: v for k, v in os.environ.items() if k not in ("CLAUDESEC_WORKER", "CLAUDESEC_BRIDGE_SOCK")}
     env["CLAUDESEC_SECRETARY"] = "1"
     env["CLAUDESEC_SECRETARY_AGENT"] = "agy"
     env["CLAUDESEC_HOME"] = str(HOME)
+    opt = agy_mac_option_env_value(env)
+    if opt is not None:
+        env[AGY_MAC_OPTION_ENV] = opt
     return env
 
 
@@ -4970,16 +4991,20 @@ def _remote_agy_deploy_payload(cfg, rpaths_preview, agent):
 
 
 def _remote_agy_extra_env(cfg, agent):
-    """Extra env vars for remote agy workers when local config overrides statusline defaults."""
+    """Extra env vars for remote agy workers (statusline overrides + non-macOS option-as-alt default)."""
     if getattr(agent, "protocol", None) != "agy":
         return None
+    extra = {}
     raw = cfg.get("agy_ctx_warn_tokens")
     if raw is not None:
         with contextlib.suppress(ValueError, TypeError):
             val = max(0, int(raw))
             if val != AGY_CTX_WARN_DEFAULT:
-                return {"CLAUDESEC_CTX_WARN_TOKENS": str(val)}
-    return None
+                extra["CLAUDESEC_CTX_WARN_TOKENS"] = str(val)
+    opt = agy_mac_option_env_value()
+    if opt is not None:
+        extra[AGY_MAC_OPTION_ENV] = opt
+    return extra or None
 
 
 def agy_secretary_settings_file(cfg):
