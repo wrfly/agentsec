@@ -6993,7 +6993,16 @@ def follow_conversation(w, cwd, old=None):
 def worker_busy(name, w):
     """Mid-turn, or (Claude Code) waiting on background tasks: not to be stopped."""
     if is_external(w):
-        return (HOME / "workers" / name / "busy").exists() and agent_running(w)
+        if not (HOME / "workers" / name / "busy").exists():
+            return False
+        if not agent_running(w):
+            return False
+        if agent_of(w).protocol == "agy":
+            st = agy_worker_pane_state(name, w, clean_stale=True)
+            if st in ("interrupted", "idle"):
+                return False
+            return st in ("busy", "dialog")
+        return True
     holder = live_holder(w.get("session"))
     return bool(holder) and session_status(holder)[0] in WORKING
 
@@ -9370,9 +9379,22 @@ def cmd_peek(args):
     h = host_for(w)
     if not _worker_alive(w):
         sys.exit(f"{args.name} has no window (status {w['status']})")
+    raw_screen = h.capture_screen(w["window"], lines=0)
     if is_external(w):
         if not agent_running(w):
             state = "no live agent"
+        elif agent_of(w).protocol == "agy" and agy_screen_state(raw_screen) != "unknown":
+            pane_st = agy_worker_pane_state(args.name, w, screen=raw_screen, clean_stale=True)
+            if pane_st == "interrupted":
+                state = "interrupted"
+            elif pane_st == "busy" or (pane_st == "dialog" and worker_busy(args.name, w)):
+                state = "busy"
+            elif w.get("status") == "WAITING":
+                bgs = (agy_background_tasks(w.get("session"), since_iso=w.get("started_at"))
+                       if not w.get("host") else [])
+                state = tr(f"等待中（后台任务×{len(bgs)}）", f"waiting (bg tasks ×{len(bgs)})") if bgs else "waiting"
+            else:
+                state = "idle"
         elif worker_busy(args.name, w):
             state = "busy"
         elif w.get("status") == "WAITING":
@@ -9387,7 +9409,7 @@ def cmd_peek(args):
     host_tag = f" [{w['host']}]" if w.get("host") else ""
     print(f"{args.name}{host_tag}: {state}")
     raw = bool(getattr(args, "raw", False))
-    lines = [l.rstrip() for l in h.capture_screen(w["window"], lines=0).splitlines() if l.strip()]
+    lines = [l.rstrip() for l in raw_screen.splitlines() if l.strip()]
     if not raw:
         lines = [l for l in lines if not PEEK_NOISE_RE.match(l.strip())]
     print("\n".join(lines[-args.n:]))
@@ -13500,16 +13522,27 @@ def hook_secretary_answered():
 STUCK_SECS = 60
 DIALOG_FOOTER = re.compile(r"Enter to confirm|Esc to cancel|Esc to exit|trust this folder|Do you trust|Do you want to"
                            r"|Press enter to continue", re.I)  # Codex: "Press enter to confirm or esc to go back"
+DIALOG_STRONG_FOOTER = re.compile(
+    r"Enter to confirm|Esc to exit|trust this folder|Do you trust|Do you want to|Press enter to continue|Tab to amend",
+    re.I,
+)
 CREDITS = re.compile(r"(?:runs on|uses) usage credits")
 SWITCH = re.compile(r"Switch to ([^?]+?)(?: and continue)?\s*$")  # not /model's title, "Switch to Fable 5.1?"
 
 
 def screen_dialog(screen):
     """The dialog a window ends in, as its last lines, or None. Only the bottom counts: older
-    messages above may quote one, and below an idle prompt sits Claude Code's input box."""
+    messages above may quote one, and below an idle prompt sits Claude Code's input box.
+    Excludes agy's normal busy footer (`esc to cancel   auto · Gemini ...`) when an active spinner
+    sits above agy's `>` input box and no dialog confirmation hint is present."""
     lines = [l.rstrip() for l in screen.splitlines() if l.strip()]
-    if not any(DIALOG_FOOTER.search(l) for l in lines[-4:]):
+    tail = lines[-4:]
+    if not any(DIALOG_FOOTER.search(l) for l in tail):
         return None
+    if not any(DIALOG_STRONG_FOOTER.search(l) for l in tail):
+        box = _prompt_box(lines)
+        if box is not None and box[1][0].startswith(">") and _busy_above(lines, box[0]):
+            return None
     return "\n".join(lines[-12:])
 
 
@@ -13642,6 +13675,15 @@ def check_stuck(now_t=None):
         elif (dialog := screen_dialog(screen)):
             sig = "screen|" + hashlib.md5(re.sub(r"\d+", "", dialog).encode()).hexdigest()  # a ticking clock is the same dialog
             what = "\n".join(dialog.splitlines()[-6:])
+        elif (agent_of(w).protocol == "agy"
+              and w["status"] in ("STARTING", "PROGRESS", "WAITING")
+              and w.get("mode") != "discuss"
+              and agy_worker_pane_state(name, w, screen=screen, now_t=now_t, clean_stale=True) == "interrupted"
+              and screen_empty_prompt_box(screen)
+              and not owed_events(who=name)):
+            tail_lines = [l.strip() for l in screen.splitlines() if l.strip() and not PEEK_NOISE_RE.match(l.strip())]
+            sig = "interrupted|" + hashlib.md5("\n".join(tail_lines[-4:]).encode()).hexdigest()
+            what = "\n".join(tail_lines[-6:])
         else:
             continue
         entry = seen.get(name) if (seen.get(name) or {}).get("sig") == sig else None
@@ -14369,8 +14411,11 @@ def check_stalls(now_t=None):
         target, screen = _capture_stall_screen(w, local_live)
         if not screen or not screen.strip():
             continue
-        # Dialogs belong to check_stuck; never double-alert.
+        # Dialogs (and local agy interrupted prompts without pending events) belong to check_stuck; never double-alert.
         if screen_dialog(screen):
+            continue
+        if (not w.get("host") and agent_of(w).protocol == "agy"
+                and agy_screen_state(screen) == "interrupted" and screen_empty_prompt_box(screen)):
             continue
 
         info = analyze_stall_screen(screen)
@@ -14921,10 +14966,16 @@ def transcript_tail(sid, size=1 << 20):
     path = transcript(sid)
     if path is None:
         db = agy_conversation_db(sid)
-        if db is None:
+        tr_path = agy_transcript(sid)
+        candidates = []
+        if db is not None:
+            candidates.extend((db, db.with_name(db.name + "-wal")))
+        if tr_path is not None:
+            candidates.append(tr_path)
+        if not candidates:
             return None, False
         last = None
-        for p in (db, db.with_name(db.name + "-wal")):
+        for p in candidates:
             with contextlib.suppress(OSError):
                 t = p.stat().st_mtime
                 last = t if last is None else max(last, t)
@@ -14957,12 +15008,22 @@ def session_pane(s):
 
 PROMPT_RULE = re.compile(r"^\s*─{4,}\s*$")
 PROMPT_BUSY_FOOTER = re.compile(r"(?:ctrl\+c|esc) to (?:interrupt|cancel|stop)", re.I)
-PROMPT_SPINNER = re.compile(r"^\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]\s+")
-PROMPT_SPINNER_SUB = re.compile(r"^\s*[└├]\s+")
-PROMPT_BG_TASK = re.compile(r"^\s*●\s+\[\d{2}:\d{2}:\d{2}\]\s+")
+PROMPT_SPINNER = re.compile(r"^\s*[⠁-⣿]+\s+\S")
+PROMPT_SPINNER_SUB = re.compile(r"^\s*[└├⎿]\s+")
+PROMPT_SPINNER_CHECKLIST = re.compile(r"^\s{2,}[✓✔●○◐◯✗✘⊘×▸▹•]\s+")
+PROMPT_BG_TASK = re.compile(r"^\s*[●⏺]\s+\[\d{2}:\d{2}:\d{2}\]\s+")
+PROMPT_BANNER_LINE = re.compile(r"^\s*┃")
 # agy 1.5.x renders an empty-box mode hint in bright black (\x1b[90m), e.g.:
 # "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)"
 AGY_PLACEHOLDER = re.compile(r"^[A-Za-z][A-Za-z -]* mode:\s+.+\(shift\+tab to cycle\)\s*$", re.I)
+AGY_INTERRUPTED_RE = re.compile(
+    r"Interrupted\s*·\s*What should Antigravity CLI do instead\?"
+    r"|^\s*[⎿└├]\s*Interrupted\b",
+    re.I,
+)
+AGY_INTERRUPTED_GRACE_SECS = 3
+AGY_IDLE_BUSY_STALE_SECS = 15
+AGY_ESCAPE_SETTLE_SECS = 5
 
 
 def _prompt_box(lines):
@@ -14986,14 +15047,94 @@ def _prompt_box(lines):
 
 
 def _spinner_above(lines, top_i):
-    """True when an active braille spinner sits immediately above the input box's top rule
-    (allowing up to 3 tree sub-lines like `└ Tip: ...` rendered beneath the spinner)."""
+    """True when an active braille spinner sits immediately above `top_i`
+    (allowing tree sub-lines like `└ Tip: ...`, `ctrl+b to background`, and `update_steps`
+    checklists rendered beneath the spinner)."""
     k = top_i - 1
     skipped = 0
-    while k >= 0 and skipped < 3 and PROMPT_SPINNER_SUB.match(lines[k]):
+    while k >= 0 and skipped < 20 and (
+        PROMPT_SPINNER_SUB.match(lines[k])
+        or PROMPT_SPINNER_CHECKLIST.match(lines[k])
+        or _CTRL_B_BG_RE.match(lines[k])
+    ):
         k -= 1
         skipped += 1
     return k >= 0 and bool(PROMPT_SPINNER.match(lines[k]))
+
+
+def _busy_above(lines, top_i):
+    """True when the immediate active status tail above `top_i` shows an active spinner,
+    foreground tool execution, or active API retry."""
+    if _spinner_above(lines, top_i):
+        return True
+    k = top_i - 1
+    skipped = 0
+    while k >= 0 and skipped < 4 and (
+        PEEK_NOISE_RE.match(lines[k].strip())
+        or _SPINNER_TIP_RE.match(lines[k])
+        or _CHROME_LINE_RE.match(lines[k])
+        or PROMPT_BANNER_LINE.match(lines[k])
+    ):
+        k -= 1
+        skipped += 1
+    if k < 0:
+        return False
+    line = lines[k]
+    prev = lines[k - 1] if k > 0 else ""
+    return bool(
+        _is_spinner_line(line)
+        or _is_retry_line(line, prev)
+        or _CTRL_B_BG_RE.match(line)
+        or _TOOL_SUB_RUNNING_RE.match(line)
+        or _TOOL_SPINNER_RUNNING_RE.match(line)
+    )
+
+
+def _agy_interrupted_above(above_lines):
+    """True when the bottom-most substantive line directly above the prompt box is agy's
+    `Interrupted · What should Antigravity CLI do instead?` banner (not an older turn)."""
+    k = len(above_lines) - 1
+    while k >= 0 and (
+        PEEK_NOISE_RE.match(above_lines[k].strip())
+        or _SPINNER_TIP_RE.match(above_lines[k])
+        or _CHROME_LINE_RE.match(above_lines[k])
+        or PROMPT_BANNER_LINE.match(above_lines[k])
+    ):
+        k -= 1
+    return k >= 0 and bool(AGY_INTERRUPTED_RE.search(above_lines[k]))
+
+
+def agy_screen_state(screen):
+    """Classify an agy pane capture into one of:
+      'dialog'      — modal trust/permission/confirmation prompt at the bottom
+      'busy'        — active generation/tool spinner, retry banner, or busy footer
+      'interrupted' — stopped at `Interrupted · What should Antigravity CLI do instead?` + prompt
+      'idle'        — sitting at its bottom input box with no active turn
+      'unknown'     — empty capture or unrecognized non-TUI screen
+    Pure function over captured screen text."""
+    if not screen or not screen.strip():
+        return "unknown"
+    if AGY_TRUST.search(screen) or screen_dialog(screen):
+        return "dialog"
+    lines = [line.rstrip() for line in screen.splitlines() if line.strip()]
+    if not lines:
+        return "unknown"
+    box = _prompt_box(lines)
+    if box is not None:
+        top_i, box_lines, footer = box
+        if PROMPT_BUSY_FOOTER.search(footer) or _busy_above(lines, top_i):
+            return "busy"
+        first = box_lines[0]
+        if first.startswith(">") or first.startswith("❯"):
+            return "interrupted" if _agy_interrupted_above(lines[:top_i]) else "idle"
+        return "unknown"
+    if PROMPT_BUSY_FOOTER.search("\n".join(lines[-3:])) or _busy_above(lines, len(lines)):
+        return "busy"
+    if lines[-1].startswith(">") and _agy_interrupted_above(lines[:-1]):
+        return "interrupted"
+    if lines[-1].startswith("❯"):
+        return "interrupted" if _agy_interrupted_above(lines[:-1]) else "idle"
+    return "unknown"
 
 
 def screen_empty_prompt_box(screen):
@@ -15008,7 +15149,7 @@ def screen_empty_prompt_box(screen):
         top_i, box_lines, footer = box
         if PROMPT_BUSY_FOOTER.search(footer):
             return False
-        if _spinner_above(lines, top_i):
+        if _busy_above(lines, top_i):
             return False
         first = box_lines[0]
         if first.startswith("❯"):
@@ -15019,62 +15160,218 @@ def screen_empty_prompt_box(screen):
             joined = " ".join([first[1:].strip(), *(l.strip() for l in box_lines[1:])]).strip()
             return bool(AGY_PLACEHOLDER.match(joined))
         return False
-    # Fallback without horizontal rules: only Claude Code's unique `❯` on the last non-empty line,
-    # never bare `>` (which is indistinguishable from a markdown quote or continuation line).
-    if PROMPT_BUSY_FOOTER.search("\n".join(lines[-3:])):
+    # Fallback without horizontal rules: Claude Code's unique `❯` on the last non-empty line,
+    # or agy's bare `>` ONLY when immediately preceded by its Interrupted banner (never arbitrary
+    # markdown quotes).
+    if PROMPT_BUSY_FOOTER.search("\n".join(lines[-3:])) or _busy_above(lines, len(lines)):
         return False
-    return lines[-1].startswith("❯") and lines[-1][1:].strip() == ""
+    if lines[-1].startswith("❯") and lines[-1][1:].strip() == "":
+        return True
+    if lines[-1].startswith(">") and lines[-1][1:].strip() == "" and _agy_interrupted_above(lines[:-1]):
+        return True
+    return False
 
 
 def empty_prompt_box(pane):
     """True when `pane` shows an empty input box (Claude Code `❯` or agy `>`, no unsent user draft)
     and the agent is not actively generating or showing a modal dialog.
-    For agy (`>`), only the bottom horizontal-rule-framed input box counts, so `>` in body quotes,
-    previous prompts, or streaming output never looks like an empty prompt."""
+    For agy (`>`), only the bottom horizontal-rule-framed input box counts (plus the unambiguous
+    `Interrupted ...` + `>` shape), so `>` in body quotes, previous prompts, or streaming output
+    never looks like an empty prompt."""
     return screen_empty_prompt_box(pane_text(pane, suggestion="drop"))
 
 
-def agy_worker_events_waiting(name, w, now_t):
-    """An agy worker has messages nobody will hand over: unread for WATCH_LOST_SECS with no
-    `claudesec watch` waiting. Its rules arm one every turn, and its PreInvocation hook hands over
-    what was missed the next time it runs — but a turn that ended without re-arming it leaves
-    nothing that would start one, so the message would wait for the user."""
-    if agent_of(w).protocol != "agy" or w.get("window") not in alive_windows():
+def _safe_mtime(path):
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return None
+
+
+def _capture_worker_screen(w):
+    """Capture a live worker's pane text (local or remote) with suggestions dropped, or '' on error."""
+    try:
+        if w.get("host"):
+            h = host_for(w)
+            target = h.worker_pane(w)
+            return h.capture_screen(target, lines=0, suggestion="drop") if target else ""
+        target = worker_pane(w)
+        return pane_text(target, suggestion="drop") if target else ""
+    except Exception:
+        return ""
+
+
+def agy_worker_pane_state(name, w, screen=None, now_t=None, clean_stale=False):
+    """Reconcile an agy worker's `busy` marker with its live pane state.
+    Returns one of 'busy', 'dialog', 'interrupted', 'idle'. When `clean_stale=True`, removes a
+    leftover `busy` marker whose pane is unambiguously interrupted or long-quiet idle."""
+    now_t = time.time() if now_t is None else now_t
+    d = worker_dir(name)
+    busy_path = d / "busy"
+    int_path = d / "interrupted"
+    busy_mtime = _safe_mtime(busy_path)
+    int_mtime = _safe_mtime(int_path)
+    if screen is None:
+        screen = _capture_worker_screen(w)
+    st = agy_screen_state(screen)
+    if st == "busy":
+        return "busy"
+    if st == "dialog":
+        return "dialog"
+    if st == "interrupted":
+        # Protect a brand-new turn that just wrote `busy` moments ago before TUI redrew over the
+        # old Interrupted banner (unless `claudesec interrupt` ran at or after that `busy` write).
+        just_started = (
+            busy_mtime is not None
+            and -1.0 <= (now_t - busy_mtime) < AGY_INTERRUPTED_GRACE_SECS
+            and (int_mtime is None or busy_mtime > int_mtime)
+        )
+        if just_started:
+            return "busy"
+        if clean_stale and busy_mtime is not None:
+            busy_path.unlink(missing_ok=True)
+        return "interrupted"
+    if st == "idle":
+        if busy_mtime is None:
+            return "idle"
+        busy_age = now_t - busy_mtime
+        last_tr = None
+        if not w.get("host") and w.get("session"):
+            last_tr, _ = transcript_tail(w.get("session"))
+        tr_quiet = last_tr is None or (now_t - last_tr) >= AGY_IDLE_BUSY_STALE_SECS
+        if busy_age >= AGY_IDLE_BUSY_STALE_SECS and tr_quiet:
+            if clean_stale:
+                busy_path.unlink(missing_ok=True)
+            return "idle"
+        return "busy"
+    return "busy" if busy_mtime is not None else "idle"
+
+
+def agy_worker_events_waiting(name, w, now_t, local_alive=None, remote_cache=None):
+    """An agy worker has messages nobody will hand over: unread/unacked for WATCH_LOST_SECS with
+    no `claudesec watch` waiting. Its rules arm one every turn, and its PreInvocation hook hands
+    over what was missed the next time it runs — but a turn that ended (or was interrupted)
+    without re-arming it leaves nothing that would start one."""
+    if agent_of(w).protocol != "agy" or not _worker_alive(w, local_alive=local_alive, remote_cache=remote_cache):
         return False
     owed = owed_events(who=name)
-    return bool(owed) and not watcher_armed(name) and now_t - pending_since(owed[0]) >= WATCH_LOST_SECS
+    return (bool(owed) and not _watcher_armed_for(name, conv=w.get("session"))
+            and now_t - pending_since(owed[0]) >= WATCH_LOST_SECS)
 
 
-def rescue_agy_worker(name, w, dry_run=False):
-    """Hand an agy worker what nobody is waiting to give it: cut off a busy turn, or start a new
-    turn when idle with an empty ❯ input box. Returns "escape" / "nudged", or None if skipped or
-    sending failed (so the caller does not record a 10-minute cooldown on a failed paste)."""
-    if dry_run:
-        return "escape"
-    busy = (worker_dir(name) / "busy").exists() or worker_busy(name, w)
-    if busy:
+def _rescue_cooldown_ts(done, action):
+    """Return the last timestamp recorded for `action` ('escape' or 'nudged'), supporting both
+    per-action keys (`escape_at`/`nudge_at`) and legacy single-action `{"at", "what"}` records."""
+    if not isinstance(done, dict):
+        return 0.0
+    key = "escape_at" if action == "escape" else "nudge_at"
+    if done.get(key):
+        return float(done[key])
+    if done.get("what") == action and done.get("at"):
+        return float(done["at"])
+    return 0.0
+
+
+def rescue_agy_worker(name, w, dry_run=False, now_t=None, cooldown=None, screen=None):
+    """Hand an agy worker what nobody is waiting to give it:
+      - If idle or stopped at `Interrupted` with an empty prompt box, clean any stale `busy`
+        marker and paste a wake-up line (`"nudged"`).
+      - If genuinely busy, NEVER interrupt a normally working turn or a `WAITING` worker; only
+        send `C-c` (`"escape"`) when the turn has been hung with quiet busy/transcript for at
+        least `TURN_HUNG_SECS` and no active child command or tool indicator is running.
+    Returns "escape" / "nudged", or None if skipped or sending failed (so the caller does not
+    record a 10-minute cooldown on a no-op or failed send)."""
+    now_t = time.time() if now_t is None else now_t
+    if screen is None:
+        screen = _capture_worker_screen(w)
+    pane_st = agy_worker_pane_state(name, w, screen=screen, now_t=now_t, clean_stale=not dry_run)
+    if pane_st == "dialog":
+        return None
+    if pane_st == "busy":
+        # Never cut off a WAITING worker (may hold active background tasks / finishing its turn).
+        if w.get("status") == "WAITING":
+            return None
+        if not w.get("host") and w.get("session") and agy_background_tasks(
+            w.get("session"), since_iso=w.get("started_at")
+        ):
+            return None
+        busy_mtime = _safe_mtime(worker_dir(name) / "busy")
+        if busy_mtime is None:
+            return None
+        busy_age = now_t - busy_mtime
+        if busy_age < TURN_HUNG_SECS:
+            return None
+        last_tr = None
+        if not w.get("host") and w.get("session"):
+            last_tr, _ = transcript_tail(w.get("session"))
+        quiet = min(busy_age, now_t - last_tr) if last_tr is not None else busy_age
+        if quiet < TURN_HUNG_SECS:
+            return None
+        # Do not interrupt an active foreground tool / child command.
+        if screen:
+            info = analyze_stall_screen(screen)
+            if info.get("screen_tool"):
+                return None
+        if not w.get("host"):
+            target = worker_pane(w)
+            if target and pane_active_child_command(target):
+                return None
+        if now_t - _rescue_cooldown_ts(cooldown, "escape") < RESCUE_RETRY_SECS:
+            return None
+        if dry_run:
+            return "escape"
         try:
-            agent_of(w).interrupt(name, w)  # a subagent's or a tool's turn ends with it
+            agent_of(w).interrupt(name, w)
         except Exception as e:
             lifecycle_note(f"{now()} {name}: watch-rescue interrupt failed: {type(e).__name__}: {e}")
             return None
-        append_log(name, "watch-rescue", tr("有消息没挂监听，已催它起一轮", "messages with no watch: started a turn"))
+        mins = int(quiet // 60)
+        append_log(
+            name,
+            "watch-rescue",
+            tr(f"上一轮卡住 {mins} 分钟无进展且有未读消息，已发 C-c 打断",
+               f"last turn hung for {mins} min with unread messages: sent C-c"),
+        )
         return "escape"
-    if not empty_prompt_box(worker_pane(w)):
+    # Idle or interrupted at the prompt: never paste while the user has an unsent draft, or while
+    # the user is actively looking at a freshly interrupted window.
+    if pane_st == "interrupted" and not w.get("host") and user_watching(w.get("window")):
+        return None
+    if not screen_empty_prompt_box(screen):
         return None  # the user has a draft (or prompt isn't ready): don't paste over it
-    # Idle already: a no-op line starts its next turn, and its prompt hook supplies the messages
-    # before the model runs. Pasted, not queued: a queued line would wait for the very watch
-    # that is missing.
+    if now_t - _rescue_cooldown_ts(cooldown, "nudged") < RESCUE_RETRY_SECS:
+        return None
+    escape_at = _rescue_cooldown_ts(cooldown, "escape")
+    if escape_at and 0 <= (now_t - escape_at) < AGY_ESCAPE_SETTLE_SECS:
+        return None  # give C-c a moment to finish settling before pasting a nudge
+    if dry_run:
+        return "nudged"
+    # Idle / interrupted already: a no-op line starts its next turn, and its prompt hook supplies
+    # the messages (requeuing any orphaned delivered events) before the model runs. Pasted, not
+    # queued: a queued line would wait for the very watch that is missing.
+    if pane_st == "interrupted":
+        nudge_msg = tr(
+            "[claudesec] 你上一轮被中断停在提示符上，且有待处理消息；本轮已为你注入这些消息，请检查刚才中断的工作并继续处理（结束前记得挂上 claudesec watch）。不用单独回复这句话。",
+            "[claudesec] Your previous turn was interrupted at the prompt with messages waiting; this turn injects them — check where you left off, carry on, and re-arm `claudesec watch` before ending. No reply to this line is needed.",
+        )
+        log_msg = tr(
+            "上一轮中断停在空提示符且有未读消息，已清理残留 busy 并拉起新一轮",
+            "interrupted at empty prompt with unread messages: cleared stale busy and started a turn",
+        )
+    else:
+        nudge_msg = tr(
+            "[claudesec] 你有消息没人送来，这一轮会交给你；不用回复这句话。",
+            "[claudesec] You have messages nothing was waiting to hand over; this turn brings them. No reply to this line is needed.",
+        )
+        log_msg = tr("有消息没挂监听，已催它起一轮", "messages with no watch: started a turn")
     try:
-        how = send_text(name, w, tr("[claudesec] 你有消息没人送来，这一轮会交给你；不用回复这句话。",
-                                    "[claudesec] You have messages nothing was waiting to hand over; this turn brings "
-                                    "them. No reply to this line is needed."), by="claudesec", force_paste=True)
+        how = send_text(name, w, nudge_msg, by="claudesec", force_paste=True)
     except Exception as e:
         lifecycle_note(f"{now()} {name}: watch-rescue paste failed: {type(e).__name__}: {e}")
         return None
     if how != "pasted":
         return None
-    append_log(name, "watch-rescue", tr("有消息没挂监听，已催它起一轮", "messages with no watch: started a turn"))
+    append_log(name, "watch-rescue", log_msg)
     return "nudged"
 
 
@@ -15326,7 +15623,19 @@ def check_watch(now_t=None):
         return "killed"
     if (done.get("holder"), done.get("holder_mono")) != before_holder:
         save()  # persist first sighting, beat refresh, or cleared holder
-    if s.get("status") == "busy" and since >= TURN_HUNG_SECS:
+    sec_status = s.get("status")
+    sec_screen = None
+    if agy and sec_status == "busy" and waiting and not watcher_armed() and since >= AGY_INTERRUPTED_GRACE_SECS:
+        sec_screen = pane_text(pane, suggestion="drop")
+        if agy_screen_state(sec_screen) == "interrupted" and screen_empty_prompt_box(sec_screen):
+            last_tr, _ = transcript_tail(s.get("sessionId"))
+            if not last_tr or now_t - last_tr >= AGY_INTERRUPTED_GRACE_SECS:
+                reconciled_at = min(now_t, last_tr) if last_tr else min(now_t, s["statusUpdatedAt"] / 1000)
+                with contextlib.suppress(OSError):
+                    update_agy_secretary_state(status="idle", updated_at=reconciled_at)
+                sec_status = "idle"
+                since = max(since, WATCH_LOST_SECS)
+    if sec_status == "busy" and since >= TURN_HUNG_SECS:
         last, queued = transcript_tail(s["sessionId"])
         quiet = now_t - last if last else since
         if quiet < TURN_HUNG_SECS or not (waiting or queued) or now_t - done.get("escaped", 0) < RESCUE_RETRY_SECS:
@@ -15343,11 +15652,14 @@ def check_watch(now_t=None):
                            "never came back), so claudesec pressed Esc to cut it off. What it was doing may be unfinished: "
                            "look above and carry on. The alerts and messages piled up while it was stuck."))
         what = "escaped"
-    elif s.get("status") in AT_PROMPT and waiting and since >= WATCH_LOST_SECS \
+    elif sec_status in AT_PROMPT and waiting and since >= WATCH_LOST_SECS \
             and not watcher_armed():
         if now_t - done.get("typed", 0) < RESCUE_RETRY_SECS:
             return None
-        if not empty_prompt_box(pane):
+        if sec_screen is not None:
+            if not screen_empty_prompt_box(sec_screen):
+                return None
+        elif not empty_prompt_box(pane):
             return None  # the user has a draft there: their message's turn end arms one
         if agy:
             last, _ = transcript_tail(s.get("sessionId"))
@@ -15376,21 +15688,32 @@ def check_agy_worker_watches(now_t=None):
     """The reminder checker's look at the agy workers: a message waiting with no watch to hand it
     over gets a turn that takes it in. Returns what it did, for the log."""
     now_t = time.time() if now_t is None else now_t
-    for name, w in read_registry()[1].items():
-        if w.get("status") == "SHELVED" or not agy_worker_events_waiting(name, w, now_t):
+    workers = read_registry()[1]
+    local_alive = alive_windows() if any(
+        w.get("status") != "SHELVED" and agent_of(w).protocol == "agy" and not w.get("host")
+        for w in workers.values()
+    ) else set()
+    remote_cache = {}
+    for name, w in workers.items():
+        if w.get("status") == "SHELVED" or not agy_worker_events_waiting(
+            name, w, now_t, local_alive=local_alive, remote_cache=remote_cache
+        ):
             continue
         mark = HOME / "workers" / name / "watch-rescue"
-        done = None
+        done = {}
         with contextlib.suppress(OSError, ValueError):
-            done = json.loads(mark.read_text())
-        if done and now_t - float(done.get("at") or 0) < RESCUE_RETRY_SECS:
-            continue
-        did = rescue_agy_worker(name, w)
+            parsed = json.loads(mark.read_text())
+            if isinstance(parsed, dict):
+                done = parsed
+        did = rescue_agy_worker(name, w, now_t=now_t, cooldown=done)
         if not did:
             continue
+        done = dict(done)
+        done["at"] = now_t
+        done["what"] = did
+        done["escape_at" if did == "escape" else "nudge_at"] = now_t
         with contextlib.suppress(OSError):
-            mark.parent.mkdir(parents=True, exist_ok=True)
-            mark.write_text(json.dumps({"at": now_t, "what": did}))
+            _write_atomic(mark, json.dumps(done))
         lifecycle_note(f"{now()} {name}: messages waiting with no watch; {did}")
         return did
     return None
