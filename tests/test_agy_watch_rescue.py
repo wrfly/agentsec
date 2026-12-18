@@ -1,0 +1,718 @@
+"""Tests for agy watch-rescue, pane state classification, stale busy reconciliation, and watchdog
+recovery from `Interrupted · What should Antigravity CLI do instead?`.
+
+Covers:
+  - agy_screen_state() and screen_empty_prompt_box() across idle, busy (including update_steps
+    checklists with custom 2-line statusLine, retry banners, foreground Running tools), dialog,
+    interrupted (framed & unframed, with/without user draft, older interrupted in scrollback),
+    and unknown screens.
+  - Stale `busy` reconciliation in agy_worker_pane_state(), worker_busy(), and cmd_peek() (including
+    exact `konka-tv` repro: `Interrupted · What should Antigravity CLI do instead?` + empty `>`).
+  - Normal busy agy worker with queued messages (including the 10-second post-send trigger from an
+    older `delivered` event in `owed_events`): NEVER interrupted.
+  - `WAITING` workers and workers with active background tasks: NEVER killed by `C-c`, while an
+    idle `WAITING` worker missing `claudesec watch` is safely nudged via paste.
+  - Interrupted worker at empty `>` prompt: clears stale `busy`, skips `escape`, immediately nudges
+    into a fresh turn whose PreInvocation requeues orphaned `delivered` events and injects all owed
+    messages; respects user drafts and `user_watching`.
+  - Full hung-turn state machine (`TURN_HUNG_SECS` -> `escape` -> settle -> `nudged` without a
+    10-minute deadlock) and per-action cooldowns (plus legacy `{"at", "what"}` compatibility).
+  - Remote agy workers: uses host liveness and remote screen capture instead of local tmux `@0`.
+  - Sibling fixes: `check_stuck` alerting on abandoned `Interrupted` agy workers with no messages,
+    and `check_watch` recovering an agy secretary stuck at `status == "busy"` on `Interrupted`.
+
+    env -u ANTIGRAVITY_CONVERSATION_ID -u CLAUDESEC_WORKER PYTHONPATH=tests python3 -m unittest tests/test_agy_watch_rescue.py
+"""
+import contextlib
+import datetime as dt
+import fcntl
+import io
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from test_external_sessions import load
+
+
+INTERRUPTED_FRAMED = (
+    "● Read(/tmp/claude-konka-tv/screen_apps.png) (ctrl+o to expand)\n"
+    "  ⎿  Interrupted · What should Antigravity CLI do instead?\n"
+    "────────────────────────────────────────\n"
+    ">\n"
+    "────────────────────────────────────────\n"
+    "Gemini 4 Neon (High) │ ctx 27% │ ⛁ 88%\n"
+    "5h ▰▰▰▰▰▰▰▰ 94% ⟳2h49m │ 7d ▰▰▰▰▰▰▱▱ 78% ⟳4d15h │ ↑147.4k ↓14.5k ⛁1.13M │ $0.83\n"
+)
+
+INTERRUPTED_UNFRAMED = (
+    "● Read(/tmp/claude-konka-tv/screen_apps.png) (ctrl+o to expand)\n"
+    "  ⎿  Interrupted · What should Antigravity CLI do instead?\n"
+    ">\n"
+)
+
+INTERRUPTED_WITH_DRAFT = (
+    "● Read(/tmp/claude-konka-tv/screen_apps.png) (ctrl+o to expand)\n"
+    "  ⎿  Interrupted · What should Antigravity CLI do instead?\n"
+    "────────────────────────────────────────\n"
+    "> 先别读截图，换一个命令\n"
+    "────────────────────────────────────────\n"
+    "Gemini 4 Neon (High) │ ctx 27% │ ⛁ 88%\n"
+)
+
+BUSY_CHECKLIST = (
+    "● Explored 2 files (claudesec, host.py) (ctrl+o to expand)\n"
+    "⣽  1/5 steps · Investigating watch-rescue and agy state detection... 3s\n"
+    "  ⎿  ✓ Sync repo and create worktree\n"
+    "     ● Investigate watch-rescue and agy state detection\n"
+    "     ○ Design and implement root-cause fixes\n"
+    "     ○ Add and run comprehensive unit tests\n"
+    "     ○ Push branch and open pull request\n"
+    "────────────────────────────────────────\n"
+    ">\n"
+    "────────────────────────────────────────\n"
+    "Gemini 4 Neon (High) │ ctx 27% │ ⛁ 88%\n"
+    "5h ▰▰▰▰▰▰▰▰ 94% ⟳2h49m │ 7d ▰▰▰▰▰▰▱▱ 78% ⟳4d15h │ ↑147.4k ↓14.5k ⛁1.13M │ $0.83\n"
+)
+
+BUSY_SPINNER = (
+    "● Read(src/app.py) (ctrl+o to expand)\n"
+    "⣯  Generating...\n"
+    "────────────────────────────────────────\n"
+    ">\n"
+    "────────────────────────────────────────\n"
+    "esc to cancel            auto · Gemini 4 Neon · medium\n"
+)
+
+BUSY_RUNNING_CMD = (
+    "● Bash(pytest -v) (ctrl+o to expand)\n"
+    "⡿  Running command...\n"
+    "└ Tip: You can switch conversations with /resume.\n"
+    "────────────────────────────────────────\n"
+    "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
+    "────────────────────────────────────────\n"
+    "auto · Gemini 4 Neon (Medium) │ ctx 6% │ ⛁ 85%\n"
+)
+
+IDLE_EMPTY = (
+    "● Bash(echo ok) (ctrl+o to expand)\n"
+    "└ ok\n"
+    "────────────────────────────────────────\n"
+    ">\n"
+    "────────────────────────────────────────\n"
+    "auto · Gemini 4 Neon (Medium) │ ctx 6% │ ⛁ 85%\n"
+)
+
+IDLE_WITH_BG_STRIP = (
+    "● Bash(gh run watch 123) (ctrl+o to expand)\n"
+    "└ Tool is running as a background task\n"
+    "────────────────────────────────────────\n"
+    ">\n"
+    "────────────────────────────────────────\n"
+    "  ● [21:25:17] gh run watch 123 running\n"
+    "────────────────────────────────────────\n"
+    "auto · Gemini 4 Neon (Medium) │ ctx 6% │ ⛁ 85%\n"
+)
+
+DIALOG_SCREEN = (
+    "Do you trust this folder?\n"
+    "────────────────────────────────────────\n"
+    ">\n"
+    "────────────────────────────────────────\n"
+    "Enter to confirm · Esc to cancel\n"
+)
+
+
+class RescueTestBase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.home = self.root / "state"
+        self.home.mkdir()
+        self.saved_env = {k: os.environ.get(k) for k in (
+            "CLAUDESEC_WORKER", "CLAUDESEC_SECRETARY", "CLAUDESEC_SECRETARY_AGENT",
+            "ANTIGRAVITY_CONVERSATION_ID", "AGY_DATA_DIR", "AGY_CONFIG_DIR",
+        )}
+        for k in self.saved_env:
+            os.environ.pop(k, None)
+        os.environ["AGY_DATA_DIR"] = str(self.root / "agy")
+        os.environ["AGY_CONFIG_DIR"] = str(self.root / "agy-cfg")
+        self.cs = load(self.home)
+        (self.home / "config.json").write_text(json.dumps({
+            "language": "zh",
+            "secretary_agent": "agy",
+        }))
+        self.cs.lang.cache_clear()
+        self.cs.alive_windows = lambda: {"@1"}
+        self.cs.tmux = lambda *a, **kw: ""
+        self.cs.agent_running = lambda w: True
+        self.cs.pane_active_child_command = lambda target: ""
+        self.screen = IDLE_EMPTY
+        self.cs.pane_text = lambda target, suggestion="mark", timeout=None: self.screen
+
+    def tearDown(self):
+        for k, v in self.saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.tmp.cleanup()
+
+    def register_worker(self, name="konka-tv", **overrides):
+        w = {
+            "status": "PROGRESS",
+            "agent": "agy",
+            "window": "@1",
+            "dir": str(self.root),
+            "task": "debug tv",
+            "session": "conv-konka",
+            "started_at": "2026-12-18T13:00:00+00:00",
+        }
+        w.update(overrides)
+        (self.home / "registry.json").write_text(json.dumps({"focus": None, "workers": {name: w}}))
+        d = self.cs.worker_dir(name)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "prompt.md").write_text("worker rules with claudesec watch\n")
+        return w
+
+    def write_busy(self, name="konka-tv", mtime=None):
+        p = self.cs.worker_dir(name) / "busy"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(self.cs.now())
+        if mtime is not None:
+            os.utime(p, (mtime, mtime))
+        return p
+
+    def age_event(self, ev_id, at_ts, who="konka-tv", **extra):
+        at_iso = dt.datetime.fromtimestamp(at_ts, tz=dt.timezone.utc).astimezone().isoformat(timespec="seconds")
+        path = self.cs.events_root(who) / f"{ev_id:06d}.json"
+        rec = json.loads(path.read_text())
+        rec["at"] = at_iso
+        rec.update(extra)
+        path.write_text(json.dumps(rec))
+        return rec
+
+    def write_transcript(self, sid, mtime=None, entries=()):
+        p = self.cs.agy_dir() / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("\n".join(json.dumps(e) for e in entries) + ("\n" if entries else ""))
+        if mtime is not None:
+            os.utime(p, (mtime, mtime))
+        return p
+
+    def capture_stdout(self, fn):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            fn()
+        return buf.getvalue()
+
+
+class AgyScreenStateTests(RescueTestBase):
+    def test_classifies_interrupted_framed_and_unframed_and_draft(self):
+        self.assertEqual(self.cs.agy_screen_state(INTERRUPTED_FRAMED), "interrupted")
+        self.assertTrue(self.cs.screen_empty_prompt_box(INTERRUPTED_FRAMED))
+
+        self.assertEqual(self.cs.agy_screen_state(INTERRUPTED_UNFRAMED), "interrupted")
+        self.assertTrue(self.cs.screen_empty_prompt_box(INTERRUPTED_UNFRAMED))
+
+        self.assertEqual(self.cs.agy_screen_state(INTERRUPTED_WITH_DRAFT), "interrupted")
+        self.assertFalse(self.cs.screen_empty_prompt_box(INTERRUPTED_WITH_DRAFT))
+
+    def test_older_interrupted_in_scrollback_is_idle_after_new_turn_completes(self):
+        screen = (
+            "● Read(foo.png)\n"
+            "  ⎿  Interrupted · What should Antigravity CLI do instead?\n"
+            "> continue please\n"
+            "  Done, all checks passed.\n"
+            "────────────────────────────────────────\n"
+            ">\n"
+            "────────────────────────────────────────\n"
+            "auto · Gemini 4 Neon (High) │ ctx 10%\n"
+        )
+        self.assertEqual(self.cs.agy_screen_state(screen), "idle")
+        self.assertTrue(self.cs.screen_empty_prompt_box(screen))
+
+    def test_busy_update_steps_checklist_with_custom_statusline_is_not_empty_prompt(self):
+        self.assertEqual(self.cs.agy_screen_state(BUSY_CHECKLIST), "busy")
+        self.assertFalse(self.cs.screen_empty_prompt_box(BUSY_CHECKLIST))
+
+    def test_static_checklist_without_spinner_is_idle(self):
+        screen = (
+            "● Explored 2 files\n"
+            "  ⎿  ✓ Sync repo and create worktree\n"
+            "     ● Investigate watch-rescue\n"
+            "────────────────────────────────────────\n"
+            ">\n"
+            "────────────────────────────────────────\n"
+            "auto · Gemini 4 Neon (High) │ ctx 10%\n"
+        )
+        self.assertEqual(self.cs.agy_screen_state(screen), "idle")
+        self.assertTrue(self.cs.screen_empty_prompt_box(screen))
+
+    def test_classifies_busy_retry_and_foreground_running_and_dialog_and_idle_bg(self):
+        retry_screen = (
+            "API Error: 429 rate_limit_error · retrying… · attempt 2/10 (in 5s)\n"
+            "└ Tip: press /status\n"
+            "────────────────────────────────────────\n"
+            ">\n"
+            "────────────────────────────────────────\n"
+            "auto · Gemini 4 Neon (High) │ ctx 10%\n"
+        )
+        running_sub = (
+            "● Bash(pytest)\n"
+            "  ⎿  Running… (2m 10s)\n"
+            "────────────────────────────────────────\n"
+            ">\n"
+            "────────────────────────────────────────\n"
+            "auto · Gemini 4 Neon (High) │ ctx 10%\n"
+        )
+        self.assertEqual(self.cs.agy_screen_state(retry_screen), "busy")
+        self.assertFalse(self.cs.screen_empty_prompt_box(retry_screen))
+        self.assertEqual(self.cs.agy_screen_state(running_sub), "busy")
+        self.assertFalse(self.cs.screen_empty_prompt_box(running_sub))
+        self.assertEqual(self.cs.agy_screen_state(BUSY_SPINNER), "busy")
+        self.assertIsNone(self.cs.screen_dialog(BUSY_SPINNER))
+        self.assertEqual(self.cs.agy_screen_state(BUSY_RUNNING_CMD), "busy")
+        self.assertEqual(self.cs.agy_screen_state(DIALOG_SCREEN), "dialog")
+        self.assertIsNotNone(self.cs.screen_dialog(DIALOG_SCREEN))
+        self.assertIsNotNone(self.cs.screen_dialog("Allow Bash?\nEsc to cancel · Tab to amend\n"))
+        self.assertEqual(self.cs.agy_screen_state(IDLE_WITH_BG_STRIP), "idle")
+        self.assertTrue(self.cs.screen_empty_prompt_box(IDLE_WITH_BG_STRIP))
+        self.assertEqual(self.cs.agy_screen_state(""), "unknown")
+        self.assertEqual(self.cs.agy_screen_state("plain text without prompt"), "unknown")
+
+
+class StaleBusyAndPeekTests(RescueTestBase):
+    def test_konka_tv_interrupted_stale_busy_reconciles_worker_busy_and_peek(self):
+        w = self.register_worker("konka-tv", status="WAITING")
+        now_t = time.time()
+        busy_path = self.write_busy("konka-tv", mtime=now_t - 60)
+        self.screen = INTERRUPTED_FRAMED
+
+        # worker_busy must NOT report busy on Interrupted, and cleans stale busy marker
+        self.assertFalse(self.cs.worker_busy("konka-tv", w))
+        self.assertFalse(busy_path.exists())
+
+        # Re-create stale busy and verify cmd_peek reports "interrupted" (not "busy") and cleans it
+        busy_path = self.write_busy("konka-tv", mtime=now_t - 60)
+        out = self.capture_stdout(lambda: self.cs.cmd_peek(SimpleNamespace(name="konka-tv", n=10)))
+        self.assertIn("konka-tv: interrupted", out)
+        self.assertNotIn("konka-tv: busy", out)
+        self.assertFalse(busy_path.exists())
+
+    def test_interrupted_grace_window_protects_brand_new_turn_unless_interrupt_marker_newer(self):
+        w = self.register_worker("konka-tv")
+        now_t = time.time()
+        busy_path = self.write_busy("konka-tv", mtime=now_t - 1)
+        self.screen = INTERRUPTED_FRAMED
+
+        # Freshly written busy (< 3s) with no interrupt marker: allow TUI redraw grace
+        self.assertEqual(
+            self.cs.agy_worker_pane_state("konka-tv", w, screen=self.screen, now_t=now_t, clean_stale=True),
+            "busy",
+        )
+        self.assertTrue(busy_path.exists())
+
+        # Once `claudesec interrupt` ran at/after busy was written: recognized immediately
+        int_path = self.cs.worker_dir("konka-tv") / "interrupted"
+        int_path.write_text(self.cs.now())
+        os.utime(int_path, (now_t - 0.5, now_t - 0.5))
+        self.assertEqual(
+            self.cs.agy_worker_pane_state("konka-tv", w, screen=self.screen, now_t=now_t, clean_stale=True),
+            "interrupted",
+        )
+        self.assertFalse(busy_path.exists())
+
+    def test_stale_busy_on_plain_idle_screen_requires_quiet_period(self):
+        w = self.register_worker("konka-tv")
+        now_t = time.time()
+        busy_path = self.write_busy("konka-tv", mtime=now_t - 5)
+        self.write_transcript("conv-konka", mtime=now_t - 5)
+        self.screen = IDLE_EMPTY
+
+        # Still within 15s grace -> conservative busy
+        self.assertEqual(
+            self.cs.agy_worker_pane_state("konka-tv", w, screen=self.screen, now_t=now_t, clean_stale=True),
+            "busy",
+        )
+        self.assertTrue(busy_path.exists())
+
+        # Old busy + quiet transcript >= 15s -> stale busy cleaned, idle reported
+        os.utime(busy_path, (now_t - 30, now_t - 30))
+        self.write_transcript("conv-konka", mtime=now_t - 30)
+        self.assertEqual(
+            self.cs.agy_worker_pane_state("konka-tv", w, screen=self.screen, now_t=now_t, clean_stale=True),
+            "idle",
+        )
+        self.assertFalse(busy_path.exists())
+
+    def test_active_busy_checklist_reports_busy_in_worker_busy_and_peek(self):
+        w = self.register_worker("konka-tv")
+        now_t = time.time()
+        self.write_busy("konka-tv", mtime=now_t - 120)
+        self.screen = BUSY_CHECKLIST
+        self.assertTrue(self.cs.worker_busy("konka-tv", w))
+        out = self.capture_stdout(lambda: self.cs.cmd_peek(SimpleNamespace(name="konka-tv", n=10)))
+        self.assertIn("konka-tv: busy", out)
+
+
+class WatchRescueBehaviorTests(RescueTestBase):
+    def test_konka_tv_10s_post_send_while_busy_is_never_interrupted(self):
+        """Reproduces the exact 21:25:17 -> 21:27:20 -> 21:27:30 incident:
+        Worker is mid-turn with an older `delivered` event from the current turn plus a fresh
+        message sent 10s ago; no `claudesec watch` is armed. watch-rescue must NOT send C-c."""
+        self.register_worker("konka-tv", status="PROGRESS")
+        now_t = time.time()
+        self.write_busy("konka-tv", mtime=now_t - 90)
+        self.write_transcript("conv-konka", mtime=now_t - 15)
+        self.screen = BUSY_CHECKLIST
+
+        # Older event already claimed by the active turn (5 min ago) + brand new message (10s ago)
+        self.cs.record_event("earlier task", kind=self.cs.MESSAGE_KIND, who="konka-tv")
+        self.age_event(1, now_t - 300, status="delivered", delivered_via="watch", flushed=True, turn_claimed=True)
+        self.cs.record_event("follow-up 10s ago", kind=self.cs.MESSAGE_KIND, who="konka-tv")
+        self.age_event(2, now_t - 10, status="new")
+
+        interrupts, pastes = [], []
+        self.cs.AGENTS["agy"].interrupt = lambda name, w: interrupts.append(name) or "C-c"
+        self.cs.send_text = lambda *a, **kw: pastes.append(a) or "pasted"
+
+        self.assertIsNone(self.cs.check_agy_worker_watches(now_t))
+        self.assertEqual(interrupts, [])
+        self.assertEqual(pastes, [])
+        self.assertFalse((self.home / "workers" / "konka-tv" / "watch-rescue").exists())
+
+    def test_busy_worker_below_hung_threshold_or_with_active_transcript_or_tool_is_left_alone(self):
+        self.register_worker("konka-tv", status="PROGRESS")
+        now_t = time.time()
+        self.cs.record_event("queued msg", kind=self.cs.MESSAGE_KIND, who="konka-tv")
+        self.age_event(1, now_t - 600)
+
+        interrupts = []
+        self.cs.AGENTS["agy"].interrupt = lambda name, w: interrupts.append(name) or "C-c"
+
+        # 1) Busy for 15 min (< TURN_HUNG_SECS = 30m)
+        self.write_busy("konka-tv", mtime=now_t - 15 * 60)
+        self.write_transcript("conv-konka", mtime=now_t - 15 * 60)
+        self.screen = BUSY_SPINNER
+        self.assertIsNone(self.cs.check_agy_worker_watches(now_t))
+
+        # 2) Busy file 40 min old, but transcript moved 2 min ago
+        self.write_busy("konka-tv", mtime=now_t - 40 * 60)
+        self.write_transcript("conv-konka", mtime=now_t - 120)
+        self.assertIsNone(self.cs.check_agy_worker_watches(now_t))
+
+        # 3) Busy + transcript quiet 40 min, but pane explicitly shows Running command...
+        self.write_transcript("conv-konka", mtime=now_t - 40 * 60)
+        self.screen = BUSY_RUNNING_CMD
+        self.assertIsNone(self.cs.check_agy_worker_watches(now_t))
+
+        # 4) Busy + transcript quiet 40 min, spinner on screen, but active child command in /proc
+        self.screen = BUSY_SPINNER
+        self.cs.pane_active_child_command = lambda target: "pytest"
+        self.assertIsNone(self.cs.check_agy_worker_watches(now_t))
+
+        self.assertEqual(interrupts, [])
+
+    def test_waiting_worker_with_bg_task_is_never_interrupted_but_idle_waiting_is_nudged(self):
+        self.register_worker("konka-tv", status="WAITING")
+        now_t = time.time()
+        self.cs.record_event("ping while waiting", kind=self.cs.MESSAGE_KIND, who="konka-tv")
+        self.age_event(1, now_t - 300)
+
+        interrupts, pastes = [], []
+        self.cs.AGENTS["agy"].interrupt = lambda name, w: interrupts.append(name) or "C-c"
+        self.cs.send_text = lambda n, w, text, by=None, force_paste=False: pastes.append((n, by, force_paste)) or "pasted"
+
+        # Case A: WAITING worker still actively busy (even with old busy file) -> NEVER C-c
+        self.write_busy("konka-tv", mtime=now_t - 3600)
+        self.write_transcript("conv-konka", mtime=now_t - 3600)
+        self.screen = BUSY_SPINNER
+        self.assertIsNone(self.cs.check_agy_worker_watches(now_t))
+        self.assertEqual(interrupts, [])
+        self.assertEqual(pastes, [])
+
+        # Case B: PROGRESS worker with active agy_background_tasks -> NEVER C-c
+        self.register_worker("konka-tv", status="PROGRESS")
+        self.write_transcript("conv-konka", mtime=now_t - 3600, entries=[{
+            "step_index": 1, "type": "GENERIC", "status": "RUNNING",
+            "created_at": "2026-12-18T13:05:00Z",
+            "content": "Tool is running as a background task with task id: conv-konka/task-1\nTask Description: gh run watch 999\n",
+        }])
+        self.assertIsNone(self.cs.check_agy_worker_watches(now_t))
+        self.assertEqual(interrupts, [])
+
+        # Case C: WAITING worker finished its turn (idle at empty > with bg strip), no watch -> nudged safely
+        self.register_worker("konka-tv", status="WAITING")
+        (self.cs.worker_dir("konka-tv") / "busy").unlink(missing_ok=True)
+        self.screen = IDLE_WITH_BG_STRIP
+        self.assertEqual(self.cs.check_agy_worker_watches(now_t), "nudged")
+        self.assertEqual(interrupts, [])
+        self.assertEqual(pastes, [("konka-tv", "claudesec", True)])
+
+    def test_interrupted_empty_prompt_clears_stale_busy_and_nudges_and_reinjects_events(self):
+        self.register_worker("konka-tv", status="WAITING")
+        now_t = time.time()
+        busy_path = self.write_busy("konka-tv", mtime=now_t - 120)
+        self.screen = INTERRUPTED_FRAMED
+
+        # Orphaned delivered event from the interrupted turn + new unread message
+        self.cs.record_event("orphaned delivered msg", kind=self.cs.MESSAGE_KIND, who="konka-tv")
+        self.age_event(
+            1, now_t - 240, status="delivered", conv="conv-konka",
+            delivered_via="watch", flushed=True, turn_claimed=True,
+        )
+        self.cs.record_event("fresh follow-up", kind=self.cs.MESSAGE_KIND, who="konka-tv")
+        self.age_event(2, now_t - 10, status="new")
+
+        interrupts, pastes = [], []
+        self.cs.AGENTS["agy"].interrupt = lambda name, w: interrupts.append(name) or "C-c"
+        self.cs.send_text = lambda n, w, text, by=None, force_paste=False: pastes.append((n, text, by, force_paste)) or "pasted"
+
+        # Must NOT send another C-c; must clean stale busy and nudge immediately!
+        self.assertEqual(self.cs.check_agy_worker_watches(now_t), "nudged")
+        self.assertEqual(interrupts, [])
+        self.assertEqual(len(pastes), 1)
+        self.assertIn("中断", pastes[0][1])
+        self.assertTrue(pastes[0][3])
+        self.assertFalse(busy_path.exists())
+
+        # When the nudged turn's PreInvocation runs, was_busy is False -> first_turn=True ->
+        # both the orphaned delivered event and the new event are injected!
+        saved_stdin, saved_worker = sys.stdin, os.environ.get("CLAUDESEC_WORKER")
+        sys.stdin = io.StringIO(json.dumps({
+            "conversationId": "conv-konka", "invocationNum": 1, "lastUserInput": pastes[0][1],
+        }))
+        os.environ["CLAUDESEC_WORKER"] = "konka-tv"
+        try:
+            hook_out = self.capture_stdout(lambda: self.cs.hook_agent_prompt("agy"))
+        finally:
+            sys.stdin = saved_stdin
+            if saved_worker is None:
+                os.environ.pop("CLAUDESEC_WORKER", None)
+            else:
+                os.environ["CLAUDESEC_WORKER"] = saved_worker
+        injected = json.loads(hook_out)["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("orphaned delivered msg", injected)
+        self.assertIn("fresh follow-up", injected)
+
+    def test_interrupted_skips_when_user_has_draft_or_is_watching(self):
+        self.register_worker("konka-tv", status="PROGRESS")
+        now_t = time.time()
+        self.write_busy("konka-tv", mtime=now_t - 120)
+        self.cs.record_event("msg", kind=self.cs.MESSAGE_KIND, who="konka-tv")
+        self.age_event(1, now_t - 300)
+
+        pastes = []
+        self.cs.send_text = lambda *a, **kw: pastes.append(a) or "pasted"
+
+        # Draft in input box
+        self.screen = INTERRUPTED_WITH_DRAFT
+        self.assertIsNone(self.cs.check_agy_worker_watches(now_t))
+        self.assertEqual(pastes, [])
+
+        # Empty input box, but user is actively looking at the window
+        self.screen = INTERRUPTED_FRAMED
+        self.cs.user_watching = lambda win: True
+        self.assertIsNone(self.cs.check_agy_worker_watches(now_t))
+        self.assertEqual(pastes, [])
+        self.assertFalse((self.home / "workers" / "konka-tv" / "watch-rescue").exists())
+
+    def test_hung_turn_state_machine_escape_then_nudge_and_per_action_cooldowns(self):
+        """A genuinely hung turn (>= 30m quiet) gets `escape`, settles briefly, then transitions
+        cleanly to `nudged` on the next tick without waiting 10 minutes; repeating the same action
+        still respects RESCUE_RETRY_SECS."""
+        self.register_worker("konka-tv", status="PROGRESS")
+        now_t = time.time()
+        self.write_busy("konka-tv", mtime=now_t - 40 * 60)
+        self.write_transcript("conv-konka", mtime=now_t - 40 * 60)
+        self.cs.record_event("waiting behind hung turn", kind=self.cs.MESSAGE_KIND, who="konka-tv")
+        self.age_event(1, now_t - 35 * 60)
+        self.screen = BUSY_SPINNER
+
+        interrupts, pastes = [], []
+        def fake_interrupt(name, w):
+            interrupts.append(name)
+            (self.cs.worker_dir(name) / "interrupted").write_text(self.cs.now())
+            return "C-c"
+        self.cs.AGENTS["agy"].interrupt = fake_interrupt
+        self.cs.send_text = lambda n, w, text, by=None, force_paste=False: pastes.append(n) or "pasted"
+
+        # T+0: genuinely hung >= 30m -> escape
+        self.assertEqual(self.cs.check_agy_worker_watches(now_t), "escape")
+        self.assertEqual(interrupts, ["konka-tv"])
+
+        # T+3s: still busy -> escape cooldown blocks repeated C-c
+        self.assertIsNone(self.cs.check_agy_worker_watches(now_t + 3))
+        self.assertEqual(len(interrupts), 1)
+
+        # T+3s: now at Interrupted prompt, but within AGY_ESCAPE_SETTLE_SECS (5s) -> wait
+        self.screen = INTERRUPTED_FRAMED
+        self.assertIsNone(self.cs.check_agy_worker_watches(now_t + 3))
+        self.assertEqual(pastes, [])
+
+        # T+30s (next checker tick): transitions immediately to `nudged` (NOT blocked by escape's 10m cooldown!)
+        self.assertEqual(self.cs.check_agy_worker_watches(now_t + 30), "nudged")
+        self.assertEqual(pastes, ["konka-tv"])
+        self.assertFalse((self.cs.worker_dir("konka-tv") / "busy").exists())
+
+        # T+60s: nudge cooldown blocks immediate repeat
+        self.assertIsNone(self.cs.check_agy_worker_watches(now_t + 60))
+        self.assertEqual(len(pastes), 1)
+
+        # T+30+RESCUE_RETRY_SECS+1: nudge cooldown expired -> nudged again
+        self.assertEqual(self.cs.check_agy_worker_watches(now_t + 30 + self.cs.RESCUE_RETRY_SECS + 1), "nudged")
+        self.assertEqual(len(pastes), 2)
+
+    def test_legacy_watch_rescue_record_escape_does_not_block_nudge(self):
+        self.register_worker("konka-tv", status="PROGRESS")
+        now_t = time.time()
+        self.write_busy("konka-tv", mtime=now_t - 600)
+        self.cs.record_event("stuck", kind=self.cs.MESSAGE_KIND, who="konka-tv")
+        self.age_event(1, now_t - 600)
+        # Legacy watch-rescue file left by an older claudesec version 60s ago after a bad escape
+        (self.cs.worker_dir("konka-tv") / "watch-rescue").write_text(
+            json.dumps({"at": now_t - 60, "what": "escape"})
+        )
+        self.screen = INTERRUPTED_FRAMED
+        self.cs.send_text = lambda *a, **kw: "pasted"
+        self.assertEqual(self.cs.check_agy_worker_watches(now_t), "nudged")
+
+    def test_dialog_and_armed_watch_are_never_rescued(self):
+        self.register_worker("konka-tv", status="PROGRESS")
+        now_t = time.time()
+        self.cs.record_event("msg", kind=self.cs.MESSAGE_KIND, who="konka-tv")
+        self.age_event(1, now_t - 300)
+
+        interrupts, pastes = [], []
+        self.cs.AGENTS["agy"].interrupt = lambda *a: interrupts.append(a) or "C-c"
+        self.cs.send_text = lambda *a, **kw: pastes.append(a) or "pasted"
+
+        # Dialog open -> skip both escape and nudge
+        self.screen = DIALOG_SCREEN
+        self.write_busy("konka-tv", mtime=now_t - 3600)
+        self.assertIsNone(self.cs.check_agy_worker_watches(now_t))
+
+        # Armed watch -> skip even when idle
+        self.screen = IDLE_EMPTY
+        (self.cs.worker_dir("konka-tv") / "busy").unlink(missing_ok=True)
+        lock = open(self.cs.event_home("konka-tv") / self.cs.EVENT_WATCH, "a")
+        self.addCleanup(lock.close)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.assertIsNone(self.cs.check_agy_worker_watches(now_t))
+
+        self.assertEqual(interrupts, [])
+        self.assertEqual(pastes, [])
+
+    def test_remote_agy_worker_uses_remote_host_not_local_window_id(self):
+        """A remote worker whose remote window happens to be `@0` (same as local secretary) must
+        check remote liveness and capture the remote pane, never local `@0`."""
+        self.register_worker("remote-agy", status="PROGRESS", host="devbox", window="@0")
+        now_t = time.time()
+        self.cs.record_event("for remote", kind=self.cs.MESSAGE_KIND, who="remote-agy")
+        self.age_event(1, now_t - 300, who="remote-agy")
+
+        # Local tmux has @0 (idle secretary), while remote host has @0 busy with spinner!
+        self.cs.alive_windows = lambda: {"@0"}
+        self.screen = IDLE_EMPTY  # local pane_text would falsely say idle!
+        remote_captures = []
+        fake_remote = SimpleNamespace(
+            ssh_target="dev@box",
+            remote_session="claudesec-remote",
+            alive_windows=lambda: {"@0"},
+            is_alive=lambda win: win == "@0",
+            worker_pane=lambda w: "@0",
+            capture_screen=lambda target, lines=0, suggestion="drop": remote_captures.append(target) or BUSY_SPINNER,
+        )
+        self.cs.host_for = lambda w: fake_remote
+        self.write_busy("remote-agy", mtime=now_t - 60)
+
+        pastes, interrupts = [], []
+        self.cs.send_text = lambda *a, **kw: pastes.append(a) or "pasted"
+        self.cs.AGENTS["agy"].interrupt = lambda *a: interrupts.append(a) or "C-c"
+
+        # Remote pane is actively busy -> must inspect remote screen and NOT paste or interrupt
+        self.assertIsNone(self.cs.check_agy_worker_watches(now_t))
+        self.assertEqual(remote_captures, ["@0"])
+        self.assertEqual(pastes, [])
+        self.assertEqual(interrupts, [])
+
+        # If remote pane is Interrupted -> clears stale busy and nudges remote worker
+        fake_remote.capture_screen = lambda target, lines=0, suggestion="drop": INTERRUPTED_FRAMED
+        self.assertEqual(self.cs.check_agy_worker_watches(now_t), "nudged")
+        self.assertEqual(len(pastes), 1)
+        self.assertFalse((self.cs.worker_dir("remote-agy") / "busy").exists())
+
+
+class SiblingWatchdogTests(RescueTestBase):
+    def test_check_stuck_alerts_once_on_abandoned_interrupted_agy_worker_with_no_messages(self):
+        self.register_worker("konka-tv", status="WAITING")
+        now_t = time.time()
+        busy_path = self.write_busy("konka-tv", mtime=now_t - 120)
+        self.screen = INTERRUPTED_FRAMED
+        self.cs.user_watching = lambda win: False
+
+        alerts = []
+        self.cs.raise_alert = lambda text, key=None: alerts.append(text)
+
+        # First sighting records since=now_t and cleans stale busy, does not alert yet
+        self.assertEqual(self.cs.check_stuck(now_t=now_t), [])
+        self.assertFalse(busy_path.exists())
+        self.assertEqual(alerts, [])
+
+        # After STUCK_SECS (60s) -> raises one alert
+        raised = self.cs.check_stuck(now_t=now_t + self.cs.STUCK_SECS + 1)
+        self.assertEqual(len(raised), 1)
+        self.assertIn("konka-tv", raised[0])
+        self.assertIn("Interrupted", raised[0])
+
+        # Subsequent tick -> deduplicated
+        self.assertEqual(self.cs.check_stuck(now_t=now_t + self.cs.STUCK_SECS + 30), [])
+
+    def test_check_stuck_skips_interrupted_worker_when_messages_owed_or_user_watching(self):
+        self.register_worker("konka-tv", status="PROGRESS")
+        now_t = time.time()
+        self.screen = INTERRUPTED_FRAMED
+        self.cs.raise_alert = lambda text, key=None: None
+
+        # User watching -> no alert
+        self.cs.user_watching = lambda win: True
+        self.assertEqual(self.cs.check_stuck(now_t=now_t), [])
+        self.assertEqual(self.cs.check_stuck(now_t=now_t + 120), [])
+
+        # User not watching, but owed events exist (watch-rescue handles it) -> no alert
+        self.cs.user_watching = lambda win: False
+        self.cs.record_event("pending msg", kind=self.cs.MESSAGE_KIND, who="konka-tv")
+        self.assertEqual(self.cs.check_stuck(now_t=now_t + 200), [])
+        self.assertEqual(self.cs.check_stuck(now_t=now_t + 300), [])
+
+    def test_check_watch_recovers_agy_secretary_stuck_busy_on_interrupted_prompt(self):
+        self.cs.raise_alert("report waiting while secretary interrupted")
+        now_t = time.time()
+        self.age_event(1, now_t - 300, who=None)
+        self.cs.secretary_session = lambda: {
+            "agent": "agy",
+            "status": "busy",
+            "sessionId": "sec-s1",
+            "statusUpdatedAt": (now_t - 300) * 1000,
+        }
+        self.cs.transcript_tail = lambda sid: (now_t - 300, False)
+        self.cs.session_pane = lambda s: "%0"
+        self.cs.watcher_armed = lambda: False
+        self.screen = INTERRUPTED_FRAMED
+
+        keys = []
+        self.cs.tmux = lambda *a, **k: keys.append(a) or ""
+        self.assertEqual(self.cs.check_watch(now_t), "typed")
+        self.assertEqual(self.cs.read_agy_secretary_state().get("status"), "idle")
+        typed = [k for k in keys if k[:1] == ("send-keys",) and "-l" in k]
+        self.assertEqual(len(typed), 1)
+        self.assertEqual(keys[-1], ("send-keys", "-t", "%0", "Enter"))
+
+
+if __name__ == "__main__":
+    unittest.main()
