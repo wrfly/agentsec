@@ -43,6 +43,7 @@
 | `idle_ask_minutes` | `[5, 15, 30]` | 秘书闲置这么多分钟、还有待问 / 待答 / 待办时叫醒它去问用户；每次多等到下一个数，用完就不叫，用户一说话重新算；`[]` 关掉 |
 | `ask_overdue_minutes` | `30` | 「待问」里一件放了这么多分钟还没问，下一轮（用户的话或 worker 汇报）以「[漏问]」点名给秘书，没问就每隔这么久再提一次；面板上标黄；`0` 关掉 |
 | `runaway_pool_share` / `runaway_usd` / `runaway_quiet_minutes` | `0.3` / `20` / `60` | 没设额度的 worker 花得太多时告警：超过预算窗口上限的这个比例，或者上次汇报超过 M 分钟后又花了超过 $N |
+| `stall_minutes` / `retry_stall_minutes` / `waiting_stall_minutes` / `stall_cooldown_minutes` | `6` / `3` / `0` / `30` | 后台 watchdog 卡死巡检：`stall_minutes` 对 `PROGRESS` / `STARTING` 且无活跃子命令、token 与去噪后输出连续静止超时的 worker 发 `[claudesec 异常]`；`retry_stall_minutes` 对持续 `429` / `API error · retrying` 无进展的提前告警；`waiting_stall_minutes` 为 `WAITING` 态可选长超时（默认 `0` 跳过，不误报正常等 CI / 后台任务）；`stall_cooldown_minutes` 控制同一次未恢复卡死的重复提醒冷却（`0` 表示恢复前只报一次）。任意项设 `0` 关闭 |
 | `cursor_max_running` | CPU 核数的一半 | 同时在干活的本地 Cursor worker 最多几个（停在提示符上空闲的不算；不配：本机核数的一半，至少 1；配了数字就按数字；`0` 不限）；超了 `spawn --agent cursor`、`wake`、`delegate` 会拒绝并说明是谁在跑。`0` 不限 |
 | `cursor_nice` | `10` | Cursor agent 用 `nice -n` 这个值运行，CPU 让给别的程序；`0` 正常优先级 |
 | `secretary_name` | `"secretary"` | 秘书的会话名，worker 用它发汇报 |

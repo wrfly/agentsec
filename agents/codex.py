@@ -94,6 +94,16 @@ class Codex(Agent):
     def stop_reply(self, reminder=None):
         return {"decision": "block", "reason": reminder} if reminder else {}  # it wants JSON either way
 
+    def stall_token_signal(self, w):
+        sid = w.get("session")
+        if not sid or w.get("host"):
+            return None, ""
+        with contextlib.suppress(OSError):
+            path = codex_session_file(sid)
+            if path is not None:
+                return [path.stat().st_size], ""
+        return None, ""
+
 
 def codex_home():
     return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")

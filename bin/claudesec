@@ -573,6 +573,11 @@ DEFAULT_CONFIG = {
     "runaway_pool_share": 0.3,
     "runaway_usd": 20,
     "runaway_quiet_minutes": 60,
+    # Watchdog stall detection for busy workers (0 disables each check):
+    "stall_minutes": 6,               # PROGRESS/STARTING with zero token & denoised-output growth and no active child command
+    "retry_stall_minutes": 3,         # sustained API retrying / 429 congestion with no progress -> early alert
+    "waiting_stall_minutes": 0,       # optional quiet timeout for WAITING workers (0: skip WAITING, never alert on normal CI/bg waits)
+    "stall_cooldown_minutes": 30,     # min minutes before re-alerting the same uninterrupted stall (0: once until recovery)
     "stale_days": 7,                  # an open queue item or to-do this old is pointed out to the secretary
     "queue_max_number": 999,          # queue and to-do numbers wrap back to 1 past this (skipping open ones); 0: no wrap
     "review_every_days": 3,           # the user's first message of a day this long after the last review
@@ -4813,7 +4818,7 @@ def _watcher_armed_for(who=None, conv=None):
 ROUTINE_ALERT_TAGS = ("[定时任务", "[reminder", "[闲置]", "[idle]", "[巡检]", "[sweep]", "[漏问]",
                       "[unasked]", "[委托回执]", "[delegation receipt]", "[预算]", "[budget]",
                       "（通知）", "(a notice")
-BROKEN_ALERT_TAGS = ("[残留]", "[leftovers]", "[花费]", "[spend]", "[claudesec watchdog]")
+BROKEN_ALERT_TAGS = ("[残留]", "[leftovers]", "[花费]", "[spend]", "[卡死]", "[stall]", "[claudesec watchdog]")
 BROKEN_ALERT_PHRASES = (
     "卡住", "卡在", "API 错误", "以错误结束", "agent 退出了", "仍没汇报就停下", "没能自动恢复",
     "has been stuck", "is stuck on a confirmation dialog", "broke off on an API error",
@@ -6491,6 +6496,18 @@ class Agent:
         """`claudesec hook` events of its own: {event: function taking the worker name, or none}."""
         return {}
 
+    def stall_token_signal(self, w):
+        """(json-serializable token fingerprint or None, display label) from this agent's local store."""
+        return None, ""
+
+    def stall_active_tool(self, name, w, screen_info):
+        """Short description when this agent's runtime state shows an active tool / background task, else ''."""
+        return ""
+
+    def stall_detached_work(self, name, w):
+        """Final pre-alert check for detached background jobs (e.g. nohup/setsid), else ''."""
+        return ""
+
 
 def pointer_message(path):
     return tr(f"先读 {path} 全文：那是秘书给你的消息原文（任务书或唤醒说明），放在文件里只为不让它出现在命令行上。照它做。",
@@ -6572,6 +6589,43 @@ class ClaudeCode(Agent):
             (src.parent / sid).rename(dst / sid)
         src.rename(dst / src.name)
         return f"transcript {sid} moved from {src.parent.name} to {dst.name}"
+
+    def stall_token_signal(self, w):
+        sid = w.get("session")
+        if not sid or w.get("host"):
+            return None, ""
+        with contextlib.suppress(OSError, ValueError):
+            u = session_usage({sid}).get(sid)
+            if u is not None:
+                return list(u), usage_word(u)
+        return None, ""
+
+    def stall_active_tool(self, name, w, screen_info):
+        sid = w.get("session")
+        if not sid or w.get("host"):
+            return ""
+        with contextlib.suppress(OSError, ValueError):
+            holder = live_holder(sid)
+            if holder:
+                _, bg = session_status(holder)
+                if bg:
+                    return ", ".join(bg[:3])
+        if not screen_info.get("llm_spinner") and not screen_info.get("retry_line"):
+            tool = claude_open_tool_use(sid)
+            if tool:
+                return tool
+        return ""
+
+    def stall_detached_work(self, name, w):
+        sid = w.get("session")
+        if not sid or w.get("host"):
+            return ""
+        with contextlib.suppress(OSError, ValueError):
+            holder = live_holder(sid)
+            jobs = detached_jobs(sid, holder.get("pid") if holder else None)
+            if jobs:
+                return jobs[0][1][:120]
+        return ""
 
 
 def agent_of(w):
@@ -11105,6 +11159,7 @@ def check_reminders(run_pid):
             health.check("alert watcher", watch)
             health.check("agy worker watches", check_agy_worker_watches)
             health.check("stuck dialogs", check_stuck)
+            health.check("worker stalls", check_stalls)
             if time.monotonic() - last_runaway >= RUNAWAY_CHECK_SECS:
                 if health.check("runaway spending", check_runaway):
                     last_runaway = time.monotonic()
@@ -13602,6 +13657,828 @@ def check_stuck(now_t=None):
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(keep, indent=1, ensure_ascii=False) + "\n")
     tmp.replace(path)
+    return raised
+
+
+# ---------- watchdog: silent response-stream stalls & sustained API retry congestion ----------
+# Two failure modes that `check_stuck` (dialogs / post-error idle prompts) does not see until much
+# later or never:
+#   1. Silent response-stream stall: a PROGRESS/STARTING worker freezes on an LLM spinner
+#      (e.g. "Cerebrating… (33m · ↓ 73.6k tokens)") with zero token & denoised-content growth and
+#      no active child command for >= stall_minutes.
+#   2. Sustained API retry congestion: a worker sits on "429 ... retrying… · attempt 3/10" /
+#      "API error · retrying" for >= retry_stall_minutes with no progress while waiting out retries.
+
+_TOKEN_EXPLICIT_RE = re.compile(r"(?<![\w.])([↑↓])?\s*(\d[\d,]*(?:\.\d+)?)\s*([kKmMbB])?\s*tokens\b")
+_TOKEN_COMPACT_RE = re.compile(r"([↑↓⛁])\s*(\d[\d,]*(?:\.\d+)?)\s*([kKmMbB])(?=\s|$|[│·\),])")
+_TOKEN_STATUSBAR_RE = re.compile(r"([↑↓⛁])\s*(\d[\d,]*(?:\.\d+)?)\s*([kKmMbB])?(?=\s|$|[│·\),])")
+
+_RETRY_ACTIVE_RE = re.compile(
+    r"\bretrying(?:\s*…|\s*\.\.\.|\s+in\s+\d+|\s*\(|\s*·|\s+attempt\b|\s+request\b)"
+    r"|[·•|:/\-]\s*retrying\b"
+    r"|\bretrying\s*$"
+    r"|\breconnecting(?:\s*…|\s*\.\.\.|\s*\()[^\n]*?(?:\d+/\d+|\battempt\s+\d+|\bin\s+\d+)",
+    re.I,
+)
+_RETRY_CTX_RE = re.compile(
+    r"\b(?:429|500|502|503|504|524|529)\b|api\s+error|rate[_\s-]*limit|too\s+many\s+requests|"
+    r"overloaded|resource[_\s-]*exhausted|connection\s+(?:error|stalled|reset|timed\s*out)|"
+    r"request\s+timed\s*out|server\s+error|service\s+unavailable|\battempt\s+\d+(?:/\d+)?|"
+    r"\bin\s+\d+\s*(?:s|sec|seconds?|m|min)\b|\(\d+/\d+\)|\breconnecting\b",
+    re.I,
+)
+_RETRY_LEAD_RE = re.compile(
+    r"^\s*(?:[⠀-⣿·✢✳✶✻✽∗✦✧✺✹✸✷*⬢⬡◐◑◒◓⎿└├⚠✖✗●•⏺]+\s*)?"
+    r"(?:retrying|reconnecting|api\s+error|error\b|429\b|50[0234]\b|52[49]\b|rate[_\s-]*limit|connection\s+stalled)",
+    re.I,
+)
+_API_ERROR_TRANSIENT_RE = re.compile(
+    r"^\s*(?:[⠀-⣿·✢✳✶✻✽∗✦✧✺✹✸✷*⬢⬡◐◑◒◓⎿└├⚠✖✗●•⏺]+\s*)?"
+    r"(?:api\s+error\b|(?:429|500|502|503|504|524|529)\b[^\n]*(?:rate[_\s-]*limit|too\s+many\s+requests|"
+    r"overloaded|resource[_\s-]*exhausted|server\s+error|bad\s+gateway|service\s+unavailable|timeout|retrying)|"
+    r"rate[_\s-]*limit(?:ed|\s+exceeded|\s+reached)\b|reconnecting(?:\s*…|\s*\.\.\.)|retrying\s+in\s+\d+)",
+    re.I,
+)
+
+_BRAILLE_SPINNER_RE = re.compile(r"^\s*[⠀-⣿]+\s+\S")
+_CLAUDE_SPINNER_RE = re.compile(
+    r"^\s*[·✢✳✶✻✽∗✦✧✺✹✸✷*⬢⬡◐◑◒◓]\s+\S.*"
+    r"(?:…|\.\.\.|\(\s*\d+\s*[dhms]\b|\btokens\b|"
+    r"\b(?:Thinking|Waiting|Generating|Working|Reasoning|Planning|Connecting|Running|Executing)\b)",
+    re.I,
+)
+_CODEX_SPINNER_RE = re.compile(
+    r"^\s*[•●]\s+(?:Working|Thinking|Reasoning|Planning|Running|Executing|Reconnecting)\b"
+    r".*(?:\(\s*\d+\s*[dhms]\b|esc\s+to\s+interrupt|…|\.\.\.)",
+    re.I,
+)
+_SPINNER_TIP_RE = re.compile(r"^\s*[└├⎿]\s*Tip:", re.I)
+_CTRL_B_BG_RE = re.compile(r"^\s*\(?ctrl\+b\s+to\s+(?:run\s+in\s+)?background\)?\s*$", re.I)
+_CHROME_LINE_RE = re.compile(
+    r"^\s*(?:→\s*(?:Add a follow-up|Plan, search, build)|›\s*(?:Ask Codex|$)|"
+    r"\?\s*for shortcuts|(?:ctrl\+c|esc)\s+to\s+(?:interrupt|cancel|stop)|"
+    r"5h\s+[▰▱]+.*7d\s+[▰▱]+|.*·\s*(?:MAX|\d+(?:\.\d+)?%)\s*$|\S.* · [~/]\S*\s*$)",
+    re.I,
+)
+
+_TOOL_SUB_RUNNING_RE = re.compile(
+    r"^\s*[⎿└├]\s*(?:\()?\s*Running(?:\s*…|\s*\.\.\.|\s+for\s+\d|\s+in\s+the\s+background|\s*\)|\s*$)",
+    re.I,
+)
+_TOOL_SPINNER_RUNNING_RE = re.compile(
+    r"^\s*(?:"
+    r"[⠀-⣿·✢✳✶✻✽∗✦✧✺✹✸✷*⬢⬡◐◑◒◓•●⏺]+\s+(?:"
+    r"Running(?:\s*…|\s*\.\.\.|\s*\(\s*\d|\s+(?:command|bash|shell|tool|hook|local\s+agent|"
+    r"\d+\s+(?:bash|local\s+agent|background|command)|`|"
+    r"\S+.*(?:\(\s*\d+\s*[dhms]\b|esc\s+to\s+interrupt|…|\.\.\.)))"
+    r"|Executing\s+(?:command|bash|shell|tool|\S+.*(?:\(\s*\d+\s*[dhms]\b|…|\.\.\.)))"
+    r"|(?:Running\s+(?:shell\s+command|command|bash|\d+\s+(?:bash|local\s+agent|background))|"
+    r"Waiting\s+for\s+(?:background\s+terminal|shell)|Background\s+terminal\s+running)\b"
+    r")",
+    re.I,
+)
+_FOOTER_BG_TOOL_RE = re.compile(
+    r"\b(?:\d+\s+bash\s+command(?:s)?\s+running|"
+    r"running\s+\d+\s+(?:bash|local\s+agent|background\s+task)|"
+    r"\d+\s+background\s+task(?:s)?|\d+\s+local\s+agent(?:s)?)\b",
+    re.I,
+)
+_AGY_BG_STRIP_RE = re.compile(r"^\s*[●⏺]\s+\[\d{2}:\d{2}:\d{2}\]\s+(.+?)\s+running\s*$", re.I)
+_WATCH_CMD_RE = re.compile(r"(?:^|[/\s'\"])claudesec['\"]?\s+watch(?:\s|$)")
+
+_DURATION_PAREN_RE = re.compile(r"\(\s*(?:\d+\s*h\s*)?(?:\d+\s*m\s*)?\d+\s*s\s*\)")
+_DURATION_PAIR_RE = re.compile(r"\b(?:\d+h\s*\d+m(?:\s*\d+s)?|\d+m\s*\d+s)\b")
+_THOUGHT_FOR_RE = re.compile(r"\bthought\s+for\s+(?:\d+[hms]\s*)+", re.I)
+_QUOTA_COUNTDOWN_RE = re.compile(r"⟳\s*\d+[dhms](?:\d+[dhms])*")
+_CLOCK_BRACKET_RE = re.compile(r"\[\d{2}:\d{2}:\d{2}\]")
+_LEAD_SPINNER_RE = re.compile(r"^(\s*)[⠀-⣿·✢✳✶✻✽∗✦✧✺✹✸✷⬢⬡◐◑◒◓]+\s+")
+
+_SHELL_BINS = {"sh", "bash", "zsh", "fish", "dash", "ksh"}
+_AGENT_WRAPPER_BINS = {
+    "claude", "ttadk", "claude-ferry", "claude-ark-deepseek",
+    "agy", "antigravity", "codex", "agent", "cursor-agent",
+    "nice", "env", "exec",
+}
+_NODE_BINS = {"node", "nodejs", "bun", "deno", "tsx"}
+_PYTHON_BINS_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
+_MCP_SIDECAR_RE = re.compile(
+    r"(?:^|[/\-_@])mcp(?:[/\-_]|$)|modelcontextprotocol|chrome-devtools-mcp|playwright-mcp",
+    re.I,
+)
+_LSP_SIDECAR_RE = re.compile(
+    r"(?:^|/)(?:gopls|rust-analyzer|clangd|pyright(?:-langserver)?|basedpyright(?:-langserver)?|"
+    r"vtsls|jdtls|lua-language-server|.*language[-_]server.*|.*langserver.*|.*-lsp)(?:$|\.)",
+    re.I,
+)
+_TELEMETRY_SIDECAR_RE = re.compile(r"(?:^|/)(?:crashpad_handler|telemetry)(?:$|\.)", re.I)
+_AGENT_SCRIPT_PATH_RE = re.compile(
+    r"/(?:@anthropic-ai/claude-code|@openai/codex|ttadk|antigravity|cursor-agent)/",
+    re.I,
+)
+
+
+def _cfg_minutes(cfg, key, default):
+    val = cfg.get(key, default)
+    if val is None:
+        val = default
+    if val is False:
+        return 0.0
+    try:
+        return max(0.0, float(val))
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _parse_token_count(num_str, unit):
+    try:
+        val = float(num_str.replace(",", ""))
+    except ValueError:
+        return None
+    mult = {"k": 1_000, "m": 1_000_000, "b": 1_000_000_000}.get((unit or "").lower(), 1)
+    return int(round(val * mult))
+
+
+def extract_pane_tokens(active_lines, footer_lines=()):
+    """Extract live token counts from the pane's active status / spinner / footer lines.
+    Returns (list[int], display_label)."""
+    counts, explicit_labels, compact_labels = [], [], []
+    for line in (*active_lines, *footer_lines):
+        explicit_hit = False
+        for m in _TOKEN_EXPLICIT_RE.finditer(line):
+            arrow, num, unit = m.group(1) or "", m.group(2), m.group(3) or ""
+            n = _parse_token_count(num, unit)
+            if n is not None:
+                explicit_hit = True
+                counts.append(n)
+                prefix = f"{arrow} " if arrow else ""
+                explicit_labels.append(f"{prefix}{num}{unit} tokens")
+        if not explicit_hit and (_TOKEN_COMPACT_RE.search(line) or ("⛁" in line and "│" in line)):
+            parts = []
+            for m in _TOKEN_STATUSBAR_RE.finditer(line):
+                arrow, num, unit = m.group(1), m.group(2), m.group(3) or ""
+                n = _parse_token_count(num, unit)
+                if n is not None:
+                    counts.append(n)
+                    parts.append(f"{arrow}{num}{unit}")
+            if parts:
+                compact_labels.append(" ".join(parts))
+    label = ", ".join(dict.fromkeys(explicit_labels)) if explicit_labels else (compact_labels[-1] if compact_labels else "")
+    return counts, label
+
+
+def _is_retry_line(line, prev_line=""):
+    if not _RETRY_ACTIVE_RE.search(line):
+        return False
+    return bool(_RETRY_CTX_RE.search(line) or (prev_line and _RETRY_CTX_RE.search(prev_line)) or _RETRY_LEAD_RE.match(line))
+
+
+def _is_spinner_line(line):
+    return bool(_BRAILLE_SPINNER_RE.match(line) or _CLAUDE_SPINNER_RE.match(line) or _CODEX_SPINNER_RE.match(line))
+
+
+def _normalize_substantive_line(line):
+    """Strip volatile animation/clock noise while keeping meaningful numbers and text."""
+    s = _LEAD_SPINNER_RE.sub(r"\1", line)
+    s = _QUOTA_COUNTDOWN_RE.sub("⟳<T>", s)
+    s = _CLOCK_BRACKET_RE.sub("[<T>]", s)
+    s = _THOUGHT_FOR_RE.sub("thought for <T>", s)
+    s = _DURATION_PAREN_RE.sub("(<T>)", s)
+    s = _DURATION_PAIR_RE.sub("<T>", s)
+    return s.rstrip()
+
+
+def _detect_screen_tool(above, status_tail, footer_lines, has_llm_spinner):
+    """Return a short match string when the pane explicitly shows an active tool / command running."""
+    # Check footer / agy background task strip first (excluding `claudesec watch`).
+    for line in footer_lines:
+        m = _AGY_BG_STRIP_RE.match(line)
+        if m:
+            cmd = m.group(1).strip()
+            if cmd and not _WATCH_CMD_RE.search(cmd):
+                return cmd[:80]
+            continue
+        m = _FOOTER_BG_TOOL_RE.search(line)
+        if m:
+            return m.group(0)
+    # Check the active status tail itself (spinner saying "Running command...", "ctrl+b to background", etc.).
+    for line in status_tail:
+        if _SPINNER_TIP_RE.match(line):
+            continue
+        if _CTRL_B_BG_RE.match(line) or _TOOL_SUB_RUNNING_RE.match(line) or _TOOL_SPINNER_RUNNING_RE.match(line):
+            return line.strip()[:80]
+    # If an LLM thinking/streaming spinner sits at the bottom, earlier tool output above has finished.
+    if has_llm_spinner:
+        return ""
+    for line in above[-6:]:
+        if _SPINNER_TIP_RE.match(line):
+            continue
+        if _CTRL_B_BG_RE.match(line) or _TOOL_SUB_RUNNING_RE.match(line) or _TOOL_SPINNER_RUNNING_RE.match(line):
+            return line.strip()[:80]
+    return ""
+
+
+def _box_has_user_draft(box_lines):
+    if not box_lines:
+        return False
+    first = box_lines[0]
+    if first.startswith("❯"):
+        return len(box_lines) > 1 or bool(first[1:].strip())
+    if first.startswith(">"):
+        if len(box_lines) == 1 and not first[1:].strip():
+            return False
+        joined = " ".join([first[1:].strip(), *(l.strip() for l in box_lines[1:])]).strip()
+        return not bool(AGY_PLACEHOLDER.match(joined))
+    return False
+
+
+def analyze_stall_screen(screen):
+    """Extract stall-detection signals from a worker's pane capture:
+      - body_hash: MD5 of denoised substantive output (excluding spinners, tips, retry counters, chrome)
+      - pane_tokens: list[int] of live streaming/statusline token counters
+      - pane_tokens_label: human-readable token text from pane
+      - retry_line: matched active API retry line, or ''
+      - screen_tool: matched active tool/command line on screen, or ''
+      - llm_spinner: True when an LLM thinking/streaming spinner (not a tool-running spinner) is active
+      - peek_tail: concise denoised trailing key lines for alert text
+      - has_user_draft: True when the bottom input box holds unsent user text
+    """
+    raw_lines = [l.rstrip() for l in (screen or "").splitlines() if l.strip()]
+    if not raw_lines:
+        return {"body_hash": "", "pane_tokens": [], "pane_tokens_label": "", "retry_line": "",
+                "screen_tool": "", "llm_spinner": False, "peek_tail": "", "has_user_draft": False}
+    box = _prompt_box(raw_lines)
+    if box is not None:
+        top_i, box_lines, _ = box
+        above = raw_lines[:top_i]
+        footer_lines = [l for l in raw_lines[top_i:] if not PEEK_NOISE_RE.match(l.strip())]
+        has_user_draft = _box_has_user_draft(box_lines)
+    else:
+        above = list(raw_lines)
+        footer_lines = []
+        has_user_draft = False
+        while above and (PEEK_NOISE_RE.match(above[-1].strip()) or _CHROME_LINE_RE.match(above[-1])):
+            footer_lines.insert(0, above.pop())
+
+    # Peel off the active status tail at the bottom of `above` (spinners, tips, retry banners, ctrl+b hint).
+    tail_start = len(above)
+    while tail_start > 0:
+        idx = tail_start - 1
+        line = above[idx]
+        prev = above[idx - 1] if idx > 0 else ""
+        if (PEEK_NOISE_RE.match(line.strip()) or _SPINNER_TIP_RE.match(line) or _CTRL_B_BG_RE.match(line)
+                or _CHROME_LINE_RE.match(line) or _is_spinner_line(line) or _is_retry_line(line, prev)):
+            tail_start = idx
+        else:
+            break
+    body_lines = above[:tail_start]
+    status_tail = above[tail_start:]
+
+    # Detect active retry line in the bottom active region (status_tail + last few body lines in case
+    # an error/retry message sits directly above a non-spinner line).
+    retry_line = ""
+    retry_window = above[-6:]
+    for i in range(len(retry_window) - 1, -1, -1):
+        prev = retry_window[i - 1] if i > 0 else ""
+        if _is_retry_line(retry_window[i], prev):
+            retry_line = retry_window[i].strip()[:200]
+            break
+
+    # Detect whether the active status tail shows an LLM thinking/streaming spinner (vs tool running).
+    llm_spinner = any(
+        _is_spinner_line(l) and not _TOOL_SPINNER_RUNNING_RE.match(l) and not _is_retry_line(l)
+        for l in status_tail
+    )
+    screen_tool = _detect_screen_tool(above, status_tail, footer_lines, llm_spinner)
+
+    # Extract streaming/statusline token counts from status tail + footer.
+    pane_tokens, pane_tokens_label = extract_pane_tokens(status_tail or above[-4:], footer_lines)
+
+    # Build denoised substantive content hash (body_lines only, minus rules/chrome/retry/transient error lines).
+    substantive = []
+    for i, line in enumerate(body_lines):
+        if PEEK_NOISE_RE.match(line.strip()) or _CHROME_LINE_RE.match(line) or _SPINNER_TIP_RE.match(line):
+            continue
+        prev = body_lines[i - 1] if i > 0 else ""
+        if _is_retry_line(line, prev) or _API_ERROR_TRANSIENT_RE.match(line):
+            continue
+        substantive.append(_normalize_substantive_line(line))
+    body_hash = hashlib.md5("\n".join(substantive).encode("utf-8", errors="replace")).hexdigest()
+
+    # Build clean peek tail for the alert message (keeps key substantive lines + stalled spinner/retry,
+    # drops rules, tips, and quota/input chrome).
+    peek_candidates = [
+        l.strip() for l in above
+        if not PEEK_NOISE_RE.match(l.strip()) and not _SPINNER_TIP_RE.match(l) and not _CHROME_LINE_RE.match(l)
+    ]
+    peek_tail = "\n".join(peek_candidates[-5:])
+    return {
+        "body_hash": body_hash,
+        "pane_tokens": pane_tokens,
+        "pane_tokens_label": pane_tokens_label,
+        "retry_line": retry_line,
+        "screen_tool": screen_tool,
+        "llm_spinner": llm_spinner,
+        "peek_tail": peek_tail,
+        "has_user_draft": has_user_draft,
+    }
+
+
+def _read_proc_entry(pid):
+    """Read (ppid, state, comm, argv) for one Linux /proc/<pid>, or None."""
+    d = Path(f"/proc/{int(pid)}")
+    try:
+        stat_text = (d / "stat").read_text()
+        lpar, rpar = stat_text.index("("), stat_text.rindex(")")
+        comm = stat_text[lpar + 1:rpar]
+        fields = stat_text[rpar + 2:].split()
+        state, ppid = fields[0], int(fields[1])
+        argv = [a.decode(errors="replace") for a in (d / "cmdline").read_bytes().split(b"\0")[:-1]]
+        return ppid, state, comm, argv
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _proc_subtree(root_pid):
+    """Lightweight Linux /proc traversal rooted at `root_pid`: {pid: (ppid, state, comm, argv)}.
+    Uses /proc/<pid>/task/*/children (reads only the pane's small subtree), falling back to a
+    /proc/*/stat ppid scan when `children` files are unavailable."""
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return {}
+    try:
+        root_pid = int(root_pid)
+    except (TypeError, ValueError):
+        return {}
+    if root_pid <= 0:
+        return {}
+    root_info = _read_proc_entry(root_pid)
+    if root_info is None:
+        return {}
+
+    # Check whether this kernel exposes /proc/<pid>/task/*/children.
+    has_children_api = False
+    with contextlib.suppress(OSError):
+        has_children_api = any((t / "children").is_file() for t in (proc / str(root_pid) / "task").iterdir())
+
+    if has_children_api:
+        out = {root_pid: root_info}
+        queue = [root_pid]
+        while queue:
+            pid = queue.pop()
+            kids = []
+            with contextlib.suppress(OSError):
+                for t in (proc / str(pid) / "task").iterdir():
+                    with contextlib.suppress(OSError):
+                        kids.extend(int(x) for x in (t / "children").read_text().split() if x.isdigit())
+            for kid in kids:
+                if kid in out:
+                    continue
+                info = _read_proc_entry(kid)
+                if info is not None:
+                    out[kid] = info
+                    queue.append(kid)
+        return out
+
+    # Fallback: scan /proc/*/stat only (no environ/statm/cwd reads).
+    all_ppids = {}
+    for d in proc.iterdir():
+        if not d.name.isdigit():
+            continue
+        with contextlib.suppress(OSError, ValueError, IndexError):
+            st = (d / "stat").read_text()
+            ppid = int(st.rsplit(")", 1)[1].split()[1])
+            all_ppids.setdefault(ppid, []).append(int(d.name))
+    out = {root_pid: root_info}
+    queue = [root_pid]
+    while queue:
+        pid = queue.pop()
+        for kid in all_ppids.get(pid, ()):
+            if kid in out:
+                continue
+            info = _read_proc_entry(kid)
+            if info is not None:
+                out[kid] = info
+                queue.append(kid)
+    return out
+
+
+def _first_script_arg(argv):
+    """First non-flag argument of a node/python/npx/uvx invocation, or ''."""
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-m", "-e", "-c", "--eval", "--require", "-r", "--loader", "--import"):
+            return argv[i + 1] if i + 1 < len(argv) else ""
+        if a.startswith("-"):
+            i += 1
+            continue
+        return a
+    return ""
+
+
+def _proc_role(comm, argv):
+    """Classify a descendant process under a worker's tmux pane:
+      - 'prune': persistent sidecar (MCP server, LSP, telemetry, claudesec watch/statusline); skip subtree.
+      - 'wrapper': agent binary/launcher or bare idle interactive shell; walk its children.
+      - 'active': an actual running tool / subcommand (e.g. zsh -c, go test, cargo, pytest, claudesec wait).
+    """
+    if not argv:
+        return "prune"
+    cmd0 = Path(argv[0]).name.lower()
+    rest = argv[1:]
+
+    # claudesec helpers: watch / statusline / sidebar / dashboard / hooks are not active user commands,
+    # except `claudesec hook cursor-launch` (wrapper around Cursor's agent) and `claudesec wait` (active delegation wait).
+    py_script = Path(_first_script_arg(argv)).name if (_PYTHON_BINS_RE.match(cmd0) and rest) else ""
+    if cmd0 == "claudesec-agy-statusline" or py_script == "claudesec-agy-statusline":
+        return "prune"
+    is_claudesec = cmd0 == "claudesec" or py_script == "claudesec"
+    if is_claudesec:
+        sub_idx = 1 if cmd0 == "claudesec" else (argv.index(_first_script_arg(argv)) + 1)
+        sub = argv[sub_idx:sub_idx + 2]
+        if sub[:2] == ["hook", "cursor-launch"]:
+            return "wrapper"
+        if sub and sub[0] in ("watch", "hook", "sidebar", "dashboard", "lifecycle"):
+            return "prune"
+        return "active"
+
+    # Persistent sidecars: MCP servers, LSP servers, crashpad/telemetry (matched on binary or script arg,
+    # NOT on shell `-c` payloads so `zsh -c "pytest test_mcp.py"` still counts as active!).
+    target_tokens = [argv[0]]
+    if cmd0 in _NODE_BINS or _PYTHON_BINS_RE.match(cmd0) or cmd0 in ("npx", "uvx", "uv"):
+        script = _first_script_arg(argv)
+        if script:
+            target_tokens.append(script)
+    for tok in target_tokens:
+        if _MCP_SIDECAR_RE.search(tok) or _LSP_SIDECAR_RE.search(tok) or _TELEMETRY_SIDECAR_RE.search(tok):
+            return "prune"
+
+    # Agent binaries and launchers.
+    if cmd0 in _AGENT_WRAPPER_BINS:
+        return "wrapper"
+    if cmd0 in _NODE_BINS:
+        script = _first_script_arg(argv)
+        if script and (Path(script).name.lower() in _AGENT_WRAPPER_BINS or _AGENT_SCRIPT_PATH_RE.search(script)):
+            return "wrapper"
+    if _PYTHON_BINS_RE.match(cmd0):
+        script = _first_script_arg(argv)
+        if script and Path(script).name.lower() in ("claude-ferry", "claude-ark-deepseek"):
+            return "wrapper"
+
+    # Bare interactive shells without `-c` or a script path are idle unless they have running children.
+    if cmd0 in _SHELL_BINS:
+        has_cmd = any(
+            (a == "-c" or (a.startswith("-") and not a.startswith("--") and "c" in a[1:]))
+            or (not a.startswith("-"))
+            for a in rest
+        )
+        if not has_cmd:
+            return "wrapper"
+        return "active"
+
+    return "active"
+
+
+def _active_child_in_tree(root_pid, procs):
+    """Return a short command description for an active tool child under `root_pid`, or ''."""
+    if not procs or root_pid not in procs:
+        return ""
+    kids = {}
+    for pid, (ppid, _state, _comm, _argv) in procs.items():
+        kids.setdefault(ppid, []).append(pid)
+
+    def live_kids(pid):
+        return [q for q in sorted(kids.get(pid, ()))
+                if q in procs and procs[q][1] not in ("Z", "X", "x") and procs[q][3]]
+
+    def active_in_shell(pid):
+        """For a `-c` tool subshell, return an active command inside it, or '' if it only wraps pruned sidecars."""
+        sub_kids = live_kids(pid)
+        if not sub_kids:
+            # No child process (shell builtin or just starting): prune only if pure `claudesec watch`.
+            cmd_str = " ".join(procs[pid][3])
+            if _WATCH_CMD_RE.search(cmd_str) and not any(op in cmd_str for op in ("&&", "||", ";", "|")):
+                return ""
+            return cmd_str[:120]
+        # Walk children under the subshell: ignore pruned sidecars (e.g. `bash -c "claudesec watch"` or MCP wrappers).
+        seen_local, stack = {pid}, list(sub_kids)
+        while stack:
+            q = stack.pop(0)
+            if q in seen_local or q not in procs:
+                continue
+            seen_local.add(q)
+            _, st, cm, av = procs[q]
+            if st in ("Z", "X", "x") or not av:
+                continue
+            r = _proc_role(cm, av)
+            if r == "prune":
+                continue
+            if Path(av[0]).name.lower() in (_SHELL_BINS | {"env", "nice", "exec"}):
+                nested = live_kids(q)
+                if nested:
+                    stack.extend(nested)
+                    continue
+                if r == "wrapper":
+                    continue
+            return " ".join(av)[:120]
+        return ""
+
+    visited = {root_pid}
+    queue = list(sorted(kids.get(root_pid, ())))
+    while queue:
+        pid = queue.pop(0)
+        if pid in visited or pid not in procs:
+            continue
+        visited.add(pid)
+        _, state, comm, argv = procs[pid]
+        if state in ("Z", "X", "x") or not argv:
+            continue
+        role = _proc_role(comm, argv)
+        if role == "prune":
+            continue
+        if role == "wrapper":
+            queue.extend(sorted(kids.get(pid, ())))
+            continue
+        if Path(argv[0]).name.lower() in _SHELL_BINS:
+            found = active_in_shell(pid)
+            if found:
+                return found
+            continue
+        return " ".join(argv)[:120]
+    return ""
+
+
+def pane_active_child_command(target):
+    """Return an active child command running in local tmux pane `target`, or ''."""
+    if not target:
+        return ""
+    raw = tmux("display-message", "-p", "-t", target, "#{pane_pid}", check=False).strip()
+    if not raw.isdigit():
+        return ""
+    root_pid = int(raw)
+    return _active_child_in_tree(root_pid, _proc_subtree(root_pid))
+
+
+def claude_open_tool_use(sid, size=1 << 18):
+    """When the last turn entry in a Claude Code transcript is an assistant `tool_use`
+    (with stop_reason == 'tool_use') and no subsequent `user` or `api-request` entry has been
+    written, return the tool name (e.g. 'Bash', 'mcp__...'); else ''."""
+    path = transcript(sid)
+    if not path:
+        return ""
+    try:
+        with open(path, "rb") as f:
+            end = f.seek(0, os.SEEK_END)
+            f.seek(max(0, end - size))
+            raw = f.read()
+    except OSError:
+        return ""
+    lines = raw.splitlines()
+    if end > size and lines:
+        lines = lines[1:]  # drop partial first line
+    for line in reversed(lines):
+        if not line.strip():
+            continue
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(e, dict):
+            continue
+        etype = e.get("type")
+        if etype in ("user", "api-request", "system"):
+            return ""
+        if etype == "assistant":
+            m = e.get("message")
+            if not isinstance(m, dict):
+                return ""
+            if m.get("stop_reason") != "tool_use":
+                return ""
+            content = m.get("content")
+            if isinstance(content, list):
+                for b in reversed(content):
+                    if isinstance(b, dict) and b.get("type") == "tool_use":
+                        return str(b.get("name") or "tool")
+            return ""
+    return ""
+
+
+def _format_stall_alert(name, w, kind, elapsed_secs, tok_display, retry_line, peek_tail):
+    mins = max(1, int(elapsed_secs // 60))
+    agent = agent_of(w)
+    model = w.get("model") or ""
+    if agent.name == "claude":
+        agent_model = model or agent.label
+    else:
+        agent_model = f"{agent.name} / {model}" if model else agent.label
+    boss = w.get("delegated_by")
+    for_boss_zh = f"（为 {boss}）" if boss else ""
+    for_boss_en = f" (for {boss})" if boss else ""
+    tok = tok_display or "-"
+    status = w.get("status") or "PROGRESS"
+    tail_block = f"\n{peek_tail}" if peek_tail else ""
+    if kind == "retry":
+        return tr(
+            f"[卡死] worker {name}{for_boss_zh}（{agent_model}）持续 API 重试已达 {mins} 分钟无进展"
+            f"（token: {tok}）：{retry_line}。建议 `claudesec peek {name}`，必要时换模型或 `claudesec interrupt {name}` 重试。"
+            f"{tail_block}",
+            f"[stall] worker {name}{for_boss_en} ({agent_model}) has been stuck retrying API errors for {mins} min "
+            f"with no progress (tokens: {tok}): {retry_line}. Run `claudesec peek {name}`; switch model or "
+            f"`claudesec interrupt {name}` if needed.{tail_block}",
+        )
+    if kind == "waiting":
+        return tr(
+            f"[卡死] worker {name}{for_boss_zh}（{agent_model}）处于 WAITING 已连续 {mins} 分钟无输出与 token 变化"
+            f"（token: {tok}）。建议 `claudesec peek {name}` 核查等待的 CI / 后台命令是否异常。{tail_block}",
+            f"[stall] worker {name}{for_boss_en} ({agent_model}) has stayed in WAITING with no output or token "
+            f"changes for {mins} min (tokens: {tok}). Run `claudesec peek {name}` to verify its CI / background wait."
+            f"{tail_block}",
+        )
+    return tr(
+        f"[卡死] worker {name}{for_boss_zh}（{agent_model}）状态 {status}，已连续 {mins} 分钟无输出与 token 增长"
+        f"（token: {tok}，无活跃子命令）。建议 `claudesec peek {name}` 确认，必要时 `claudesec interrupt {name}` 后拉起继续。"
+        f"{tail_block}",
+        f"[stall] worker {name}{for_boss_en} ({agent_model}) is {status} with no output or token growth for "
+        f"{mins} min (tokens: {tok}, no active child command). Run `claudesec peek {name}` to verify; "
+        f"`claudesec interrupt {name}` and nudge if stuck.{tail_block}",
+    )
+
+
+def _capture_stall_screen(w, local_live):
+    """Return (pane_target_or_None, screen_text) for a live worker, or (None, '') if not live."""
+    win = w.get("window")
+    if not win:
+        return None, ""
+    if w.get("host"):
+        try:
+            h = host_for(w)
+            if not h.is_alive(win):
+                return None, ""
+            return None, h.capture_screen(win, lines=0, suggestion="drop")
+        except Exception:
+            return None, ""
+    if win not in local_live:
+        return None, ""
+    target = worker_pane(w)
+    return target, pane_text(target, suggestion="drop")
+
+
+def check_stalls(now_t=None):
+    """Watchdog check for busy workers stuck in a silent response-stream hang or sustained API retry
+    congestion. Respects WAITING status (skipped by default unless waiting_stall_minutes > 0), active
+    tool / child commands (screen, process tree, background tasks, open tool_use), live token growth,
+    and denoised substantive output changes. Deduplicates alerts per stall episode with configurable
+    cooldown and resets cleanly upon recovery. Returns the list of alerts raised."""
+    cfg = config()
+    stall_secs = _cfg_minutes(cfg, "stall_minutes", 6) * 60
+    retry_secs = _cfg_minutes(cfg, "retry_stall_minutes", 3) * 60
+    waiting_secs = _cfg_minutes(cfg, "waiting_stall_minutes", 0) * 60
+    cooldown_secs = _cfg_minutes(cfg, "stall_cooldown_minutes", 30) * 60
+    if stall_secs <= 0 and retry_secs <= 0 and waiting_secs <= 0:
+        return []
+
+    workers = read_registry()[1]
+    eligible_statuses = set()
+    if stall_secs > 0 or retry_secs > 0:
+        eligible_statuses |= {"PROGRESS", "STARTING"}
+    if waiting_secs > 0:
+        eligible_statuses.add("WAITING")
+
+    candidates = {n: w for n, w in workers.items() if w.get("status") in eligible_statuses}
+    path = HOME / "stalls.json"
+    try:
+        seen = json.loads(path.read_text())
+    except (OSError, ValueError):
+        seen = {}
+    if not candidates:
+        if seen and path.exists():
+            tmp = path.with_name(f".stalls.{os.getpid()}.tmp")
+            try:
+                tmp.write_text("{}\n")
+                os.replace(tmp, path)
+            finally:
+                with contextlib.suppress(OSError):
+                    tmp.unlink(missing_ok=True)
+        return []
+
+    now_t = time.time() if now_t is None else now_t
+    local_live = alive_windows() if any(not w.get("host") for w in candidates.values()) else set()
+    keep, raised = {}, []
+
+    for name, w in candidates.items():
+        target, screen = _capture_stall_screen(w, local_live)
+        if not screen or not screen.strip():
+            continue
+        # Dialogs belong to check_stuck; never double-alert.
+        if screen_dialog(screen):
+            continue
+
+        info = analyze_stall_screen(screen)
+        retry_line = info["retry_line"]
+        status = w["status"]
+
+        # Discussion windows sitting idle for the user (or watched by the user) are not stalled.
+        if w.get("mode") == "discuss" and not retry_line:
+            if (not w.get("host") and user_watching(w.get("window"))) or screen_empty_prompt_box(screen):
+                continue
+        # If the user is composing an unsent draft in a window they are watching while idle, skip.
+        if (info["has_user_draft"] and not info["llm_spinner"] and not retry_line
+                and not w.get("host") and user_watching(w.get("window"))):
+            continue
+
+        agent = agent_of(w)
+        tr_sig, tr_label = agent.stall_token_signal(w)
+        token_sig = [info["pane_tokens"], tr_sig]
+        tok_display = info["pane_tokens_label"] or tr_label
+        if info["pane_tokens_label"] and tr_label and tr_label not in info["pane_tokens_label"]:
+            tok_display = f"{info['pane_tokens_label']} ({tr_label})"
+        report_at = str(w.get("last_report_at") or w.get("started_at") or "")
+        body_hash = info["body_hash"]
+
+        prev = seen.get(name) if isinstance(seen.get(name), dict) else None
+        progressed = (
+            prev is None
+            or prev.get("status") != status
+            or prev.get("report_at") != report_at
+            or prev.get("body_hash") != body_hash
+            or prev.get("token_sig") != token_sig
+        )
+
+        # For PROGRESS/STARTING, check active tool/child commands:
+        # 1) pane-level tool indicator (always cheap),
+        # 2) process tree & agent runtime state (checked when screen/tokens did not advance this tick).
+        active_tool = ""
+        if status in ("PROGRESS", "STARTING"):
+            active_tool = info["screen_tool"]
+            if not active_tool and not progressed:
+                if target:
+                    active_tool = pane_active_child_command(target)
+                if not active_tool:
+                    active_tool = agent.stall_active_tool(name, w, info)
+
+        if active_tool or progressed:
+            keep[name] = {
+                "status": status,
+                "report_at": report_at,
+                "body_hash": body_hash,
+                "token_sig": token_sig,
+                "since": now_t,
+                "retry_since": now_t if (retry_line and not active_tool) else None,
+                "alerted_kind": None,
+                "alerted_at": None,
+            }
+            continue
+
+        entry = dict(prev)
+        if retry_line:
+            entry["retry_since"] = prev.get("retry_since") if prev.get("retry_since") is not None else now_t
+        else:
+            entry["retry_since"] = None
+        keep[name] = entry
+
+        triggered_kind, elapsed = None, 0.0
+        if status == "WAITING":
+            if waiting_secs > 0 and now_t - entry["since"] >= waiting_secs:
+                triggered_kind, elapsed = "waiting", now_t - entry["since"]
+        else:
+            if retry_line and retry_secs > 0 and entry["retry_since"] is not None \
+                    and now_t - entry["retry_since"] >= retry_secs:
+                triggered_kind, elapsed = "retry", now_t - entry["retry_since"]
+            elif stall_secs > 0 and now_t - entry["since"] >= stall_secs:
+                triggered_kind = "retry" if (retry_line and retry_secs > 0) else "silent"
+                elapsed = now_t - entry["since"]
+
+        if not triggered_kind:
+            continue
+
+        # Final pre-alert confirmation: detached nohup/setsid jobs owned by this worker.
+        if status in ("PROGRESS", "STARTING") and agent.stall_detached_work(name, w):
+            entry["since"] = now_t
+            entry["retry_since"] = None
+            entry["alerted_kind"] = None
+            entry["alerted_at"] = None
+            continue
+
+        # Deduplicate & throttle: once per stall episode, or again only after stall_cooldown_minutes.
+        alerted_at = entry.get("alerted_at")
+        if alerted_at is not None:
+            if cooldown_secs <= 0 or now_t - float(alerted_at) < cooldown_secs:
+                continue
+
+        text = _format_stall_alert(name, w, triggered_kind, elapsed, tok_display, retry_line, info["peek_tail"])
+        raise_alert(text)
+        raised.append(text)
+        entry["alerted_kind"] = triggered_kind
+        entry["alerted_at"] = now_t
+
+    if keep != seen or (not keep and path.exists()):
+        tmp = path.with_name(f".stalls.{os.getpid()}.tmp")
+        try:
+            tmp.write_text(json.dumps(keep, indent=1, ensure_ascii=False) + "\n")
+            os.replace(tmp, path)
+        finally:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
     return raised
 
 

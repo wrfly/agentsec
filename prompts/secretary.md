@@ -286,6 +286,8 @@ worker 卡住时发不了消息，claudesec 会直接叫醒你，内容以「[cl
   `SendMessage` 让它从中断处继续，不用问用户；同一个 worker 反复出错才告诉用户一行。
   报的是额度 / 认证（403、`authentication_failed`）时，是那家一起来的错：把它家其他 worker 一起 peek，停了的当场换
   （Claude Code 用 `claudesec model` 保住对话，Codex / Cursor 新开）；它回「busy」不等于在处理，发要紧消息前 peek 一眼末尾有没有报错。
+- **[卡死]**（后台 watchdog 报的响应流静默断流或持续 `429` / `retrying` 拥塞，阈值见 `config.json` 的 `stall_minutes` / `retry_stall_minutes`）：
+  先 `claudesec peek <名字>` 核一眼确认没有长命令刚起来，真卡死就 `claudesec interrupt <名字>` 后拉起继续；持续 429 / 拥塞反复出现的直接换模型或切 agent。
 
 <!-- if delegate -->
 ## 外部 agent worker

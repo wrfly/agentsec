@@ -1097,3 +1097,26 @@ class Agy(Agent):
 
     def stop_reply(self, reminder=None):
         return {"decision": "continue", "reason": reminder} if reminder else {}
+
+    def stall_token_signal(self, w):
+        sid = w.get("session")
+        if not sid or w.get("host"):
+            return None, ""
+        with contextlib.suppress(OSError, ValueError, sqlite3.Error):
+            u = session_usage({sid}).get(sid)
+            if u is not None and any(u):
+                return list(u), usage_word(u)
+            ctx = agy_latest_context_tokens(sid)
+            if ctx:
+                return [ctx], short_count(ctx)
+        return None, ""
+
+    def stall_active_tool(self, name, w, screen_info):
+        sid = w.get("session")
+        if not sid or w.get("host") or screen_info.get("retry_line"):
+            return ""
+        with contextlib.suppress(OSError, ValueError):
+            bgs = agy_background_tasks(sid, since_iso=w.get("started_at"))
+            if bgs:
+                return ", ".join(bgs[:3])
+        return ""
