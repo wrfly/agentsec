@@ -87,6 +87,7 @@ class TestRemoteSessionHost(unittest.TestCase):
             "ServerAliveCountMax=3",
         ):
             self.assertIn(opt, joined)
+        self.assertNotIn("IdentitiesOnly=yes", joined)
         self.assertLess(len(str(self.host.control_path)), 104)
 
     def test_spawn_quotes_arguments_against_shell_injection(self):
@@ -270,6 +271,7 @@ class TestRemoteSessionHost(unittest.TestCase):
         base = h.ssh_base_args()
         self.assertIn("-i", base)
         self.assertIn(str(Path("~/.ssh/id_rsa_4096").expanduser()), base)
+        self.assertIn("IdentitiesOnly=yes", base)
         self.assertIn("-p", base)
         self.assertIn("2222", base)
 
@@ -277,6 +279,7 @@ class TestRemoteSessionHost(unittest.TestCase):
         self.assertIn("ControlMaster=no", tunnel_base)
         self.assertIn("ControlPath=none", tunnel_base)
         self.assertIn("-i", tunnel_base)
+        self.assertIn("IdentitiesOnly=yes", tunnel_base)
         self.assertIn("-p", tunnel_base)
 
         seen = []
@@ -286,6 +289,49 @@ class TestRemoteSessionHost(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             get_session_host({"host": "ssh-tmux"})
+
+    def test_identity_file_enables_identities_only_and_respects_explicit_override(self):
+        h = RemoteSessionHost(
+            "dev@51.161.160.169",
+            control_dir=self.control_dir,
+            identity_file="~/.ssh/id_rsa_4096",
+        )
+        # All SSH entrypoints (run_remote, control check/exit, tunnel base, attach) must pass -o IdentitiesOnly=yes.
+        for argv in (
+            h.ssh_base_args(),
+            h.ssh_base_args(control_master=False),
+            h.attach_command("@7"),
+        ):
+            idx = argv.index("IdentitiesOnly=yes")
+            self.assertEqual(argv[idx - 1], "-o")
+
+        calls = []
+        h.ensure_control_dir()
+        h.control_path.write_text("sock")
+        with mock.patch("core.host.subprocess.run", side_effect=lambda a, **k: (calls.append(a), _cp(stdout="ok\n"))[1]):
+            h.run_remote("true")
+            h.check_control()
+            h.close_control()
+        self.assertEqual(len(calls), 3)
+        for argv in calls:
+            idx = argv.index("IdentitiesOnly=yes")
+            self.assertEqual(argv[idx - 1], "-o")
+
+        # Explicit user override in ssh_options must be honored without injecting IdentitiesOnly=yes ahead of it.
+        for opt in ("IdentitiesOnly=no", "IdentitiesOnly no", "identitiesonly=yes"):
+            h_override = RemoteSessionHost(
+                "dev@51.161.160.169",
+                control_dir=self.control_dir,
+                identity_file="~/.ssh/id_rsa_4096",
+                ssh_options=(opt,),
+            )
+            argv = h_override.ssh_base_args()
+            self.assertIn(opt, argv)
+            self.assertNotIn("IdentitiesOnly=yes", argv)
+
+        # Without identity_file, IdentitiesOnly=yes is not forced so ssh-agent / ~/.ssh/config continue to work.
+        self.assertNotIn("IdentitiesOnly=yes", self.host.ssh_base_args())
+        self.assertNotIn("IdentitiesOnly=yes", self.host.attach_command("@7"))
 
     def test_spawn_turns_on_the_remote_servers_clipboard_forwarding(self):
         # A remote worker's copy-on-select sends a bare OSC 52; tmux 3.5's default set-clipboard
@@ -1092,6 +1138,7 @@ class TestClaudesecRemoteIntegration(unittest.TestCase):
         self.assertIn("ControlPath=none", argv)
         self.assertIn("-i", argv)
         self.assertIn(str(Path("~/.ssh/id_rsa_4096").expanduser()), argv)
+        self.assertIn("IdentitiesOnly=yes", argv)
         self.assertIn("-p", argv)
         self.assertIn("2222", argv)
         idx = argv.index("ubuntu@51.161.160.169")

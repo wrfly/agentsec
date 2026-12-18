@@ -19,6 +19,7 @@ from typing import Any, Mapping, Optional, Protocol, Sequence, Union, runtime_ch
 
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SSH_TARGET_BAD_RE = re.compile(r"[\s\x00-\x1f\x7f]")
+_SSH_IDENTITIES_ONLY_RE = re.compile(r"^identitiesonly(?:[=\s]|$)", re.IGNORECASE)
 
 
 def validate_env_map(env: Optional[Mapping[str, Any]]) -> dict[str, str]:
@@ -408,6 +409,8 @@ class RemoteSessionHost:
         opts: list[str] = []
         if self.identity_file:
             opts += ["-i", self.identity_file]
+            if not any(_SSH_IDENTITIES_ONLY_RE.match(o.strip()) for o in self.ssh_options):
+                opts += ["-o", "IdentitiesOnly=yes"]
         if self.port is not None:
             opts += ["-p", str(self.port)]
         for opt in self.ssh_options:
