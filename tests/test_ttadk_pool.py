@@ -146,6 +146,62 @@ class ClassifyTests(unittest.TestCase):
         self.assertEqual(kind2, "quota")
         self.assertEqual(self.m.iso_utc(ts2), "2026-12-03T16:00:00Z")
 
+    def test_quota_429_llmbox_global_daily_uses_daily_reset(self):
+        body = (
+            "rate_limit: API Error: Request rejected (429) · "
+            "global_quota_exceeded: global quota exceeded for rule LLMBOX Default (day): "
+            "used 500423067 of 500000000 billable_token (rule_id=r1, limit_id=l1); "
+            "you can reset it from your personal dashboard if you have resets"
+        )
+        t_before = self.m.parse_iso_ts("2026-12-21T10:42:00Z")  # 18:42 UTC+8
+        kind1, ts1 = self.m.classify_upstream_failure(429, body, now_ts=t_before)
+        self.assertEqual(kind1, "quota")
+        self.assertEqual(self.m.iso_utc(ts1), "2026-12-21T16:00:00Z")
+
+        t_after = self.m.parse_iso_ts("2026-12-21T16:05:00Z")  # 00:05 UTC+8
+        kind2, ts2 = self.m.classify_upstream_failure(429, body, now_ts=t_after)
+        self.assertEqual(kind2, "quota")
+        self.assertEqual(self.m.iso_utc(ts2), "2026-12-22T16:00:00Z")
+
+        # Underscore daily_quota_exceeded also resolves to daily reset
+        kind3, ts3 = self.m.classify_upstream_failure(429, '{"error":"daily_quota_exceeded"}', now_ts=t_before)
+        self.assertEqual(kind3, "quota")
+        self.assertEqual(self.m.iso_utc(ts3), "2026-12-21T16:00:00Z")
+
+    def test_quota_429_resets_at_and_non_daily_fallback(self):
+        now = self.m.parse_iso_ts("2026-12-21T10:42:00Z")
+        # Explicit Resets at always takes precedence
+        body_with_reset = "usage limit exceeded. Resets at 2099-12-01T16:00:00Z."
+        kind1, ts1 = self.m.classify_upstream_failure(429, body_with_reset, now_ts=now)
+        self.assertEqual(kind1, "quota")
+        self.assertEqual(self.m.iso_utc(ts1), "2099-12-01T16:00:00Z")
+
+        # Non-daily 429 quota without Resets at uses bounded 1h fallback instead of midnight
+        body_non_daily = '{"error":"global_quota_exceeded: global quota exceeded for rule LLMBOX Default (5h)"}'
+        kind2, ts2 = self.m.classify_upstream_failure(429, body_non_daily, now_ts=now)
+        self.assertEqual(kind2, "quota")
+        self.assertEqual(ts2, now + self.m.DEFAULT_NON_DAILY_QUOTA_COOLDOWN_S)
+
+    def test_transient_429_rate_limits_are_passthrough(self):
+        transient_bodies = [
+            '{"type":"error","error":{"type":"rate_limit_error","message":"Rate limit exceeded. Please try again later."}}',
+            "Too many requests",
+            '{"error":"RPM limit exceeded"}',
+            '{"error":"TPM limit reached, retry in 5s"}',
+            '{"error":"Number of concurrent requests exceeded"}',
+            "global_quota_exceeded: global quota exceeded for rule LLMBOX Default (minute): used 100 of 100",
+            "global_quota_exceeded: global quota exceeded for rule LLMBOX Default (second): used 10 of 10",
+            '{"error":"rpm_quota_exceeded"}',
+            '{"error":"per_minute_quota_exceeded"}',
+            "",
+        ]
+        for body in transient_bodies:
+            with self.subTest(body=body):
+                self.assertEqual(
+                    self.m.classify_upstream_failure(429, body),
+                    ("passthrough", None),
+                )
+
     def test_refuse_non_loopback_bind_host(self):
         with tempfile.TemporaryDirectory() as td:
             pool = self.m.AccountPool(home=Path(td), log_fn=lambda _m: None)
@@ -276,6 +332,110 @@ class ProxyFailoverTests(unittest.TestCase):
         by_alias = {a["alias"]: a for a in snap["accounts"]}
         self.assertEqual(by_alias["acctA"]["state"], "cooldown")
         self.assertEqual(by_alias["acctA"]["cooldown_until"], "2099-12-01T16:00:00Z")
+        self.assertEqual(by_alias["acctA"]["cooldown_reason"], "403 quota exceeded")
+
+    def test_failover_on_quota_429_records_429_reason_and_sticky_active(self):
+        def quota_429(h, _m, _b):
+            err = gzip.compress(json.dumps({
+                "type": "error",
+                "error": {
+                    "type": "rate_limit_error",
+                    "message": (
+                        "global_quota_exceeded: global quota exceeded for rule LLMBOX Default (day): "
+                        "used 500423067 of 500000000 billable_token (rule_id=r1, limit_id=l1); "
+                        "you can reset it from your personal dashboard if you have resets"
+                    ),
+                },
+            }).encode("utf-8"))
+            h.send_response(429)
+            h.send_header("Content-Type", "application/json")
+            h.send_header("Content-Encoding", "gzip")
+            h.send_header("Content-Length", str(len(err)))
+            h.end_headers()
+            h.wfile.write(err)
+
+        self.behaviors["Bearer at-tokA"] = quota_429
+        before_ts = time.time()
+        status, _, data = self._req(
+            "POST", "/v1/messages",
+            body=json.dumps({"model": "deepseek-v4.1-flash"}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(data)["auth"], "Bearer at-tokB")
+        self.assertEqual([r["auth"] for r in self.seen], ["Bearer at-tokA", "Bearer at-tokB"])
+
+        # Sticky on acctB for subsequent requests
+        self.seen.clear()
+        status2, _, data2 = self._req(
+            "POST", "/v1/messages",
+            body=json.dumps({"model": "deepseek-v4.1-flash"}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status2, 200)
+        self.assertEqual(json.loads(data2)["auth"], "Bearer at-tokB")
+        self.assertEqual([r["auth"] for r in self.seen], ["Bearer at-tokB"])
+
+        snap = self.pool.status_snapshot()
+        self.assertEqual(snap["active"], "acctB")
+        self.assertEqual((snap["ready"], snap["total"]), (1, 2))
+        by_alias = {a["alias"]: a for a in snap["accounts"]}
+        self.assertEqual(by_alias["acctA"]["state"], "cooldown")
+        self.assertEqual(by_alias["acctA"]["cooldown_reason"], "429 quota exceeded")
+        self.assertEqual(
+            by_alias["acctA"]["cooldown_until"],
+            self.m.iso_utc(self.m.next_daily_reset_ts(before_ts)),
+        )
+
+    def test_transient_429_does_not_failover_or_cooldown(self):
+        def rpm_429(h, _m, _b):
+            err = b'{"type":"error","error":{"type":"rate_limit_error","message":"Rate limit exceeded (RPM)"}}'
+            h.send_response(429)
+            h.send_header("Content-Type", "application/json")
+            h.send_header("Retry-After", "2")
+            h.send_header("Content-Length", str(len(err)))
+            h.end_headers()
+            h.wfile.write(err)
+
+        self.behaviors["Bearer at-tokA"] = rpm_429
+        status, hdrs, data = self._req(
+            "POST", "/v1/messages",
+            body=json.dumps({"model": "deepseek-v4.1-flash"}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 429)
+        self.assertEqual(hdrs.get("Retry-After"), "2")
+        self.assertIn(b"Rate limit exceeded (RPM)", data)
+        # Must NOT have switched to B or cooled down A
+        self.assertEqual([r["auth"] for r in self.seen], ["Bearer at-tokA"])
+        snap = self.pool.status_snapshot()
+        self.assertEqual(snap["active"], "acctA")
+        self.assertEqual(snap["ready"], 2)
+        by_alias = {a["alias"]: a for a in snap["accounts"]}
+        self.assertEqual(by_alias["acctA"]["state"], "ready")
+        self.assertEqual(by_alias["acctA"]["stats"]["failover"], 0)
+
+    def test_all_exhausted_returns_real_429(self):
+        def quota_429(h, _m, _b):
+            err = b"global_quota_exceeded: global quota exceeded for rule LLMBOX Default (day)"
+            h.send_response(429)
+            h.send_header("Content-Length", str(len(err)))
+            h.end_headers()
+            h.wfile.write(err)
+
+        self.behaviors["Bearer at-tokA"] = quota_429
+        self.behaviors["Bearer at-tokB"] = quota_429
+        status, _, data = self._req(
+            "POST", "/v1/messages",
+            body=json.dumps({"model": "deepseek-v4.1-flash"}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 429)
+        self.assertIn(b"global_quota_exceeded", data)
+        self.assertEqual([r["auth"] for r in self.seen], ["Bearer at-tokA", "Bearer at-tokB"])
+        by_alias = {a["alias"]: a for a in self.pool.status_snapshot()["accounts"]}
+        self.assertEqual(by_alias["acctA"]["cooldown_reason"], "429 quota exceeded")
+        self.assertEqual(by_alias["acctB"]["cooldown_reason"], "429 quota exceeded")
 
     def test_model_not_allowed_403_does_not_failover(self):
         def model_403(h, _m, _b):

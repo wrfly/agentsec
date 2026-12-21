@@ -4,7 +4,8 @@
 ttadk stores a single SSO token in ~/.ttadk/auth.json (plus @bytesso/device's cache in
 ~/.config/bytesso-nodejs/device-shared.json) and injects it statically into Claude Code / Codex at
 launch. When that account's daily LLMBox quota runs out (HTTP 403 "quota exceeded: Daily Limits
-exceeded. Resets at ..."), every running worker stalls until the next reset.
+exceeded. Resets at ..." or HTTP 429 "global_quota_exceeded: ... (day)"), every running worker
+stalls until the next reset.
 
 ttadk-pool solves both halves without modifying ttadk itself:
 
@@ -23,11 +24,14 @@ ttadk-pool solves both halves without modifying ttadk itself:
      ttadk-pool remove <alias>               # remove an account from the pool
      ttadk-pool stop                         # stop background proxy daemon
 
-When an upstream LLMBox request returns HTTP 403 with "quota exceeded" / "Daily Limits exceeded",
-the proxy parses "Resets at <ISO-UTC>", cools down that account until reset, switches to the next
+When an upstream LLMBox request returns HTTP 403 or 429 with a quota-exhausted body (such as
+"quota exceeded", "global_quota_exceeded", "Daily Limits exceeded", or "usage limit exceeded"),
+the proxy parses "Resets at <ISO-UTC>" (or falls back to the next daily reset at 16:00Z for daily
+quotas / 1h for unspecified non-daily 429 quotas), cools down that account, switches to the next
 healthy account that serves the requested model, and replays the request in-place before writing
 any response headers to the client. Non-quota 403s (such as Claude Code auto-mode classifier's
-"403 model not allowed") are passed straight through without switching accounts.
+"403 model not allowed") and transient 429 rate limits (RPM/TPM/concurrency) are passed straight
+through without switching accounts.
 
 Only the Python standard library is used.
 """
@@ -64,6 +68,7 @@ DEFAULT_PORT = 18791
 DEFAULT_TIMEOUT = 600
 CONNECT_TIMEOUT = 15
 RELOAD_INTERVAL_S = 2.0
+DEFAULT_NON_DAILY_QUOTA_COOLDOWN_S = 3600  # 1h fallback for non-daily 429 quota without Resets at
 ALLOWED_BIND_HOSTS = frozenset({"127.0.0.1", "::1"})
 PROXY_SECRET_FILENAME = "proxy.secret"
 
@@ -82,8 +87,20 @@ HOP_BY_HOP = frozenset({
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 SSO_URL_RE = re.compile(r"https?://[^\s<>\"']*sso[^\s<>\"']+", re.I)
-QUOTA_403_RE = re.compile(
-    r"quota\s+exceeded|daily\s+limits?\s+exceeded|usage\s+limit\s+exceeded",
+QUOTA_EXCEEDED_RE = re.compile(
+    r"quota[\s_]+exceeded|daily[\s_]+limits?[\s_]+exceeded|usage[\s_]+limits?[\s_]+exceeded",
+    re.I,
+)
+# Backward-compatible alias for callers/tests referencing the original name.
+QUOTA_403_RE = QUOTA_EXCEEDED_RE
+DAILY_QUOTA_RE = re.compile(
+    r"\(\s*day\s*\)|(?:^|[^A-Za-z0-9])daily(?:[^A-Za-z0-9]|$)|per[\s_-]+day(?:[^A-Za-z0-9]|$)",
+    re.I,
+)
+SHORT_RATE_LIMIT_RE = re.compile(
+    r"\(\s*(?:sec(?:ond)?s?|min(?:ute)?s?)\s*\)"
+    r"|(?:^|[^A-Za-z0-9])(?:rpm|tpm|qps|qpm|concurren(?:t|cy))(?:[^A-Za-z0-9]|$)"
+    r"|per[\s_-]+(?:sec(?:ond)?|min(?:ute)?)(?:[^A-Za-z0-9]|$)",
     re.I,
 )
 MODEL_NOT_ALLOWED_RE = re.compile(r"model\s+not\s+allowed", re.I)
@@ -472,6 +489,29 @@ def decode_error_body(raw_bytes, headers):
     return data.decode("utf-8", "replace")
 
 
+def _quota_reset_ts(status, text, now_ts=None):
+    """Compute cooldown expiry for a quota-exhausted response.
+
+    Priority:
+      1. Explicit `Resets at <ISO>` in the body (when in the future).
+      2. Daily quota responses — all 403 quota responses (historical LLMBox daily
+         limit format) and 429 responses carrying a daily window marker such as
+         `(day)` or `daily` — cool down until the next LLMBox daily reset at
+         16:00Z (00:00 UTC+8).
+      3. Other 429 quota responses without `Resets at` or a daily hint (e.g.
+         rolling/hourly or unspecified window) fall back to a bounded 1h cooldown
+         so an account is not benched until midnight unnecessarily.
+    """
+    now = time.time() if now_ts is None else float(now_ts)
+    m = RESETS_AT_RE.search(text)
+    reset_ts = parse_iso_ts(m.group(1)) if m else None
+    if reset_ts is not None and reset_ts > now:
+        return reset_ts
+    if status == 403 or DAILY_QUOTA_RE.search(text):
+        return next_daily_reset_ts(now)
+    return now + DEFAULT_NON_DAILY_QUOTA_COOLDOWN_S
+
+
 def classify_upstream_failure(status, body_text, now_ts=None):
     """Classify whether an upstream HTTP failure should trigger account failover.
 
@@ -484,15 +524,21 @@ def classify_upstream_failure(status, body_text, now_ts=None):
     if status == 403:
         # Critical: Claude Code auto-mode classifier probes claude-sonnet-5 and expects
         # 403 "model not allowed" so it falls back to the session model. Never switch on it.
-        if MODEL_NOT_ALLOWED_RE.search(text) and not QUOTA_403_RE.search(text):
+        if MODEL_NOT_ALLOWED_RE.search(text) and not QUOTA_EXCEEDED_RE.search(text):
             return "passthrough", None
-        if QUOTA_403_RE.search(text):
-            m = RESETS_AT_RE.search(text)
-            reset_ts = parse_iso_ts(m.group(1)) if m else None
-            if reset_ts is None or reset_ts <= (now_ts or time.time()):
-                reset_ts = next_daily_reset_ts(now_ts)
-            return "quota", reset_ts
+        if QUOTA_EXCEEDED_RE.search(text):
+            return "quota", _quota_reset_ts(status, text, now_ts=now_ts)
         return "passthrough", None
+    if status == 429:
+        # Distinguish quota exhaustion (e.g. LLMBox `global_quota_exceeded` for rule
+        # `LLMBOX Default (day)`) from transient RPM/TPM/concurrency rate limits.
+        # Transient 429s must pass through so client backoff handles them without
+        # cooling down the account or breaking prompt-cache stickiness.
+        if not QUOTA_EXCEEDED_RE.search(text):
+            return "passthrough", None
+        if SHORT_RATE_LIMIT_RE.search(text) and not DAILY_QUOTA_RE.search(text):
+            return "passthrough", None
+        return "quota", _quota_reset_ts(status, text, now_ts=now_ts)
     if status == 401:
         if INVALID_TOKEN_RE.search(text) or not text.strip():
             return "auth", None
@@ -706,7 +752,7 @@ class AccountPool:
             if active_changed or (time.time() - self._last_state_save) >= 10.0:
                 self._save_state()
 
-    def mark_cooldown(self, alias, until_ts, reason="403 quota exceeded"):
+    def mark_cooldown(self, alias, until_ts, reason="quota exceeded"):
         with self._lock:
             self._cooldown[alias] = {"until": float(until_ts), "reason": reason}
             st = self._stats.setdefault(alias, {"ok": 0, "failover": 0})
@@ -1038,21 +1084,22 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                 resp = conn.getresponse()
                 resp_headers = list(resp.getheaders())
 
-                if resp.status in (401, 403):
+                if resp.status in (401, 403, 429):
                     err_bytes = resp.read(262144)
                     conn.close()
                     conn = None
                     err_text = decode_error_body(err_bytes, resp_headers)
                     kind, reset_ts = classify_upstream_failure(resp.status, err_text)
                     if kind == "quota":
-                        pool.mark_cooldown(alias, reset_ts, reason=f"403 quota exceeded")
+                        pool.mark_cooldown(alias, reset_ts, reason=f"{resp.status} quota exceeded")
                         last_failure = (resp.status, resp_headers, err_bytes)
                         continue
                     if kind == "auth":
-                        pool.mark_auth_invalid(alias, reason=f"401 invalid token")
+                        pool.mark_auth_invalid(alias, reason=f"{resp.status} invalid token")
                         last_failure = (resp.status, resp_headers, err_bytes)
                         continue
-                    # Non-quota 403 (e.g. model not allowed) or other 401 -> pass straight through
+                    # Non-quota 403/429 (e.g. model not allowed, transient RPM/concurrency rate limit)
+                    # or other 401 -> pass straight through
                     self._write_buffered_response(resp.status, resp_headers, err_bytes)
                     return
 
