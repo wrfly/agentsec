@@ -680,6 +680,51 @@ class WaitingStatusTests(unittest.TestCase):
         }])
         self.assertEqual(self.cs.agy_background_tasks(sid, since_iso="2026-12-07T01:05:00+00:00"), [])
 
+    def test_agy_background_tasks_clears_american_was_canceled_and_variants(self):
+        for idx, msg in enumerate((
+            'Task id "conv-cancel/task-1" was canceled',
+            'Task id "conv-cancel/task-1" was cancelled',
+            'Task id "conv-cancel/task-1" canceled',
+            'Task id "conv-cancel/task-1" was killed',
+        )):
+            sid = f"conv-cancel-{idx}"
+            tid = "conv-cancel/task-1"
+            self._write_agy_transcript(sid, [
+                {
+                    "step_index": 1, "type": "GENERIC", "status": "RUNNING",
+                    "created_at": "2026-12-07T01:10:00Z",
+                    "content": f"Tool is running as a background task with task id: {tid}\nTask Description: gh run watch 123\n",
+                },
+                {
+                    "step_index": 2, "type": "SYSTEM_MESSAGE", "status": "DONE",
+                    "content": (
+                        f"[Message] timestamp=2026-12-07T01:12:00Z sender={tid} "
+                        f"priority=MESSAGE_PRIORITY_HIGH content={msg}\n"
+                    ),
+                },
+            ])
+            self.assertEqual(
+                self.cs.agy_background_tasks(sid, since_iso="2026-12-07T01:05:00+00:00"),
+                [],
+                msg,
+            )
+
+        # Also verify Status: CANCELED (single-L) in GENERIC status output clears the task
+        sid = "conv-cancel-status"
+        self._write_agy_transcript(sid, [
+            {
+                "step_index": 1, "type": "GENERIC", "status": "RUNNING",
+                "created_at": "2026-12-07T01:10:00Z",
+                "content": "Tool is running as a background task with task id: conv-cancel-status/task-2\nTask Description: sleep 60\n",
+            },
+            {
+                "step_index": 2, "type": "GENERIC", "status": "DONE",
+                "created_at": "2026-12-07T01:11:00Z",
+                "content": "Task: conv-cancel-status/task-2\nStatus: CANCELED\n",
+            },
+        ])
+        self.assertEqual(self.cs.agy_background_tasks(sid, since_iso="2026-12-07T01:05:00+00:00"), [])
+
     def test_cmd_shelve_protects_registry_waiting_even_after_earlier_done_log(self):
         self._workers(w={
             "status": "WAITING", "agent": "agy", "session": "conv-auto",

@@ -285,6 +285,56 @@ class AgyScreenStateTests(RescueTestBase):
         self.assertEqual(self.cs.agy_screen_state(""), "unknown")
         self.assertEqual(self.cs.agy_screen_state("plain text without prompt"), "unknown")
 
+    def test_agy_trust_dialog_ignores_scrollback_above_live_prompt(self):
+        # 1) Tool output mentioning "Do you trust" right above an idle prompt box
+        idle_with_trust_quote = (
+            '● Read(agents/agy.py) (ctrl+o to expand)\n'
+            '  ⎿  AGY_TRUST = re.compile(r"Do you trust|Trust this (?:folder|workspace|directory)", re.I)\n'
+            "────────────────────────────────────────\n"
+            ">\n"
+            "────────────────────────────────────────\n"
+            "auto · Gemini 4 Neon (High) │ ctx 10%\n"
+        )
+        # 2) Tool output mentioning "Do you trust" right above a busy spinner with `esc to cancel` footer
+        busy_with_trust_quote = (
+            '● Bash(grep "Do you trust this folder?" agents/agy.py)\n'
+            "⣯  Generating...\n"
+            "────────────────────────────────────────\n"
+            ">\n"
+            "────────────────────────────────────────\n"
+            "esc to cancel            auto · Gemini 4 Neon · medium\n"
+        )
+        # 3) Unframed Interrupted prompt whose tool line mentions "Do you trust"
+        interrupted_with_trust_quote = (
+            '● Bash(grep "Do you trust" agents/agy.py)\n'
+            "  ⎿  Interrupted · What should Antigravity CLI do instead?\n"
+            ">\n"
+        )
+        # 4) Old scrollback >12 lines above bottom without prompt box
+        old_scrollback = "Do you trust this folder?\n" + "".join(f"log line {i}\n" for i in range(15))
+
+        for scr, expected_state in (
+            (idle_with_trust_quote, "idle"),
+            (busy_with_trust_quote, "busy"),
+            (interrupted_with_trust_quote, "interrupted"),
+            (old_scrollback, "unknown"),
+        ):
+            self.assertFalse(self.cs.agy_trust_dialog(scr), scr)
+            self.assertEqual(self.cs.agy_screen_state(scr), expected_state, scr)
+            keys = []
+            fake_host = SimpleNamespace(send_key=lambda t, k: keys.append((t, k)))
+            self.assertFalse(self.cs.AGENTS["agy"].answer_dialog("w", "%1", scr, host=fake_host))
+            self.assertEqual(keys, [])
+
+        self.assertTrue(self.cs.agy_screen_up(idle_with_trust_quote))
+        self.assertTrue(self.cs.agy_screen_up(busy_with_trust_quote))
+
+        # Real trust prompts still match
+        self.assertTrue(self.cs.agy_trust_dialog("Do you trust this folder?"))
+        self.assertTrue(self.cs.agy_trust_dialog(DIALOG_SCREEN))
+        self.assertEqual(self.cs.agy_screen_state(DIALOG_SCREEN), "dialog")
+        self.assertFalse(self.cs.agy_screen_up(DIALOG_SCREEN))
+
 
 class StaleBusyAndPeekTests(RescueTestBase):
     def test_konka_tv_interrupted_stale_busy_reconciles_worker_busy_and_peek(self):
@@ -358,6 +408,26 @@ class StaleBusyAndPeekTests(RescueTestBase):
         self.assertTrue(self.cs.worker_busy("konka-tv", w))
         out = self.capture_stdout(lambda: self.cs.cmd_peek(SimpleNamespace(name="konka-tv", n=10)))
         self.assertIn("konka-tv: busy", out)
+
+    def test_cmd_peek_dialog_checks_busy_file_directly_without_recapture(self):
+        self.register_worker("konka-tv", status="PROGRESS")
+        captures = []
+        fake_host = SimpleNamespace(
+            capture_screen=lambda win, lines=0, **kw: captures.append(win) or DIALOG_SCREEN,
+        )
+        self.cs.host_for = lambda w: fake_host
+        self.cs.worker_busy = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("worker_busy should not be called"))
+
+        # Without busy file -> idle, single capture
+        out_idle = self.capture_stdout(lambda: self.cs.cmd_peek(SimpleNamespace(name="konka-tv", n=10)))
+        self.assertIn("konka-tv: idle", out_idle)
+        self.assertEqual(len(captures), 1)
+
+        # With busy file -> busy, still single capture (no second capture / SSH)
+        self.write_busy("konka-tv")
+        out_busy = self.capture_stdout(lambda: self.cs.cmd_peek(SimpleNamespace(name="konka-tv", n=10)))
+        self.assertIn("konka-tv: busy", out_busy)
+        self.assertEqual(len(captures), 2)
 
 
 class WatchRescueBehaviorTests(RescueTestBase):
@@ -647,6 +717,27 @@ class WatchRescueBehaviorTests(RescueTestBase):
         self.assertEqual(len(pastes), 1)
         self.assertFalse((self.cs.worker_dir("remote-agy") / "busy").exists())
 
+    def test_agy_worker_events_waiting_skips_worker_alive_when_no_owed_events(self):
+        w = self.register_worker("remote-agy", status="PROGRESS", host="devbox", window="@0")
+        now_t = time.time()
+        alive_calls = []
+        self.cs._worker_alive = lambda *a, **kw: alive_calls.append(a) or True
+
+        # No owed events -> must return False without calling _worker_alive (no SSH)
+        self.assertFalse(self.cs.agy_worker_events_waiting("remote-agy", w, now_t))
+        self.assertEqual(alive_calls, [])
+
+        # Fresh event (< WATCH_LOST_SECS) -> still skips _worker_alive
+        self.cs.record_event("fresh", kind=self.cs.MESSAGE_KIND, who="remote-agy")
+        self.age_event(1, now_t - 5, who="remote-agy")
+        self.assertFalse(self.cs.agy_worker_events_waiting("remote-agy", w, now_t))
+        self.assertEqual(alive_calls, [])
+
+        # Aged event (>= WATCH_LOST_SECS) with no watch armed -> now checks _worker_alive
+        self.age_event(1, now_t - self.cs.WATCH_LOST_SECS - 5, who="remote-agy")
+        self.assertTrue(self.cs.agy_worker_events_waiting("remote-agy", w, now_t))
+        self.assertEqual(len(alive_calls), 1)
+
 
 class SiblingWatchdogTests(RescueTestBase):
     def test_check_stuck_alerts_once_on_abandoned_interrupted_agy_worker_with_no_messages(self):
@@ -672,6 +763,37 @@ class SiblingWatchdogTests(RescueTestBase):
 
         # Subsequent tick -> deduplicated
         self.assertEqual(self.cs.check_stuck(now_t=now_t + self.cs.STUCK_SECS + 30), [])
+
+        # Ticking custom statusLine countdown / percentages (including 2h49m -> 59m) must NOT re-alert
+        self.screen = (
+            "● Read(/tmp/claude-konka-tv/screen_apps.png) (ctrl+o to expand)\n"
+            "  ⎿  Interrupted · What should Antigravity CLI do instead?\n"
+            "────────────────────────────────────────\n"
+            ">\n"
+            "────────────────────────────────────────\n"
+            "Gemini 4 Neon (High) │ ctx 28% │ ⛁ 87% │ ⟳59m\n"
+            "5h ▰▰▰▰▰▰▰▰ 95% ⟳59m │ 7d ▰▰▰▰▰▰▱▱ 79% ⟳4d14h │ ↑147.4k ↓14.5k ⛁1.13M │ $0.83\n"
+        )
+        self.assertEqual(self.cs.check_stuck(now_t=now_t + self.cs.STUCK_SECS + 120), [])
+        self.assertEqual(len(alerts), 1)
+
+    def test_check_stuck_skips_remote_workers_sharing_local_window_id(self):
+        self.register_worker("remote-agy", status="PROGRESS", host="devbox", window="@0")
+        now_t = time.time()
+        busy_path = self.write_busy("remote-agy", mtime=now_t - 120)
+        self.cs.alive_windows = lambda: {"@0"}
+        self.screen = INTERRUPTED_FRAMED
+        self.cs.user_watching = lambda win: False
+
+        alerts, keys = [], []
+        self.cs.raise_alert = lambda text, key=None: alerts.append(text)
+        self.cs.tmux = lambda *a, **k: keys.append(a) or ""
+
+        self.assertEqual(self.cs.check_stuck(now_t=now_t), [])
+        self.assertEqual(self.cs.check_stuck(now_t=now_t + self.cs.STUCK_SECS + 10), [])
+        self.assertTrue(busy_path.exists())
+        self.assertEqual(alerts, [])
+        self.assertEqual(keys, [])
 
     def test_check_stuck_skips_interrupted_worker_when_messages_owed_or_user_watching(self):
         self.register_worker("konka-tv", status="PROGRESS")

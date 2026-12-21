@@ -9,7 +9,7 @@
 
 需要：tmux、python3（3.8+）、Claude Code（`claude` 在 PATH 上，已经登录过一次）。
 
-    git clone git@github.com:wrfly/claudesec.git agentsec && cd agentsec
+    git clone git@github.com:wrfly/agentsec.git && cd agentsec
     ./install.sh          # 软链 bin/agentsec 到 ~/.local/bin（确认它在 PATH 里）；不改任何 Claude Code 配置
     agentsec              # 第一次运行建 ~/.agentsec/（config.json、queue.md），起 tmux session "agentsec"，里面是秘书
 
