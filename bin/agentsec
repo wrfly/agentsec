@@ -5059,7 +5059,7 @@ def answer_agy_secretary_dialogs(pane, stop_event):
     while not stop_event.is_set() and time.time() < deadline:
         time.sleep(1)
         screen = pane_text(pane, suggestion="drop")
-        if AGY_TRUST.search(screen):
+        if agy_trust_dialog(screen):
             tmux("send-keys", "-t", pane, "Enter", check=False)
             return
         if agy_screen_up(screen):
@@ -9412,7 +9412,7 @@ def cmd_peek(args):
             pane_st = agy_worker_pane_state(args.name, w, screen=raw_screen, clean_stale=True)
             if pane_st == "interrupted":
                 state = "interrupted"
-            elif pane_st == "busy" or (pane_st == "dialog" and worker_busy(args.name, w)):
+            elif pane_st == "busy" or (pane_st == "dialog" and (HOME / "workers" / args.name / "busy").exists()):
                 state = "busy"
             elif w.get("status") == "WAITING":
                 bgs = (agy_background_tasks(w.get("session"), since_iso=w.get("started_at"))
@@ -13564,10 +13564,15 @@ def screen_dialog(screen):
     tail = lines[-4:]
     if not any(DIALOG_FOOTER.search(l) for l in tail):
         return None
-    if not any(DIALOG_STRONG_FOOTER.search(l) for l in tail):
-        box = _prompt_box(lines)
-        if box is not None and box[1][0].startswith(">") and _busy_above(lines, box[0]):
+    box = _prompt_box(lines)
+    if box is not None:
+        top_i, box_lines, footer = box
+        if not DIALOG_FOOTER.search(footer):
             return None
+        if not DIALOG_STRONG_FOOTER.search(footer) and box_lines[0].startswith(">") and _busy_above(lines, top_i):
+            return None
+    elif lines[-1].startswith(">") and _agy_interrupted_above(lines[:-1]):
+        return None
     return "\n".join(lines[-12:])
 
 
@@ -13684,7 +13689,7 @@ def check_stuck(now_t=None):
         seen = {}
     live, keep, raised = alive_windows(), {}, []
     for name, w in read_registry()[1].items():
-        if w["status"] == "SHELVED" or w.get("window") not in live:
+        if w["status"] == "SHELVED" or w.get("host") or w.get("window") not in live:
             continue
         target = worker_pane(w)
         screen = pane_text(target, suggestion="drop")
@@ -13706,8 +13711,12 @@ def check_stuck(now_t=None):
               and agy_worker_pane_state(name, w, screen=screen, now_t=now_t, clean_stale=True) == "interrupted"
               and screen_empty_prompt_box(screen)
               and not owed_events(who=name)):
-            tail_lines = [l.strip() for l in screen.splitlines() if l.strip() and not PEEK_NOISE_RE.match(l.strip())]
-            sig = "interrupted|" + hashlib.md5("\n".join(tail_lines[-4:]).encode()).hexdigest()
+            tail_lines = [
+                l.strip() for l in screen.splitlines()
+                if l.strip() and not PEEK_NOISE_RE.match(l.strip()) and not _CHROME_LINE_RE.match(l)
+            ]
+            sig_body = re.sub(r"\d+", "", _QUOTA_COUNTDOWN_RE.sub("", "\n".join(tail_lines[-4:])))
+            sig = "interrupted|" + hashlib.md5(sig_body.encode()).hexdigest()
             what = "\n".join(tail_lines[-6:])
         else:
             continue
@@ -15139,7 +15148,7 @@ def agy_screen_state(screen):
     Pure function over captured screen text."""
     if not screen or not screen.strip():
         return "unknown"
-    if AGY_TRUST.search(screen) or screen_dialog(screen):
+    if agy_trust_dialog(screen) or screen_dialog(screen):
         return "dialog"
     lines = [line.rstrip() for line in screen.splitlines() if line.strip()]
     if not lines:
@@ -15277,11 +15286,14 @@ def agy_worker_events_waiting(name, w, now_t, local_alive=None, remote_cache=Non
     no `agentsec watch` waiting. Its rules arm one every turn, and its PreInvocation hook hands
     over what was missed the next time it runs — but a turn that ended (or was interrupted)
     without re-arming it leaves nothing that would start one."""
-    if agent_of(w).protocol != "agy" or not _worker_alive(w, local_alive=local_alive, remote_cache=remote_cache):
+    if agent_of(w).protocol != "agy":
         return False
     owed = owed_events(who=name)
-    return (bool(owed) and not _watcher_armed_for(name, conv=w.get("session"))
-            and now_t - pending_since(owed[0]) >= WATCH_LOST_SECS)
+    if not owed or now_t - pending_since(owed[0]) < WATCH_LOST_SECS:
+        return False
+    if _watcher_armed_for(name, conv=w.get("session")):
+        return False
+    return _worker_alive(w, local_alive=local_alive, remote_cache=remote_cache)
 
 
 def _rescue_cooldown_ts(done, action):

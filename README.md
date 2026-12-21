@@ -11,7 +11,7 @@ needs you, and keeps a record you can still trace back a month later. The design
 
 You need tmux, python3 (3.8+) and Claude Code (`claude` on your PATH, logged in once).
 
-    git clone git@github.com:wrfly/claudesec.git agentsec && cd agentsec
+    git clone git@github.com:wrfly/agentsec.git && cd agentsec
     ./install.sh          # links bin/agentsec into ~/.local/bin (make sure it's on PATH); changes no Claude Code settings
     agentsec              # the first run creates ~/.agentsec/ (config.json, queue.md) and a tmux session "agentsec" with the secretary in it
 

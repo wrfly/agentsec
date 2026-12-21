@@ -231,7 +231,11 @@ class MigrateScriptTests(unittest.TestCase):
                 {
                     "tmux_session": "claudesec",
                     "codex_args": ["-s", "workspace-write", "--add-dir", "~/.claudesec"],
-                    "hosts": {"syd": {"ssh": "dev@51.161.160.169", "tmux_session": "claudesec-remote"}},
+                    "hosts": {
+                        "syd": {"ssh": "dev@51.161.160.169", "tmux_session": "claudesec-remote"},
+                        "legacy": {"ssh": "dev@10.0.0.2", "tmux_session": "claudesec"},
+                        "custom": {"ssh": "dev@10.0.0.3", "tmux_session": "work-sess"},
+                    },
                 },
                 indent=2,
             )
@@ -447,6 +451,8 @@ class MigrateScriptTests(unittest.TestCase):
         cfg = json.loads((new_home / "config.json").read_text())
         self.assertEqual(cfg["tmux_session"], "agentsec")
         self.assertEqual(cfg["hosts"]["syd"]["tmux_session"], "agentsec-remote")
+        self.assertEqual(cfg["hosts"]["legacy"]["tmux_session"], "agentsec")
+        self.assertEqual(cfg["hosts"]["custom"]["tmux_session"], "work-sess")
         self.assertIn("~/.agentsec", cfg["codex_args"])
 
         # agy-secretary-settings.json updated
@@ -757,12 +763,17 @@ class MigrateScriptTests(unittest.TestCase):
         (remote_home / ".local" / "bin").mkdir(parents=True)
         os.symlink(str(self.fake_repo / "bin" / "claudesec"), str(remote_home / ".local" / "bin" / "claudesec"))
 
-        # Mock ssh that runs the remote command locally under remote_home + remote_bin
+        # Mock ssh that verifies `--` precedes target and runs the remote command locally under remote_home + remote_bin
         mock_ssh = self.root / "mock-ssh"
         _write_exec(
             mock_ssh,
             f"""#!/usr/bin/env bash
 set -euo pipefail
+if [ "$1" != "--" ]; then
+  echo "expected -- before ssh target, got: $1" >&2
+  exit 97
+fi
+shift
 target="$1"
 shift
 export HOME={str(remote_home)!r}
@@ -827,6 +838,26 @@ exec bash -c "$1"
         )
         self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
         self.assertIn("Already migrated: 0 changes needed", res2.stdout)
+
+    def test_remote_ssh_passes_double_dash_before_dash_prefixed_target(self):
+        argv_log = self.root / "ssh-argv.json"
+        mock_ssh = self.root / "mock-ssh-argv"
+        _write_exec(
+            mock_ssh,
+            f"""#!/usr/bin/env python3
+import json, pathlib, sys
+pathlib.Path({str(argv_log)!r}).write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
+""",
+        )
+        res = self._run(
+            "--remote=-oProxyCommand=evil",
+            "--dry-run",
+            extra_env={"AGENTSEC_MIGRATE_SSH": str(mock_ssh)},
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        argv = json.loads(argv_log.read_text(encoding="utf-8"))
+        self.assertEqual(argv[:2], ["--", "-oProxyCommand=evil"])
+        self.assertTrue(argv[2].startswith("bash -s --"))
 
 
 if __name__ == "__main__":

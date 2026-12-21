@@ -129,7 +129,7 @@ if [ -n "$REMOTE_TARGET" ]; then
     quoted_args="$quoted_args $q"
   done
   echo "[INFO] Running remote migration on $REMOTE_TARGET ..."
-  exec "$SSH_BIN" "$REMOTE_TARGET" "bash -s --$quoted_args" < "$0"
+  exec "$SSH_BIN" -- "$REMOTE_TARGET" "bash -s --$quoted_args" < "$0"
 fi
 
 if ! command -v python3 >/dev/null 2>&1; then
@@ -752,11 +752,16 @@ def migrate_state_files(state_dir: Path) -> None:
             out["tmux_session"] = "agentsec"
         if out.get("remote_tmux_session") == "claudesec-remote":
             out["remote_tmux_session"] = "agentsec-remote"
+        elif out.get("remote_tmux_session") == "claudesec":
+            out["remote_tmux_session"] = "agentsec"
         hosts = out.get("hosts")
         if isinstance(hosts, dict):
             for hcfg in hosts.values():
-                if isinstance(hcfg, dict) and hcfg.get("tmux_session") == "claudesec-remote":
-                    hcfg["tmux_session"] = "agentsec-remote"
+                if isinstance(hcfg, dict):
+                    if hcfg.get("tmux_session") == "claudesec-remote":
+                        hcfg["tmux_session"] = "agentsec-remote"
+                    elif hcfg.get("tmux_session") == "claudesec":
+                        hcfg["tmux_session"] = "agentsec"
         return out
 
     update_json_file(state_dir / "config.json", transform_config, "config.json", strict=True)

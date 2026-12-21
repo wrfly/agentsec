@@ -6,6 +6,29 @@ AGY_UP = re.compile(r"\? for shortcuts|(?:ctrl\+c|esc) to (?:interrupt|cancel)",
 AGY_TRUST = re.compile(r"Do you trust|Trust this (?:folder|workspace|directory)", re.I)
 
 
+def agy_trust_dialog(screen):
+    """True when the bottom of `screen` shows agy's workspace-trust modal dialog (not older
+    scrollback or tool output quoting 'Do you trust' above a live TUI prompt)."""
+    if not screen or not screen.strip():
+        return False
+    lines = [l.rstrip() for l in screen.splitlines() if l.strip()]
+    if not lines:
+        return False
+    if not any(AGY_TRUST.search(l) for l in lines[-12:]):
+        return False
+    box = _prompt_box(lines)
+    if box is not None:
+        top_i, box_lines, footer = box
+        if not DIALOG_FOOTER.search(footer):
+            return False
+        if not DIALOG_STRONG_FOOTER.search(footer) and box_lines[0].startswith(">") and _busy_above(lines, top_i):
+            return False
+        return True
+    if lines[-1].startswith(">") and _agy_interrupted_above(lines[:-1]):
+        return False
+    return True
+
+
 def agy_screen_up(screen):
     """True once agy's TUI is drawn on `screen` (idle or already running a turn), and not on a
     modal/trust dialog. Recognizes both agy's default footer (`AGY_UP`) and the bottom
@@ -13,7 +36,7 @@ def agy_screen_up(screen):
     replaces the default footer."""
     if not screen or not screen.strip():
         return False
-    if AGY_TRUST.search(screen) or screen_dialog(screen):
+    if agy_trust_dialog(screen) or screen_dialog(screen):
         return False
     if AGY_UP.search(screen.rstrip()):
         return True
@@ -351,12 +374,15 @@ def agy_latest_context_tokens(sid, size=1 << 18):
 _AGY_WATCH_CMD_RE = re.compile(r"(?:^|[/\s'\"])agentsec['\"]?\s+watch(?:\s|$)")
 _AGY_BG_START_RE = re.compile(r"\btask\s+id:\s*(\S+)", re.I)
 _AGY_BG_DESC_RE = re.compile(r"^Task Description:\s*(.+)$", re.M)
-_AGY_BG_DONE_RE = re.compile(r'Task id\s+"([^"]+)"\s+(?:finished|completed|failed|exited|cancelled|killed)', re.I)
+_AGY_BG_DONE_RE = re.compile(
+    r'Task id\s+"([^"]+)"\s+(?:(?:was|has\s+been)\s+)?(?:finished|completed|failed|exited|cancell?ed|killed)',
+    re.I,
+)
 _AGY_BG_STILL_RUNNING_RE = re.compile(r"\bstill\s+running\b", re.I)
 _AGY_BG_ALL_STOPPED_RE = re.compile(r"background tasks have been stopped", re.I)
 _AGY_MSG_HEADER_RE = re.compile(r"\bsender=(\S+)[^\n]*?\bcontent=([^\n]*)")
 _AGY_BG_STATUS_DONE_RE = re.compile(
-    r"^Task:\s*(\S+)\s*\nStatus:\s*(?:DONE|COMPLETED|FAILED|KILLED|CANCELLED|STOPPED)\b", re.M | re.I
+    r"^Task:\s*(\S+)\s*\nStatus:\s*(?:DONE|COMPLETED|FAILED|KILLED|CANCELL?ED|STOPPED)\b", re.M | re.I
 )
 
 
@@ -1061,7 +1087,7 @@ class Agy(Agent):
         return super().spawn_command(name, model, d, cfg)
 
     def answer_dialog(self, name, target, screen, host=None):
-        if AGY_TRUST.search(screen):
+        if agy_trust_dialog(screen):
             with contextlib.suppress(subprocess.CalledProcessError):
                 (host or session_host()).send_key(target, "Enter")
             time.sleep(1)
