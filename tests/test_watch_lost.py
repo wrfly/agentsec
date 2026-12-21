@@ -33,7 +33,7 @@ class WatchLost(unittest.TestCase):
         self.cs = load(self.home)
         (self.home / "secretary.session").write_text("sec\n")
         self.session = {"sessionId": "sec", "status": "idle", "statusUpdatedAt": (NOW - 3600) * 1000,
-                        "tmux": "claudesec:@0.%0"}
+                        "tmux": "agentsec:@0.%0"}
         self.cs.claude_sessions = lambda: [self.session]
         self.cs.secretary_pane = lambda sess: "%0"
         self.cs.claude_dir = lambda: self.home / "cc"
@@ -72,7 +72,7 @@ class WatchLost(unittest.TestCase):
         self.assertEqual(self.cs.check_watch(NOW), "typed")
         (line,) = self.typed()
         self.assertEqual(line[:3], ("send-keys", "-t", "%0"))
-        self.assertTrue(line[-1].startswith("[claudesec]"))
+        self.assertTrue(line[-1].startswith("[agentsec]"))
         self.assertTrue(line[-1].startswith(self.cs.NOT_USER))  # not taken for the user speaking
         self.assertEqual(self.keys[-1], ("send-keys", "-t", "%0", "Enter"))
         self.assertTrue(list(self.alerts.glob("*.txt")))  # left for the watcher that turn arms
@@ -208,7 +208,7 @@ class CheckerRestart(unittest.TestCase):
             self.cs.restart_if_updated(stamp - 1, 42)
         self.assertEqual(self.execs, [[sys.executable, str(self.cs.SELF), "lifecycle", "reminders", "42"]])
         self.execs.clear()
-        self.cs.SELF = Path(self.tmp.name) / "claudesec"
+        self.cs.SELF = Path(self.tmp.name) / "agentsec"
         self.cs.SELF.write_text("def broken(:\n")
         self.assertEqual(self.cs.restart_if_updated(0, 42), self.cs.code_stamp())
         self.assertEqual(self.execs, [])

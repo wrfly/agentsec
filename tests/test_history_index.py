@@ -1,5 +1,5 @@
 """Monthly sharding for history/INDEX.md, 50-entry hot window, summary truncation,
-backward-compatible readers, `claudesec history search|tail|reindex`, and `claudesec memory search`.
+backward-compatible readers, `agentsec history search|tail|reindex`, and `agentsec memory search`.
 
     PYTHONPATH=tests python3 -m unittest tests/test_history_index.py
 """
@@ -33,7 +33,7 @@ class HistoryIndexTests(unittest.TestCase):
     def _run_cli(self, *argv):
         out = io.StringIO()
         saved_argv = sys.argv
-        sys.argv = ["claudesec", *argv]
+        sys.argv = ["agentsec", *argv]
         try:
             with contextlib.redirect_stdout(out):
                 self.cs.main()
@@ -145,7 +145,7 @@ class HistoryIndexTests(unittest.TestCase):
         hist = self.home / "history"
         hist.mkdir(parents=True)
         legacy_lines = [
-            "# claudesec 历史索引",
+            "# agentsec 历史索引",
             "",
             self._make_line("2026-10-20", "proj", "old1", "DONE", "legacy one", ["fix"], "2026-10/2026-10-20-old1.md"),
             self._make_line("2026-11-05", "proj", "old2", "DONE", "为 boss：delegated legacy", ["delegated"], "2026-11/2026-11-05-old2.md"),
@@ -222,7 +222,7 @@ class HistoryIndexTests(unittest.TestCase):
 
         brief_zh = self.cs.secretary_startup_briefing()
         self.assertIn("历史索引最近 8 条", brief_zh)
-        self.assertIn("claudesec history search", brief_zh)
+        self.assertIn("agentsec history search", brief_zh)
         self.assertIn("· t12 ·", brief_zh)
         self.assertIn("· t05 ·", brief_zh)
         self.assertNotIn("· t04 ·", brief_zh)
@@ -234,7 +234,7 @@ class HistoryIndexTests(unittest.TestCase):
         self.cs.history_reindex(backup=False)
         brief_en = self.cs.secretary_startup_briefing()
         self.assertIn("The last 8 lines of the history index", brief_en)
-        self.assertIn("claudesec history search", brief_en)
+        self.assertIn("agentsec history search", brief_en)
         self.assertIn("· t12 ·", brief_en)
         bad_zh = [c for c in brief_en if "\u4e00" <= c <= "\u9fff"]
         self.assertEqual(bad_zh, [], f"unexpected Chinese in English briefing: {brief_en}")
@@ -257,7 +257,7 @@ class HistoryIndexTests(unittest.TestCase):
             legacy_entries.append(
                 self._make_line(d, "atlas", f"job{i:02d}", "DONE", f"detail {i:02d} " + ("x" * 100), ["feat"], f"{m}/{d}-job{i:02d}.md")
             )
-        (hist / "INDEX.md").write_text("# claudesec 历史索引\n\n" + "\n".join(legacy_entries) + "\n")
+        (hist / "INDEX.md").write_text("# agentsec 历史索引\n\n" + "\n".join(legacy_entries) + "\n")
 
         # Add an unindexed frontmatter archive file AND a hand-written non-frontmatter note
         (hist / "2026-10" / "2026-10-25-orphan.md").write_text(
@@ -308,7 +308,7 @@ class HistoryIndexTests(unittest.TestCase):
         hist.mkdir(parents=True)
         # First test fallback on un-sharded legacy INDEX.md
         legacy = [
-            "# claudesec 历史索引",
+            "# agentsec 历史索引",
             "",
             self._make_line("2026-10-20", "alert-atlas", "badpod-a", "DONE",
                             "BadPod migration P99 analysis " + ("extra " * 30), ["badpod", "p99"],
@@ -320,7 +320,7 @@ class HistoryIndexTests(unittest.TestCase):
                             "为 boss：delegated BadPod check", ["badpod", "delegated"],
                             "2026-11/2026-11-06-del1.md"),
             self._make_line("2026-12-15", "cmux", "hist-w", "DONE",
-                            "Slim history index and search CLI", ["claudesec", "history"],
+                            "Slim history index and search CLI", ["agentsec", "history"],
                             "2026-12/2026-12-15-hist-w.md"),
         ]
         (hist / "INDEX.md").write_text("\n".join(legacy) + "\n")
@@ -386,7 +386,7 @@ class HistoryIndexTests(unittest.TestCase):
         mem = self.home / "memory"
         mem.mkdir(parents=True)
         (mem / "INDEX.md").write_text(
-            "# ClaudeSec 本机记忆索引\n\n"
+            "# AgentSec 本机记忆索引\n\n"
             "- [Bad Pod 策略与现状](badpod-policy.md) — 弱信号轮换(<2倍)直挡，US-TTP gowallet留dry_run\n"
             "- [环境与发版策略](deploy-policy.md) — alert-atlas PPE直发，prod同步暂停\n"
             "- [已删链接测试](ghost-note.md) — 只在索引里的孤立记录 keyword_orphan\n"
@@ -422,12 +422,12 @@ class HistoryIndexTests(unittest.TestCase):
 
     def test_prompts_guide_to_history_and_memory_search(self):
         sec_text = (self.cs.PROMPTS / "secretary.md").read_text()
-        self.assertIn("claudesec history search", sec_text)
-        self.assertIn("claudesec history tail", sec_text)
-        self.assertIn("claudesec memory search", sec_text)
+        self.assertIn("agentsec history search", sec_text)
+        self.assertIn("agentsec history tail", sec_text)
+        self.assertIn("agentsec memory search", sec_text)
         self.assertIn("不要用文件读取工具整读 `history/INDEX.md`", sec_text)
         rev_text = (self.cs.PROMPTS / "review.md").read_text()
-        self.assertIn("claudesec history search", rev_text)
+        self.assertIn("agentsec history search", rev_text)
 
     def test_config_overrides_and_english_cli_outputs(self):
         (self.home / "config.json").write_text(json.dumps({
@@ -483,11 +483,11 @@ class HistoryIndexTests(unittest.TestCase):
             "if pid_idx % 2 == 0:\n"
             "    mod.history_reindex(backup=False)\n"
         )
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTIGRAVITY_", "CLAUDESEC_"))}
-        env["CLAUDESEC_HOME"] = str(self.home)
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTIGRAVITY_", "AGENTSEC_"))}
+        env["AGENTSEC_HOME"] = str(self.home)
         procs = [
             subprocess.Popen(
-                [sys.executable, "-c", worker_code, str(repo_root / "bin" / "claudesec"), str(self.home), str(idx)],
+                [sys.executable, "-c", worker_code, str(repo_root / "bin" / "agentsec"), str(self.home), str(idx)],
                 env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
             for idx in range(6)
@@ -516,7 +516,7 @@ class HistoryIndexTests(unittest.TestCase):
         hist = self.home / "history"
         hist.mkdir(parents=True)
         legacy_lines = [
-            "# claudesec 历史索引",
+            "# agentsec 历史索引",
             "",
             self._make_line("2026-10-20", "cmux", "mention1", "DONE",
                             "设计文档提到 ## 月度索引 和 ## Monthly indexes 标题", ["plan"],
@@ -543,7 +543,7 @@ class HistoryIndexTests(unittest.TestCase):
         hist2 = tmp2 / "history"
         hist2.mkdir(parents=True)
         (hist2 / "INDEX.md").write_text(
-            "# claudesec 历史索引\n\n## 月度索引\n"
+            "# agentsec 历史索引\n\n## 月度索引\n"
             + self._make_line("2026-10-12", "cmux", "orphan-top", "DONE", "still here", ["fix"],
                               "2026-10/2026-10-12-orphan-top.md") + "\n",
             encoding="utf-8",
@@ -558,7 +558,7 @@ class HistoryIndexTests(unittest.TestCase):
         hist = self.home / "history"
         hist.mkdir(parents=True)
         (hist / "INDEX.md").write_text(
-            "# claudesec 历史索引\n\n"
+            "# agentsec 历史索引\n\n"
             "- malformed line without arrow or separators\n"
             + self._make_line("2026-11-01", "proj", "good1", "DONE", "ok1", ["fix"], "2026-11/2026-11-01-good1.md") + "\n",
             encoding="utf-8",
@@ -589,7 +589,7 @@ class HistoryIndexTests(unittest.TestCase):
         hist = self.home / "history"
         hist.mkdir(parents=True)
         (hist / "INDEX.md").write_text(
-            "# claudesec 历史索引\n\n"
+            "# agentsec 历史索引\n\n"
             + self._make_line("2026-11-02", "proj", "cross", "DONE", "re-archived oct worker", ["fix"],
                               "2026-10/2026-10-29-cross.md") + "\n"
             + self._make_line("2026-11-05", "proj", "novw", "DONE", "nov worker", ["feat"],

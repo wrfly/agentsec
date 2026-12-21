@@ -31,7 +31,7 @@ class ReviewEvery(unittest.TestCase):
         return self.cs.first_sight_today()
 
     def test_no_review_on_record_is_due(self):
-        self.assertIn("claudesec review", self.first())
+        self.assertIn("agentsec review", self.first())
 
     def test_within_three_days_no_review(self):
         for days in (0, 1, 2):
@@ -43,11 +43,11 @@ class ReviewEvery(unittest.TestCase):
         for days in (3, 10):
             with self.subTest(days=days):
                 self.reviewed(days)
-                self.assertIn("claudesec review", self.first())
+                self.assertIn("agentsec review", self.first())
 
     def test_only_the_first_message_of_the_day(self):
         self.reviewed(5)
-        self.assertIn("claudesec review", self.first())
+        self.assertIn("agentsec review", self.first())
         self.assertIsNone(self.cs.first_sight_today())
 
     def test_old_backups_count_when_there_is_no_date_file(self):
@@ -63,12 +63,12 @@ class ReviewEvery(unittest.TestCase):
         self.cs.stale_lines = lambda found: ["- #1 old"]
         context = self.first()
         self.assertIn("[sweep]", context)
-        self.assertNotIn("claudesec review", context)
+        self.assertNotIn("agentsec review", context)
 
     def test_setting(self):
         self.reviewed(1)
         (self.home / "config.json").write_text(json.dumps({"language": "en", "review_every_days": 1}))
-        self.assertIn("claudesec review", self.first())
+        self.assertIn("agentsec review", self.first())
         (self.home / "config.json").write_text(json.dumps({"language": "en", "review_every_days": 0}))
         (self.home / "review-last.date").unlink()
         self.assertIsNone(self.first())

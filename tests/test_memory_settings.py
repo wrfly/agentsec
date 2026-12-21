@@ -110,8 +110,8 @@ class MemorySettings(unittest.TestCase):
         for agent in ("claude", "agy"):
             text = self.cs.secretary_prompt(agent=agent).read_text()
             self.assertNotIn("{{MEMORY}}", text, agent)
-            self.assertNotIn("$CLAUDESEC_HOME", text, agent)
-            self.assertNotIn("~/.claudesec/memory", text, agent)
+            self.assertNotIn("$AGENTSEC_HOME", text, agent)
+            self.assertNotIn("~/.agentsec/memory", text, agent)
             self.assertIn(str(self.cs.secretary_memory_dir(agent).resolve()), text, agent)
 
     def test_the_prompt_resolves_a_linked_memory_dir(self):
@@ -138,25 +138,25 @@ class MemorySettings(unittest.TestCase):
     def test_a_custom_home_is_what_the_prompt_carries(self):
         home = self.dir("custom")
         (self.config / "projects").mkdir()
-        saved = os.environ.get("CLAUDESEC_HOME")
+        saved = os.environ.get("AGENTSEC_HOME")
         cs = load(home)
         try:
             text = cs.secretary_prompt(agent="claude").read_text()
             self.assertIn(str(cs.secretary_memory_dir("claude").resolve()), text)
-            self.assertNotIn("$CLAUDESEC_HOME", text)
+            self.assertNotIn("$AGENTSEC_HOME", text)
         finally:
             if saved is not None:
-                os.environ["CLAUDESEC_HOME"] = saved
+                os.environ["AGENTSEC_HOME"] = saved
 
     def test_secretary_env_names_the_home(self):
-        """Claudesec started without CLAUDESEC_HOME still hands one to the secretary."""
-        saved = os.environ.pop("CLAUDESEC_HOME", None)
+        """AgentSec started without AGENTSEC_HOME still hands one to the secretary."""
+        saved = os.environ.pop("AGENTSEC_HOME", None)
         try:
             env = self.cs.secretary_env()
         finally:
             if saved is not None:
-                os.environ["CLAUDESEC_HOME"] = saved
-        self.assertEqual(env["CLAUDESEC_HOME"], str(self.cs.HOME))
+                os.environ["AGENTSEC_HOME"] = saved
+        self.assertEqual(env["AGENTSEC_HOME"], str(self.cs.HOME))
         self.assertEqual(env["CLAUDE_CODE_DISABLE_AGENT_VIEW"], "1")
 
 

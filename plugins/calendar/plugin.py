@@ -1,19 +1,19 @@
 """Calendar: read schedules and OOO, avoid conflicts, defer secretary reminders on leave.
 
-    claudesec plugin calendar today [--json]
-    claudesec plugin calendar range START [END] [--days N] [--json]
-    claudesec plugin calendar ooo [--days N] [--json]
-    claudesec plugin calendar freebusy [START] [END] [--work-hours HH:MM-HH:MM] [--min-minutes N] [--user-id ID] [--json]
-    claudesec plugin calendar search QUERY [--start ...] [--end ...] [--days N] [--json]
-    claudesec plugin calendar check [--dry-run] [--days N]
-    claudesec plugin calendar create ...   (L3 reserved; disabled by default)
+    agentsec plugin calendar today [--json]
+    agentsec plugin calendar range START [END] [--days N] [--json]
+    agentsec plugin calendar ooo [--days N] [--json]
+    agentsec plugin calendar freebusy [START] [END] [--work-hours HH:MM-HH:MM] [--min-minutes N] [--user-id ID] [--json]
+    agentsec plugin calendar search QUERY [--start ...] [--end ...] [--days N] [--json]
+    agentsec plugin calendar check [--dry-run] [--days N]
+    agentsec plugin calendar create ...   (L3 reserved; disabled by default)
 
-Config: $CLAUDESEC_HOME/calendar.json
+Config: $AGENTSEC_HOME/calendar.json
     {"provider": "lark"}                 (uses local `lark-cli --as user`, read-only)
     {"provider": "ics", "ics": {"path": "~/calendar.ics"}}
     {"provider": "command", "command": {"events": ["/path/to/fetch.sh", "{start}", "{end}"]}}
 
-Enable: ln -s <repo>/plugins/calendar ~/.claudesec/plugins/calendar
+Enable: ln -s <repo>/plugins/calendar ~/.agentsec/plugins/calendar
 """
 import contextlib
 import datetime as dt
@@ -125,7 +125,7 @@ def weekday_label(d):
 
 def setup_text(path):
     return tr(
-        f"""日历插件还没配置（{path} 不存在）。写入配置后运行 `claudesec plugin calendar check` 验证：
+        f"""日历插件还没配置（{path} 不存在）。写入配置后运行 `agentsec plugin calendar check` 验证：
 1. 飞书（调用本机 `lark-cli --as user`，只读）：
    cat > {path} <<'EOF'
    {{"provider": "lark"}}
@@ -138,7 +138,7 @@ def setup_text(path):
    cat > {path} <<'EOF'
    {{"provider": "command", "command": {{"events": ["/path/to/cal.sh", "{{start}}", "{{end}}"]}}}}
    EOF""",
-        f"""Calendar plugin is not configured ({path} does not exist). Create the config and run `claudesec plugin calendar check`:
+        f"""Calendar plugin is not configured ({path} does not exist). Create the config and run `agentsec plugin calendar check`:
 1. Lark (uses local `lark-cli --as user`, read-only):
    cat > {path} <<'EOF'
    {{"provider": "lark"}}
@@ -828,7 +828,7 @@ class IcsBackend(CalendarBackend):
             if parsed.scheme not in ("http", "https"):
                 raise Failed(tr(f"ICS URL 只支持 http(s)：{parsed.scheme}://",
                                 f"ICS URL must be http(s), got {parsed.scheme}://"))
-            req = urllib.request.Request(ic["url"], headers={"User-Agent": "claudesec-calendar/1"})
+            req = urllib.request.Request(ic["url"], headers={"User-Agent": "agentsec-calendar/1"})
             try:
                 with urllib.request.urlopen(req, timeout=ic["timeout"]) as r:
                     return r.read().decode("utf-8", errors="replace"), f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
@@ -1133,11 +1133,11 @@ def guard_write_event(conf, *, title, start, end, attendees=(), confirmed_by_use
     if not w.get("enabled", False):
         raise Failed(tr(
             "L3 写日程接口默认关闭（当前只读模式）。如需启用：\n"
-            "1. 在 ~/.claudesec/calendar.json 中显式设置 \"write\": {\"enabled\": true, \"require_confirmation\": true}\n"
+            "1. 在 ~/.agentsec/calendar.json 中显式设置 \"write\": {\"enabled\": true, \"require_confirmation\": true}\n"
             "2. 为日历后端单独开通写权限（例如 lark-cli 需额外授权 calendar:calendar.event:create）\n"
             "3. 写日程前（尤其含其他参会人）必须先经用户确认标题、起止时间与参会人",
             "L3 calendar write is disabled by default (read-only mode). To enable in the future:\n"
-            "1. Set \"write\": {\"enabled\": true, \"require_confirmation\": true} in ~/.claudesec/calendar.json\n"
+            "1. Set \"write\": {\"enabled\": true, \"require_confirmation\": true} in ~/.agentsec/calendar.json\n"
             "2. Grant write scopes to the calendar backend separately\n"
             "3. Always confirm title, start/end time and attendees with the user before creating an event",
         ))
@@ -1196,8 +1196,8 @@ def format_daily_context(conf, events, now_dt):
         for ev in today_events[:12]:
             lines.append(format_event_line(ev, show_date=False))
         if len(today_events) > 12:
-            lines.append(tr(f"- （其余 {len(today_events) - 12} 条见 `claudesec plugin calendar today`）",
-                            f"- ({len(today_events) - 12} more via `claudesec plugin calendar today`)"))
+            lines.append(tr(f"- （其余 {len(today_events) - 12} 条见 `agentsec plugin calendar today`）",
+                            f"- ({len(today_events) - 12} more via `agentsec plugin calendar today`)"))
     else:
         lines.append(tr("- 今日无日程", "- No events today"))
     if ooo_events:
@@ -1222,7 +1222,7 @@ def format_daily_context(conf, events, now_dt):
     return text
 
 
-# ---------- claudesec plugin hooks ----------
+# ---------- agentsec plugin hooks ----------
 
 def remind_check(cfg, reminder):
     """L1 hook: check conflicts when scheduling or moving a `secretary` reminder (read-only advice)."""
@@ -1246,9 +1246,9 @@ def remind_check(cfg, reminder):
         nxt = next_workday_after(due_dt, all_ooo, conf["workdays"])
         notes.append(tr(
             f"[日历提示] {reminder['id']} 撞上休假「{ooo_hits[0]['summary']}」，建议改期到复工日："
-            f"`claudesec remind --move {reminder['id']} \"{nxt:%Y-%m-%d %H:%M}\"`",
+            f"`agentsec remind --move {reminder['id']} \"{nxt:%Y-%m-%d %H:%M}\"`",
             f"[calendar] {reminder['id']} hits OOO \"{ooo_hits[0]['summary']}\"; suggested reschedule: "
-            f"`claudesec remind --move {reminder['id']} \"{nxt:%Y-%m-%d %H:%M}\"`",
+            f"`agentsec remind --move {reminder['id']} \"{nxt:%Y-%m-%d %H:%M}\"`",
         ))
     elif busy_hits:
         ev = busy_hits[0]
@@ -1256,9 +1256,9 @@ def remind_check(cfg, reminder):
                      else tr("，暂定", ", tentative") if ev["rsvp"] == "tentative" else "")
         notes.append(tr(
             f"[日历提示] {reminder['id']} 撞上日程「{ev['summary']}」"
-            f"（{ev['start']:%H:%M}–{ev['end']:%H:%M}{rsvp_note}），如需避开可用 `claudesec remind --move {reminder['id']} <时间>`。",
+            f"（{ev['start']:%H:%M}–{ev['end']:%H:%M}{rsvp_note}），如需避开可用 `agentsec remind --move {reminder['id']} <时间>`。",
             f"[calendar] {reminder['id']} overlaps \"{ev['summary']}\" "
-            f"({ev['start']:%H:%M}-{ev['end']:%H:%M}{rsvp_note}); reschedule with `claudesec remind --move {reminder['id']} <WHEN>` if needed.",
+            f"({ev['start']:%H:%M}-{ev['end']:%H:%M}{rsvp_note}); reschedule with `agentsec remind --move {reminder['id']} <WHEN>` if needed.",
         ))
     return "\n".join(notes)
 
@@ -1314,7 +1314,7 @@ def watchdog_tick(cfg, *, backend=None, now_t=None, force=False):
                   last_error=f"{type(e).__name__}: {e}")
         with contextlib.suppress(OSError):
             atomic_write_json(state_path(), st)
-        print(f"claudesec plugin calendar: watchdog sync failed: {e}", file=sys.stderr)
+        print(f"agentsec plugin calendar: watchdog sync failed: {e}", file=sys.stderr)
         return []
 
 
@@ -1324,19 +1324,19 @@ def prompt(cfg, who):
     return tr(
         """## 日历与日程联动
 
-已启用 `calendar` 插件（只读优先），查询命令：`claudesec plugin calendar today | range | ooo | freebusy | search | check`。
-- **设 `secretary` 提醒前先看日程**：给用户本人（`target=secretary`）设提醒前先看今日/目标日日程与未来休假；撞会议或撞休假时主动避开，或用 `claudesec remind --move rN <时间>` 保留编号改期。给 worker 的后台定时任务不受用户休假影响。
+已启用 `calendar` 插件（只读优先），查询命令：`agentsec plugin calendar today | range | ooo | freebusy | search | check`。
+- **设 `secretary` 提醒前先看日程**：给用户本人（`target=secretary`）设提醒前先看今日/目标日日程与未来休假；撞会议或撞休假时主动避开，或用 `agentsec remind --move rN <时间>` 保留编号改期。给 worker 的后台定时任务不受用户休假影响。
 - **休假自动顺延**：后台定期扫描未来 14 天休假，仅对 `target=secretary` 撞休假的提醒自动顺延到复工首个工作日同一时间并通知一行；收到顺延通知后顺手转告用户一行即可，无需反复弹窗确认。
-- **引用日程前先实时核对**：每日注入的今日日程只是当时快照，会议可能已取消或改期；过了一段时间后向用户提会议时间、发会前联动提醒或排提醒前，先跑 `claudesec plugin calendar today`（或 `range`）核对最新日程，不直接引用旧摘要。
+- **引用日程前先实时核对**：每日注入的今日日程只是当时快照，会议可能已取消或改期；过了一段时间后向用户提会议时间、发会前联动提醒或排提醒前，先跑 `agentsec plugin calendar today`（或 `range`）核对最新日程，不直接引用旧摘要。
 - **只做「日程 × 手头任务」的关联提醒**：只提醒与手头 worker / 决策队列 / 待办（notices）相关的事项（例如会前关联材料还没交卷、休假前有哪些待定队列需今天拍板）；**不要**复刻日历 App 自带的普通会前弹窗提醒。
 - **写日程（L3）默认关闭**：不要擅自尝试创建/修改外部日程；即便未来开启写开关，也必须先向用户明确确认标题、起止时间与参会人。
 """,
         """## Calendar Integration
 
-The `calendar` plugin is enabled (read-only by default). Commands: `claudesec plugin calendar today | range | ooo | freebusy | search | check`.
-- **Check before scheduling `secretary` reminders**: before setting a reminder for the user (`target=secretary`), check meetings and OOO; avoid conflicts or reschedule in place with `claudesec remind --move rN <WHEN>`. Worker background reminders are unaffected by the user's leave.
+The `calendar` plugin is enabled (read-only by default). Commands: `agentsec plugin calendar today | range | ooo | freebusy | search | check`.
+- **Check before scheduling `secretary` reminders**: before setting a reminder for the user (`target=secretary`), check meetings and OOO; avoid conflicts or reschedule in place with `agentsec remind --move rN <WHEN>`. Worker background reminders are unaffected by the user's leave.
 - **Auto-deferral on leave**: the background scanner checks upcoming OOO and automatically moves colliding `target=secretary` reminders to the next workday at the same time (leaving worker reminders intact), sending a one-line notice.
-- **Verify live schedule before citing it**: the daily injected schedule is only a point-in-time snapshot and events may be canceled or moved; before citing meeting times, sending prep alerts, or scheduling reminders later in the day, run `claudesec plugin calendar today` (or `range`) instead of quoting the stale summary.
+- **Verify live schedule before citing it**: the daily injected schedule is only a point-in-time snapshot and events may be canceled or moved; before citing meeting times, sending prep alerts, or scheduling reminders later in the day, run `agentsec plugin calendar today` (or `range`) instead of quoting the stale summary.
 - **Only correlate schedule with active work**: only flag links with workers, decision queue, or notices (e.g. prep work not done before a review, or pending decisions before leave). Do **not** duplicate normal pre-meeting reminders that the calendar app already sends.
 - **L3 write is disabled by default**: do not try to create or edit external calendar events unless explicitly enabled and confirmed with the user (title, time, attendees).
 """,
@@ -1555,16 +1555,16 @@ def run(fn):
         try:
             fn(args)
         except Failed as e:
-            print(f"claudesec plugin calendar: {e}", file=sys.stderr)
+            print(f"agentsec plugin calendar: {e}", file=sys.stderr)
             sys.exit(1)
         except Exception as e:
-            print(f"claudesec plugin calendar: {type(e).__name__}: {e}", file=sys.stderr)
+            print(f"agentsec plugin calendar: {type(e).__name__}: {e}", file=sys.stderr)
             sys.exit(1)
     return go
 
 
 def commands(sub):
-    """claudesec plugin calendar today|range|ooo|freebusy|search|check|create"""
+    """agentsec plugin calendar today|range|ooo|freebusy|search|check|create"""
     s = sub.add_parser("today", help="today's schedule")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=run(cmd_today))

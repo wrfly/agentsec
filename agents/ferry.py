@@ -1,7 +1,7 @@
 # Ferry workers: Claude Code on ByteDance's Ferry gateway, which serves TRAE's internal models
 # (GPT-6.2, DeepSeek, GLM, Doubao…) over Anthropic's Messages protocol from this machine. The
 # models are Claude Code IDs (claude-gpt-6-2-sol, claude-deepseek-v4-1-flash…; `ferry models`
-# lists them). Loaded into bin/claudesec after ark.py (see agents/README.md).
+# lists them). Loaded into bin/agentsec after ark.py (see agents/README.md).
 
 FERRY_PORT = 8790
 

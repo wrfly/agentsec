@@ -23,7 +23,7 @@ class TtadkSecretary(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.home = self.root / "state"
         self.home.mkdir()
-        self.saved_env = {k: os.environ.get(k) for k in ("CLAUDE_CONFIG_DIR", "CLAUDESEC_SECRETARY_AGENT")}
+        self.saved_env = {k: os.environ.get(k) for k in ("CLAUDE_CONFIG_DIR", "AGENTSEC_SECRETARY_AGENT")}
         for k in self.saved_env:
             os.environ.pop(k, None)
         os.environ["CLAUDE_CONFIG_DIR"] = str(self.root / "claude")
@@ -31,7 +31,7 @@ class TtadkSecretary(unittest.TestCase):
         self.cs.fresh_prompt = lambda: []
         self.cs.has_session = lambda name: True
         self.cs.secretary_pane = lambda sess: "%286"
-        self.cs.secretary_runs_claudesec = lambda sess, pane: True
+        self.cs.secretary_runs_agentsec = lambda sess, pane: True
         self.cs.arrange_dashboard = lambda sess: None
         self.cs.extended_keys = lambda: None
         self.cs.claude_sessions = lambda: []
@@ -91,7 +91,7 @@ class TtadkSecretary(unittest.TestCase):
         self.assertEqual(self.cs.secretary_agent(override="claude"), "claude")
         self.config(secretary_agent="claude")
         self.assertEqual(self.cs.secretary_agent(), "claude")
-        os.environ["CLAUDESEC_SECRETARY_AGENT"] = "ttadk"
+        os.environ["AGENTSEC_SECRETARY_AGENT"] = "ttadk"
         self.assertEqual(self.cs.secretary_agent(), "ttadk")
         with self.assertRaises(SystemExit) as cm:
             self.cs.secretary_agent(override="nope")
@@ -116,7 +116,7 @@ class TtadkSecretary(unittest.TestCase):
         self.assertIn("--settings", argv)
         self.assertEqual(argv[argv.index("--settings") + 1], str(self.home / "secretary-settings.json"))
         self.assertIn("--append-system-prompt-file", argv)
-        self.assertIn("Bash(claudesec *)", argv)
+        self.assertIn("Bash(agentsec *)", argv)
         self.assertEqual(argv.index("-n"), 6)  # every claude argument follows the launcher's `--`
 
     def test_ttadk_secretary_resume_comes_after_the_separator(self):
@@ -172,7 +172,7 @@ class TtadkSecretary(unittest.TestCase):
     def test_secretary_agent_override_reaches_the_respawned_run(self):
         self.config(secretary_agent="claude")
         out = io.StringIO()
-        with mock.patch("sys.argv", ["claudesec", "start", "--restart", "-d", "--secretary-agent", "ttadk"]), \
+        with mock.patch("sys.argv", ["agentsec", "start", "--restart", "-d", "--secretary-agent", "ttadk"]), \
                 contextlib.redirect_stdout(out):
             self.cs.main()
         respawn = next(c for c in self.calls if c[0] == "respawn-pane")

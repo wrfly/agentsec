@@ -1,5 +1,5 @@
 """Workers done over an hour ago with nothing of theirs waiting in the queue are marked「[收尾]」
-in `claudesec status` and the progress pane, for the secretary to close or shelve.
+in `agentsec status` and the progress pane, for the secretary to close or shelve.
 
     python3 -m unittest discover -s tests
 """

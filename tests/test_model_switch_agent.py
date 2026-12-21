@@ -1,4 +1,4 @@
-"""`claudesec model` / `wake --model` move a Claude Code conversation between plain Claude Code,
+"""`agentsec model` / `wake --model` move a Claude Code conversation between plain Claude Code,
 `ttadk claude`, and ARK by the model (2026-11-12: workers on ttadk + deepseek switched to
 claude-opus-5-5 kept ttadk, which refused the model); a failed wake closes its window; --effort
 reaches `claude --effort`; a wake with nothing on a socket stdin doesn't wait on it.

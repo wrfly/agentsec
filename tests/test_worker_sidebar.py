@@ -68,10 +68,10 @@ class WorkerSidebarTests(unittest.TestCase):
             {
                 "step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE",
                 "model": "gemini-4-neon-medium",
-                "thinking": "Checking bin/claudesec dashboard layout first.",
+                "thinking": "Checking bin/agentsec dashboard layout first.",
                 "tool_calls": [
                     {"name": "update_steps", "args": {"steps": steps_payload}},
-                    {"name": "read_file", "args": {"Path": '"/repo/bin/claudesec"'}},
+                    {"name": "read_file", "args": {"Path": '"/repo/bin/agentsec"'}},
                 ],
             },
             {
@@ -92,7 +92,7 @@ class WorkerSidebarTests(unittest.TestCase):
         self.assertEqual(plan["steps"][2], {"status": "pending", "title": "Run full test suite"})
         self.assertIn("Running unit tests", plan["thinking"])
         self.assertEqual(plan["actions"][0]["tool"], "read_file")
-        self.assertEqual(plan["actions"][0]["detail"], "claudesec")
+        self.assertEqual(plan["actions"][0]["detail"], "agentsec")
         self.assertEqual(plan["actions"][-1]["tool"], "run_command")
         self.assertEqual(plan["actions"][-1]["detail"], "Run unit tests")
         self.assertEqual(plan["actions"][-1]["status"], "RUNNING")
@@ -173,13 +173,13 @@ class WorkerSidebarTests(unittest.TestCase):
                     {"status": "done", "title": "Design layout"},
                     {"status": "in_progress", "title": "Write tests"},
                 ])}},
-                {"name": "edit_file", "args": {"Path": '"/repo/bin/claudesec"'}},
+                {"name": "edit_file", "args": {"Path": '"/repo/bin/agentsec"'}},
             ],
         }])
         (self.home / "registry.json").write_text(json.dumps({"focus": "w1", "workers": {
             "w1": {
                 "status": "PROGRESS", "agent": "agy", "model": "gemini-4-neon-medium",
-                "dir": "/tmp/claudesec", "task": "Add worker sidebar", "window": "@5",
+                "dir": "/tmp/agentsec", "task": "Add worker sidebar", "window": "@5",
                 "session": sid, "started_at": self.cs.now(),
             },
         }}))
@@ -249,7 +249,7 @@ class WorkerSidebarTests(unittest.TestCase):
         def fake_tmux_with_sb(*args, **kw):
             calls.append(args)
             if args[0] == "list-panes":
-                return "%10|worker|0|agy\n%11|worker-sidebar|1|claudesec sidebar show w1\n"
+                return "%10|worker|0|agy\n%11|worker-sidebar|1|agentsec sidebar show w1\n"
             if args[0] == "display" and "#{window_width}" in args:
                 return "160"
             return ""
@@ -265,7 +265,7 @@ class WorkerSidebarTests(unittest.TestCase):
         def fake_tmux(*args, **kw):
             calls.append(args)
             if args[0] == "list-panes":
-                return "%10|worker|0|agy\n%11|worker-sidebar|1|claudesec sidebar show w1\n"
+                return "%10|worker|0|agy\n%11|worker-sidebar|1|agentsec sidebar show w1\n"
             if args[0] == "capture-pane":
                 return "worker prompt >\n"
             if args[0] == "display" and "#{pane_dead}" in args:
@@ -313,7 +313,7 @@ class WorkerSidebarTests(unittest.TestCase):
         (self.home / "registry.json").write_text(json.dumps({"focus": "rw1", "workers": {
             "rw1": {
                 "status": "PROGRESS", "agent": "agy", "model": "default",
-                "dir": "/home/dev/github/claudesec", "task": "Fix remote sidebar",
+                "dir": "/home/dev/github/agentsec", "task": "Fix remote sidebar",
                 "window": "@14", "local_window": "@local-4",
                 "host": "dev@51.161.160.169", "host_alias": "syd",
                 "session": "conv-remote-1", "started_at": self.cs.now(),
@@ -388,7 +388,7 @@ class WorkerSidebarTests(unittest.TestCase):
 
         w_entry = {
             "status": "PROGRESS", "agent": "agy", "model": "gemini-4-neon-high",
-            "dir": "/home/dev/github/claudesec", "task": "Busy remote worker",
+            "dir": "/home/dev/github/agentsec", "task": "Busy remote worker",
             "window": "@14", "local_window": "@local-4",
             "host": "dev@51.161.160.169", "host_alias": "syd",
             "session": "conv-busy-1", "started_at": cs.now(),

@@ -1,6 +1,6 @@
 # Antigravity CLI (`agy`) workers and shared helpers: protobuf usage parsing from per-conversation
 # SQLite DBs, named-group ~/.gemini/config/hooks.json installation, and cached weekly quota lookup.
-# Loaded into bin/claudesec (see agents/README.md).
+# Loaded into bin/agentsec (see agents/README.md).
 
 AGY_UP = re.compile(r"\? for shortcuts|(?:ctrl\+c|esc) to (?:interrupt|cancel)", re.I)
 AGY_TRUST = re.compile(r"Do you trust|Trust this (?:folder|workspace|directory)", re.I)
@@ -118,7 +118,7 @@ def agy_hooks_file():
 
 def install_agy_hook_group(group_name, group_spec):
     """Write one named hook group into agy's ~/.gemini/config/hooks.json without touching other
-    groups (user hooks, or the other claudesec group). Backs up before changing."""
+    groups (user hooks, or the other agentsec group). Backs up before changing."""
     path = agy_hooks_file()
     if not path:
         return
@@ -132,8 +132,8 @@ def install_agy_hook_group(group_name, group_spec):
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     if old:
-        (path.parent / f"{path.name}.bak-claudesec-{int(time.time())}").write_text(old)
-    tmp = path.with_suffix(".claudesec-tmp")
+        (path.parent / f"{path.name}.bak-agentsec-{int(time.time())}").write_text(old)
+    tmp = path.with_suffix(".agentsec-tmp")
     tmp.write_text(new)
     tmp.replace(path)
 
@@ -178,8 +178,8 @@ def agy_user_text(content):
 def agy_newest_user_input(sid, size=1 << 18):
     """(step index, words) of the newest USER_INPUT step in an agy conversation's transcript, or
     (None, ""): the last thing the user actually sent. A turn something else started — a background
-    command of an earlier turn finishing, which is how `claudesec watch` hands over a report, an
-    alert or an idle nudge; claudesec typing a rescue line; a timer firing — writes no USER_INPUT
+    command of an earlier turn finishing, which is how `agentsec watch` hands over a report, an
+    alert or an idle nudge; agentsec typing a rescue line; a timer firing — writes no USER_INPUT
     step of its own, so the newest one stays the user's older message."""
     path = agy_transcript(sid)
     if path is None:
@@ -348,7 +348,7 @@ def agy_latest_context_tokens(sid, size=1 << 18):
     return 0
 
 
-_AGY_WATCH_CMD_RE = re.compile(r"(?:^|[/\s'\"])claudesec['\"]?\s+watch(?:\s|$)")
+_AGY_WATCH_CMD_RE = re.compile(r"(?:^|[/\s'\"])agentsec['\"]?\s+watch(?:\s|$)")
 _AGY_BG_START_RE = re.compile(r"\btask\s+id:\s*(\S+)", re.I)
 _AGY_BG_DESC_RE = re.compile(r"^Task Description:\s*(.+)$", re.M)
 _AGY_BG_DONE_RE = re.compile(r'Task id\s+"([^"]+)"\s+(?:finished|completed|failed|exited|cancelled|killed)', re.I)
@@ -385,7 +385,7 @@ def agy_payload_background_tasks(data):
 
 def agy_background_tasks(sid, since_iso=None):
     """Active non-watch, non-daemon background tasks recorded in an agy conversation's transcript.jsonl.
-    Excludes `claudesec watch` (which every agy worker keeps armed for messages), `IsDaemon` commands,
+    Excludes `agentsec watch` (which every agy worker keeps armed for messages), `IsDaemon` commands,
     and recurring `schedule` crons (`CronExpression`), and ignores tasks created before `since_iso`.
     One-shot timers (`schedule` with `DurationSeconds`) are cleared when their wakeup `SYSTEM_MESSAGE`
     arrives (even though timer messages carry the prompt text without a `finished` keyword) or when
@@ -1037,9 +1037,9 @@ class Agy(Agent):
             initial_path = remote["initial_md"] if (remote and remote.get("initial_md")) else (d / "initial.md")
             args += ["-i", pointer_message(initial_path)]
         if remote:
-            env_parts = [f"CLAUDESEC_WORKER={shlex.quote(name)}"]
+            env_parts = [f"AGENTSEC_WORKER={shlex.quote(name)}"]
             if remote.get("bridge_sock"):
-                env_parts.append(f"CLAUDESEC_BRIDGE_SOCK={shlex.quote(str(remote['bridge_sock']))}")
+                env_parts.append(f"AGENTSEC_BRIDGE_SOCK={shlex.quote(str(remote['bridge_sock']))}")
             env_prefix = " ".join(env_parts) + " "
         else:
             env_prefix = self.env(name)
@@ -1047,13 +1047,13 @@ class Agy(Agent):
 
     def spawn_command(self, name, model, d, cfg, remote=None):
         if remote:
-            shim = shlex.quote(str(remote["claudesec_bin"]))
+            shim = shlex.quote(str(remote["agentsec_bin"]))
             env_parts = [
-                f"CLAUDESEC_WORKER={shlex.quote(name)}",
-                "CLAUDESEC_RC=$?",
+                f"AGENTSEC_WORKER={shlex.quote(name)}",
+                "AGENTSEC_RC=$?",
             ]
             if remote.get("bridge_sock"):
-                env_parts.append(f"CLAUDESEC_BRIDGE_SOCK={shlex.quote(str(remote['bridge_sock']))}")
+                env_parts.append(f"AGENTSEC_BRIDGE_SOCK={shlex.quote(str(remote['bridge_sock']))}")
             return (
                 self.command(name, model, d, cfg, remote=remote)
                 + f"; {' '.join(env_parts)} {shim} hook agent-exit {shlex.quote(name)}"
@@ -1082,13 +1082,13 @@ class Agy(Agent):
         return agy_config_dir() / "hooks.json"
 
     def install(self):
-        """Manage the named 'claudesec-worker' group inside ~/.gemini/config/hooks.json."""
+        """Manage the named 'agentsec-worker' group inside ~/.gemini/config/hooks.json."""
         spec = {}
         for event, kind in self.hook_events.items():
-            cmd = (f'[ -z "${{CLAUDESEC_WORKER:-}}" ] || '
+            cmd = (f'[ -z "${{AGENTSEC_WORKER:-}}" ] || '
                    f'{shlex.quote(str(SELF))} hook agent-{kind} {self.protocol}')
             spec[event] = [{"type": "command", "command": cmd}]
-        install_agy_hook_group("claudesec-worker", spec)
+        install_agy_hook_group("agentsec-worker", spec)
 
     def session_id(self, data):
         return data.get("conversationId") or data.get("session_id")

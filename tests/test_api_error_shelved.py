@@ -1,6 +1,6 @@
 """A worker on an API error (or a permission dialog) when the secretary exits is shelved and woken
 back to the status it had before, not to an API_ERROR whose message shelving cleared, which made
-`claudesec status` crash on a None summary (modimpl, convpack, 2026-10-30).
+`agentsec status` crash on a None summary (modimpl, convpack, 2026-10-30).
 
     python3 -m unittest discover -s tests
 """

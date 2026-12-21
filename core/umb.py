@@ -70,12 +70,12 @@ def offload_large_payload(
     kb = len(encoded) / 1024.0
     if zh:
         note = (
-            f"\n\n[claudesec UMB] 正文共 {kb:.1f} KiB，超过 {limit_bytes // 1024} KiB 上限，已完整落盘：{blob_path}\n"
+            f"\n\n[agentsec UMB] 正文共 {kb:.1f} KiB，超过 {limit_bytes // 1024} KiB 上限，已完整落盘：{blob_path}\n"
             f"请按需读取该文件查看全文。"
         )
     else:
         note = (
-            f"\n\n[claudesec UMB] Full payload ({kb:.1f} KiB) exceeded {limit_bytes // 1024} KiB and was saved to: {blob_path}\n"
+            f"\n\n[agentsec UMB] Full payload ({kb:.1f} KiB) exceeded {limit_bytes // 1024} KiB and was saved to: {blob_path}\n"
             f"Read that file for the complete content."
         )
     return preview + note, str(blob_path), summary
@@ -186,11 +186,11 @@ def doorbell_path(event_home: Path) -> Path:
         return candidate
     uid = os.getuid() if hasattr(os, "getuid") else 0
     digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:20]
-    return Path(tempfile.gettempdir()) / f"claudesec-db-{uid}-{digest}.sock"
+    return Path(tempfile.gettempdir()) / f"agentsec-db-{uid}-{digest}.sock"
 
 
 def ring_doorbell(event_home: Path) -> bool:
-    """Wake any `claudesec watch` waiting on `event_home` in <1ms. Safe no-op if none listening."""
+    """Wake any `agentsec watch` waiting on `event_home` in <1ms. Safe no-op if none listening."""
     if not hasattr(socket, "AF_UNIX"):
         return False
     sock_path = doorbell_path(event_home)

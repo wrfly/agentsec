@@ -1,5 +1,5 @@
 """Waking a worker whose directory is gone: a scratch dir under /tmp (wiped at reboot) is made
-again, a moved one is followed (`claudesec redir`, `wake --dir`) together with its conversation,
+again, a moved one is followed (`agentsec redir`, `wake --dir`) together with its conversation,
 and anything else is refused with the way to fix it.
 
     python3 -m unittest discover -s tests
@@ -33,7 +33,7 @@ class WakeDirs(unittest.TestCase):
         self.claude = self.root / "claude"
         self.cs.claude_dir = lambda: self.claude
         self.old = str(self.root / "src" / "cmux")      # renamed away
-        self.new = self.root / "src" / "claudesec"
+        self.new = self.root / "src" / "agentsec"
         self.new.mkdir(parents=True)
         self.workers = {
             "cmux": {"status": "SHELVED", "dir": self.old, "session": "sid-1", "task": "t"},
@@ -67,7 +67,7 @@ class WakeDirs(unittest.TestCase):
         return self.cs.read_registry()[1][name]
 
     def test_a_scratch_dir_is_made_again(self):
-        gone = self.root / "scratch" / "claudesec-work" / "vpsproxy"
+        gone = self.root / "scratch" / "agentsec-work" / "vpsproxy"
         self.assertEqual(self.cs.where_now(str(gone))[0], str(gone))
         self.assertTrue(gone.is_dir())
         self.assertEqual(self.cs.where_now(str(gone)), (str(gone), None))
@@ -76,7 +76,7 @@ class WakeDirs(unittest.TestCase):
         self.transcript("sid-1", self.old)
         with self.assertRaises(SystemExit) as e:
             self.cs.cmd_wake(argparse.Namespace(name="cmux", model=None, quiet=True))
-        self.assertIn("claudesec redir", str(e.exception.code))
+        self.assertIn("agentsec redir", str(e.exception.code))
         self.assertIn("--dir", str(e.exception.code))
         self.assertFalse(Path(self.old).exists())
 

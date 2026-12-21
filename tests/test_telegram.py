@@ -1,9 +1,9 @@
-"""plugins/telegram, linked into a temporary $CLAUDESEC_HOME the way a user enables it, sending to a
+"""plugins/telegram, linked into a temporary $AGENTSEC_HOME the way a user enables it, sending to a
 fake Bot API on 127.0.0.1 (never api.telegram.org): text, photos with a caption, files, long text in
 pieces or as message.txt, a 429 waited out (a long one not), a photo Telegram refuses sent as a file;
 no config, a config others can read, a missing file, a credential (the config, ~/.ssh, a private key,
 the token in a file), a mode-600 file outside allow_private and workers' output: refused before anything
-is sent; the rest of ~/.claudesec, workers' mode-600 output, and allow_private's private files, sent.
+is sent; the rest of ~/.agentsec, workers' mode-600 output, and allow_private's private files, sent.
 The token shows up in no output.
 
     python3 -m unittest discover -s tests
@@ -107,7 +107,7 @@ class Telegram(unittest.TestCase):
     def run_cs(self, *argv, stdin=""):
         out, err = io.StringIO(), io.StringIO()
         code = 0
-        with mock.patch.object(sys, "argv", ["claudesec", *argv]), mock.patch.object(sys, "stdin", io.StringIO(stdin)), \
+        with mock.patch.object(sys, "argv", ["agentsec", *argv]), mock.patch.object(sys, "stdin", io.StringIO(stdin)), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             try:
                 self.cs.main()
@@ -153,7 +153,7 @@ class Telegram(unittest.TestCase):
 
     @property
     def ns(self):
-        return next(p for p in self.cs.PLUGINS if p["__name__"] == "claudesec_plugin_telegram")
+        return next(p for p in self.cs.PLUGINS if p["__name__"] == "agentsec_plugin_telegram")
 
     def test_photo_with_caption(self):
         self.configure()
@@ -259,24 +259,24 @@ class Telegram(unittest.TestCase):
             self.refused(path, "Telegram config")
 
     def test_private_files_only_from_allow_private(self):
-        self.configure(allow_private=["~/.claudesec/secrets/vpn-qr"])
-        secret = self.put(".claudesec/secrets/admin.txt", b"hunter2", 0o600)
+        self.configure(allow_private=["~/.agentsec/secrets/vpn-qr"])
+        secret = self.put(".agentsec/secrets/admin.txt", b"hunter2", 0o600)
         self.refused(secret, "only its owner may read it")
         self.refused(self.put("Downloads/x.pdf", b"%PDF", 0o600), "allow_private")
-        sneaky = self.user_home / ".claudesec/secrets/vpn-qr/also.txt"
+        sneaky = self.user_home / ".agentsec/secrets/vpn-qr/also.txt"
         sneaky.parent.mkdir(parents=True)
         sneaky.symlink_to(secret)  # in the allowed directory, but the file it is isn't
         self.refused(sneaky, "only its owner may read it")
-        qr = self.put(".claudesec/secrets/vpn-qr/phone.png", PNG, 0o600)
-        shot = self.put(".claudesec/reports/w/shot.png", PNG)  # ~/.claudesec isn't off limits
+        qr = self.put(".agentsec/secrets/vpn-qr/phone.png", PNG, 0o600)
+        shot = self.put(".agentsec/reports/w/shot.png", PNG)  # ~/.agentsec isn't off limits
         code, out, _ = self.run_cs("plugin", "telegram", "send", str(qr), str(shot))
         self.assertEqual(code, 0)
         self.assertEqual(self.methods(), ["sendPhoto", "sendPhoto"])
 
     def test_workers_output_sent_though_600(self):
-        """Workers write with umask 077: in $CLAUDESEC_HOME/work and scratch mode 600 isn't a sign of a secret.
-        Elsewhere in $CLAUDESEC_HOME it still is, and credentials are refused there too."""
-        self.configure(allow_private=["~/.claudesec/secrets/vpn-qr"])
+        """Workers write with umask 077: in $AGENTSEC_HOME/work and scratch mode 600 isn't a sign of a secret.
+        Elsewhere in $AGENTSEC_HOME it still is, and credentials are refused there too."""
+        self.configure(allow_private=["~/.agentsec/secrets/vpn-qr"])
         shot = self.put("work/prorate/screenshots/a.png", PNG, 0o600, top=self.home)
         report = self.put("scratch/pr1/report.md", b"# done\n", 0o600, top=self.home)
         code, _, err = self.run_cs("plugin", "telegram", "send", str(shot), str(report))
@@ -484,7 +484,7 @@ class Telegram(unittest.TestCase):
         self.assertEqual(self.server.calls, [])
 
     def test_prompt_for_the_secretary_only(self):
-        self.assertIn("claudesec plugin telegram send", self.cs.plugin_prompt({}, self.cs.SECRETARY_WHO))
+        self.assertIn("agentsec plugin telegram send", self.cs.plugin_prompt({}, self.cs.SECRETARY_WHO))
         worker = {"role": "worker", "name": "w", "agent": "claude", "discuss": False}
         self.assertEqual(self.cs.plugin_prompt({}, worker), "")
 

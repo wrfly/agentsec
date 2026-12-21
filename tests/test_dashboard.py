@@ -71,7 +71,7 @@ class Dashboard(unittest.TestCase):
             opt = args[-1]
             if (target, opt) in self.pane_options:
                 return self.pane_options[(target, opt)] + "\n"
-            if opt == "@claudesec-dash-focus":
+            if opt == "@agentsec-dash-focus":
                 return "\n"
             pane = next(p for p in self.panes if p[0] == target)
             return (pane[4] if len(pane) > 4 else "") + "\n"
@@ -86,15 +86,15 @@ class Dashboard(unittest.TestCase):
         return ""
 
     def roles_made(self):
-        return [a[a.index("@claudesec-role") + 1] for a in self.calls
-                if a[0] == "set-option" and "@claudesec-role" in a and a[a.index("-t") + 1] != "%1"]
+        return [a[a.index("@agentsec-role") + 1] for a in self.calls
+                if a[0] == "set-option" and "@agentsec-role" in a and a[a.index("-t") + 1] != "%1"]
 
     # ---- layout
 
     def test_four_panes_whenever_the_window_is_wide_enough(self):
         for cols in (110, 126, 200):
             self.calls, self.window_width = [], cols
-            self.cs.arrange_dashboard("claudesec")
+            self.cs.arrange_dashboard("agentsec")
             self.assertEqual(self.roles_made(), ["notices", "queue", "status", "reminders"], cols)
         splits = [a for a in self.calls if a[0] == "split-window"]
         self.assertEqual([a[a.index("-l") + 1] for a in splits], ["36%", "75%", "66%", "50%"])  # quarters
@@ -103,58 +103,58 @@ class Dashboard(unittest.TestCase):
     def test_the_column_goes_left_when_configured(self):
         (self.home / "config.json").write_text(json.dumps({"language": getattr(self, "LANG", "zh"),
                                                             "dashboard_side": "left"}))
-        self.cs.arrange_dashboard("claudesec")
+        self.cs.arrange_dashboard("agentsec")
         self.assertIn("-b", [a for a in self.calls if a[0] == "split-window"][0])
 
     def test_panes_from_before_become_the_four(self):
         self.panes += [("%5", "queue", "1"), ("%6", "status", "2")]
-        self.cs.arrange_dashboard("claudesec")
+        self.cs.arrange_dashboard("agentsec")
         self.assertIn(("kill-pane", "-t", "%5"), self.calls)
         self.assertEqual(self.roles_made(), ["notices", "queue", "status", "reminders"])
 
     def test_none_in_a_narrow_window(self):
         self.window_width = 109
-        self.cs.arrange_dashboard("claudesec")
+        self.cs.arrange_dashboard("agentsec")
         self.assertFalse([a for a in self.calls if a[0] == "split-window"])
 
     def test_the_old_combined_pane_is_replaced(self):
         self.panes.append(("%5", "both", "1"))
-        self.cs.arrange_dashboard("claudesec")
+        self.cs.arrange_dashboard("agentsec")
         self.assertIn(("kill-pane", "-t", "%5"), self.calls)
         self.assertEqual(self.roles_made(), ["notices", "queue", "status", "reminders"])
 
     def current(self, *roles):
         layout = self.cs.dash_layout(self.cs.config())
-        return [(f"%{5 + i}", role, str(1 + i), f"claudesec dashboard show {role}", layout)
+        return [(f"%{5 + i}", role, str(1 + i), f"agentsec dashboard show {role}", layout)
                 for i, role in enumerate(roles)]
 
     def test_nothing_changes_when_all_panes_are_there(self):
         self.panes += self.current("notices", "queue", "status", "reminders")
-        self.cs.arrange_dashboard("claudesec")
+        self.cs.arrange_dashboard("agentsec")
         self.assertFalse([a for a in self.calls if a[0] in ("kill-pane", "split-window")])
 
     def test_panes_an_older_version_laid_out_are_rebuilt(self):
         # the right roles, but no layout stamp: built before panes carried one
         self.panes += [(p, role, i, cmd) for p, role, i, cmd, _ in self.current("notices", "queue", "status", "reminders")]
-        self.cs.arrange_dashboard("claudesec")
+        self.cs.arrange_dashboard("agentsec")
         self.assertEqual([a[2] for a in self.calls if a[0] == "kill-pane"], ["%5", "%6", "%7", "%8"])
         self.assertEqual(self.roles_made(), ["notices", "queue", "status", "reminders"])
-        stamps = [a for a in self.calls if a[0] == "set-option" and "@claudesec-layout" in a]
+        stamps = [a for a in self.calls if a[0] == "set-option" and "@agentsec-layout" in a]
         self.assertEqual(len(stamps), 4)
 
     def test_an_unmarked_dashboard_pane_is_still_one(self):
         # what the user hit: a lone `dashboard show queue` pane without its role mark survived
         # `dashboard off` and sat next to the new column after `on`
-        self.panes.append(("%9", "", "1", "CLAUDESEC_HOME=/h /x/bin/claudesec dashboard show queue"))
-        self.assertEqual(self.cs.secretary_pane("claudesec"), "%1")
+        self.panes.append(("%9", "", "1", "AGENTSEC_HOME=/h /x/bin/agentsec dashboard show queue"))
+        self.assertEqual(self.cs.secretary_pane("agentsec"), "%1")
         (self.home / "config.json").write_text(json.dumps({"language": "zh", "dashboard": False}))
-        self.cs.arrange_dashboard("claudesec")
+        self.cs.arrange_dashboard("agentsec")
         self.assertEqual([a[2] for a in self.calls if a[0] == "kill-pane"], ["%9"])
         self.assertFalse([a for a in self.calls if a[0] == "split-window"])
 
     def test_an_unmarked_dashboard_pane_is_not_taken_for_the_secretary(self):
-        self.panes = [("%9", "", "0", "claudesec dashboard show queue"), ("%1", "", "1", "claudesec run")]
-        self.assertEqual(self.cs.secretary_pane("claudesec"), "%1")
+        self.panes = [("%9", "", "0", "agentsec dashboard show queue"), ("%1", "", "1", "agentsec run")]
+        self.assertEqual(self.cs.secretary_pane("agentsec"), "%1")
 
     def test_short_model_names(self):
         self.assertEqual(self.cs.short_model("claude-opus-5-5"), "opus-5-5")
@@ -347,7 +347,7 @@ class Dashboard(unittest.TestCase):
     def test_add_takes_asked_before_or_after_the_text(self):
         for argv in (["queue", "add", "--asked", "[w] x（中）"], ["queue", "add", "[w]", "x（中）", "--asked"]):
             out = subprocess.run([sys.executable, str(BIN), *argv], capture_output=True, text=True,
-                                 env=dict(os.environ, CLAUDESEC_HOME=str(self.home)))
+                                 env=dict(os.environ, AGENTSEC_HOME=str(self.home)))
             self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(self.numbers(), [("doing", 1), ("doing", 2)])
 
@@ -492,25 +492,25 @@ class Dashboard(unittest.TestCase):
         # 1. Click status title: maximize status, collapse others to 1 row
         self.calls = []
         self.assertEqual(self.cs.toggle_dashboard_focus("status", "%1"), "status")
-        self.assertEqual(self.pane_options[("%1", "@claudesec-dash-focus")], "status")
+        self.assertEqual(self.pane_options[("%1", "@agentsec-dash-focus")], "status")
         self.assertEqual(resizes(), [("%5", "1"), ("%6", "1"), ("%7", "31")])
         # 2. Click queue title while status is focused: switch directly to queue
         self.calls = []
         self.assertEqual(self.cs.toggle_dashboard_focus("queue", "%1"), "queue")
-        self.assertEqual(self.pane_options[("%1", "@claudesec-dash-focus")], "queue")
+        self.assertEqual(self.pane_options[("%1", "@agentsec-dash-focus")], "queue")
         self.assertEqual(resizes(), [("%5", "1"), ("%6", "31"), ("%7", "1")])
         # 3. Click queue title again: restore equal 4-pane heights
         self.calls = []
         self.assertEqual(self.cs.toggle_dashboard_focus("queue", "%1"), "")
-        self.assertEqual(self.pane_options[("%1", "@claudesec-dash-focus")], "")
+        self.assertEqual(self.pane_options[("%1", "@agentsec-dash-focus")], "")
         self.assertEqual(resizes(), [("%5", "9"), ("%6", "9"), ("%7", "8")])
 
     def test_arrange_dashboard_preserves_focus_on_resize_and_rebuild(self):
         self.panes += self.current("notices", "queue", "status", "reminders")
-        self.pane_options[("%1", "@claudesec-dash-focus")] = "status"
+        self.pane_options[("%1", "@agentsec-dash-focus")] = "status"
         self.window_height = 49
         self.calls = []
-        self.cs.arrange_dashboard("claudesec")
+        self.cs.arrange_dashboard("agentsec")
         # Kept existing panes without killing/recreating, and re-applied focused heights (49-3-3=43)
         self.assertFalse([a for a in self.calls if a[0] in ("kill-pane", "split-window")])
         resizes = [(a[a.index("-t") + 1], a[a.index("-y") + 1])
@@ -519,7 +519,7 @@ class Dashboard(unittest.TestCase):
         # Rebuilding panes from scratch (e.g. narrow -> wide) also restores focus
         self.panes = [("%1", "secretary", "0")]
         self.calls = []
-        self.cs.arrange_dashboard("claudesec")
+        self.cs.arrange_dashboard("agentsec")
         self.assertEqual(self.roles_made(), ["notices", "queue", "status", "reminders"])
         resizes = [a[a.index("-y") + 1] for a in self.calls if a[0] == "resize-pane"]
         self.assertEqual(resizes, ["1", "1", "43"])

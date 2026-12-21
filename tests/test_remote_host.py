@@ -1,5 +1,5 @@
 """Tests for RemoteSessionHost, SSH -R UDS RPC bridge & remote Python3 stdlib shim,
-bin/claudesec `--host` / `host_for(w)` integration, `host-check`, and `spawn_default_agent` fix.
+bin/agentsec `--host` / `host_for(w)` integration, `host-check`, and `spawn_default_agent` fix.
 
     python3 -m unittest tests/test_remote_host.py
 """
@@ -62,7 +62,7 @@ class TestRemoteSessionHost(unittest.TestCase):
         self.control_dir = Path(self.tmp.name) / "ssh"
         self.host = RemoteSessionHost(
             "coder@51.161.160.169",
-            remote_session="claudesec-remote",
+            remote_session="agentsec-remote",
             control_dir=self.control_dir,
         )
 
@@ -109,9 +109,9 @@ class TestRemoteSessionHost(unittest.TestCase):
         self.assertEqual(handle.backend, "ssh-tmux")
         self.assertEqual(handle.meta["host"], "coder@51.161.160.169")
         remote_script = calls[0][0][-1]
-        self.assertIn("tmux has-session -t =claudesec-remote", remote_script)
-        self.assertIn("tmux new-window -d -t =claudesec-remote:", remote_script)
-        self.assertIn("tmux new-session -d -s claudesec-remote", remote_script)
+        self.assertIn("tmux has-session -t =agentsec-remote", remote_script)
+        self.assertIn("tmux new-window -d -t =agentsec-remote:", remote_script)
+        self.assertIn("tmux new-session -d -s agentsec-remote", remote_script)
         # Dangerous directory and env must be strictly shlex.quote'd
         self.assertIn("'/srv/dir with space; rm -rf /'", remote_script)
         self.assertIn("bar;baz", remote_script)
@@ -136,8 +136,8 @@ class TestRemoteSessionHost(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         paste_argv, paste_kw = calls[1]
         self.assertEqual(paste_kw.get("input"), payload)
-        self.assertRegex(paste_argv[-1], r"tmux load-buffer -b claudesec-[0-9a-f]{12} -")
-        self.assertRegex(paste_argv[-1], r"tmux paste-buffer -p -d -b claudesec-[0-9a-f]{12} -t %9")
+        self.assertRegex(paste_argv[-1], r"tmux load-buffer -b agentsec-[0-9a-f]{12} -")
+        self.assertRegex(paste_argv[-1], r"tmux paste-buffer -p -d -b agentsec-[0-9a-f]{12} -t %9")
         # The payload itself must NEVER appear in the remote shell command string
         self.assertNotIn("你好世界", paste_argv[-1])
         self.assertNotIn("uname -a", paste_argv[-1])
@@ -211,8 +211,8 @@ class TestRemoteSessionHost(unittest.TestCase):
             return _cp()
 
         with mock.patch("core.host.subprocess.run", side_effect=fake_run):
-            self.host.upload_text("/home/coder/.claudesec-remote/w/initial.md", "任务：测试\n$(bad)", mode="0600")
-            self.host.upload_text("/home/coder/.claudesec-remote/w/initial.md", "second", mode="0600")
+            self.host.upload_text("/home/coder/.agentsec-remote/w/initial.md", "任务：测试\n$(bad)", mode="0600")
+            self.host.upload_text("/home/coder/.agentsec-remote/w/initial.md", "second", mode="0600")
         self.assertEqual(calls[0][1]["input"], "任务：测试\n$(bad)")
         self.assertNotIn("$(bad)", calls[0][0][-1])
         self.assertIn("umask 077", calls[0][0][-1])
@@ -361,7 +361,7 @@ class TestRemoteBridgeAndShimE2E(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        self.home = self.root / "claudesec-home"
+        self.home = self.root / "agentsec-home"
         self.home.mkdir()
         (self.home / "config.json").write_text(json.dumps({"language": "en"}))
         (self.home / "registry.json").write_text(json.dumps({
@@ -387,7 +387,7 @@ class TestRemoteBridgeAndShimE2E(unittest.TestCase):
         }))
         wdir = self.home / "workers" / "r1"
         wdir.mkdir(parents=True)
-        (wdir / "prompt.md").write_text("Worker rules with claudesec watch\n")
+        (wdir / "prompt.md").write_text("Worker rules with agentsec watch\n")
         (wdir / "mode").write_text("task")
 
         self.sock_path = self.root / "b" / "r1.sock"
@@ -401,7 +401,7 @@ class TestRemoteBridgeAndShimE2E(unittest.TestCase):
             self.sock_path,
             self.token,
             home=self.home,
-            claudesec_bin=REPO / "bin" / "claudesec",
+            agentsec_bin=REPO / "bin" / "agentsec",
         )
         self.bridge.start(background=True)
 
@@ -412,9 +412,9 @@ class TestRemoteBridgeAndShimE2E(unittest.TestCase):
     def _run_shim(self, args, *, stdin_text="", extra_env=None, token=None):
         env = dict(os.environ)
         env.pop("ANTIGRAVITY_CONVERSATION_ID", None)
-        env["CLAUDESEC_WORKER"] = "r1"
-        env["CLAUDESEC_BRIDGE_SOCK"] = str(self.sock_path)
-        env["CLAUDESEC_BRIDGE_TOKEN"] = self.token if token is None else token
+        env["AGENTSEC_WORKER"] = "r1"
+        env["AGENTSEC_BRIDGE_SOCK"] = str(self.sock_path)
+        env["AGENTSEC_BRIDGE_TOKEN"] = self.token if token is None else token
         if extra_env:
             env.update(extra_env)
         return subprocess.run(
@@ -478,7 +478,7 @@ class TestRemoteBridgeAndShimE2E(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         reply = json.loads(proc.stdout)
         self.assertIn("injectSteps", reply)
-        self.assertIn("Worker rules with claudesec watch", reply["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertIn("Worker rules with agentsec watch", reply["injectSteps"][0]["systemMessage"]["systemMessage"])
         reg = json.loads((self.home / "registry.json").read_text())
         self.assertEqual(reg["workers"]["r1"]["session"], "conv-remote-1")
 
@@ -506,8 +506,8 @@ class TestRemoteBridgeAndShimE2E(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("hello from secretary over UDS bridge", proc.stdout)
 
-        # 5. Hook agent-exit with non-zero CLAUDESEC_RC marks worker FAILED
-        proc = self._run_shim(["hook", "agent-exit", "r1"], extra_env={"CLAUDESEC_RC": "137"})
+        # 5. Hook agent-exit with non-zero AGENTSEC_RC marks worker FAILED
+        proc = self._run_shim(["hook", "agent-exit", "r1"], extra_env={"AGENTSEC_RC": "137"})
         self.assertEqual(proc.returncode, 0, proc.stderr)
         reg = json.loads((self.home / "registry.json").read_text())
         self.assertEqual(reg["workers"]["r1"]["status"], "FAILED")
@@ -522,7 +522,7 @@ class TestRemoteBridgeAndShimE2E(unittest.TestCase):
         }))
         env = dict(os.environ, AGY_CONFIG_DIR=str(fake_cfg))
         proc = subprocess.run(
-            [sys.executable, "-", "/home/coder/.claudesec-remote/bin/claudesec"],
+            [sys.executable, "-", "/home/coder/.agentsec-remote/bin/agentsec"],
             input=_REMOTE_HOOKS_INSTALLER,
             capture_output=True,
             text=True,
@@ -532,11 +532,11 @@ class TestRemoteBridgeAndShimE2E(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         data = json.loads(hooks_path.read_text())
         self.assertIn("user-custom", data)
-        self.assertIn("claudesec-worker", data)
-        self.assertIn("/home/coder/.claudesec-remote/bin/claudesec hook agent-start agy",
-                      data["claudesec-worker"]["SessionStart"][0]["command"])
+        self.assertIn("agentsec-worker", data)
+        self.assertIn("/home/coder/.agentsec-remote/bin/agentsec hook agent-start agy",
+                      data["agentsec-worker"]["SessionStart"][0]["command"])
         # Backup was created
-        baks = list(fake_cfg.glob("hooks.json.bak-claudesec-*"))
+        baks = list(fake_cfg.glob("hooks.json.bak-agentsec-*"))
         self.assertEqual(len(baks), 1)
 
     def test_worker_name_path_traversal_rejected(self):
@@ -599,18 +599,18 @@ class TestRemoteBridgeAndShimE2E(unittest.TestCase):
             gate.set()
             srv2.stop()
 
-        # 3. Shim reads 0600 token from ~/.claudesec-remote/<worker>/token when env var is unset
+        # 3. Shim reads 0600 token from ~/.agentsec-remote/<worker>/token when env var is unset
         fake_home = self.root / "fake-remote-home"
-        tok_dir = fake_home / ".claudesec-remote" / "r1"
+        tok_dir = fake_home / ".agentsec-remote" / "r1"
         tok_dir.mkdir(parents=True)
         (tok_dir / "token").write_text(self.token + "\n", encoding="utf-8")
         os.chmod(tok_dir / "token", 0o600)
         env = dict(os.environ)
         env.pop("ANTIGRAVITY_CONVERSATION_ID", None)
-        env.pop("CLAUDESEC_BRIDGE_TOKEN", None)
+        env.pop("AGENTSEC_BRIDGE_TOKEN", None)
         env["HOME"] = str(fake_home)
-        env["CLAUDESEC_WORKER"] = "r1"
-        env["CLAUDESEC_BRIDGE_SOCK"] = str(self.sock_path)
+        env["AGENTSEC_WORKER"] = "r1"
+        env["AGENTSEC_BRIDGE_SOCK"] = str(self.sock_path)
         proc = subprocess.run(
             [sys.executable, str(self.shim_path), "report", "r1"],
             input="TYPE: PROGRESS\nDID: from token file\nNEXT: keep going\n",
@@ -626,7 +626,7 @@ class TestRemoteBridgeAndShimE2E(unittest.TestCase):
         env = dict(os.environ, AGY_CONFIG_DIR=str(fake_cfg))
         procs = [
             subprocess.Popen(
-                [sys.executable, "-", "/home/coder/.claudesec-remote/bin/claudesec"],
+                [sys.executable, "-", "/home/coder/.agentsec-remote/bin/agentsec"],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
             )
             for _ in range(4)
@@ -636,7 +636,7 @@ class TestRemoteBridgeAndShimE2E(unittest.TestCase):
             self.assertEqual(p.returncode, 0, err)
         data = json.loads(hooks_path.read_text())
         self.assertIn("user-keep", data)
-        self.assertIn("claudesec-worker", data)
+        self.assertIn("agentsec-worker", data)
 
         # _HOST_CHECK_SCRIPT discovers agy inside ~/.local/bin even when PATH excludes it
         fake_home = self.root / "hc-home"
@@ -676,7 +676,7 @@ class TestRemoteBridgeAndShimE2E(unittest.TestCase):
         with mock.patch("core.remote_bridge.subprocess.Popen", side_effect=fake_popen), \
              mock.patch.object(host, "run_remote", return_value=_cp()), \
              mock.patch("core.remote_bridge.time.sleep", return_value=None):
-            start_remote_bridge(self.home, REPO / "bin" / "claudesec", host, "r2", "/home/u/.claudesec-remote/r2/bridge.sock", "tok")
+            start_remote_bridge(self.home, REPO / "bin" / "agentsec", host, "r2", "/home/u/.agentsec-remote/r2/bridge.sock", "tok")
 
         self.assertEqual(len(popens), 2)
         tunnel_argv = popens[1]
@@ -720,13 +720,13 @@ class TestRemoteBridgeAndShimE2E(unittest.TestCase):
 
     def test_remote_shim_watch_holds_lock_file_for_statusline(self):
         # Launch the real remote shim `watch` against RemoteBridgeServer and verify it holds
-        # events-watch.lock beside bridge.sock so claudesec-agy-statusline subtracts the watch task.
+        # events-watch.lock beside bridge.sock so agentsec-agy-statusline subtracts the watch task.
         env = dict(os.environ)
         env.pop("ANTIGRAVITY_CONVERSATION_ID", None)
-        env.pop("CLAUDESEC_HOME", None)
-        env["CLAUDESEC_WORKER"] = "r1"
-        env["CLAUDESEC_BRIDGE_SOCK"] = str(self.sock_path)
-        env["CLAUDESEC_BRIDGE_TOKEN"] = self.token
+        env.pop("AGENTSEC_HOME", None)
+        env["AGENTSEC_WORKER"] = "r1"
+        env["AGENTSEC_BRIDGE_SOCK"] = str(self.sock_path)
+        env["AGENTSEC_BRIDGE_TOKEN"] = self.token
         env["NO_COLOR"] = "1"
         proc = subprocess.Popen(
             [sys.executable, str(self.shim_path), "watch", "--timeout", "10", "--once"],
@@ -748,7 +748,7 @@ class TestRemoteBridgeAndShimE2E(unittest.TestCase):
                 "terminal_width": 120,
             })
             sl = subprocess.run(
-                [sys.executable, str(REPO / "bin" / "claudesec-agy-statusline")],
+                [sys.executable, str(REPO / "bin" / "agentsec-agy-statusline")],
                 input=payload, capture_output=True, text=True, env=env, check=True,
             )
             self.assertNotIn("1 task", sl.stdout)
@@ -757,7 +757,7 @@ class TestRemoteBridgeAndShimE2E(unittest.TestCase):
             proc.communicate(timeout=5)
 
 
-class TestClaudesecRemoteIntegration(unittest.TestCase):
+class TestAgentSecRemoteIntegration(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name) / "state"
@@ -832,11 +832,11 @@ class TestClaudesecRemoteIntegration(unittest.TestCase):
         def fake_deploy(h, name, initial, tok, **kw):
             deployed_calls.append(kw)
             return {
-                "claudesec_bin": "/home/ubuntu/.claudesec-remote/bin/claudesec",
-                "statusline_bin": "/home/ubuntu/.claudesec-remote/bin/claudesec-agy-statusline",
-                "bridge_sock": f"/home/ubuntu/.claudesec-remote/{name}/bridge.sock",
-                "initial_md": f"/home/ubuntu/.claudesec-remote/{name}/initial.md",
-                "agy_settings": f"/home/ubuntu/.claudesec-remote/{name}/agy-settings.json",
+                "agentsec_bin": "/home/ubuntu/.agentsec-remote/bin/agentsec",
+                "statusline_bin": "/home/ubuntu/.agentsec-remote/bin/agentsec-agy-statusline",
+                "bridge_sock": f"/home/ubuntu/.agentsec-remote/{name}/bridge.sock",
+                "initial_md": f"/home/ubuntu/.agentsec-remote/{name}/initial.md",
+                "agy_settings": f"/home/ubuntu/.agentsec-remote/{name}/agy-settings.json",
             }
 
         self.cs.deploy_remote_worker_files = fake_deploy
@@ -866,19 +866,19 @@ class TestClaudesecRemoteIntegration(unittest.TestCase):
         self.assertTrue(deployed_calls[0].get("statusline_script"))
         self.assertEqual(
             deployed_calls[0]["agy_settings"]["statusLine"]["command"],
-            "/home/ubuntu/.claudesec-remote/bin/claudesec-agy-statusline",
+            "/home/ubuntu/.agentsec-remote/bin/agentsec-agy-statusline",
         )
         _, cwd, cmd = spawned_cmds[0]
         self.assertEqual(cwd, "/srv/remote-repo")
-        self.assertIn("--settings /home/ubuntu/.claudesec-remote/rw/agy-settings.json", cmd)
-        self.assertIn("/home/ubuntu/.claudesec-remote/rw/initial.md", cmd)
-        self.assertIn("CLAUDESEC_BRIDGE_SOCK=/home/ubuntu/.claudesec-remote/rw/bridge.sock", cmd)
-        self.assertNotIn("CLAUDESEC_BRIDGE_TOKEN", cmd)
-        self.assertIn("/home/ubuntu/.claudesec-remote/bin/claudesec hook agent-exit rw", cmd)
+        self.assertIn("--settings /home/ubuntu/.agentsec-remote/rw/agy-settings.json", cmd)
+        self.assertIn("/home/ubuntu/.agentsec-remote/rw/initial.md", cmd)
+        self.assertIn("AGENTSEC_BRIDGE_SOCK=/home/ubuntu/.agentsec-remote/rw/bridge.sock", cmd)
+        self.assertNotIn("AGENTSEC_BRIDGE_TOKEN", cmd)
+        self.assertIn("/home/ubuntu/.agentsec-remote/bin/agentsec hook agent-exit rw", cmd)
 
         # Prompt tells the remote worker to invoke the remote shim
         prompt_text = (self.home / "workers" / "rw" / "prompt.md").read_text()
-        self.assertIn("/home/ubuntu/.claudesec-remote/bin/claudesec", prompt_text)
+        self.assertIn("/home/ubuntu/.agentsec-remote/bin/agentsec", prompt_text)
 
         # Registry records resolved host + alias
         reg = json.loads((self.home / "registry.json").read_text())
@@ -1028,11 +1028,11 @@ class TestClaudesecRemoteIntegration(unittest.TestCase):
         fake_host = FakeRemoteHost("ubuntu@51.161.160.169", control_dir=self.home / "ssh")
         self.cs.host_for = lambda w, cfg=None: fake_host if (isinstance(w, dict) and w.get("host")) else self.cs.session_host(cfg)
         self.cs.deploy_remote_worker_files = lambda h, name, initial, tok, **kw: {
-            "claudesec_bin": "/home/ubuntu/.claudesec-remote/bin/claudesec",
-            "statusline_bin": "/home/ubuntu/.claudesec-remote/bin/claudesec-agy-statusline",
-            "bridge_sock": f"/home/ubuntu/.claudesec-remote/{name}/bridge.sock",
-            "initial_md": f"/home/ubuntu/.claudesec-remote/{name}/initial.md",
-            "agy_settings": f"/home/ubuntu/.claudesec-remote/{name}/agy-settings.json",
+            "agentsec_bin": "/home/ubuntu/.agentsec-remote/bin/agentsec",
+            "statusline_bin": "/home/ubuntu/.agentsec-remote/bin/agentsec-agy-statusline",
+            "bridge_sock": f"/home/ubuntu/.agentsec-remote/{name}/bridge.sock",
+            "initial_md": f"/home/ubuntu/.agentsec-remote/{name}/initial.md",
+            "agy_settings": f"/home/ubuntu/.agentsec-remote/{name}/agy-settings.json",
         }
         self.cs.start_remote_bridge = lambda home, bin_p, h, name, rsock, tok: self.home / "remote-bridge" / f"{name}.sock"
         self.cs.stop_remote_bridge = lambda home, name: actions.append(("stop_bridge", name))
@@ -1078,8 +1078,8 @@ class TestClaudesecRemoteIntegration(unittest.TestCase):
         spawns = [a for a in actions if a[0] == "spawn"]
         self.assertEqual(len(spawns), 1)
         self.assertIn("--resume conv-90", spawns[0][3])
-        self.assertIn("--settings /home/ubuntu/.claudesec-remote/rw2/agy-settings.json", spawns[0][3])
-        self.assertNotIn("CLAUDESEC_BRIDGE_TOKEN", spawns[0][3])
+        self.assertIn("--settings /home/ubuntu/.agentsec-remote/rw2/agy-settings.json", spawns[0][3])
+        self.assertNotIn("AGENTSEC_BRIDGE_TOKEN", spawns[0][3])
 
         # Rename refuses remote worker cleanly
         with self.assertRaises(SystemExit) as ctx:
@@ -1102,11 +1102,11 @@ class TestClaudesecRemoteIntegration(unittest.TestCase):
         fake_host = FailingRemoteHost("ubuntu@51.161.160.169", control_dir=self.home / "ssh")
         self.cs.host_for = lambda w, cfg=None: fake_host if (isinstance(w, dict) and w.get("host")) else self.cs.session_host(cfg)
         self.cs.deploy_remote_worker_files = lambda h, name, initial, tok, **kw: {
-            "claudesec_bin": "/home/ubuntu/.claudesec-remote/bin/claudesec",
-            "statusline_bin": "/home/ubuntu/.claudesec-remote/bin/claudesec-agy-statusline",
-            "bridge_sock": f"/home/ubuntu/.claudesec-remote/{name}/bridge.sock",
-            "initial_md": f"/home/ubuntu/.claudesec-remote/{name}/initial.md",
-            "agy_settings": f"/home/ubuntu/.claudesec-remote/{name}/agy-settings.json",
+            "agentsec_bin": "/home/ubuntu/.agentsec-remote/bin/agentsec",
+            "statusline_bin": "/home/ubuntu/.agentsec-remote/bin/agentsec-agy-statusline",
+            "bridge_sock": f"/home/ubuntu/.agentsec-remote/{name}/bridge.sock",
+            "initial_md": f"/home/ubuntu/.agentsec-remote/{name}/initial.md",
+            "agy_settings": f"/home/ubuntu/.agentsec-remote/{name}/agy-settings.json",
         }
         self.cs.start_remote_bridge = lambda home, bin_p, h, name, rsock, tok: self.home / "remote-bridge" / f"{name}.sock"
         self.cs.stop_remote_bridge = lambda home, name: rolled_back.append(("stop_bridge", name))
@@ -1127,7 +1127,7 @@ class TestClaudesecRemoteIntegration(unittest.TestCase):
     def test_attach_command_uses_grouped_view_session_and_security_flags(self):
         h = RemoteSessionHost(
             "ubuntu@51.161.160.169",
-            remote_session="claudesec-remote",
+            remote_session="agentsec-remote",
             control_dir=self.home / "ssh",
             identity_file="~/.ssh/id_rsa_4096",
             port=2222,
@@ -1144,7 +1144,7 @@ class TestClaudesecRemoteIntegration(unittest.TestCase):
         idx = argv.index("ubuntu@51.161.160.169")
         self.assertEqual(argv[idx - 1], "--")
         remote_cmd = argv[-1]
-        self.assertIn("tmux new-session -t claudesec-remote", remote_cmd)
+        self.assertIn("tmux new-session -t agentsec-remote", remote_cmd)
         self.assertIn("set-option destroy-unattached on", remote_cmd)
         self.assertIn("set-option status off", remote_cmd)
         self.assertIn("set-window-option aggressive-resize on", remote_cmd)
@@ -1189,11 +1189,11 @@ class TestClaudesecRemoteIntegration(unittest.TestCase):
         fake_host = FakeRemoteHost("ubuntu@51.161.160.169", control_dir=self.home / "ssh")
         self.cs.host_for = lambda w, cfg=None: fake_host if (isinstance(w, dict) and w.get("host")) else self.cs.session_host(cfg)
         self.cs.deploy_remote_worker_files = lambda h, name, initial, tok, **kw: {
-            "claudesec_bin": "/home/ubuntu/.claudesec-remote/bin/claudesec",
-            "statusline_bin": "/home/ubuntu/.claudesec-remote/bin/claudesec-agy-statusline",
-            "bridge_sock": f"/home/ubuntu/.claudesec-remote/{name}/bridge.sock",
-            "initial_md": f"/home/ubuntu/.claudesec-remote/{name}/initial.md",
-            "agy_settings": f"/home/ubuntu/.claudesec-remote/{name}/agy-settings.json",
+            "agentsec_bin": "/home/ubuntu/.agentsec-remote/bin/agentsec",
+            "statusline_bin": "/home/ubuntu/.agentsec-remote/bin/agentsec-agy-statusline",
+            "bridge_sock": f"/home/ubuntu/.agentsec-remote/{name}/bridge.sock",
+            "initial_md": f"/home/ubuntu/.agentsec-remote/{name}/initial.md",
+            "agy_settings": f"/home/ubuntu/.agentsec-remote/{name}/agy-settings.json",
         }
         self.cs.start_remote_bridge = lambda home, bin_p, h, name, rsock, tok: self.home / "remote-bridge" / f"{name}.sock"
         self.cs.stop_remote_bridge = lambda home, name: None
@@ -1234,7 +1234,7 @@ class TestClaudesecRemoteIntegration(unittest.TestCase):
         self.assertTrue(self.cs._worker_alive(w_now))
         self.assertTrue(self.cs.agent_running(w_now))
 
-        # 4. `claudesec view rm1` reopens mirror tab and selects it
+        # 4. `agentsec view rm1` reopens mirror tab and selects it
         tmux_calls.clear()
         with contextlib.redirect_stdout(io.StringIO()):
             self.cs.cmd_view(SimpleNamespace(name="rm1"))
@@ -1274,9 +1274,9 @@ class TestClaudesecRemoteIntegration(unittest.TestCase):
                     "target": "ubuntu@51.161.160.169",
                     "env": {
                         "GODEBUG": "netdns=cgo",
-                        "CLAUDESEC_WORKER": "hijack-worker",
-                        "CLAUDESEC_BRIDGE_SOCK": "/tmp/hijack.sock",
-                        "CLAUDESEC_HOME": "/tmp/hijack-home",
+                        "AGENTSEC_WORKER": "hijack-worker",
+                        "AGENTSEC_BRIDGE_SOCK": "/tmp/hijack.sock",
+                        "AGENTSEC_HOME": "/tmp/hijack-home",
                     },
                 },
             },
@@ -1310,18 +1310,18 @@ class TestClaudesecRemoteIntegration(unittest.TestCase):
         fake_host = FakeRemoteHost("ubuntu@51.161.160.169", control_dir=self.home / "ssh")
         self.cs.host_for = lambda w, cfg=None: fake_host if (isinstance(w, dict) and w.get("host")) else self.cs.session_host(cfg)
         self.cs.deploy_remote_worker_files = lambda h, name, initial, tok, **kw: {
-            "claudesec_bin": "/home/ubuntu/.claudesec-remote/bin/claudesec",
-            "statusline_bin": "/home/ubuntu/.claudesec-remote/bin/claudesec-agy-statusline",
-            "bridge_sock": f"/home/ubuntu/.claudesec-remote/{name}/bridge.sock",
-            "initial_md": f"/home/ubuntu/.claudesec-remote/{name}/initial.md",
-            "agy_settings": f"/home/ubuntu/.claudesec-remote/{name}/agy-settings.json",
+            "agentsec_bin": "/home/ubuntu/.agentsec-remote/bin/agentsec",
+            "statusline_bin": "/home/ubuntu/.agentsec-remote/bin/agentsec-agy-statusline",
+            "bridge_sock": f"/home/ubuntu/.agentsec-remote/{name}/bridge.sock",
+            "initial_md": f"/home/ubuntu/.agentsec-remote/{name}/initial.md",
+            "agy_settings": f"/home/ubuntu/.agentsec-remote/{name}/agy-settings.json",
         }
         self.cs.start_remote_bridge = lambda home, bin_p, h, name, rsock, tok: self.home / "remote-bridge" / f"{name}.sock"
         self.cs.stop_remote_bridge = lambda home, name: None
         self.cs.cleanup_remote_worker_files = lambda h, name: None
         self.cs.stuck_on_dialog = lambda name, win, agent, wait=8, host=None: False
 
-        # 1. spawn passes host.env while protecting CLAUDESEC_WORKER / CLAUDESEC_BRIDGE_SOCK
+        # 1. spawn passes host.env while protecting AGENTSEC_WORKER / AGENTSEC_BRIDGE_SOCK
         with contextlib.redirect_stdout(io.StringIO()):
             self.cs.cmd_spawn(SimpleNamespace(
                 name="rw-env", dir="/srv/app", host="syd-env", model="gemini-3.1-pro",
@@ -1331,9 +1331,9 @@ class TestClaudesecRemoteIntegration(unittest.TestCase):
         self.assertEqual(len(spawns), 1)
         _, _, _, spawn_env, formatted_spawn = spawns[0]
         self.assertEqual(spawn_env["GODEBUG"], "netdns=cgo")
-        self.assertEqual(spawn_env["CLAUDESEC_WORKER"], "rw-env")
-        self.assertEqual(spawn_env["CLAUDESEC_BRIDGE_SOCK"], "/home/ubuntu/.claudesec-remote/rw-env/bridge.sock")
-        self.assertNotIn("CLAUDESEC_HOME", spawn_env)
+        self.assertEqual(spawn_env["AGENTSEC_WORKER"], "rw-env")
+        self.assertEqual(spawn_env["AGENTSEC_BRIDGE_SOCK"], "/home/ubuntu/.agentsec-remote/rw-env/bridge.sock")
+        self.assertNotIn("AGENTSEC_HOME", spawn_env)
         self.assertIn("GODEBUG=netdns=cgo", formatted_spawn)
         self.assertNotIn("hijack-worker", formatted_spawn)
         self.assertNotIn("/tmp/hijack.sock", formatted_spawn)
@@ -1358,8 +1358,8 @@ class TestClaudesecRemoteIntegration(unittest.TestCase):
         self.assertEqual(len(spawns), 2)
         _, _, _, wake_env, formatted_wake = spawns[1]
         self.assertEqual(wake_env["GODEBUG"], "netdns=cgo")
-        self.assertEqual(wake_env["CLAUDESEC_WORKER"], "rw-env")
-        self.assertEqual(wake_env["CLAUDESEC_BRIDGE_SOCK"], "/home/ubuntu/.claudesec-remote/rw-env/bridge.sock")
+        self.assertEqual(wake_env["AGENTSEC_WORKER"], "rw-env")
+        self.assertEqual(wake_env["AGENTSEC_BRIDGE_SOCK"], "/home/ubuntu/.agentsec-remote/rw-env/bridge.sock")
         self.assertIn("GODEBUG=netdns=cgo", formatted_wake)
         self.assertIn("--resume conv-env", formatted_wake)
 
@@ -1415,7 +1415,7 @@ class TestClaudesecRemoteIntegration(unittest.TestCase):
             "altScreenMode": "always",
             "statusLine": {
                 "type": "command",
-                "command": "/home/dev/.claudesec-remote/bin/claudesec-agy-statusline",
+                "command": "/home/dev/.agentsec-remote/bin/agentsec-agy-statusline",
                 "enabled": True,
                 "stack_with_default": False,
             },
@@ -1463,11 +1463,11 @@ class TestClaudesecRemoteIntegration(unittest.TestCase):
         self.cs.deploy_remote_worker_files = lambda h, name, initial, tok, **kw: (
             deployed.append(kw),
             {
-                "claudesec_bin": "/home/dev/.claudesec-remote/bin/claudesec",
-                "statusline_bin": "/home/dev/.claudesec-remote/bin/claudesec-agy-statusline",
-                "bridge_sock": f"/home/dev/.claudesec-remote/{name}/bridge.sock",
-                "initial_md": f"/home/dev/.claudesec-remote/{name}/initial.md",
-                "agy_settings": f"/home/dev/.claudesec-remote/{name}/agy-settings.json",
+                "agentsec_bin": "/home/dev/.agentsec-remote/bin/agentsec",
+                "statusline_bin": "/home/dev/.agentsec-remote/bin/agentsec-agy-statusline",
+                "bridge_sock": f"/home/dev/.agentsec-remote/{name}/bridge.sock",
+                "initial_md": f"/home/dev/.agentsec-remote/{name}/initial.md",
+                "agy_settings": f"/home/dev/.agentsec-remote/{name}/agy-settings.json",
             },
         )[1]
         self.cs.start_remote_bridge = lambda home, bin_p, h, name, rsock, tok: self.home / "remote-bridge" / f"{name}.sock"
@@ -1507,7 +1507,7 @@ class TestClaudesecRemoteIntegration(unittest.TestCase):
             ))
         self.assertEqual(spawned[-1][1].count("--settings"), 1)
         self.assertIn("/etc/custom-agy.json", spawned[-1][1])
-        self.assertEqual(spawned[-1][2]["CLAUDESEC_CTX_WARN_TOKENS"], "150000")
+        self.assertEqual(spawned[-1][2]["AGENTSEC_CTX_WARN_TOKENS"], "150000")
 
     def test_remote_mirror_tab_arranges_sidebar_and_arrange_all_uses_local_window(self):
         sidebar_calls = []
@@ -1597,7 +1597,7 @@ class TestClaudesecRemoteIntegration(unittest.TestCase):
                         {"status": "done", "title": "Fetch origin"},
                         {"status": "in_progress", "title": "Fix remote sidebar"},
                     ])}},
-                    {"name": "read_file", "args": {"Path": '"/srv/app/bin/claudesec"'}},
+                    {"name": "read_file", "args": {"Path": '"/srv/app/bin/agentsec"'}},
                 ],
             }),
             json.dumps({"step_index": 2, "type": "GENERIC", "status": "RUNNING", "content": "running"}),
@@ -1653,10 +1653,10 @@ class TestClaudesecRemoteIntegration(unittest.TestCase):
             "PATH": os.environ.get("PATH", ""),
             "HOME": str(Path(self.tmp.name)),
             "NO_COLOR": "1",
-            "CLAUDESEC_WORKER": "rw-sl",
-            "CLAUDESEC_BRIDGE_SOCK": str(sock_path),
+            "AGENTSEC_WORKER": "rw-sl",
+            "AGENTSEC_BRIDGE_SOCK": str(sock_path),
         }
-        sl_bin = str(REPO / "bin" / "claudesec-agy-statusline")
+        sl_bin = str(REPO / "bin" / "agentsec-agy-statusline")
 
         # 1) Without active watch lock -> task_count=1 renders "1 task"
         r1 = subprocess.run([sys.executable, sl_bin], input=payload, capture_output=True, text=True, env=base_env, check=True)
@@ -1668,8 +1668,8 @@ class TestClaudesecRemoteIntegration(unittest.TestCase):
             _fcntl.flock(fd, _fcntl.LOCK_SH)
             r2 = subprocess.run([sys.executable, sl_bin], input=payload, capture_output=True, text=True, env=base_env, check=True)
             self.assertNotIn("1 task", r2.stdout)
-            # Even if CLAUDESEC_HOME is also exported on the remote host, CLAUDESEC_BRIDGE_SOCK wins
-            env_with_home = {**base_env, "CLAUDESEC_HOME": str(Path(self.tmp.name) / "empty-claudesec-home")}
+            # Even if AGENTSEC_HOME is also exported on the remote host, AGENTSEC_BRIDGE_SOCK wins
+            env_with_home = {**base_env, "AGENTSEC_HOME": str(Path(self.tmp.name) / "empty-agentsec-home")}
             r2b = subprocess.run([sys.executable, sl_bin], input=payload, capture_output=True, text=True, env=env_with_home, check=True)
             self.assertNotIn("1 task", r2b.stdout)
             payload2 = json.dumps({**json.loads(payload), "task_count": 2})

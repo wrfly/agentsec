@@ -1,6 +1,6 @@
-"""One `claudesec run` per state directory, and a restart that really leaves only one.
+"""One `agentsec run` per state directory, and a restart that really leaves only one.
 
-12-04: the `claudesec run` that had started an earlier secretary survived a rollback, and the
+12-04: the `agentsec run` that had started an earlier secretary survived a rollback, and the
 `--restart` at 19:33 left it alive beside the new one. It kept watch.lock, so the new secretary
 delivered nothing until the user killed the old process by hand — 24 alerts went out the moment it
 died. Two causes, both fixed here:
@@ -33,14 +33,14 @@ class OtherRuns(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
         self.cs = load(self.home)
-        (self.home / "config.json").write_text(json.dumps({"tmux_session": "claudesec"}))
+        (self.home / "config.json").write_text(json.dumps({"tmux_session": "agentsec"}))
 
     def tearDown(self):
         self.tmp.cleanup()
 
     def proc(self, pid, argv, env=None, alive=True, start="100"):
         """Record one /proc entry for the scan: its cmdline, its environ, and whether it is alive."""
-        self.cs.is_claudesec_run = lambda p: int(p) in argv and alive
+        self.cs.is_agentsec_run = lambda p: int(p) in argv and alive
         self.cs.process_alive = lambda p, s=None: int(p) in argv and alive
         self.cs.process_stat = lambda p: ("S", start) if int(p) in argv else None
         self.cs.run_home_of = lambda p: env.get(int(p)) if env else None
@@ -55,7 +55,7 @@ class OtherRuns(unittest.TestCase):
 
     def test_a_run_for_this_home_is_found_and_one_for_another_home_is_not(self):
         argv = {111: True, 222: True, 333: True}
-        env = {111: self.home, 222: Path("/somewhere/else/.claudesec"), 333: None}
+        env = {111: self.home, 222: Path("/somewhere/else/.agentsec"), 333: None}
         self.proc(0, argv, env)
         found = self.scan([111, 222, 333])
         # 111 is ours; 222 belongs to another state directory; 333 could not be told (another
@@ -77,38 +77,38 @@ class OtherRuns(unittest.TestCase):
         self.cs.process_stat = lambda p: None  # exited between process_alive and process_stat
         self.assertEqual(self.scan([111]), [])
 
-    def test_is_claudesec_run_requires_run_subcommand(self):
+    def test_is_agentsec_run_requires_run_subcommand(self):
         def check(raw):
             with mock.patch.object(self.cs.Path, "read_bytes", return_value=raw):
-                return self.cs.is_claudesec_run(1234)
+                return self.cs.is_agentsec_run(1234)
 
-        self.assertTrue(check(b"python3\0/usr/local/bin/claudesec\0run\0--replace\0"))
-        self.assertTrue(check(b"claudesec\0run\0"))
-        # Another subcommand referencing a worker named "run" must never be misread as `claudesec run`.
-        self.assertFalse(check(b"python3\0/usr/local/bin/claudesec\0wait\0run\0"))
-        self.assertFalse(check(b"python3\0/usr/local/bin/claudesec\0send\0run\0hi\0"))
-        self.assertFalse(check(b"python3\0/usr/local/bin/claudesec\0hook\0secretary-watch\0"))
-        self.assertFalse(check(b"python3\0/usr/local/bin/myclaudesec\0run\0"))
+        self.assertTrue(check(b"python3\0/usr/local/bin/agentsec\0run\0--replace\0"))
+        self.assertTrue(check(b"agentsec\0run\0"))
+        # Another subcommand referencing a worker named "run" must never be misread as `agentsec run`.
+        self.assertFalse(check(b"python3\0/usr/local/bin/agentsec\0wait\0run\0"))
+        self.assertFalse(check(b"python3\0/usr/local/bin/agentsec\0send\0run\0hi\0"))
+        self.assertFalse(check(b"python3\0/usr/local/bin/agentsec\0hook\0secretary-watch\0"))
+        self.assertFalse(check(b"python3\0/usr/local/bin/myagentsec\0run\0"))
 
     def test_a_home_from_the_environment_is_honoured_even_when_it_is_not_in_a_runs_cmdline(self):
-        # CLAUDESEC_HOME lives in the environment, not argv: a run started without it set still
-        # belongs to the default ~/.claudesec, and must not be mistaken for someone else's.
+        # AGENTSEC_HOME lives in the environment, not argv: a run started without it set still
+        # belongs to the default ~/.agentsec, and must not be mistaken for someone else's.
         with mock.patch.object(self.cs.Path, "read_bytes", return_value=b"HOME=/tmp/x\0PATH=/bin\0"):
-            self.assertEqual(self.cs.run_home_of(1234), Path("/tmp/x/.claudesec"))
-        with mock.patch.object(self.cs.Path, "read_bytes", return_value=b"CLAUDESEC_HOME=/a/b\0"):
+            self.assertEqual(self.cs.run_home_of(1234), Path("/tmp/x/.agentsec"))
+        with mock.patch.object(self.cs.Path, "read_bytes", return_value=b"AGENTSEC_HOME=/a/b\0"):
             self.assertEqual(self.cs.run_home_of(1234), Path("/a/b"))
         with mock.patch.object(self.cs.Path, "read_bytes", side_effect=OSError("not ours")):
             self.assertIsNone(self.cs.run_home_of(1234))
 
 
 class RestartStopsLeftovers(unittest.TestCase):
-    """`claudesec --restart` must leave exactly one run, and a bare start must refuse to double."""
+    """`agentsec --restart` must leave exactly one run, and a bare start must refuse to double."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
         self.cs = load(self.home)
-        (self.home / "config.json").write_text(json.dumps({"tmux_session": "claudesec"}))
+        (self.home / "config.json").write_text(json.dumps({"tmux_session": "agentsec"}))
         self.stopped, self.lived = [], set()
         # run_secretary chdirs to HOME, as the real one does; put it back or later tests inherit
         # a working directory that this test's tearDown then deletes.
@@ -174,7 +174,7 @@ class RestartStopsLeftovers(unittest.TestCase):
         self.assertEqual(self.stopped, [])
 
     def test_a_run_for_another_state_directory_of_the_same_user_is_never_signalled(self):
-        """A second claudesec home is a thing people run. Its run must be left alone even though it
+        """A second agentsec home is a thing people run. Its run must be left alone even though it
         shares this uid and shows up in a /proc scan."""
         self.runs(1111, 2956202)
         self.cs.run_still_ours = lambda pid, start: pid == 2956202  # 1111 belongs to another home
@@ -195,7 +195,7 @@ class RestartStopsLeftovers(unittest.TestCase):
         self.assertEqual(self.stopped, [])
 
     def start(self, **kw):
-        """A `claudesec run` on this home, stopped at the point where it would launch claude."""
+        """A `agentsec run` on this home, stopped at the point where it would launch claude."""
         self.cs.in_secretary_pane = lambda sess: True
         self.cs.secretary_agent = lambda cfg=None, override=None: "claude"
         self.cs.refuse_secretary_conflicts = lambda *a, **k: None
@@ -233,8 +233,8 @@ class RestartStopsLeftovers(unittest.TestCase):
         self.cs.stop_other_runs = mock.Mock(return_value=[])
         msg = self.start()
         self.assertIsInstance(msg, str)
-        self.assertIn("another `claudesec run` (pid 2956202)", msg)
-        self.assertIn("claudesec --restart", msg)
+        self.assertIn("another `agentsec run` (pid 2956202)", msg)
+        self.assertIn("agentsec --restart", msg)
         self.cs.stop_other_runs.assert_not_called()  # an unasked-for start must not kill anything
 
     def test_a_restart_replaces_the_old_run_instead_of_refusing(self):
@@ -244,7 +244,7 @@ class RestartStopsLeftovers(unittest.TestCase):
         msg = self.start(replace=True)
         self.cs.stop_other_runs.assert_called_once()
         self.assertTrue(self.launched)  # it got as far as launching, so it was not refused
-        self.assertNotIn("another `claudesec run`", str(msg))
+        self.assertNotIn("another `agentsec run`", str(msg))
 
     def test_a_restart_which_cannot_stop_the_old_run_says_so_and_starts_nothing(self):
         self.runs(2956202)
@@ -252,7 +252,7 @@ class RestartStopsLeftovers(unittest.TestCase):
         self.cs.secretary_run_argv = mock.Mock()  # never reached
         msg = self.start(replace=True)
         self.assertIsInstance(msg, str)
-        self.assertIn("could not stop an old `claudesec run` (pid 2956202)", msg)
+        self.assertIn("could not stop an old `agentsec run` (pid 2956202)", msg)
         self.assertIn("kill -KILL 2956202", msg)
         # The claim it made on run.pid is given back, so the state is not left half-switched.
         self.assertFalse((self.home / "run.pid").exists())
@@ -283,7 +283,7 @@ class RestartStopsLeftovers(unittest.TestCase):
         self.assertTrue(self.launched)
 
     def test_fresh_home_directory_is_created_before_claiming_run_pid(self):
-        """First-ever launch with a brand-new CLAUDESEC_HOME must create HOME before writing run.pid."""
+        """First-ever launch with a brand-new AGENTSEC_HOME must create HOME before writing run.pid."""
         fresh = self.home / "brand-new-home"
         self.assertFalse(fresh.exists())
         self.cs = load(fresh)
@@ -293,7 +293,7 @@ class RestartStopsLeftovers(unittest.TestCase):
         self.assertTrue(self.launched)
 
     def test_restart_passes_replace_even_when_session_is_missing(self):
-        """If the tmux session was killed while an old run lingered, `claudesec --restart` must
+        """If the tmux session was killed while an old run lingered, `agentsec --restart` must
         still pass --replace to `new-session` so it can actually replace the leftover."""
         calls = []
         self.cs.has_session = lambda name: False
@@ -322,7 +322,7 @@ class LockAndRestart(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
         self.cs = load(self.home)
-        (self.home / "config.json").write_text(json.dumps({"language": "en", "tmux_session": "claudesec"}))
+        (self.home / "config.json").write_text(json.dumps({"language": "en", "tmux_session": "agentsec"}))
         (self.home / "alerts" / "delivered").mkdir(parents=True)
         self.alerts = self.home / "alerts"
 

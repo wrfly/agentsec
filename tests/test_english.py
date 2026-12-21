@@ -1,4 +1,4 @@
-"""With "language": "en", what claudesec tells the models is English too: first messages, Stop hook
+"""With "language": "en", what agentsec tells the models is English too: first messages, Stop hook
 reasons, the secretary's session-start context, alerts. The prompts are Chinese in either language
 (the user, 2026-10-27: models follow them whatever the language). And it reads
 English files and answers ("## Done", "User decision: …") as it reads Chinese ones.
@@ -69,7 +69,7 @@ class English(unittest.TestCase):
                              "{{MEMORY}}", str(self.cs.secretary_memory_dir().resolve())))
         for agent in ("claude", "cursor"):
             d = self.cs.prepare_worker("w", {"secretary_name": "secretary"}, "hi", self.home, agent=self.cs.AGENTS[agent])
-            self.assertTrue((d / "prompt.md").read_text().startswith("# 你是 ClaudeSec worker「w」"), agent)
+            self.assertTrue((d / "prompt.md").read_text().startswith("# 你是 AgentSec worker「w」"), agent)
 
     def test_first_messages(self):
         for text in (self.cs.ADOPT_PROMPT_EN, self.cs.WAKE_PROMPT_EN, self.cs.WAKE_REPORT_EN,
@@ -103,7 +103,7 @@ class English(unittest.TestCase):
 
     def test_delivery_prefixes_are_english(self):
         payload = self.cs.alert_payload([("notice", "a report"), ("error", "w is stuck")])
-        self.assertEqual(payload, "[claudesec error]\nw is stuck\n\n[claudesec notice]\na report")
+        self.assertEqual(payload, "[agentsec error]\nw is stuck\n\n[agentsec notice]\na report")
         self.no_chinese(self.cs.CURSOR_REPORT_EN.format("Cursor"), "external report heads-up")
 
     def test_reads_english_answers_and_files(self):
