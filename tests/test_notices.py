@@ -25,7 +25,7 @@ class Notices(unittest.TestCase):
 
     def run_cli(self, *argv):
         out, saved = io.StringIO(), sys.argv
-        sys.argv = ["claudesec", *argv]
+        sys.argv = ["agentsec", *argv]
         try:
             with contextlib.redirect_stdout(out):
                 self.cs.main()
@@ -46,7 +46,7 @@ class Notices(unittest.TestCase):
         self.assertIn("#54", self.run_cli("notice", "list"))
 
     def test_pane_lists_open_notices(self):
-        self.run_cli("notice", "add", "--from", "claudesec", "VNC 里装 Claude 扩展")
+        self.run_cli("notice", "add", "--from", "agentsec", "VNC 里装 Claude 扩展")
         title, blocks = self.cs.notices_blocks(60)
         shown = "".join(text for _, lines, _ in blocks for line in lines for _, text in line)
         self.assertIn("VNC 里装 Claude 扩展", shown)

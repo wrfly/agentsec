@@ -1,5 +1,5 @@
 """A Cursor model string the agent doesn't take is refused before a worker starts on it (it used to
-fall back to GPT-5.6 Sol unnoticed), and `claudesec status` shows the model a Cursor worker's
+fall back to GPT-5.6 Sol unnoticed), and `agentsec status` shows the model a Cursor worker's
 window says it runs, flagged when it isn't the one asked for.
 
     python3 -m unittest discover -s tests

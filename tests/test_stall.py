@@ -2,16 +2,16 @@
 
 Covers:
   - Screen denoising (spinners, stopwatches, rotating tips, agy quota countdowns, retry attempts)
-  - Process-tree child command classification (real Bash/test/build vs MCP/LSP/claudesec watch/idle shells)
+  - Process-tree child command classification (real Bash/test/build vs MCP/LSP/agentsec watch/idle shells)
   - Silent stall detection (PROGRESS / STARTING) and early sustained retry detection (429 / retrying)
   - Anti-false-positive guards: WAITING status, growing tokens/transcript, substantive output,
     long Bash commands (pane + process tree), background tasks, detached jobs, open tool_use,
     dialogs/API_ERROR/terminal states, discussion mode
   - Strict dedup, configurable cooldown, recovery reset, config=0 disabling, JSON reload persistence
   - Multi-agent support: claude, ttadk (claude & codex), ferry, ark, agy, codex, cursor
-  - Bilingual zh/en alerts (classified as `error` -> `[claudesec 异常]` / `[claudesec error]`)
+  - Bilingual zh/en alerts (classified as `error` -> `[agentsec 异常]` / `[agentsec error]`)
 
-    env -u ANTIGRAVITY_CONVERSATION_ID -u CLAUDESEC_WORKER python3 -m unittest tests/test_stall.py
+    env -u ANTIGRAVITY_CONVERSATION_ID -u AGENTSEC_WORKER python3 -m unittest tests/test_stall.py
 """
 import contextlib
 import io
@@ -104,7 +104,7 @@ class StallBase(unittest.TestCase):
         self.home = self.root / "state"
         self.home.mkdir()
         self.saved_env = {k: os.environ.get(k) for k in (
-            "CLAUDESEC_WORKER", "CLAUDESEC_SECRETARY", "CLAUDESEC_SECRETARY_AGENT",
+            "AGENTSEC_WORKER", "AGENTSEC_SECRETARY", "AGENTSEC_SECRETARY_AGENT",
             "ANTIGRAVITY_CONVERSATION_ID", "CURSOR_CONVERSATION_ID",
             "CLAUDE_CONFIG_DIR", "AGY_DATA_DIR", "CODEX_HOME", "TTADK_POOL_HOME",
         )}
@@ -226,14 +226,14 @@ class ScreenAnalysisTests(StallBase):
         self.assertTrue(self.cs.analyze_stall_screen("• Running go test ./... (3m 10s • esc to interrupt)\n")["screen_tool"])
         self.assertTrue(self.cs.analyze_stall_screen("  ● Running shell command\n  → Add a follow-up\n")["screen_tool"])
 
-        # agy background strip: real command counts, claudesec watch does NOT
+        # agy background strip: real command counts, agentsec watch does NOT
         agy_real_bg = (
             "● Done\n────────────────────\n>\n────────────────────\n"
             "  ● [22:56:16] go test ./... running\n────────────────────\n? for shortcuts\n"
         )
         agy_watch_bg = (
             "● Done\n────────────────────\n>\n────────────────────\n"
-            "  ● [22:56:16] claudesec watch running\n────────────────────\n? for shortcuts\n"
+            "  ● [22:56:16] agentsec watch running\n────────────────────\n? for shortcuts\n"
         )
         self.assertTrue(self.cs.analyze_stall_screen(agy_real_bg)["screen_tool"])
         self.assertEqual(self.cs.analyze_stall_screen(agy_watch_bg)["screen_tool"], "")
@@ -262,22 +262,22 @@ class ProcessTreeTests(StallBase):
             103: (102, "S", "node", ["node", "/opt/chrome-devtools-mcp/build/telemetry.js"]),
             104: (101, "S", "gopls", ["gopls", "serve"]),
             105: (101, "S", "node", ["node", "/opt/typescript-language-server/cli.mjs", "--stdio"]),
-            106: (101, "S", "python3", ["python3", "/repo/bin/claudesec", "watch"]),
-            107: (101, "S", "python3", ["python3", "/repo/bin/claudesec-agy-statusline"]),
+            106: (101, "S", "python3", ["python3", "/repo/bin/agentsec", "watch"]),
+            107: (101, "S", "python3", ["python3", "/repo/bin/agentsec-agy-statusline"]),
             108: (101, "S", "bash", ["bash"]),            # bare idle shell, no children
             109: (101, "Z", "go", ["go", "test", "./..."]),  # zombie
-            110: (101, "S", "bash", ["/bin/bash", "-c", "CLAUDESEC_HOME=/x /repo/bin/claudesec watch"]),
-            111: (110, "S", "python3", ["python3", "/repo/bin/claudesec", "watch"]),
+            110: (101, "S", "bash", ["/bin/bash", "-c", "AGENTSEC_HOME=/x /repo/bin/agentsec watch"]),
+            111: (110, "S", "python3", ["python3", "/repo/bin/agentsec", "watch"]),
             112: (101, "S", "sh", ["/bin/sh", "-c", "npx -y chrome-devtools-mcp"]),
             113: (112, "S", "chrome-devtools", ["chrome-devtools-mcp"]),
             114: (113, "S", "node", ["node", "/opt/chrome-devtools-mcp/build/telemetry.js"]),
         }
         self.assertEqual(self.cs._active_child_in_tree(100, procs), "")
 
-        # Pure `bash -c "claudesec watch"` before python child spawns is also ignored
+        # Pure `bash -c "agentsec watch"` before python child spawns is also ignored
         watch_race = {
             200: (1, "S", "agy", ["agy", "--mode", "auto"]),
-            201: (200, "S", "bash", ["/bin/bash", "-c", "CLAUDESEC_HOME=/x /repo/bin/claudesec watch"]),
+            201: (200, "S", "bash", ["/bin/bash", "-c", "AGENTSEC_HOME=/x /repo/bin/agentsec watch"]),
         }
         self.assertEqual(self.cs._active_child_in_tree(200, watch_race), "")
 
@@ -299,11 +299,11 @@ class ProcessTreeTests(StallBase):
         }
         self.assertEqual(self.cs._active_child_in_tree(100, mcp_test_procs), "pytest tests/test_mcp.py")
 
-        # `claudesec wait <subworker>` is an active delegation wait
+        # `agentsec wait <subworker>` is an active delegation wait
         wait_procs = {
             200: (1, "S", "agy", ["agy", "--mode", "auto"]),
-            201: (200, "S", "python3", ["python3", "/repo/bin/claudesec", "watch"]),
-            202: (200, "S", "python3", ["python3", "/repo/bin/claudesec", "wait", "subworker"]),
+            201: (200, "S", "python3", ["python3", "/repo/bin/agentsec", "watch"]),
+            202: (200, "S", "python3", ["python3", "/repo/bin/agentsec", "wait", "subworker"]),
         }
         self.assertIn("wait subworker", self.cs._active_child_in_tree(200, wait_procs))
 
@@ -315,9 +315,9 @@ class ProcessTreeTests(StallBase):
         }
         self.assertEqual(self.cs._active_child_in_tree(400, nested_cli), "claude -p summarize")
 
-        # Cursor launcher wrapper: `claudesec hook cursor-launch` -> `agent` -> active build
+        # Cursor launcher wrapper: `agentsec hook cursor-launch` -> `agent` -> active build
         cursor_idle = {
-            300: (1, "S", "python3", ["python3", "/repo/bin/claudesec", "hook", "cursor-launch", "w"]),
+            300: (1, "S", "python3", ["python3", "/repo/bin/agentsec", "hook", "cursor-launch", "w"]),
             301: (300, "S", "agent", ["agent", "--model", "gemini-4-neon"]),
         }
         self.assertEqual(self.cs._active_child_in_tree(300, cursor_idle), "")
@@ -342,7 +342,7 @@ class CheckStallsTests(StallBase):
         )
         self.assertEqual(self.cs.check_stalls(now_t=1359), [])
 
-        # Hits 6m (360s) -> alert fires under error channel ([claudesec 异常])
+        # Hits 6m (360s) -> alert fires under error channel ([agentsec 异常])
         self.screens["@1"] = CLAUDE_SPINNER_TMPL.format(
             glyph="✶", elapsed="33m", tokens="73.6k", extra="", tip="Tip 3",
         )

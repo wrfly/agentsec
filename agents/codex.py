@@ -1,4 +1,4 @@
-# Codex workers: OpenAI's codex CLI in a window, logged in on its own. Loaded into bin/claudesec
+# Codex workers: OpenAI's codex CLI in a window, logged in on its own. Loaded into bin/agentsec
 # (see agents/README.md); ttadk.py runs the same CLI through ttadk. Its hooks are global, in
 # ~/.codex/hooks.json; its Stop hook blocks the turn's end as Claude Code's does, once
 # (stop_hook_active). An interrupted turn runs no Stop. Codex runs a hook only once the user has
@@ -47,7 +47,7 @@ class Codex(Agent):
 
     def answer_dialog(self, name, target, screen):
         """Codex's start-up questions a worker's window can't leave open. Trust the directory (the
-        user's call, 2026-10-30: claudesec says yes for a worker); and on resume, the directory the
+        user's call, 2026-10-30: agentsec says yes for a worker); and on resume, the directory the
         window was opened in, which wake chose (a moved directory, --dir), not the one recorded.
         "Hooks need review" is not answered: trusting hooks is the user's to do."""
         if CODEX_TRUST.search(screen) and "Yes, continue" in screen:
@@ -60,7 +60,7 @@ class Codex(Agent):
         return True
 
     def dialog_hint(self, screen):
-        return ("This is Codex asking, once, to trust claudesec's hooks (worker rules and reports run "
+        return ("This is Codex asking, once, to trust agentsec's hooks (worker rules and reports run "
                 "through them): the user picks \"2. Trust all and continue\" in that window."
                 if "Hooks need review" in screen else "")
 

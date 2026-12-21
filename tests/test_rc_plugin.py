@@ -1,4 +1,4 @@
-"""plugins/rc, linked into a temporary $CLAUDESEC_HOME the way a user enables it: --rc for the
+"""plugins/rc, linked into a temporary $AGENTSEC_HOME the way a user enables it: --rc for the
 secretary and the configured workers; the "Loading development channels" box answered only when
 server:remote is its only channel and the cursor is on "1. I am using this for local development".
 Every other shape of the box, and any other dialog, is left to the user.

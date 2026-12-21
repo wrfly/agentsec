@@ -1,7 +1,7 @@
-"""Plugins in $CLAUDESEC_HOME/plugins/<name>/plugin.py: none, and nothing is different; one adds
-arguments and prompt text to the Claude Code sessions claudesec starts (knowing which session),
-answers a dialog of its own, hears of reports, and adds commands under `claudesec plugin NAME`;
-`claudesec plugin` lists them; a broken one is skipped.
+"""Plugins in $AGENTSEC_HOME/plugins/<name>/plugin.py: none, and nothing is different; one adds
+arguments and prompt text to the Claude Code sessions agentsec starts (knowing which session),
+answers a dialog of its own, hears of reports, and adds commands under `agentsec plugin NAME`;
+`agentsec plugin` lists them; a broken one is skipped.
 
     python3 -m unittest discover -s tests
 """
@@ -131,10 +131,10 @@ class Plugins(unittest.TestCase):
 
     def test_its_commands_run_under_plugin(self):
         cs = self.load({"p": PLUGIN})
-        with mock.patch("sys.argv", ["claudesec", "plugin", "p", "hello", "you"]):
+        with mock.patch("sys.argv", ["agentsec", "plugin", "p", "hello", "you"]):
             cs.main()
         self.assertEqual(cs.PLUGINS[0]["seen"], [("hello", "you")])
-        with mock.patch("sys.argv", ["claudesec", "hello", "you"]), mock.patch("sys.stderr"):
+        with mock.patch("sys.argv", ["agentsec", "hello", "you"]), mock.patch("sys.stderr"):
             with self.assertRaises(SystemExit):  # not at the top level
                 cs.main()
 
@@ -142,16 +142,16 @@ class Plugins(unittest.TestCase):
         theirs = "def commands(sub):\n    sub.add_parser('hello').set_defaults(fn=lambda a: seen.append('q'))\nseen = []\n"
         cs = self.load({"p": PLUGIN, "q": theirs, "hook": theirs})  # a plugin may even be called like a command
         for argv in (["plugin", "p", "hello", "you"], ["plugin", "q", "hello"], ["plugin", "hook", "hello"]):
-            with mock.patch("sys.argv", ["claudesec", *argv]):
+            with mock.patch("sys.argv", ["agentsec", *argv]):
                 cs.main()
         self.assertEqual([ns["seen"] for ns in cs.PLUGINS], [["q"], [("hello", "you")], ["q"]])
-        with mock.patch("sys.argv", ["claudesec", "hook", "nope"]), mock.patch("sys.stderr"):
-            with self.assertRaises(SystemExit):  # claudesec's own hook is untouched: "nope" isn't one of its events
+        with mock.patch("sys.argv", ["agentsec", "hook", "nope"]), mock.patch("sys.stderr"):
+            with self.assertRaises(SystemExit):  # agentsec's own hook is untouched: "nope" isn't one of its events
                 cs.main()
 
     def run_plugin_list(self, cs):
         out = io.StringIO()
-        with mock.patch("sys.argv", ["claudesec", "plugin"]), contextlib.redirect_stdout(out):
+        with mock.patch("sys.argv", ["agentsec", "plugin"]), contextlib.redirect_stdout(out):
             cs.main()
         return out.getvalue()
 
@@ -167,7 +167,7 @@ class Plugins(unittest.TestCase):
         (cs.REPO / "plugins" / "p" / "plugin.py").write_text("")
         said = self.run_plugin_list(cs)
         self.assertIn("  p\n    hooks: claude_args prompt answer_dialog reported commands\n", said)
-        self.assertIn("commands: claudesec plugin p hello", said)
+        self.assertIn("commands: agentsec plugin p hello", said)
         self.assertIn("x-broken: not loaded (RuntimeError: no)", said)
         self.assertIn("  spare  Spare: does a thing.", said)
         self.assertIn(f"ln -s {cs.REPO / 'plugins' / 'spare'} {self.home / 'plugins' / 'spare'}", said)

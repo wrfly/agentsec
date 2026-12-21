@@ -40,7 +40,7 @@ class DelegateArchived(unittest.TestCase):
 
     def delegate(self, boss="boss", name="m1", task="追加：再改一处"):
         out, saved_argv, saved_stdin = io.StringIO(), sys.argv, sys.stdin
-        sys.argv, sys.stdin = ["claudesec", "delegate", boss, "--name", name], io.StringIO(task)
+        sys.argv, sys.stdin = ["agentsec", "delegate", boss, "--name", name], io.StringIO(task)
         try:
             with contextlib.redirect_stdout(out):
                 self.cs.main()

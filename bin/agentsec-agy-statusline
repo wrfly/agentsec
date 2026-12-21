@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Custom Antigravity CLI (`agy`) statusLine renderer for claudesec (secretary and workers).
+"""Custom Antigravity CLI (`agy`) statusLine renderer for agentsec (secretary and workers).
 
 Reads agy's statusLine JSON payload from stdin and prints a compact two-line ANSI-styled status bar:
   Line 1: auto · Gemini 4 Neon (High) │ ctx 18% │ ⛁ 89%
@@ -8,14 +8,14 @@ Reads agy's statusLine JSON payload from stdin and prints a compact two-line ANS
 - Cumulative session tokens & cache hit rate come from agy's per-conversation SQLite DB
   (WAL-aware and cached by (mtime, size) so redraws take only a few milliseconds), falling back
   to `context_window.current_usage` before the DB is populated.
-- Quota buckets come from agy's stdin `quota` payload, falling back to `$CLAUDESEC_HOME/agy-quota.json`.
+- Quota buckets come from agy's stdin `quota` payload, falling back to `$AGENTSEC_HOME/agy-quota.json`.
   The 5h/7d percentage is remaining (agy's native reading): a full bar is quota left, and the
   bar turns yellow then red as remaining drops. Context `ctx` stays used percentage, the same
   reading as Claude's own statusline. This script only runs for agy; a Claude secretary keeps
   Claude Code's native statusline and is not rendered here.
-- Background task count subtracts 1 when `claudesec watch` holds the session's `events-watch.lock`
-  (`$CLAUDESEC_HOME/workers/$CLAUDESEC_WORKER/events-watch.lock` for workers, or
-  `$CLAUDESEC_HOME/events-watch.lock` for the secretary), hiding the routine watch task while still
+- Background task count subtracts 1 when `agentsec watch` holds the session's `events-watch.lock`
+  (`$AGENTSEC_HOME/workers/$AGENTSEC_WORKER/events-watch.lock` for workers, or
+  `$AGENTSEC_HOME/events-watch.lock` for the secretary), hiding the routine watch task while still
   surfacing any other real background tasks.
 """
 import contextlib
@@ -29,7 +29,7 @@ import tempfile
 import unicodedata
 from pathlib import Path
 
-# Matches bin/claudesec PRICES (USD per 1M tokens: input, cache_read, output) for fallback when
+# Matches bin/agentsec PRICES (USD per 1M tokens: input, cache_read, output) for fallback when
 # agy's stdin payload omits `cost.total_usd`. Matched by longest prefix.
 FALLBACK_PRICES = {
     "claude-fable-5-1": (10.0, 0.25, 50.0),
@@ -177,7 +177,7 @@ def _read_session_db(cid):
     except OSError:
         return None
 
-    cache_dir = Path(tempfile.gettempdir()) / f"claudesec-agy-sl-{os.getuid()}"
+    cache_dir = Path(tempfile.gettempdir()) / f"agentsec-agy-sl-{os.getuid()}"
     cache_file = cache_dir / f"{cid}.json"
     with contextlib.suppress(OSError, ValueError):
         cached = json.loads(cache_file.read_text())
@@ -251,16 +251,16 @@ def _read_session_db(cid):
 
 
 def _watch_lock_path():
-    bridge_sock = os.environ.get("CLAUDESEC_BRIDGE_SOCK")
+    bridge_sock = os.environ.get("AGENTSEC_BRIDGE_SOCK")
     if bridge_sock:
         return Path(bridge_sock).parent / "events-watch.lock"
-    home = os.environ.get("CLAUDESEC_HOME")
-    worker = os.environ.get("CLAUDESEC_WORKER")
+    home = os.environ.get("AGENTSEC_HOME")
+    worker = os.environ.get("AGENTSEC_WORKER")
     if home:
         return (Path(home) / "workers" / worker / "events-watch.lock"
                 if worker else Path(home) / "events-watch.lock")
     if worker:
-        return Path.home() / ".claudesec-remote" / worker / "events-watch.lock"
+        return Path.home() / ".agentsec-remote" / worker / "events-watch.lock"
     return None
 
 
@@ -334,11 +334,11 @@ CTX_CRIT_MIN = 450_000
 
 def _ctx_warn_threshold():
     """Soft context-size threshold (tokens) for suggesting /compact or --new; 0 disables."""
-    raw = os.environ.get("CLAUDESEC_CTX_WARN_TOKENS")
+    raw = os.environ.get("AGENTSEC_CTX_WARN_TOKENS")
     if raw is not None and raw.strip():
         with contextlib.suppress(ValueError):
             return max(0, int(raw))
-    home = os.environ.get("CLAUDESEC_HOME")
+    home = os.environ.get("AGENTSEC_HOME")
     if home:
         with contextlib.suppress(OSError, ValueError, TypeError):
             cfg = json.loads((Path(home) / "config.json").read_text())
@@ -353,8 +353,8 @@ def _ctx_crit_threshold(ctx_warn):
 
 
 def _read_quota_fallback():
-    """Read cached buckets from $CLAUDESEC_HOME/agy-quota.json when agy omits `quota` on stdin."""
-    home = os.environ.get("CLAUDESEC_HOME")
+    """Read cached buckets from $AGENTSEC_HOME/agy-quota.json when agy omits `quota` on stdin."""
+    home = os.environ.get("AGENTSEC_HOME")
     if not home:
         return None
     path = Path(home) / "agy-quota.json"
@@ -515,7 +515,7 @@ def render(data, use_color=True):
         ps = _fmt_pct(up)
         segs["ctx"] = (f"ctx {ps}", _c("ctx ", "2", use_color) + _c(ps, cc, use_color))
     if ctx_high:
-        is_worker = bool(os.environ.get("CLAUDESEC_WORKER"))
+        is_worker = bool(os.environ.get("AGENTSEC_WORKER"))
         hint_cmd = "/compact" if is_worker else "/compact·--new"
         hint_plain = f"⚠{_fmt_tok(ctx_tokens)} {hint_cmd}"
         hc_warn = "31" if ctx_red else "33"
@@ -540,7 +540,7 @@ def render(data, use_color=True):
         cs = f"${float(cost_usd):.2f}"
         segs["cost"] = (cs, _c(cs, "1", use_color))
 
-    # 6: quota buckets (stdin `quota` first, fallback to $CLAUDESEC_HOME/agy-quota.json)
+    # 6: quota buckets (stdin `quota` first, fallback to $AGENTSEC_HOME/agy-quota.json)
     model_key = model.get("id") or model_name
     q_items = _pick_quota_buckets(data.get("quota"), model_key)
     if not q_items:

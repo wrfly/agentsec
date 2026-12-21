@@ -7,10 +7,10 @@
 3. Lightweight CHECKPOINT detection (`agy_latest_checkpoint`) re-injects full secretary rules +
    briefing on the secretary and `prompt.md` + `after_compact(name)` on agy workers (merged into a
    single JSON reply).
-4. Soft context reminders (>= 200k or overnight >= 100k) surface in both `claudesec-agy-statusline`
+4. Soft context reminders (>= 200k or overnight >= 100k) surface in both `agentsec-agy-statusline`
    and secretary PreInvocation without ever auto-rotating sessions.
 
-    env -u ANTIGRAVITY_CONVERSATION_ID -u CLAUDESEC_WORKER PYTHONPATH=tests python3 -m unittest tests/test_agy_cache_checkpoint.py
+    env -u ANTIGRAVITY_CONVERSATION_ID -u AGENTSEC_WORKER PYTHONPATH=tests python3 -m unittest tests/test_agy_cache_checkpoint.py
 """
 import contextlib
 import datetime as dt
@@ -36,9 +36,9 @@ class AgyCacheAndCheckpointTests(unittest.TestCase):
         self.home = self.root / "state"
         self.home.mkdir()
         self.saved_env = {k: os.environ.get(k) for k in (
-            "CLAUDESEC_WORKER", "CLAUDESEC_SECRETARY", "CLAUDESEC_SECRETARY_AGENT",
+            "AGENTSEC_WORKER", "AGENTSEC_SECRETARY", "AGENTSEC_SECRETARY_AGENT",
             "ANTIGRAVITY_CONVERSATION_ID", "CURSOR_CONVERSATION_ID", "CLAUDE_CONFIG_DIR",
-            "CLAUDESEC_CTX_WARN_TOKENS",
+            "AGENTSEC_CTX_WARN_TOKENS",
         )}
         for k in self.saved_env:
             os.environ.pop(k, None)
@@ -97,7 +97,7 @@ class AgyCacheAndCheckpointTests(unittest.TestCase):
         # 1) Initial SessionStart injects full rules + briefing and persists sid record
         s_out = json.loads(self._run_hook(
             self.cs.hook_agy_secretary_session_start,
-            {"conversationId": "sec-r1"}, {"CLAUDESEC_SECRETARY": "1"},
+            {"conversationId": "sec-r1"}, {"AGENTSEC_SECRETARY": "1"},
         ))
         s_text = "\n\n".join(s["systemMessage"]["systemMessage"] for s in s_out["injectSteps"])
         self.assertIn("Antigravity CLI（agy）秘书模式说明", s_text)
@@ -110,7 +110,7 @@ class AgyCacheAndCheckpointTests(unittest.TestCase):
         p1 = json.loads(self._run_hook(
             self.cs.hook_agy_secretary_prompt,
             {"conversationId": "sec-r1", "invocationNum": 0, "initialNumSteps": 10, "lastUserInput": "继续"},
-            {"CLAUDESEC_SECRETARY": "1"},
+            {"AGENTSEC_SECRETARY": "1"},
         ))
         p1_text = "\n\n".join(s["systemMessage"]["systemMessage"] for s in p1["injectSteps"])
         self.assertNotIn("Antigravity CLI（agy）秘书模式说明", p1_text)  # no +19k token rule duplication
@@ -121,7 +121,7 @@ class AgyCacheAndCheckpointTests(unittest.TestCase):
         p2 = json.loads(self._run_hook(
             self.cs.hook_agy_secretary_prompt,
             {"conversationId": "sec-r1", "invocationNum": 0, "initialNumSteps": 14, "lastUserInput": "好"},
-            {"CLAUDESEC_SECRETARY": "1"},
+            {"AGENTSEC_SECRETARY": "1"},
         ))
         self.assertEqual(p2, {})
 
@@ -130,7 +130,7 @@ class AgyCacheAndCheckpointTests(unittest.TestCase):
         p3 = json.loads(self._run_hook(
             self.cs.hook_agy_secretary_prompt,
             {"conversationId": "sec-r2", "invocationNum": 0, "initialNumSteps": 1, "lastUserInput": "新会话"},
-            {"CLAUDESEC_SECRETARY": "1"},
+            {"AGENTSEC_SECRETARY": "1"},
         ))
         p3_text = "\n\n".join(s["systemMessage"]["systemMessage"] for s in p3["injectSteps"])
         self.assertIn("Antigravity CLI（agy）秘书模式说明", p3_text)
@@ -201,14 +201,14 @@ class AgyCacheAndCheckpointTests(unittest.TestCase):
         self.cs.update_agy_secretary_state(run_pid=3003, session_id=sid, status="idle", briefing_injected_run=0)
         self._run_hook(
             self.cs.hook_agy_secretary_session_start,
-            {"conversationId": sid}, {"CLAUDESEC_SECRETARY": "1"},
+            {"conversationId": sid}, {"AGENTSEC_SECRETARY": "1"},
         )
         # Normal turn before any CHECKPOINT -> no rule re-injection
         self.cs.update_agy_secretary_state(status="idle")
         p0 = json.loads(self._run_hook(
             self.cs.hook_agy_secretary_prompt,
             {"conversationId": sid, "invocationNum": 0, "initialNumSteps": 5, "lastUserInput": "hi"},
-            {"CLAUDESEC_SECRETARY": "1"},
+            {"AGENTSEC_SECRETARY": "1"},
         ))
         self.assertEqual(p0, {})
 
@@ -220,7 +220,7 @@ class AgyCacheAndCheckpointTests(unittest.TestCase):
         p_cp = json.loads(self._run_hook(
             self.cs.hook_agy_secretary_prompt,
             {"conversationId": sid, "invocationNum": 2, "initialNumSteps": 96, "lastUserInput": "hi"},
-            {"CLAUDESEC_SECRETARY": "1"},
+            {"AGENTSEC_SECRETARY": "1"},
         ))
         cp_text = "\n\n".join(s["systemMessage"]["systemMessage"] for s in p_cp["injectSteps"])
         self.assertIn("CHECKPOINT", cp_text)
@@ -232,7 +232,7 @@ class AgyCacheAndCheckpointTests(unittest.TestCase):
         p_after = json.loads(self._run_hook(
             self.cs.hook_agy_secretary_prompt,
             {"conversationId": sid, "invocationNum": 3, "initialNumSteps": 98, "lastUserInput": "hi"},
-            {"CLAUDESEC_SECRETARY": "1"},
+            {"AGENTSEC_SECRETARY": "1"},
         ))
         self.assertEqual(p_after, {})
 
@@ -244,7 +244,7 @@ class AgyCacheAndCheckpointTests(unittest.TestCase):
         p_cp2 = json.loads(self._run_hook(
             self.cs.hook_agy_secretary_prompt,
             {"conversationId": sid, "invocationNum": 0, "initialNumSteps": 181, "lastUserInput": "next"},
-            {"CLAUDESEC_SECRETARY": "1"},
+            {"AGENTSEC_SECRETARY": "1"},
         ))
         cp2_text = "\n\n".join(s["systemMessage"]["systemMessage"] for s in p_cp2["injectSteps"])
         self.assertIn("Antigravity CLI（agy）秘书模式说明", cp2_text)
@@ -256,21 +256,21 @@ class AgyCacheAndCheckpointTests(unittest.TestCase):
             "w1": {"status": "PROGRESS", "agent": "agy", "window": "@1", "dir": "/tmp", "task": "fix cache"},
         }}))
         wd = self.cs.worker_dir("w1")
-        (wd / "prompt.md").write_text("# Worker w1 Rules\nReport with claudesec report.\n")
+        (wd / "prompt.md").write_text("# Worker w1 Rules\nReport with agentsec report.\n")
         (wd / "task.md").write_text("Fix cache invalidation bug.\n")
         self.cs.append_log("w1", "secretary→worker", "请修缓存 bug")
 
         # SessionStart records session & baseline checkpoint (-1)
         self._run_hook(
             lambda: self.cs.hook_agent_start("agy"),
-            {"conversationId": sid}, {"CLAUDESEC_WORKER": "w1"},
+            {"conversationId": sid}, {"AGENTSEC_WORKER": "w1"},
         )
         self.assertEqual((wd / "checkpoint-step").read_text().strip(), "-1")
 
         # Normal PreInvocation with armed watch -> empty output
         out0 = self._run_hook(
             lambda: self.cs.hook_agent_prompt("agy"),
-            {"conversationId": sid, "invocationNum": 0}, {"CLAUDESEC_WORKER": "w1"},
+            {"conversationId": sid, "invocationNum": 0}, {"AGENTSEC_WORKER": "w1"},
         )
         self.assertEqual(out0, "")
 
@@ -283,14 +283,14 @@ class AgyCacheAndCheckpointTests(unittest.TestCase):
         out1 = self._run_hook(
             lambda: self.cs.hook_agent_prompt("agy"),
             {"conversationId": sid, "invocationNum": 0, "initialNumSteps": 61},
-            {"CLAUDESEC_WORKER": "w1"},
+            {"AGENTSEC_WORKER": "w1"},
         )
         parsed = json.loads(out1)  # single JSON object, never concatenated double JSON
         joined = "\n\n".join(s["systemMessage"]["systemMessage"] for s in parsed["injectSteps"])
         self.assertIn("# Worker w1 Rules", joined)
         self.assertIn("上下文刚被压缩", joined)
         self.assertIn("请修缓存 bug", joined)
-        self.assertIn("claudesec watch", joined)
+        self.assertIn("agentsec watch", joined)
         self.assertEqual((wd / "checkpoint-step").read_text().strip(), "60")
         self.assertEqual(len(self.alerts), 1)
         self.assertIn("CHECKPOINT", self.alerts[0])
@@ -303,7 +303,7 @@ class AgyCacheAndCheckpointTests(unittest.TestCase):
         sub_out = self._run_hook(
             lambda: self.cs.hook_agent_prompt("agy"),
             {"conversationId": "sub-conv", "rootConversationId": sid, "invocationNum": 0},
-            {"CLAUDESEC_WORKER": "w1"},
+            {"AGENTSEC_WORKER": "w1"},
         )
         self.assertEqual(json.loads(sub_out), {})
         self.assertEqual((wd / "checkpoint-step").read_text().strip(), "60")
@@ -315,7 +315,7 @@ class AgyCacheAndCheckpointTests(unittest.TestCase):
         self.cs.update_agy_secretary_state(run_pid=4004, session_id=sid, status="idle", briefing_injected_run=0)
         self._run_hook(
             self.cs.hook_agy_secretary_session_start,
-            {"conversationId": sid}, {"CLAUDESEC_SECRETARY": "1"},
+            {"conversationId": sid}, {"AGENTSEC_SECRETARY": "1"},
         )
 
         # Below 200k on same day -> no soft reminder
@@ -326,7 +326,7 @@ class AgyCacheAndCheckpointTests(unittest.TestCase):
         out_small = json.loads(self._run_hook(
             self.cs.hook_agy_secretary_prompt,
             {"conversationId": sid, "invocationNum": 0, "initialNumSteps": 11, "lastUserInput": "hi"},
-            {"CLAUDESEC_SECRETARY": "1"},
+            {"AGENTSEC_SECRETARY": "1"},
         ))
         self.assertEqual(out_small, {})
 
@@ -338,7 +338,7 @@ class AgyCacheAndCheckpointTests(unittest.TestCase):
         out_225k = json.loads(self._run_hook(
             self.cs.hook_agy_secretary_prompt,
             {"conversationId": sid, "invocationNum": 0, "initialNumSteps": 19, "lastUserInput": "still ok"},
-            {"CLAUDESEC_SECRETARY": "1"},
+            {"AGENTSEC_SECRETARY": "1"},
         ))
         self.assertEqual(out_225k, {})
 
@@ -350,12 +350,12 @@ class AgyCacheAndCheckpointTests(unittest.TestCase):
         out_325k = json.loads(self._run_hook(
             self.cs.hook_agy_secretary_prompt,
             {"conversationId": sid, "invocationNum": 0, "initialNumSteps": 21, "lastUserInput": "next"},
-            {"CLAUDESEC_SECRETARY": "1"},
+            {"AGENTSEC_SECRETARY": "1"},
         ))
         txt_325k = "\n\n".join(s["systemMessage"]["systemMessage"] for s in out_325k["injectSteps"])
         self.assertIn("325k", txt_325k)
         self.assertIn("300k", txt_325k)
-        self.assertIn("claudesec start --new -d", txt_325k)
+        self.assertIn("agentsec start --new -d", txt_325k)
         self.assertIn("/compact", txt_325k)
         self.assertIn("不会自动切换", txt_325k)
 
@@ -367,7 +367,7 @@ class AgyCacheAndCheckpointTests(unittest.TestCase):
         out_340k = json.loads(self._run_hook(
             self.cs.hook_agy_secretary_prompt,
             {"conversationId": sid, "invocationNum": 0, "initialNumSteps": 26, "lastUserInput": "ok"},
-            {"CLAUDESEC_SECRETARY": "1"},
+            {"AGENTSEC_SECRETARY": "1"},
         ))
         self.assertEqual(out_340k, {})
 
@@ -380,30 +380,30 @@ class AgyCacheAndCheckpointTests(unittest.TestCase):
         self.cs.update_agy_secretary_state(status="idle")
         out_overnight = json.loads(self._run_hook(
             self.cs.hook_agy_secretary_prompt,
-            {"conversationId": sid, "invocationNum": 0, "initialNumSteps": 31, "lastUserInput": "[claudesec notice]\nhi"},
-            {"CLAUDESEC_SECRETARY": "1"},
+            {"conversationId": sid, "invocationNum": 0, "initialNumSteps": 31, "lastUserInput": "[agentsec notice]\nhi"},
+            {"AGENTSEC_SECRETARY": "1"},
         ))
         txt_ov = "\n\n".join(s["systemMessage"]["systemMessage"] for s in out_overnight["injectSteps"])
         self.assertIn("隔夜首次唤醒", txt_ov)
         self.assertIn("130k", txt_ov)
-        self.assertIn("claudesec start --new -d", txt_ov)
+        self.assertIn("agentsec start --new -d", txt_ov)
 
         # Second turn same day -> no repeat overnight reminder
         self.cs.update_agy_secretary_state(status="idle")
         out_same_day = json.loads(self._run_hook(
             self.cs.hook_agy_secretary_prompt,
-            {"conversationId": sid, "invocationNum": 0, "initialNumSteps": 33, "lastUserInput": "[claudesec notice]\nhi2"},
-            {"CLAUDESEC_SECRETARY": "1"},
+            {"conversationId": sid, "invocationNum": 0, "initialNumSteps": 33, "lastUserInput": "[agentsec notice]\nhi2"},
+            {"AGENTSEC_SECRETARY": "1"},
         ))
         self.assertEqual(out_same_day, {})
 
     def test_statusline_soft_ctx_threshold_hint_and_narrow_fallback(self):
-        sl_bin = Path(__file__).resolve().parent.parent / "bin" / "claudesec-agy-statusline"
+        sl_bin = Path(__file__).resolve().parent.parent / "bin" / "agentsec-agy-statusline"
         color_env = {
             **{k: v for k, v in os.environ.items()
-               if k not in ("CLAUDESEC_WORKER", "CLAUDESEC_BRIDGE_SOCK", "CLAUDESEC_CTX_WARN_TOKENS", "NO_COLOR")},
+               if k not in ("AGENTSEC_WORKER", "AGENTSEC_BRIDGE_SOCK", "AGENTSEC_CTX_WARN_TOKENS", "NO_COLOR")},
             "AGY_DATA_DIR": str(self.cs.agy_dir()),
-            "CLAUDESEC_HOME": str(self.home),
+            "AGENTSEC_HOME": str(self.home),
         }
         base_env = {**color_env, "NO_COLOR": "1"}
         # Below 300k (290k / 29%) -> green, no soft warning hint
@@ -455,12 +455,12 @@ class AgyCacheAndCheckpointTests(unittest.TestCase):
         # Custom warn=200k keeps red at max(450k, 1.5*warn) = 450k; custom warn=400k scales red to 600k
         r_custom_low = subprocess.run(
             [str(sl_bin)], input=json.dumps(payload_yellow), capture_output=True, text=True,
-            env={**color_env, "CLAUDESEC_CTX_WARN_TOKENS": "200000"},
+            env={**color_env, "AGENTSEC_CTX_WARN_TOKENS": "200000"},
         )
         self.assertIn("\033[33m⚠390k /compact·--new\033[0m", r_custom_low.stdout)
         r_custom_hi_y = subprocess.run(
             [str(sl_bin)], input=json.dumps(payload_red), capture_output=True, text=True,
-            env={**color_env, "CLAUDESEC_CTX_WARN_TOKENS": "400000"},
+            env={**color_env, "AGENTSEC_CTX_WARN_TOKENS": "400000"},
         )
         self.assertIn("\033[33m⚠450k /compact·--new\033[0m", r_custom_hi_y.stdout)
         payload_600k = {
@@ -473,13 +473,13 @@ class AgyCacheAndCheckpointTests(unittest.TestCase):
         }
         r_custom_hi_r = subprocess.run(
             [str(sl_bin)], input=json.dumps(payload_600k), capture_output=True, text=True,
-            env={**color_env, "CLAUDESEC_CTX_WARN_TOKENS": "400000"},
+            env={**color_env, "AGENTSEC_CTX_WARN_TOKENS": "400000"},
         )
         self.assertIn("\033[31m⚠600k /compact·--new\033[0m", r_custom_hi_r.stdout)
 
         # Worker mode shows /compact only (not --new)
         r_wrk = subprocess.run([str(sl_bin)], input=json.dumps(payload_yellow), capture_output=True, text=True,
-                               env={**base_env, "CLAUDESEC_WORKER": "w1"})
+                               env={**base_env, "AGENTSEC_WORKER": "w1"})
         self.assertIn("⚠390k /compact", r_wrk.stdout)
         self.assertNotIn("--new", r_wrk.stdout)
 
@@ -506,7 +506,7 @@ class AgyCacheAndCheckpointTests(unittest.TestCase):
 
         # Threshold = 0 disables soft hint and custom red override
         r_off = subprocess.run([str(sl_bin)], input=json.dumps(payload_red), capture_output=True, text=True,
-                               env={**color_env, "CLAUDESEC_CTX_WARN_TOKENS": "0"})
+                               env={**color_env, "AGENTSEC_CTX_WARN_TOKENS": "0"})
         self.assertNotIn("⚠", r_off.stdout)
         self.assertIn("\033[32m45%\033[0m", r_off.stdout)
 
@@ -563,7 +563,7 @@ class AgyCacheAndCheckpointTests(unittest.TestCase):
         out = json.loads(self._run_hook(
             self.cs.hook_agy_secretary_prompt,
             {"conversationId": "sec-partial", "invocationNum": 0, "initialNumSteps": 1, "lastUserInput": "hi"},
-            {"CLAUDESEC_SECRETARY": "1"},
+            {"AGENTSEC_SECRETARY": "1"},
         ))
         joined = "\n\n".join(s["systemMessage"]["systemMessage"] for s in out["injectSteps"])
         self.assertIn("Antigravity CLI（agy）秘书模式说明", joined)
@@ -585,7 +585,7 @@ class AgyCacheAndCheckpointTests(unittest.TestCase):
         out_b = json.loads(self._run_hook(
             self.cs.hook_agy_secretary_prompt,
             {"conversationId": "sec-legacy", "invocationNum": 0, "initialNumSteps": 10, "lastUserInput": "ok"},
-            {"CLAUDESEC_SECRETARY": "1"},
+            {"AGENTSEC_SECRETARY": "1"},
         ))
         b_text = "\n\n".join(s["systemMessage"]["systemMessage"] for s in out_b["injectSteps"])
         self.assertNotIn("Antigravity CLI（agy）秘书模式说明", b_text)
@@ -657,7 +657,7 @@ class AgyCacheAndCheckpointTests(unittest.TestCase):
         out_new_cp = json.loads(self._run_hook(
             self.cs.hook_agy_secretary_prompt,
             {"conversationId": "sec-fresh-cp", "invocationNum": 0, "initialNumSteps": 13, "lastUserInput": "hi"},
-            {"CLAUDESEC_SECRETARY": "1"},
+            {"AGENTSEC_SECRETARY": "1"},
         ))
         txt_new_cp = "\n\n".join(s["systemMessage"]["systemMessage"] for s in out_new_cp["injectSteps"])
         self.assertIn("CHECKPOINT", txt_new_cp)
@@ -678,7 +678,7 @@ class AgyCacheAndCheckpointTests(unittest.TestCase):
         out_ov = json.loads(self._run_hook(
             self.cs.hook_agy_secretary_prompt,
             {"conversationId": sid_ov, "invocationNum": 0, "initialNumSteps": 6, "lastUserInput": "早上好"},
-            {"CLAUDESEC_SECRETARY": "1"},
+            {"AGENTSEC_SECRETARY": "1"},
         ))
         txt_ov = "\n\n".join(s["systemMessage"]["systemMessage"] for s in out_ov["injectSteps"])
         self.assertIn("隔夜首次唤醒", txt_ov)

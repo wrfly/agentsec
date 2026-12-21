@@ -29,7 +29,7 @@ class QueueWrap(unittest.TestCase):
 
     def run_cli(self, *argv):
         out, err, saved = io.StringIO(), io.StringIO(), sys.argv
-        sys.argv = ["claudesec", *argv]
+        sys.argv = ["agentsec", *argv]
         try:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 self.cs.main()

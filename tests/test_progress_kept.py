@@ -106,7 +106,7 @@ class ProgressKept(unittest.TestCase):
         self.report("cur", "TYPE: PROGRESS\nDID: counted\nNEXT: table")
         self.report("sub", "TYPE: PROGRESS\nDID: for w only\nNEXT: x")  # its delegator's business
         context = self.secretary_turn('<cross-session-message from="x">hi</cross-session-message>')
-        self.assertIn("[claudesec progress]", context)
+        self.assertIn("[agentsec progress]", context)
         self.assertIn("don't pass it on to the user", context)
         lines = [l for l in context.splitlines() if l.startswith("- [")]
         self.assertEqual(len(lines), 3)
@@ -120,7 +120,7 @@ class ProgressKept(unittest.TestCase):
         self.cs.stale_items = lambda: []
         self.report("w", "TYPE: PROGRESS\nDID: halfway\nNEXT: rest")
         context = self.secretary_turn("morning")
-        self.assertIn("claudesec review", context)
+        self.assertIn("agentsec review", context)
         self.assertIn("halfway", context)
 
     def test_a_long_backlog_keeps_the_latest(self):

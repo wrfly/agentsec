@@ -1,10 +1,10 @@
-# Cursor workers: Cursor's `agent` CLI in a window. Loaded into bin/claudesec (see agents/README.md).
+# Cursor workers: Cursor's `agent` CLI in a window. Loaded into bin/agentsec (see agents/README.md).
 # Its hooks are global, in ~/.cursor/hooks.json; its stop hook asks for a missing report with a
 # follow-up message, up to three times (loop_count). A Ctrl+C ends the turn with status "error",
-# so `claudesec interrupt` leaves a mark that tells the two apart.
+# so `agentsec interrupt` leaves a mark that tells the two apart.
 
 CURSOR_FALLBACK_MODEL = "gpt-5.6-sol-high"
-AGENT_START = "[claudesec] Cursor agent, model "
+AGENT_START = "[agentsec] Cursor agent, model "
 CURSOR_AT_WORK = {"STARTING", "PROGRESS"}
 
 
@@ -123,13 +123,13 @@ class Cursor(Agent):
 def cursor_launch_command(name, model):
     """What a spawned Cursor worker's window runs. nice goes after the VAR=value assignments:
     put before them, it takes the first one for the command to run, and the window dies at once."""
-    return (f"CLAUDESEC_MODEL={shlex.quote(model)} CLAUDESEC_HOME={shlex.quote(str(HOME))} {cursor_nice()}"
+    return (f"AGENTSEC_MODEL={shlex.quote(model)} AGENTSEC_HOME={shlex.quote(str(HOME))} {cursor_nice()}"
             f"{shlex.quote(str(SELF))} hook cursor-launch {shlex.quote(name)}")
 
 
 def cursor_command(name, model, *extra, d=None):
     """The worker's agent command; with d, its first message comes from d/initial.md."""
-    env = f"CLAUDESEC_WORKER={shlex.quote(name)} CLAUDESEC_HOME={shlex.quote(str(HOME))}"
+    env = f"AGENTSEC_WORKER={shlex.quote(name)} AGENTSEC_HOME={shlex.quote(str(HOME))}"
     return (env + " " + cursor_nice() + " ".join(shlex.quote(a) for a in ["agent", "--model", model, "--trust", *extra])
             + (" " + shlex.quote(pointer_message(d / "initial.md")) if d else ""))
 
@@ -200,12 +200,12 @@ def hook_cursor_launch(name):
     string works a minute later (devbox, 2026-10-22). Refused, the model is tried once more; refused
     again, CURSOR_FALLBACK_MODEL stands in for it, which the worker's summary and log say. Any
     other failure is left to hook_agent_exit."""
-    model = os.environ.get("CLAUDESEC_MODEL") or config()["cursor_worker_model"]
+    model = os.environ.get("AGENTSEC_MODEL") or config()["cursor_worker_model"]
     first = pointer_message(worker_dir(name) / "initial.md")  # not its text: see Agent.first_message
     pane = os.environ.get("TMUX_PANE", "")
-    env = {**os.environ, "CLAUDESEC_WORKER": name, "CLAUDESEC_HOME": str(HOME)}
-    env.pop("CLAUDESEC_MODEL", None)
-    signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl+C (`claudesec interrupt`) is the agent's
+    env = {**os.environ, "AGENTSEC_WORKER": name, "AGENTSEC_HOME": str(HOME)}
+    env.pop("AGENTSEC_MODEL", None)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl+C (`agentsec interrupt`) is the agent's
 
     def run(m):
         print(AGENT_START + m, flush=True)
@@ -229,12 +229,12 @@ def hook_cursor_launch(name):
                     w.update(model=CURSOR_FALLBACK_MODEL, last_summary=note)
             append_log(name, "model-fallback", note)
             raise_alert(tr(f"[模型兜底] {name}：{model} 被 Cursor 拒了两次，现在跑的是 {CURSOR_FALLBACK_MODEL}，"
-                           f"不是要的模型。确认模型 ID 后 `claudesec model {name} <模型>` 换回去。",
+                           f"不是要的模型。确认模型 ID 后 `agentsec model {name} <模型>` 换回去。",
                            f"[model fallback] {name}: Cursor refused {model} twice; it now runs "
                            f"{CURSOR_FALLBACK_MODEL}, not the model asked for. Check the model ID, then "
-                           f"`claudesec model {name} <model>` switches it back."))
+                           f"`agentsec model {name} <model>` switches it back."))
             rc = run(CURSOR_FALLBACK_MODEL)
-    os.environ["CLAUDESEC_RC"] = str(rc)
+    os.environ["AGENTSEC_RC"] = str(rc)
     hook_agent_exit(name)
 
 
@@ -280,10 +280,10 @@ def cursor_probes():
 def cursor_probe(model, wait=45):
     """What Cursor's agent makes of model: ("ok", the display name it resolved), ("refused", its
     words) or ("unknown", why). Its first line says, before any model turn; it is stopped there.
-    No CLAUDESEC_WORKER: the agent's hooks leave it alone."""
+    No AGENTSEC_WORKER: the agent's hooks leave it alone."""
     d = HOME / "tmp" / "cursor-probe"
     d.mkdir(parents=True, exist_ok=True)
-    env = {k: v for k, v in os.environ.items() if k != "CLAUDESEC_WORKER"}
+    env = {k: v for k, v in os.environ.items() if k != "AGENTSEC_WORKER"}
     try:
         p = subprocess.Popen(["agent", "-p", "--trust", "--mode", "ask", "--output-format", "stream-json",
                               "--model", model, "reply with just: ok"], cwd=d, env=env, text=True,

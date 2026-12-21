@@ -49,7 +49,7 @@ if __name__ == "__main__":
 
 
 class Cost(unittest.TestCase):
-    """`claudesec cost` and the $ column."""
+    """`agentsec cost` and the $ column."""
 
     def setUp(self):
         import os
@@ -86,7 +86,7 @@ class Cost(unittest.TestCase):
         import io
         import sys
         out, saved = io.StringIO(), sys.argv
-        sys.argv = ["claudesec", "cost"]
+        sys.argv = ["agentsec", "cost"]
         try:
             with contextlib.redirect_stdout(out):
                 self.cs.main()

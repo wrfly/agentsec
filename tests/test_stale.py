@@ -111,7 +111,7 @@ class Stale(unittest.TestCase):
         (alert,) = self.alerts()
         self.assertTrue(alert.startswith("[巡检]"))
         for line in ("决策队列 #1 [gone]", "已关闭（2026-10-20 归档）", "!12 都已合入（svc）", "放了 9 天",
-                     "待办事项 #6 [gone]", "claudesec queue move 编号 done"):
+                     "待办事项 #6 [gone]", "agentsec queue move 编号 done"):
             self.assertIn(line, alert)
         self.assertEqual((self.home / "queue.md").read_text(), QUEUE)
         self.cs.check_stale()
@@ -169,7 +169,7 @@ class Stale(unittest.TestCase):
 
     def test_the_first_message_of_the_day_brings_them_all(self):
         context = json.loads(self.prompt("早"))["hookSpecificOutput"]["additionalContext"]
-        self.assertIn("claudesec review", context)
+        self.assertIn("agentsec review", context)
         self.assertIn("[巡检]", context)
         self.assertIn("决策队列 #2 [live]", context)
         self.assertEqual(self.prompt("再说一句"), "")  # once a day
@@ -190,7 +190,7 @@ class Stale(unittest.TestCase):
 
     def test_a_to_do_records_when_it_was_added(self):
         saved = sys.argv
-        sys.argv = ["claudesec", "notice", "add", "装扩展"]
+        sys.argv = ["agentsec", "notice", "add", "装扩展"]
         try:
             with contextlib.redirect_stdout(io.StringIO()):
                 self.cs.main()

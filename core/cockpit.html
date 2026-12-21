@@ -227,7 +227,7 @@
 <div id="authModal" class="modal-backdrop">
   <div class="modal">
     <h3>Daemon Auth Token</h3>
-    <p style="color:var(--text-dim);margin-top:0;">Enter the token from <code>~/.claudesec/daemon.token</code> or open the URL with <code>?token=...</code>.</p>
+    <p style="color:var(--text-dim);margin-top:0;">Enter the token from <code>~/.agentsec/daemon.token</code> or open the URL with <code>?token=...</code>.</p>
     <div class="field">
       <label>Bearer Token</label>
       <input id="tokenInput" type="password" placeholder="Paste daemon token..." />
@@ -242,7 +242,7 @@
     <h3>Spawn PTY Session</h3>
     <div class="field"><label>Name</label><input id="spName" placeholder="e.g. demo-shell" /></div>
     <div class="field"><label>Command</label><input id="spCmd" value="/bin/sh" /></div>
-    <div class="field"><label>Working Directory (optional)</label><input id="spCwd" placeholder="Defaults to CLAUDESEC_HOME" /></div>
+    <div class="field"><label>Working Directory (optional)</label><input id="spCwd" placeholder="Defaults to AGENTSEC_HOME" /></div>
     <div style="display:flex;gap:8px;justify-content:flex-end;">
       <button id="btnSpawnCancel">Cancel</button>
       <button id="btnSpawnSubmit" class="primary">Spawn</button>
@@ -253,9 +253,9 @@
 <script>
 (() => {
   const qs = new URLSearchParams(location.search);
-  let token = qs.get("token") || sessionStorage.getItem("claudesec_token") || "";
+  let token = qs.get("token") || sessionStorage.getItem("agentsec_token") || "";
   if (qs.get("token")) {
-    sessionStorage.setItem("claudesec_token", token);
+    sessionStorage.setItem("agentsec_token", token);
     try { history.replaceState(null, "", location.pathname); } catch (_) {}
   }
 
@@ -662,7 +662,7 @@
   $("btnSaveToken").onclick = () => {
     token = $("tokenInput").value.trim();
     if (!token) return;
-    sessionStorage.setItem("claudesec_token", token);
+    sessionStorage.setItem("agentsec_token", token);
     $("authModal").classList.remove("open");
     connectEventsWs();
     refreshState();

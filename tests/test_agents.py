@@ -1,4 +1,4 @@
-"""The agents a worker runs on (bin/claudesec's Agent, agents/*.py): Codex, plain or through
+"""The agents a worker runs on (bin/agentsec's Agent, agents/*.py): Codex, plain or through
 `ttadk codex`, reporting through hooks in ~/.codex/hooks.json; Cursor through ~/.cursor/hooks.json;
 ttadk picking Codex or Claude Code by model; old registry records mapped onto them.
 
@@ -23,7 +23,7 @@ class Agents(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.home = self.root / "state"
         self.home.mkdir()
-        self.saved_env = {k: os.environ.get(k) for k in ("CODEX_HOME", "CLAUDESEC_WORKER")}
+        self.saved_env = {k: os.environ.get(k) for k in ("CODEX_HOME", "AGENTSEC_WORKER")}
         os.environ["CODEX_HOME"] = str(self.root / "codex")  # never the real ~/.codex
         self.cs = load(self.home)
         (self.home / "config.json").write_text(json.dumps({"language": "en"}))
@@ -43,7 +43,7 @@ class Agents(unittest.TestCase):
         (self.home / "registry.json").write_text(json.dumps({"focus": None, "workers": workers}))
 
     def hook(self, fn, payload, worker):
-        os.environ["CLAUDESEC_WORKER"] = worker
+        os.environ["AGENTSEC_WORKER"] = worker
         out, saved = io.StringIO(), sys.stdin
         sys.stdin = io.StringIO(json.dumps(payload))
         try:
@@ -60,12 +60,12 @@ class Agents(unittest.TestCase):
             for obj in objs:
                 obj.available = lambda ok=ok: (ok, "test")
 
-    def test_hooks_keep_the_users_and_replace_claudesecs(self):
+    def test_hooks_keep_the_users_and_replace_agentsecs(self):
         codex = self.cs.AGENTS["codex"]
         path = codex.hooks_file()
         path.parent.mkdir(parents=True)
         mine = {"hooks": [{"type": "command", "command": "echo mine"}]}
-        stale = {"hooks": [{"type": "command", "command": '[ -z "${CLAUDESEC_WORKER:-}" ] || old hook codex-stop'}]}
+        stale = {"hooks": [{"type": "command", "command": '[ -z "${AGENTSEC_WORKER:-}" ] || old hook codex-stop'}]}
         path.write_text(json.dumps({"hooks": {"Stop": [mine, stale], "PreToolUse": [stale]}}))
         codex.install()
         hooks = json.loads(path.read_text())["hooks"]
@@ -74,13 +74,13 @@ class Agents(unittest.TestCase):
         self.assertEqual(len(hooks["Stop"]), 2)
         self.assertTrue(hooks["Stop"][1]["hooks"][0]["command"].endswith("hook agent-stop codex"))
         self.assertEqual(hooks["SessionStart"][0]["hooks"][0]["additionalContextLimit"], 0)
-        self.assertEqual(len(list(path.parent.glob(path.name + ".bak-claudesec-*"))), 1)
+        self.assertEqual(len(list(path.parent.glob(path.name + ".bak-agentsec-*"))), 1)
         before = path.read_text()
         self.cs.TTADK_RUNTIMES["codex"].install()  # the same hooks: no rewrite, no second backup
         self.assertEqual(path.read_text(), before)
-        self.assertEqual(len(list(path.parent.glob(path.name + ".bak-claudesec-*"))), 1)
+        self.assertEqual(len(list(path.parent.glob(path.name + ".bak-agentsec-*"))), 1)
         # outside a worker every entry is a no-op that exits 0
-        env = {k: v for k, v in os.environ.items() if k != "CLAUDESEC_WORKER"}
+        env = {k: v for k, v in os.environ.items() if k != "AGENTSEC_WORKER"}
         for event in ("SessionStart", "Stop", "UserPromptSubmit"):
             cmd = hooks[event][-1]["hooks"][0]["command"].replace(str(self.cs.SELF), "/bin/false")
             r = subprocess.run(["sh", "-c", cmd], env=env, capture_output=True, text=True)
@@ -90,12 +90,12 @@ class Agents(unittest.TestCase):
         cursor = self.cs.AGENTS["cursor"]
         path = cursor.hooks_file()
         path.parent.mkdir(parents=True)
-        old = {"command": '[ -z "${CLAUDESEC_WORKER:-}" ] || /gone/bin/claudesec hook cursor-stop'}
+        old = {"command": '[ -z "${AGENTSEC_WORKER:-}" ] || /gone/bin/agentsec hook cursor-stop'}
         path.write_text(json.dumps({"version": 1, "hooks": {"stop": [{"command": "mine"}, old]}}))
         cursor.install()
         hooks = json.loads(path.read_text())["hooks"]
         self.assertEqual(hooks["stop"][0], {"command": "mine"})
-        self.assertEqual([h["command"].split("claudesec ")[-1] for h in hooks["stop"][1:]], ["hook agent-stop cursor"])
+        self.assertEqual([h["command"].split("agentsec ")[-1] for h in hooks["stop"][1:]], ["hook agent-stop cursor"])
         self.assertTrue(hooks["sessionStart"][0]["command"].endswith("hook agent-start cursor"))
         for old_name in ("cursor-session-start", "cursor-prompt", "cursor-stop", "cursor-launch", "cursor-exit"):
             self.assertIn(old_name, self.cs.HOOKS)  # what windows started before still call
@@ -104,7 +104,7 @@ class Agents(unittest.TestCase):
         cfg = self.cs.config()
         d = self.root / "d"
         cmd = self.cs.AGENTS["codex"].command("w", "default", d, cfg, resume="sid-1", prompt=False)
-        self.assertTrue(cmd.startswith("CLAUDESEC_WORKER=w "))
+        self.assertTrue(cmd.startswith("AGENTSEC_WORKER=w "))
         self.assertIn(" codex -c check_for_update_on_startup=false", cmd)
         self.assertTrue(cmd.endswith("--dangerously-bypass-approvals-and-sandbox resume sid-1"))
         self.assertIn("codex -m gpt-x -c", self.cs.AGENTS["codex"].command("w", "gpt-x", d, cfg))
@@ -320,7 +320,7 @@ class Agents(unittest.TestCase):
         got = []
         self.cs.cmd_spawn = lambda args: got.append(args.agent)
         out, saved_argv, saved_stdin = io.StringIO(), sys.argv, sys.stdin
-        sys.argv = ["claudesec", "delegate", "boss", "--name", "j", "--dir", str(self.root), *extra]
+        sys.argv = ["agentsec", "delegate", "boss", "--name", "j", "--dir", str(self.root), *extra]
         sys.stdin = io.StringIO("count the files")
         try:
             with contextlib.redirect_stdout(out), contextlib.suppress(SystemExit):
@@ -346,11 +346,11 @@ class Agents(unittest.TestCase):
         self.workers(boss={"status": "PROGRESS", "dir": str(self.root), "task": "t"})
         out, saved_argv, saved_stdin = io.StringIO(), sys.argv, sys.stdin
         try:
-            sys.argv = ["claudesec", "delegate", "boss", "--name", "j", "--dir", str(self.root)]
+            sys.argv = ["agentsec", "delegate", "boss", "--name", "j", "--dir", str(self.root)]
             sys.stdin = io.StringIO("count files")
             with contextlib.redirect_stdout(out):
                 self.cs.main()
-            sys.argv = ["claudesec", "delegate", "boss", "--name", "j2", "--dir", str(self.root), "--model", "gemini-4-argon"]
+            sys.argv = ["agentsec", "delegate", "boss", "--name", "j2", "--dir", str(self.root), "--model", "gemini-4-argon"]
             sys.stdin = io.StringIO("count files")
             with contextlib.redirect_stdout(out):
                 self.cs.main()
@@ -383,7 +383,7 @@ class Agents(unittest.TestCase):
 
     def test_delegate_ttadk_on_claude_code_reports_by_command(self):
         # ttadk on a model that isn't Codex's (deepseek…) runs Claude Code, which `delegate` used to
-        # refuse. A delegated Claude Code worker reports with `claudesec report`, so it works like
+        # refuse. A delegated Claude Code worker reports with `agentsec report`, so it works like
         # any other delegation: same rules, same stop-hook nag, `wait` reads the answer.
         self.on(ttadk=True, codex=False, cursor=False)
         (self.home / "config.json").write_text(json.dumps({
@@ -393,7 +393,7 @@ class Agents(unittest.TestCase):
         self.workers(boss={"status": "PROGRESS", "dir": str(self.root), "task": "t"})
         out, saved_argv, saved_stdin = io.StringIO(), sys.argv, sys.stdin
         try:
-            sys.argv = ["claudesec", "delegate", "boss", "--name", "j", "--dir", str(self.root)]
+            sys.argv = ["agentsec", "delegate", "boss", "--name", "j", "--dir", str(self.root)]
             sys.stdin = io.StringIO("count files")
             with contextlib.redirect_stdout(out):
                 self.cs.main()
@@ -441,7 +441,7 @@ class Agents(unittest.TestCase):
         self.cs.send_text = lambda name, w, text, by="secretary": sent.append((name, text, by))
         out, saved_argv, saved_stdin = io.StringIO(), sys.argv, sys.stdin
         try:
-            sys.argv = ["claudesec", "delegate", "boss", "--name", "j"]
+            sys.argv = ["agentsec", "delegate", "boss", "--name", "j"]
             sys.stdin = io.StringIO("again, please")
             with contextlib.redirect_stdout(out):
                 self.cs.main()

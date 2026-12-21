@@ -1,6 +1,6 @@
 """Startup briefing compression: active workers stay in full, shelved workers are capped to
-the most recent N with total count and a hint to run `claudesec status --shelved`, default
-`claudesec status` folds shelved workers (with `--shelved`/`--all` printing every shelved worker),
+the most recent N with total count and a hint to run `agentsec status --shelved`, default
+`agentsec status` folds shelved workers (with `--shelved`/`--all` printing every shelved worker),
 and `secretary-notes.md` summary + queue + notices are preserved without being truncated away by
 a huge shelved table.
 
@@ -79,7 +79,7 @@ class StartupBriefing(unittest.TestCase):
         self.assertNotIn("old-010", brief)
         # Total count + status hint present
         self.assertIn("共 60 个", brief)
-        self.assertIn("claudesec status", brief)
+        self.assertIn("agentsec status", brief)
         # Notes, queue, notices survive intact (not truncated by shelved table)
         self.assertIn("秘书备忘摘要", brief)
         self.assertIn("重点推进侧边栏与上下文压缩", brief)
@@ -97,7 +97,7 @@ class StartupBriefing(unittest.TestCase):
         default_out = buf.getvalue()
         self.assertIn("active-w", default_out)
         self.assertIn("共 15 个", default_out)
-        self.assertIn("claudesec status --shelved", default_out)
+        self.assertIn("agentsec status --shelved", default_out)
         self.assertIn("old-015", default_out)
         self.assertNotIn("old-001", default_out)
 
@@ -150,7 +150,7 @@ class StartupBriefing(unittest.TestCase):
                 self.assertTrue(report.startswith(self.cs.NOT_USER))
                 for phrase in required:
                     self.assertIn(phrase, report)
-                self.assertLess(boot.index("claudesec watch"), boot.index(report))
+                self.assertLess(boot.index("agentsec watch"), boot.index(report))
                 self.assertNotIn("不要汇报或寒暄", boot)
                 self.assertNotIn("say nothing extra", boot)
 

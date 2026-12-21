@@ -222,7 +222,7 @@ class WebSocketConnection:
                 self.sock.close()
 
 
-# ---------- State Readers (Compatible with existing ~/.claudesec/ files) ----------
+# ---------- State Readers (Compatible with existing ~/.agentsec/ files) ----------
 
 
 def _read_json_file(path: Path, default: Any) -> Any:
@@ -460,7 +460,7 @@ def _read_worker_steps(home: Path, name: str) -> dict[str, Any]:
 # ---------- Daemon Core ----------
 
 
-class ClaudeSecDaemon:
+class AgentSecDaemon:
     """Local persistent Agent Secretary Daemon (HTTP + WebSocket + PTY + UMB + Path B Secretary)."""
 
     def __init__(
@@ -473,7 +473,7 @@ class ClaudeSecDaemon:
         pty_host: Optional[PtyDaemonHost] = None,
         umb_store: Optional[UmbSqliteStore] = None,
         secretary: Optional[DirectApiSecretaryRuntime] = None,
-        claudesec_bin: Optional[Path] = None,
+        agentsec_bin: Optional[Path] = None,
     ):
         if host not in ("127.0.0.1", "localhost", "::1"):
             raise ValueError(f"Daemon must bind to loopback only (127.0.0.1), got {host!r}")
@@ -482,8 +482,8 @@ class ClaudeSecDaemon:
         self.host = host
         self.port = int(port)
         self.token = token or self._load_or_create_token()
-        self.claudesec_bin = Path(claudesec_bin) if claudesec_bin else (
-            Path(__file__).resolve().parent.parent / "bin" / "claudesec"
+        self.agentsec_bin = Path(agentsec_bin) if agentsec_bin else (
+            Path(__file__).resolve().parent.parent / "bin" / "agentsec"
         )
 
         self._ws_lock = threading.RLock()
@@ -719,9 +719,9 @@ class ClaudeSecDaemon:
 
     def _run_cli_action(self, cli_args: list[str]) -> dict[str, Any]:
         env = os.environ.copy()
-        env["CLAUDESEC_HOME"] = str(self.home)
+        env["AGENTSEC_HOME"] = str(self.home)
         proc = subprocess.run(
-            [sys.executable, str(self.claudesec_bin), *cli_args],
+            [sys.executable, str(self.agentsec_bin), *cli_args],
             capture_output=True,
             text=True,
             env=env,
@@ -1199,7 +1199,7 @@ class ClaudeSecDaemon:
             self._server_thread = threading.Thread(
                 target=self._httpd.serve_forever,
                 kwargs={"poll_interval": 0.2},
-                name="claudesec-daemon-http",
+                name="agentsec-daemon-http",
                 daemon=True,
             )
             self._server_thread.start()

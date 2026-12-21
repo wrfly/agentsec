@@ -1,4 +1,4 @@
-"""Which live Claude sessions claudesec lists as not its own (and offers to adopt).
+"""Which live Claude sessions agentsec lists as not its own (and offers to adopt).
 
     python3 -m unittest discover -s tests
 """
@@ -10,12 +10,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-BIN = Path(__file__).resolve().parent.parent / "bin" / "claudesec"
+BIN = Path(__file__).resolve().parent.parent / "bin" / "agentsec"
 
 
 def load(home):
-    os.environ["CLAUDESEC_HOME"] = str(home)
-    loader = importlib.machinery.SourceFileLoader("claudesec_under_test", str(BIN))
+    os.environ["AGENTSEC_HOME"] = str(home)
+    loader = importlib.machinery.SourceFileLoader("agentsec_under_test", str(BIN))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
@@ -45,13 +45,13 @@ class ExternalSessions(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
         self.cs = load(self.home)
-        (self.home / "config.json").write_text(json.dumps({"tmux_session": "claudesec"}))
+        (self.home / "config.json").write_text(json.dumps({"tmux_session": "agentsec"}))
         (self.home / "secretary.session").write_text("sec-sid\n")
         self.workers = {}
         self.live = []
-        # The tmux server: claudesec's session holds the secretary (%1) and a worker (%2);
+        # The tmux server: agentsec's session holds the secretary (%1) and a worker (%2);
         # the user's own session "0" holds %9.
-        self.panes = {"claudesec": ["%1", "%2"], "0": ["%9"]}
+        self.panes = {"agentsec": ["%1", "%2"], "0": ["%9"]}
         self.cs.claude_sessions = lambda: [dict(s) for s in self.live]
         self.cs.tmux = self.fake_tmux
 
@@ -78,18 +78,18 @@ class ExternalSessions(unittest.TestCase):
     def test_worker_being_woken_under_an_automatic_name(self):
         # wake-all: the registry has the window, no session yet; Claude Code named it on its own.
         self.registry(storage={"status": "STARTING", "session": None, "window": "@21"})
-        self.session("myproject-da", "new-sid", "claudesec:@21.%2")
+        self.session("myproject-da", "new-sid", "agentsec:@21.%2")
         self.assertEqual(self.external(), [])
 
-    def test_worker_window_outside_claudesec_session(self):
-        # spawned while claudesec's tmux session didn't exist: only the window id ties it to us
+    def test_worker_window_outside_agentsec_session(self):
+        # spawned while agentsec's tmux session didn't exist: only the window id ties it to us
         self.registry(w={"status": "STARTING", "session": None, "window": "@30"})
         self.session("auto-name", "new-sid", "0:@30.%9")
         self.assertEqual(self.external(), [])
 
-    def test_anything_in_claudesec_tmux_session(self):
+    def test_anything_in_agentsec_tmux_session(self):
         self.registry()
-        self.session("someone", "x-sid", "claudesec:@40.%2")
+        self.session("someone", "x-sid", "agentsec:@40.%2")
         self.assertEqual(self.external(), [])
 
     def test_secretary_by_session_id_wherever_it_runs(self):
@@ -114,7 +114,7 @@ class ExternalSessions(unittest.TestCase):
         self.session("notes", "n-sid", None)
         self.assertEqual(self.external(), ["blog", "notes"])
 
-    def test_no_claudesec_tmux_session(self):
+    def test_no_agentsec_tmux_session(self):
         self.panes = {"0": ["%9"]}
         self.registry()
         self.session("blog", "b-sid", "0:@4.%9")

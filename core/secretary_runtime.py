@@ -91,7 +91,7 @@ class ClaudeCodeSecretaryRuntime:
     def build_env(self, cfg: Mapping[str, Any]) -> dict[str, str]:
         if self._cs is not None:
             return dict(self._cs.secretary_env())
-        return {"CLAUDESEC_SECRETARY": "1"}
+        return {"AGENTSEC_SECRETARY": "1"}
 
     def run_loop(
         self,
@@ -101,7 +101,7 @@ class ClaudeCodeSecretaryRuntime:
         replace: bool = False,
     ) -> Any:
         if self._cs is None:
-            raise RuntimeError("ClaudeCodeSecretaryRuntime requires bound claudesec module to run_loop")
+            raise RuntimeError("ClaudeCodeSecretaryRuntime requires bound agentsec module to run_loop")
         args = SimpleNamespace(
             new=new,
             replace=replace,
@@ -189,7 +189,7 @@ class AgySecretaryRuntime:
     def build_env(self, cfg: Mapping[str, Any]) -> dict[str, str]:
         if self._cs is not None:
             return dict(self._cs.agy_secretary_env())
-        env = {"CLAUDESEC_SECRETARY": "1"}
+        env = {"AGENTSEC_SECRETARY": "1"}
         if sys.platform != "darwin":
             val = os.environ.get("AGY_CLI_MAC_OPTION_AS_ALT")
             env["AGY_CLI_MAC_OPTION_AS_ALT"] = val if val else "0"
@@ -203,7 +203,7 @@ class AgySecretaryRuntime:
         replace: bool = False,
     ) -> Any:
         if self._cs is None:
-            raise RuntimeError("AgySecretaryRuntime requires bound claudesec module to run_loop")
+            raise RuntimeError("AgySecretaryRuntime requires bound agentsec module to run_loop")
         args = SimpleNamespace(
             new=new,
             replace=replace,
@@ -264,7 +264,7 @@ class DirectApiSecretaryRuntimeBase:
     Phase 1/2 implementations (e.g., Gemini API / Anthropic API / OpenAI-compatible
     ModelProvider) subclass this to get:
     - 0ms UMB doorbell wakeup directly into the in-process event loop (no PTY paste,
-      no background `claudesec watch`, no `asyncRewake`)
+      no background `agentsec watch`, no `asyncRewake`)
     - Unbounded structured turn context injection (no 48 KiB hook truncation)
     - Native `ask_user` tool routing to TUI / Desktop Cockpit decision cards.
     """
@@ -288,7 +288,7 @@ class DirectApiSecretaryRuntimeBase:
         return []  # Runs in-process inside the Daemon; no external CLI subprocess.
 
     def build_env(self, cfg: Mapping[str, Any]) -> dict[str, str]:
-        return {"CLAUDESEC_SECRETARY": "1"}
+        return {"AGENTSEC_SECRETARY": "1"}
 
     def run_loop(
         self,

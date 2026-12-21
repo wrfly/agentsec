@@ -3,7 +3,7 @@
 - UmbSqliteStore SQLite WAL persistence, legacy events/*.json import, ACL, 0ms pub-sub
 - DirectApiSecretaryRuntime (Path B) mock Gemini (with Context Caching), Anthropic, OpenAI,
   hot model switch, control toolset, 0ms UMB wakeup loop, conversation persistence
-- ClaudeSecDaemon HTTP + RFC 6455 WebSocket API, Bearer token auth, Cockpit HTML,
+- AgentSecDaemon HTTP + RFC 6455 WebSocket API, Bearer token auth, Cockpit HTML,
   decision/todo/reminder/worker endpoints
 - Dual-backend config & CLI coexistence (`host: tmux | daemon`, `secretary_agent: direct`)
 """
@@ -30,7 +30,7 @@ REPO = Path(__file__).resolve().parent.parent
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from core.daemon import ClaudeSecDaemon, WebSocketClosed, daemon_status, stop_daemon
+from core.daemon import AgentSecDaemon, WebSocketClosed, daemon_status, stop_daemon
 from core.direct_secretary import (
     AnthropicProvider,
     DirectApiSecretaryRuntime,
@@ -50,9 +50,9 @@ from core.secretary_runtime import get_secretary_runtime
 from core.umb_store import UmbSqliteStore
 
 
-def _load_claudesec_module():
-    path = REPO / "bin" / "claudesec"
-    loader = importlib.machinery.SourceFileLoader("claudesec_phase1_test", str(path))
+def _load_agentsec_module():
+    path = REPO / "bin" / "agentsec"
+    loader = importlib.machinery.SourceFileLoader("agentsec_phase1_test", str(path))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
@@ -177,7 +177,7 @@ class _MiniWsClient:
 
 class TestPtyDaemonHost(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory(prefix="claudesec-pty-test-")
+        self.tmp = tempfile.TemporaryDirectory(prefix="agentsec-pty-test-")
         self.host = PtyDaemonHost()
 
     def tearDown(self) -> None:
@@ -252,7 +252,7 @@ class TestPtyDaemonHost(unittest.TestCase):
 
 class TestUmbSqliteStore(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory(prefix="claudesec-umb-test-")
+        self.tmp = tempfile.TemporaryDirectory(prefix="agentsec-umb-test-")
         self.home = Path(self.tmp.name)
         self.store = UmbSqliteStore(self.home)
 
@@ -321,7 +321,7 @@ class TestUmbSqliteStore(unittest.TestCase):
 
 class TestDirectApiSecretaryRuntime(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory(prefix="claudesec-sec-test-")
+        self.tmp = tempfile.TemporaryDirectory(prefix="agentsec-sec-test-")
         self.home = Path(self.tmp.name)
         self.umb = UmbSqliteStore(self.home)
 
@@ -390,7 +390,7 @@ class TestDirectApiSecretaryRuntime(unittest.TestCase):
         # Verify path traversal protection in read_state_file
         bad = sec._exec_tool(type("TC", (), {"name": "read_state_file", "arguments": {"path": "/etc/passwd"}})())
         self.assertFalse(bad["ok"])
-        self.assertIn("outside CLAUDESEC_HOME", bad["error"])
+        self.assertIn("outside AGENTSEC_HOME", bad["error"])
 
         # Verify persistence across reload
         sec2 = DirectApiSecretaryRuntime(home=self.home, provider=provider)
@@ -403,10 +403,10 @@ class TestDirectApiSecretaryRuntime(unittest.TestCase):
 
         def mock_http(method, url, headers, body, timeout):
             if "anthropic.com" in url:
-                # First call returns tool_use for exec_claudesec
+                # First call returns tool_use for exec_agentsec
                 if not any(isinstance(m.get("content"), list) and m["content"][0].get("type") == "tool_result" for m in body["messages"]):
                     return {
-                        "content": [{"type": "tool_use", "id": "tu_1", "name": "exec_claudesec", "input": {"args": ["status"]}}],
+                        "content": [{"type": "tool_use", "id": "tu_1", "name": "exec_agentsec", "input": {"args": ["status"]}}],
                         "usage": {"input_tokens": 100, "output_tokens": 20, "cache_read_input_tokens": 50},
                     }
                 return {
@@ -467,9 +467,9 @@ class TestDirectApiSecretaryRuntime(unittest.TestCase):
 # ---------- 4. Daemon HTTP + WebSocket API & Auth Tests ----------
 
 
-class TestClaudeSecDaemonApi(unittest.TestCase):
+class TestAgentSecDaemonApi(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory(prefix="claudesec-daemon-test-")
+        self.tmp = tempfile.TemporaryDirectory(prefix="agentsec-daemon-test-")
         self.home = Path(self.tmp.name)
         # Seed queue.md, notices.md, reminders.json, worker reports.log
         (self.home / "queue.md").write_text(
@@ -498,7 +498,7 @@ class TestClaudeSecDaemonApi(unittest.TestCase):
             umb_store=self.umb,
             http_client=mock_http,
         )
-        self.daemon = ClaudeSecDaemon(self.home, host="127.0.0.1", port=0, umb_store=self.umb, secretary=self.sec)
+        self.daemon = AgentSecDaemon(self.home, host="127.0.0.1", port=0, umb_store=self.umb, secretary=self.sec)
         self.info = self.daemon.start(background=True)
         self.base = self.info["url"]
         self.token = self.daemon.token
@@ -509,7 +509,7 @@ class TestClaudeSecDaemonApi(unittest.TestCase):
 
     def test_loopback_only_guard(self) -> None:
         with self.assertRaises(ValueError):
-            ClaudeSecDaemon(self.home, host="0.0.0.0", port=0)
+            AgentSecDaemon(self.home, host="0.0.0.0", port=0)
 
     def test_auth_cockpit_and_rest_endpoints(self) -> None:
         # Health is public
@@ -637,7 +637,7 @@ class TestClaudeSecDaemonApi(unittest.TestCase):
 
 class TestPhase1Coexistence(unittest.TestCase):
     def test_default_tmux_preserved_and_daemon_direct_registered(self) -> None:
-        cs = _load_claudesec_module()
+        cs = _load_agentsec_module()
         self.assertEqual(cs.DEFAULT_CONFIG["host"], "tmux")
         self.assertEqual(cs.DEFAULT_CONFIG["secretary_agent"], "claude")
         self.assertIn("direct", cs.SECRETARY_AGENTS)
@@ -651,12 +651,12 @@ class TestPhase1Coexistence(unittest.TestCase):
         self.assertIsInstance(get_secretary_runtime("direct"), DirectApiSecretaryRuntime)
 
     def test_cli_daemon_status_when_stopped(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="claudesec-cli-test-") as td:
+        with tempfile.TemporaryDirectory(prefix="agentsec-cli-test-") as td:
             env = os.environ.copy()
-            env["CLAUDESEC_HOME"] = td
+            env["AGENTSEC_HOME"] = td
             env.pop("ANTIGRAVITY_CONVERSATION_ID", None)
             proc = subprocess.run(
-                [sys.executable, str(REPO / "bin" / "claudesec"), "daemon", "status"],
+                [sys.executable, str(REPO / "bin" / "agentsec"), "daemon", "status"],
                 capture_output=True,
                 text=True,
                 env=env,
@@ -667,18 +667,18 @@ class TestPhase1Coexistence(unittest.TestCase):
 
 
     def test_cli_daemon_start_status_stop_lifecycle(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="claudesec-cli-daemon-") as td:
+        with tempfile.TemporaryDirectory(prefix="agentsec-cli-daemon-") as td:
             home = Path(td)
             # Pick a free loopback port
             with socket.socket() as s:
                 s.bind(("127.0.0.1", 0))
                 port = s.getsockname()[1]
             env = os.environ.copy()
-            env["CLAUDESEC_HOME"] = td
+            env["AGENTSEC_HOME"] = td
             env.pop("ANTIGRAVITY_CONVERSATION_ID", None)
             try:
                 p_start = subprocess.run(
-                    [sys.executable, str(REPO / "bin" / "claudesec"), "daemon", "start", "--port", str(port)],
+                    [sys.executable, str(REPO / "bin" / "agentsec"), "daemon", "start", "--port", str(port)],
                     capture_output=True, text=True, env=env, timeout=15,
                 )
                 self.assertEqual(p_start.returncode, 0, p_start.stderr)
@@ -690,7 +690,7 @@ class TestPhase1Coexistence(unittest.TestCase):
                 self.assertTrue(st["healthy"])
 
                 p_stop = subprocess.run(
-                    [sys.executable, str(REPO / "bin" / "claudesec"), "daemon", "stop"],
+                    [sys.executable, str(REPO / "bin" / "agentsec"), "daemon", "stop"],
                     capture_output=True, text=True, env=env, timeout=10,
                 )
                 self.assertEqual(p_stop.returncode, 0, p_stop.stderr)
@@ -704,7 +704,7 @@ class TestPhase1ReviewRegressions(unittest.TestCase):
     """Targeted regression tests for all 8 rv-phase1 blocking findings + PoCs."""
 
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory(prefix="claudesec-rv-reg-")
+        self.tmp = tempfile.TemporaryDirectory(prefix="agentsec-rv-reg-")
         self.home = Path(self.tmp.name)
 
     def tearDown(self) -> None:
@@ -712,7 +712,7 @@ class TestPhase1ReviewRegressions(unittest.TestCase):
 
     # Blocker #1: CSWSH & CSRF Origin validation + POST Bearer-only + Content-Type
     def test_blocker1_cswsh_and_csrf_guards(self) -> None:
-        daemon = ClaudeSecDaemon(self.home, host="127.0.0.1", port=0)
+        daemon = AgentSecDaemon(self.home, host="127.0.0.1", port=0)
         info = daemon.start(background=True)
         try:
             base = info["url"]
@@ -758,7 +758,7 @@ class TestPhase1ReviewRegressions(unittest.TestCase):
 
     # Blocker #2: Worker name whitelist & path traversal protection
     def test_blocker2_worker_name_validation_and_traversal(self) -> None:
-        daemon = ClaudeSecDaemon(self.home, host="127.0.0.1", port=0)
+        daemon = AgentSecDaemon(self.home, host="127.0.0.1", port=0)
         info = daemon.start(background=True)
         try:
             base = info["url"]
@@ -828,12 +828,12 @@ class TestPhase1ReviewRegressions(unittest.TestCase):
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
         env = os.environ.copy()
-        env["CLAUDESEC_HOME"] = str(self.home)
+        env["AGENTSEC_HOME"] = str(self.home)
         env.pop("ANTIGRAVITY_CONVERSATION_ID", None)
         child_pid = None
         try:
             p_start = subprocess.run(
-                [sys.executable, str(REPO / "bin" / "claudesec"), "daemon", "start", "--port", str(port)],
+                [sys.executable, str(REPO / "bin" / "agentsec"), "daemon", "start", "--port", str(port)],
                 capture_output=True, text=True, env=env, timeout=15,
             )
             self.assertEqual(p_start.returncode, 0, p_start.stderr)
@@ -852,7 +852,7 @@ class TestPhase1ReviewRegressions(unittest.TestCase):
 
             t0 = time.monotonic()
             p_stop = subprocess.run(
-                [sys.executable, str(REPO / "bin" / "claudesec"), "daemon", "stop"],
+                [sys.executable, str(REPO / "bin" / "agentsec"), "daemon", "stop"],
                 capture_output=True, text=True, env=env, timeout=10,
             )
             elapsed = time.monotonic() - t0
@@ -882,7 +882,7 @@ class TestPhase1ReviewRegressions(unittest.TestCase):
     # Blocker #5: WS OOM cap, FIN=0 fragmentation reassembly, and /ws/pty socket cleanup on stop()
     @unittest.skipIf(sys.platform == "win32", "POSIX PTY WS test")
     def test_blocker5_ws_fragmentation_oom_and_pty_cleanup(self) -> None:
-        daemon = ClaudeSecDaemon(self.home, host="127.0.0.1", port=0)
+        daemon = AgentSecDaemon(self.home, host="127.0.0.1", port=0)
         info = daemon.start(background=True)
         try:
             base = info["url"]
