@@ -1,17 +1,26 @@
-"""Local Persistent Daemon with HTTP + WebSocket API & Cockpit Server (Phase 1).
+"""Local Persistent Daemon with Unified v1 HTTP + WebSocket API & Cockpit Server.
 
-Implements design.md §2.3–2.4:
+Implements AgentSec Desktop Daemon v1 (Battlefront D) while maintaining 100%
+backwards compatibility with Phase 1 Cockpit & tests:
 - Binds strictly to `127.0.0.1` with per-user Bearer token (`<home>/daemon.token`, mode 0600)
 - Zero external dependencies: stdlib `ThreadingHTTPServer` + minimal RFC 6455 WebSocket
-- Hosts:
-  - `PtyDaemonHost` (live PTY sessions & bidirectional WS streaming `/ws/pty/<id>`)
-  - `UmbSqliteStore` (SQLite WAL event bus + legacy `events/*.json` compatibility)
-  - Optional `DirectApiSecretaryRuntime` (Path B 0ms event-driven direct API secretary)
-  - Built-in Three-Column Web Cockpit MVP (`GET /` -> `core/cockpit.html`)
+- Loopback-only CORS preflight (`OPTIONS`) & strict CSWSH/CSRF Origin protection
+- Integrates all 6 Battlefront A & B core modules:
+  - `QueueStore`: real checkbox-free `queue.md` & `notices.md` atomic R/W
+  - `TmuxControlBridge`: single-connection `tmux -CC` control, draft-checked text
+    injection, key forwarding, and on-demand `%output` gating on `/ws/pty/<name>`
+  - `TuiStateProjector`: real-time `tui_state` + `prompt_dialog` projection and
+    denoised fallback body extraction for pane-only engines (e.g. Cursor)
+  - `TranscriptStreamer` + `SessionInspector`: lossless incremental turns for
+    `agy`/`claude`/`codex`/`reports/<name>.log`, safe git diff, and secret-hardened
+    whitelisted file reader (`/api/files/content`)
+  - `ReviewBundleService`: persistent draft box + dual-route batch review submit
+  - `AttachmentService`: validated local upload + on-demand SSH remote sync
 """
 from __future__ import annotations
 
 import base64
+from collections import deque
 import contextlib
 from datetime import datetime, timezone
 import hashlib
@@ -19,12 +28,13 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
 import json
+import mimetypes
 import os
 from pathlib import Path
-import queue
 import re
 import secrets
 import select
+import shutil
 import signal
 import socket
 import struct
@@ -38,20 +48,46 @@ import urllib.request
 import uuid
 from typing import Any, Callable, Mapping, Optional, Sequence
 
+from core.attachments import AttachmentService, validate_ssh_host
 from core.direct_secretary import DirectApiSecretaryRuntime
 from core.pty_host import PtyDaemonHost
+from core.queue_store import QueueStore
+from core.review_bundles import ReviewBundleService
+from core.tmux_control import TmuxControlBridge, TmuxControlError
+from core.transcript_streamer import PathAccessError, SessionInspector, TranscriptStreamer
+from core.tui_projector import TuiStateProjector, extract_clean_body_blocks
 from core.umb_store import UmbSqliteStore
 
 DEFAULT_DAEMON_HOST = "127.0.0.1"
 DEFAULT_DAEMON_PORT = 17830
 MAX_WS_MESSAGE_BYTES = 1024 * 1024  # 1 MiB cap per frame and reassembled WS message
+MAX_JSON_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB default JSON body cap
+MAX_ATTACHMENT_BODY_BYTES = 36 * 1024 * 1024  # 36 MiB cap for base64 attachment uploads
+DAEMON_API_VERSION = "v1"
+DAEMON_CAPABILITIES: tuple[str, ...] = (
+    "tmux_cc",
+    "transcript_stream",
+    "batch_review",
+    "attachments",
+)
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _WORKER_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_URL_RE = re.compile(r"https?://[^\s<>()\"']+")
+_STREAM_TOK_RE = re.compile(r"^\s*(\d[\d,]*(?:\.\d+)?)\s*([kKmMbB])?\s*$")
 _STATE_FILE_LOCK = threading.RLock()
+_VALID_CONTROL_ACTIONS = frozenset({
+    "interrupt",
+    "shelve",
+    "wake",
+    "close",
+    "discuss_on",
+    "discuss_off",
+    "model",
+})
 
 
 def _validate_worker_name(name: str) -> str:
-    """Validate worker name against path traversal and CLI flag injection."""
+    """Validate worker/session name against path traversal and CLI flag injection."""
     s = str(name or "").strip()
     if not s or s == "." or ".." in s or s.startswith("-") or not _WORKER_NAME_RE.fullmatch(s):
         raise ValueError(f"invalid worker name: {name!r}")
@@ -64,6 +100,238 @@ def _unique_tmp_path(path: Path) -> Path:
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def _parse_compact_tokens(val: Any) -> int:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return max(0, val)
+    if isinstance(val, float):
+        return max(0, int(round(val)))
+    s = str(val or "").strip()
+    if not s:
+        return 0
+    m = _STREAM_TOK_RE.match(s)
+    if not m:
+        return 0
+    num = float(m.group(1).replace(",", ""))
+    mult = {"k": 1_000, "m": 1_000_000, "b": 1_000_000_000}.get((m.group(2) or "").lower(), 1)
+    return max(0, int(round(num * mult)))
+
+
+def _infer_repo_name(directory: str) -> str:
+    if not directory:
+        return ""
+    clean = str(directory).rstrip("/\\")
+    leaf = os.path.basename(clean)
+    if not leaf:
+        return ""
+    return re.sub(r"-wt-[A-Za-z0-9._-]+$", "", leaf)
+
+
+def _infer_worktree_name(directory: str) -> str:
+    if not directory:
+        return ""
+    leaf = os.path.basename(str(directory).rstrip("/\\"))
+    m = re.search(r"-(wt-[A-Za-z0-9._-]+)$", leaf)
+    return m.group(1) if m else ""
+
+
+def _map_worker_status(meta: Mapping[str, Any], *, alive: bool, has_dialog: bool = False) -> str:
+    if has_dialog:
+        return "needs_attention"
+    raw = str(meta.get("status") or meta.get("state") or "").strip().lower()
+    discuss = bool(meta.get("discuss")) or str(meta.get("mode") or "").strip().lower() == "discuss"
+    if raw in ("shelved",):
+        return "shelved"
+    if raw in ("closed", "archived", "exited"):
+        return "exited"
+    if raw in ("need_decision", "waiting", "blocked", "stuck", "error", "failed", "needs_attention"):
+        return "needs_attention"
+    if discuss:
+        return "discussing"
+    if raw in ("starting", "working", "running", "active"):
+        return "running"
+    if raw in ("done", "idle"):
+        return "idle"
+    return "running" if alive else "idle"
+
+
+def _normalize_tui_state(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize `TuiStateProjector.project()` output to match Desktop `TuiState` schema."""
+    raw_status = str(raw.get("status") or "idle")
+    status_map = {
+        "tool_running": "tool",
+        "api_retry": "error",
+        "interrupted": "idle",
+    }
+    status = status_map.get(raw_status, raw_status)
+    raw_tokens = raw.get("stream_tokens")
+    stream_tokens = _parse_compact_tokens(raw_tokens)
+
+    dialog = raw.get("prompt_dialog")
+    norm_dialog: Optional[dict[str, Any]] = None
+    if isinstance(dialog, Mapping):
+        norm_opts: list[dict[str, Any]] = []
+        raw_opts = dialog.get("options") or []
+        for idx, opt in enumerate(raw_opts):
+            if not isinstance(opt, Mapping):
+                continue
+            raw_keys = opt.get("keys")
+            if isinstance(raw_keys, (list, tuple)):
+                keys_list = [str(k) for k in raw_keys if str(k)]
+            else:
+                keys_list = [k for k in str(raw_keys or "").split() if k]
+            if not keys_list:
+                keys_list = ["Enter"]
+            label = str(opt.get("label") or "")
+            style = opt.get("style")
+            if not style:
+                if any(k.lower() in ("escape", "esc") for k in keys_list) or "cancel" in label.lower() or "deny" in label.lower():
+                    style = "danger"
+                elif idx == 0:
+                    style = "primary"
+                else:
+                    style = "secondary"
+            norm_opts.append({
+                "label": label,
+                "keys": keys_list,
+                "style": style,
+            })
+        norm_dialog = {
+            "kind": str(dialog.get("kind") or "permission"),
+            "title": str(dialog.get("title") or ""),
+            "command_or_detail": str(dialog.get("command_or_detail") or ""),
+            "options": norm_opts,
+        }
+
+    out: dict[str, Any] = {
+        "status": status,
+        "raw_status": raw_status,
+        "spinner_text": str(raw.get("spinner_text") or ""),
+        "active_tool": str(raw.get("active_tool") or ""),
+        "stream_tokens": stream_tokens,
+        "has_user_draft": bool(raw.get("has_user_draft")),
+        "user_draft_text": str(raw.get("user_draft_text") or ""),
+        "prompt_dialog": norm_dialog,
+    }
+    if isinstance(raw_tokens, str) and raw_tokens.strip():
+        out["stream_tokens_label"] = raw_tokens.strip()
+    return out
+
+
+def _normalize_turn(turn: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize a `TranscriptStreamer` TurnCard to align 100% with Desktop `Turn` schema."""
+    norm_blocks: list[dict[str, Any]] = []
+    for idx, blk in enumerate(turn.get("blocks") or []):
+        if not isinstance(blk, Mapping):
+            continue
+        btype = str(blk.get("type") or "markdown")
+        raw_md = str(blk.get("raw_markdown") or "")
+        nb: dict[str, Any] = {
+            "block_index": int(blk.get("block_index", idx)),
+            "type": btype,
+            "section_heading": str(blk.get("section_heading") or ""),
+            "raw_markdown": raw_md,
+        }
+        if btype == "code":
+            first_line = raw_md.splitlines()[0].strip() if raw_md else ""
+            m_lang = re.match(r"^[`~]{3,}\s*([A-Za-z0-9_+.#-]+)", first_line)
+            if m_lang:
+                nb["language"] = m_lang.group(1)
+        if btype == "tool_group" or blk.get("tool_calls"):
+            tcs: list[dict[str, Any]] = []
+            for tc in blk.get("tool_calls") or []:
+                if not isinstance(tc, Mapping):
+                    continue
+                raw_st = str(tc.get("status") or "DONE").upper()
+                is_err = bool(tc.get("is_error")) or raw_st in ("ERROR", "FAILED")
+                norm_st = "error" if is_err else ("running" if raw_st == "RUNNING" else "done")
+                detail = str(tc.get("summary") or tc.get("detail") or "")
+                res_prev = str(tc.get("output_preview") or tc.get("result_preview") or "")
+                ntc: dict[str, Any] = {
+                    "id": str(tc.get("id") or ""),
+                    "name": str(tc.get("name") or "tool"),
+                    "summary": detail,
+                    "detail": detail,
+                    "status": norm_st,
+                    "is_error": is_err,
+                }
+                if res_prev:
+                    ntc["output_preview"] = res_prev
+                    ntc["result_preview"] = res_prev
+                if "args" in tc:
+                    ntc["args"] = tc["args"]
+                if "duration_ms" in tc:
+                    ntc["duration_ms"] = tc["duration_ms"]
+                tcs.append(ntc)
+            nb["tool_calls"] = tcs
+        else:
+            nb["tool_calls"] = []
+        for extra in ("direction", "report_type", "report_fields", "report_path"):
+            if extra in blk:
+                nb[extra] = blk[extra]
+        norm_blocks.append(nb)
+
+    out: dict[str, Any] = {
+        "turn_id": str(turn.get("turn_id") or ""),
+        "role": str(turn.get("role") or "assistant"),
+        "timestamp": str(turn.get("timestamp") or ""),
+        "blocks": norm_blocks,
+    }
+    if turn.get("author"):
+        out["author"] = str(turn["author"])
+    return out
+
+
+def _clean_blocks_to_turns(blocks: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Convert `extract_clean_body_blocks` output into `Turn` entries for pane-only engines (e.g. Cursor)."""
+    turns: list[dict[str, Any]] = []
+    now_iso = _utc_now_iso()
+    for idx, blk in enumerate(blocks):
+        raw_role = str(blk.get("role") or "assistant").lower()
+        text = str(blk.get("text") or "").strip()
+        if not text:
+            continue
+        if raw_role == "tool":
+            tool_name = str(blk.get("tool") or "tool")
+            lines = text.splitlines()
+            summary = lines[0] if lines else tool_name
+            output_prev = "\n".join(lines[1:]).strip()[:300]
+            turns.append({
+                "turn_id": f"capture-{idx}",
+                "role": "assistant",
+                "timestamp": now_iso,
+                "blocks": [{
+                    "block_index": 0,
+                    "type": "tool_group",
+                    "section_heading": "",
+                    "raw_markdown": f"[1 tool call: {tool_name}]",
+                    "tool_calls": [{
+                        "id": f"capture-tc-{idx}",
+                        "name": tool_name,
+                        "summary": summary,
+                        "detail": summary,
+                        "status": "done",
+                        "is_error": False,
+                        **({"output_preview": output_prev, "result_preview": output_prev} if output_prev else {}),
+                    }],
+                }],
+            })
+        else:
+            role = "user" if raw_role == "user" else "assistant"
+            turns.append({
+                "turn_id": f"capture-{idx}",
+                "role": role,
+                "timestamp": now_iso,
+                "blocks": [{
+                    "block_index": 0,
+                    "type": "markdown",
+                    "section_heading": "",
+                    "raw_markdown": text,
+                    "tool_calls": [],
+                }],
+            })
+    return turns
 
 
 # ---------- Minimal RFC 6455 WebSocket Helper ----------
@@ -222,7 +490,25 @@ class WebSocketConnection:
                 self.sock.close()
 
 
-# ---------- State Readers (Compatible with existing ~/.agentsec/ files) ----------
+class _EventSubscriber:
+    """Thread-safe wrapper around an `/ws/events` WebSocket enforcing monotonic seq ordering."""
+
+    def __init__(self, ws: WebSocketConnection, last_seq: int = 0):
+        self.ws = ws
+        self.last_seq = int(last_seq)
+        self.lock = threading.Lock()
+
+    def send_event(self, event: Mapping[str, Any]) -> None:
+        with self.lock:
+            seq = int(event.get("seq") or 0)
+            if seq and seq <= self.last_seq:
+                return
+            self.ws.send_json(event)
+            if seq:
+                self.last_seq = seq
+
+
+# ---------- State Readers (QueueStore-backed + Legacy Phase-1 Compatibility) ----------
 
 
 def _read_json_file(path: Path, default: Any) -> Any:
@@ -233,8 +519,44 @@ def _read_json_file(path: Path, default: Any) -> Any:
     return default
 
 
-def _parse_queue_md(home: Path) -> list[dict[str, Any]]:
-    """Parse open decision queue items from `<home>/queue.md`."""
+def _extract_subline_details(path: Path) -> dict[int, tuple[list[str], list[dict[str, Any]]]]:
+    """Extract optional indented detail/option lines under `#<num>` items in `queue.md`."""
+    if not path.is_file():
+        return {}
+    out: dict[int, tuple[list[str], list[dict[str, Any]]]] = {}
+    cur_num: Optional[int] = None
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if line.startswith("## "):
+            cur_num = None
+            continue
+        m = re.match(r"^\s*[-*]\s+(?:\[[ xX]\]\s+)?#(\d+)(?:@\S+)?\s+", line)
+        if m:
+            cur_num = int(m.group(1))
+            out.setdefault(cur_num, ([], []))
+            continue
+        if cur_num is not None and (line.startswith("  ") or line.startswith("\t")):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            details, options = out[cur_num]
+            details.append(stripped)
+            opt_m = re.match(r"^(?:[-*]\s+)?([A-D1-4])[\.\)、:：]\s*(.+)$", stripped)
+            if opt_m:
+                label = opt_m.group(1)
+                desc = opt_m.group(2).strip()
+                rec = ("推荐" in desc) or ("recommended" in desc.lower())
+                options.append({
+                    "label": label,
+                    "description": desc,
+                    "recommended": rec,
+                })
+        elif line.strip():
+            cur_num = None
+    return out
+
+
+def _parse_legacy_checkbox_queue_md(home: Path) -> list[dict[str, Any]]:
+    """Fallback reader for legacy Phase-1 `## 待决定` `- [ ] #num` checkbox sections."""
     path = home / "queue.md"
     if not path.is_file():
         return []
@@ -250,7 +572,7 @@ def _parse_queue_md(home: Path) -> list[dict[str, Any]]:
         m = re.match(r"^- \[([ xX])\]\s+#(\d+)(?:@[\d-]+)?\s+(.*)$", line)
         if m:
             checked = m.group(1).lower() == "x"
-            num = m.group(2)
+            num = int(m.group(2))
             body = m.group(3).strip()
             worker = ""
             wm = re.search(r"\[([a-zA-Z0-9._-]+)\]", body)
@@ -260,7 +582,7 @@ def _parse_queue_md(home: Path) -> list[dict[str, Any]]:
             is_closed = checked or ("done" in sec_lower) or ("已决定" in section) or ("已处理" in section)
             item = {
                 "id": f"q-{num}",
-                "number": int(num),
+                "number": num,
                 "source": "queue.md",
                 "section": section,
                 "status": "answered" if is_closed else "pending",
@@ -291,8 +613,70 @@ def _parse_queue_md(home: Path) -> list[dict[str, Any]]:
     return items
 
 
+def _parse_queue_md(home: Path, store: Optional[QueueStore] = None) -> list[dict[str, Any]]:
+    """Parse open decision items from `<home>/queue.md` via `QueueStore` (+ legacy compat)."""
+    qs = store or QueueStore(home)
+    loaded = qs.load_queue()
+    sublines = _extract_subline_details(home / "queue.md")
+
+    section_labels = {
+        "doing": "待答",
+        "todo": "待问",
+        "later": "搁置",
+        "ideas": "记录",
+        "done": "已处理",
+    }
+    items: list[dict[str, Any]] = []
+    seen_nums: set[int] = set()
+
+    # Present active decision sections (`doing` first, then `todo`)
+    for sec_key in ("doing", "todo"):
+        for entry in loaded.get(sec_key) or []:
+            num = entry.get("num")
+            if num is None:
+                continue
+            num_i = int(num)
+            if num_i in seen_nums:
+                continue
+            seen_nums.add(num_i)
+            details, options = sublines.get(num_i, ([], []))
+            items.append({
+                "id": f"q-{num_i}",
+                "number": num_i,
+                "source": "queue.md",
+                "section": section_labels.get(sec_key, sec_key),
+                "section_key": sec_key,
+                "status": "pending",
+                "question": str(entry.get("text") or ""),
+                "details": list(details),
+                "options": list(options),
+                "worker": str(entry.get("worker") or ""),
+                "priority": entry.get("priority"),
+                "asked_at": entry.get("asked_at"),
+            })
+
+    # Merge any legacy Phase-1 `## 待决定` `- [ ] #num` items not in canonical sections
+    for leg in _parse_legacy_checkbox_queue_md(home):
+        num_i = int(leg["number"])
+        if num_i not in seen_nums:
+            seen_nums.add(num_i)
+            items.append(leg)
+
+    return items
+
+
+def _has_legacy_checkbox_line(path: Path, number: int) -> bool:
+    if not path.is_file():
+        return False
+    pat = re.compile(rf"^- \[ \] #{number}\b")
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if pat.match(line):
+            return True
+    return False
+
+
 def _mark_queue_item_answered(home: Path, number: int, answer: str) -> bool:
-    """Mark `#<number>` answered in `<home>/queue.md` (locked, atomic)."""
+    """Mark legacy `- [ ] #<number>` answered in `<home>/queue.md` (locked, atomic)."""
     path = home / "queue.md"
     with _STATE_FILE_LOCK:
         if not path.is_file():
@@ -315,34 +699,39 @@ def _mark_queue_item_answered(home: Path, number: int, answer: str) -> bool:
         return changed
 
 
-def _parse_notices_md(home: Path) -> list[dict[str, Any]]:
-    """Parse open to-do items from `<home>/notices.md`."""
-    path = home / "notices.md"
-    if not path.is_file():
-        return []
+def _parse_notices_md(home: Path, store: Optional[QueueStore] = None) -> list[dict[str, Any]]:
+    """Parse open to-do items from `<home>/notices.md` via `QueueStore`."""
+    qs = store or QueueStore(home)
+    loaded = qs.load_notices()
     items: list[dict[str, Any]] = []
-    section = ""
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        if line.startswith("## "):
-            section = line[3:].strip()
+    for entry in loaded.get("open") or []:
+        num = entry.get("num")
+        raw_line = str(entry.get("raw_line") or "")
+        # Skip legacy checked items `- [x] #num` that may still sit under `## 待办`
+        if re.match(r"^\s*[-*]\s+\[[xX]\]\s+#\d+", raw_line):
             continue
-        m = re.match(r"^- \[([ xX])\]\s+#(\d+)(?:@[\d-]+)?\s+(.*)$", line)
-        if m:
-            checked = m.group(1).lower() == "x"
-            sec_lower = section.lower()
-            is_done = checked or ("done" in sec_lower) or ("已完成" in section)
-            if not is_done:
-                items.append({
-                    "id": m.group(2),
-                    "number": int(m.group(2)),
-                    "text": m.group(3).strip(),
-                    "section": section,
-                    "status": "open",
-                })
+        text = str(entry.get("text") or "")
+        url_m = _URL_RE.search(text)
+        worker = str(entry.get("worker") or "")
+        num_i = int(num) if num is not None else 0
+        item: dict[str, Any] = {
+            "id": str(num_i) if num is not None else f"t-{len(items) + 1}",
+            "number": num_i,
+            "text": text,
+            "section": "待办",
+            "status": "open",
+        }
+        if worker:
+            item["from_worker"] = worker
+            item["worker"] = worker
+        if url_m:
+            item["url"] = url_m.group(0)
+        items.append(item)
     return items
 
 
 def _mark_notice_done(home: Path, number: int) -> bool:
+    """Mark legacy `- [ ] #<number>` done in `<home>/notices.md` (locked, atomic)."""
     path = home / "notices.md"
     with _STATE_FILE_LOCK:
         if not path.is_file():
@@ -373,7 +762,17 @@ def _read_reminders(home: Path) -> list[dict[str, Any]]:
         items = raw
     else:
         items = []
-    return [r for r in items if isinstance(r, dict) and not r.get("done") and not r.get("cancelled")]
+    out: list[dict[str, Any]] = []
+    for r in items:
+        if not isinstance(r, dict) or r.get("done") or r.get("cancelled"):
+            continue
+        item = dict(r)
+        if "when" not in item:
+            item["when"] = str(item.get("at") or item.get("fire_at") or "")
+        if "target" not in item:
+            item["target"] = str(item.get("worker") or "secretary")
+        out.append(item)
+    return out
 
 
 def _cancel_reminder(home: Path, rem_id: str) -> bool:
@@ -406,6 +805,59 @@ def _cancel_reminder(home: Path, rem_id: str) -> bool:
         return changed
 
 
+def _read_cost_and_quota(home: Path) -> dict[str, Any]:
+    """Read today's spend, optional daily budget, and cached `agy-quota.json`."""
+    today_usd = 0.0
+    daily_budget_usd: Optional[float] = None
+
+    budget = _read_json_file(home / "budget.json", None)
+    if isinstance(budget, dict):
+        for k in ("usd", "daily_budget_usd", "cap_usd", "limit_usd"):
+            if isinstance(budget.get(k), (int, float)):
+                daily_budget_usd = float(budget[k])
+                break
+        if isinstance(budget.get("spent_usd"), (int, float)):
+            today_usd = float(budget["spent_usd"])
+
+    for fname in ("cost.json", "spend.json", "usage-today.json"):
+        data = _read_json_file(home / fname, None)
+        if isinstance(data, dict):
+            for k in ("today_usd", "total_usd", "usd"):
+                if isinstance(data.get(k), (int, float)):
+                    today_usd = float(data[k])
+                    break
+            if daily_budget_usd is None and isinstance(data.get("daily_budget_usd"), (int, float)):
+                daily_budget_usd = float(data["daily_budget_usd"])
+            break
+
+    summary: dict[str, Any] = {"today_usd": round(today_usd, 4)}
+    if daily_budget_usd is not None:
+        summary["daily_budget_usd"] = round(daily_budget_usd, 4)
+
+    quota = _read_json_file(home / "agy-quota.json", None)
+    if isinstance(quota, dict) and isinstance(quota.get("buckets"), list):
+        buckets = [b for b in quota["buckets"] if isinstance(b, dict)]
+        for b in buckets:
+            win = str(b.get("window") or "").strip().lower()
+            rem = b.get("remaining")
+            if not isinstance(rem, (int, float)):
+                continue
+            used_pct = round(max(0.0, min(100.0, (1.0 - float(rem)) * 100.0)), 1)
+            reset_time = str(b.get("reset_time") or "")
+            if win == "5h" and "agy_5h_used_pct" not in summary:
+                summary["agy_5h_used_pct"] = used_pct
+                if reset_time:
+                    summary["agy_5h_reset_at"] = reset_time
+            elif win in ("7d", "weekly") and "agy_7d_used_pct" not in summary:
+                summary["agy_7d_used_pct"] = used_pct
+                if reset_time:
+                    summary["agy_7d_reset_at"] = reset_time
+        if buckets:
+            summary["agy_quota_fetched_at"] = quota.get("fetched_at")
+
+    return summary
+
+
 def _read_worker_steps(home: Path, name: str) -> dict[str, Any]:
     """Read live step/plan telemetry and recent report entries for a worker."""
     safe_name = _validate_worker_name(name)
@@ -423,11 +875,13 @@ def _read_worker_steps(home: Path, name: str) -> dict[str, Any]:
     elif isinstance(raw_steps, dict) and isinstance(raw_steps.get("steps"), list):
         steps = [s for s in raw_steps["steps"] if isinstance(s, dict)]
 
-    # Parse reports.log for recent PROGRESS/DONE/BLOCKED/NEED_DECISION updates
-    rep_file = wdir / "reports.log"
-    if rep_file.is_file():
+    # Check both legacy `workers/<name>/reports.log` and canonical `reports/<name>.log`
+    rep_candidates = [wdir / "reports.log", home / "reports" / f"{safe_name}.log"]
+    for rep_file in rep_candidates:
+        if not rep_file.is_file():
+            continue
         text = rep_file.read_text(encoding="utf-8", errors="replace")
-        chunks = re.split(r"\n(?=---\s|\[\d{4}-\d{2}-\d{2}|TYPE:)", text)
+        chunks = re.split(r"\n(?=---\s|===\s|\[\d{4}-\d{2}-\d{2}|TYPE:)", text)
         for chunk in chunks[-10:]:
             c = chunk.strip()
             if not c:
@@ -441,6 +895,8 @@ def _read_worker_steps(home: Path, name: str) -> dict[str, Any]:
                 "next": nm.group(1).strip() if nm else "",
                 "raw": c[:1200],
             })
+        if reports:
+            break
 
     # If no explicit steps.json, synthesize timeline from reports
     if not steps and reports:
@@ -457,11 +913,24 @@ def _read_worker_steps(home: Path, name: str) -> dict[str, Any]:
     }
 
 
+def _extract_markdown_title(path: Path) -> str:
+    with contextlib.suppress(OSError):
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for _ in range(20):
+                line = fh.readline()
+                if not line:
+                    break
+                m = re.match(r"^\s*#\s+(.+?)\s*$", line)
+                if m:
+                    return m.group(1).strip()
+    return path.name
+
+
 # ---------- Daemon Core ----------
 
 
 class AgentSecDaemon:
-    """Local persistent Agent Secretary Daemon (HTTP + WebSocket + PTY + UMB + Path B Secretary)."""
+    """Local persistent Agent Secretary Daemon (v1 HTTP + WebSocket + 6 Core Modules)."""
 
     def __init__(
         self,
@@ -474,6 +943,15 @@ class AgentSecDaemon:
         umb_store: Optional[UmbSqliteStore] = None,
         secretary: Optional[DirectApiSecretaryRuntime] = None,
         agentsec_bin: Optional[Path] = None,
+        queue_store: Optional[QueueStore] = None,
+        transcript_streamer: Optional[TranscriptStreamer] = None,
+        inspector: Optional[SessionInspector] = None,
+        review_service: Optional[ReviewBundleService] = None,
+        attachment_service: Optional[AttachmentService] = None,
+        tui_projector: Optional[TuiStateProjector] = None,
+        tmux_bridge: Optional[TmuxControlBridge] = None,
+        enable_event_poller: bool = True,
+        poll_interval: float = 1.0,
     ):
         if host not in ("127.0.0.1", "localhost", "::1"):
             raise ValueError(f"Daemon must bind to loopback only (127.0.0.1), got {host!r}")
@@ -486,10 +964,31 @@ class AgentSecDaemon:
             Path(__file__).resolve().parent.parent / "bin" / "agentsec"
         )
 
-        self._ws_lock = threading.RLock()
-        self._event_clients: list[WebSocketConnection] = []
-        self._pty_clients: list[WebSocketConnection] = []
+        # Six Battlefront A & B core services
+        self.queue_store = queue_store or QueueStore(self.home)
+        self.transcripts = transcript_streamer or TranscriptStreamer(state_dir=self.home)
+        self.inspector = inspector or SessionInspector()
+        self.reviews = review_service or ReviewBundleService(self.home)
+        self.attachments = attachment_service or AttachmentService(self.home)
+        self.tui_projector = tui_projector or TuiStateProjector()
+        self.tmux_bridge: Optional[TmuxControlBridge] = tmux_bridge
 
+        # Draft UI metadata sidecar (preserves route_mode / origin_session alongside ReviewBundleService)
+        self._draft_meta: dict[str, dict[str, Any]] = {}
+        self._draft_meta_lock = threading.Lock()
+
+        # WebSocket client tracking & monotonic event history for `since_id` resume
+        self._ws_lock = threading.RLock()
+        self._event_clients: list[_EventSubscriber] = []
+        self._pty_clients: list[WebSocketConnection] = []
+        self._event_seq = 0
+        self._event_history: deque[dict[str, Any]] = deque(maxlen=500)
+
+        # Per-pane `%output` subscriber refcount for zero-overhead gating
+        self._pane_sub_lock = threading.Lock()
+        self._pane_subscribers: dict[str, int] = {}
+
+        # Legacy Phase 1 subsystems
         self.umb = umb_store or UmbSqliteStore(self.home)
         self.pty_host = pty_host or PtyDaemonHost(on_change=self._on_pty_change)
         if pty_host is not None and pty_host._on_change is None:
@@ -501,11 +1000,25 @@ class AgentSecDaemon:
         if self.secretary is not None:
             self.attach_secretary(self.secretary)
 
+        self._tmux_event_unsubs: list[Callable[[], None]] = []
+        if self.tmux_bridge is not None:
+            self.attach_tmux_bridge(self.tmux_bridge)
+
+        # Background poller for live state/turn/tui WS events
+        self._enable_event_poller = bool(enable_event_poller)
+        self._poll_interval = max(0.05, float(poll_interval))
+        self._stop_event = threading.Event()
+        self._poller_thread: Optional[threading.Thread] = None
+        self._last_tui_states: dict[str, dict[str, Any]] = {}
+        self._seen_turn_ids: dict[str, set[str]] = {}
+
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._server_thread: Optional[threading.Thread] = None
         self._stop_lock = threading.Lock()
         self._stopped = False
         self._started_at: Optional[str] = None
+        self._started_monotonic: float = time.monotonic()
+        self._tmux_version_cache: Optional[str] = None
         self._cockpit_path = Path(__file__).resolve().parent / "cockpit.html"
 
     def _load_or_create_token(self) -> str:
@@ -528,14 +1041,27 @@ class AgentSecDaemon:
         return tok
 
     def is_allowed_origin(self, origin: str) -> bool:
-        """Allow only loopback origins matching this daemon's port (prevents CSWSH/CSRF)."""
-        val = str(origin or "").strip().rstrip("/").lower()
-        allowed = {
-            f"http://127.0.0.1:{self.port}",
-            f"http://localhost:{self.port}",
-            f"http://[::1]:{self.port}",
-        }
-        return val in allowed
+        """Allow strictly loopback HTTP origins (`127.0.0.1:*`, `localhost:*`, `[::1]:*`).
+
+        Rejects any non-loopback host, HTTPS cross-site origin, userinfo tricks,
+        or domain-prefix spoofing (`http://127.0.0.1.evil.com`).
+        """
+        raw = str(origin or "").strip()
+        if not raw:
+            return False
+        try:
+            parsed = urllib.parse.urlsplit(raw)
+            _ = parsed.port  # validates numeric port in 0..65535
+        except ValueError:
+            return False
+        if parsed.scheme.lower() != "http":
+            return False
+        if parsed.username is not None or parsed.password is not None:
+            return False
+        if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+            return False
+        hostname = (parsed.hostname or "").lower()
+        return hostname in ("127.0.0.1", "localhost", "::1")
 
     def attach_secretary(self, secretary: DirectApiSecretaryRuntime) -> None:
         if self._sec_unsub is not None:
@@ -543,6 +1069,19 @@ class AgentSecDaemon:
         self.secretary = secretary
         self.secretary.attach_umb(self.umb)
         self._sec_unsub = self.secretary.add_ui_listener(self._on_secretary_ui)
+
+    def attach_tmux_bridge(self, bridge: TmuxControlBridge) -> None:
+        for unsub in self._tmux_event_unsubs:
+            with contextlib.suppress(Exception):
+                unsub()
+        self._tmux_event_unsubs.clear()
+        self.tmux_bridge = bridge
+        for ev_type in ("window-add", "window-close", "window-renamed", "subscription-changed"):
+            unsub = bridge.on_event(
+                ev_type,
+                lambda _ev, _et=ev_type: self.broadcast_event("state.updated", {"reason": _et, "state": self.state_snapshot()}),
+            )
+            self._tmux_event_unsubs.append(unsub)
 
     def _on_pty_change(self, event_type: str, payload: dict[str, Any]) -> None:
         self.broadcast_event(event_type, payload)
@@ -553,31 +1092,231 @@ class AgentSecDaemon:
     def _on_secretary_ui(self, event_type: str, payload: dict[str, Any]) -> None:
         self.broadcast_event(event_type, payload)
 
-    def broadcast_event(self, event_type: str, payload: dict[str, Any]) -> None:
-        frame = json.dumps({"type": event_type, "payload": payload, "at": _utc_now_iso()}, ensure_ascii=False)
-        dead: list[WebSocketConnection] = []
+    def broadcast_event(
+        self,
+        event_type: str,
+        payload: dict[str, Any],
+        *,
+        session: Optional[str] = None,
+    ) -> dict[str, Any]:
         with self._ws_lock:
+            self._event_seq += 1
+            seq = self._event_seq
+            event: dict[str, Any] = {
+                "id": seq,
+                "seq": seq,
+                "type": event_type,
+                "payload": payload,
+                "at": _utc_now_iso(),
+            }
+            if session:
+                event["session"] = session
+            self._event_history.append(event)
             clients = list(self._event_clients)
-        for ws in clients:
+
+        dead: list[_EventSubscriber] = []
+        for sub in clients:
             try:
-                ws.send_text(frame)
+                sub.send_event(event)
             except (WebSocketClosed, OSError):
-                dead.append(ws)
+                dead.append(sub)
         if dead:
             with self._ws_lock:
-                for ws in dead:
+                for sub in dead:
                     with contextlib.suppress(ValueError):
-                        self._event_clients.remove(ws)
+                        self._event_clients.remove(sub)
+        return event
 
     def verify_token(self, provided: Optional[str]) -> bool:
         if not provided:
             return False
         return hmac.compare_digest(str(provided).strip(), self.token)
 
+    # ---------- Server & Registry Helpers ----------
+
+    def _read_config(self) -> dict[str, Any]:
+        cfg = _read_json_file(self.home / "config.json", {})
+        return cfg if isinstance(cfg, dict) else {}
+
+    def _read_registry(self) -> dict[str, Any]:
+        reg = _read_json_file(self.home / "registry.json", {})
+        return reg if isinstance(reg, dict) else {}
+
+    def _detect_tmux_version(self) -> str:
+        if self._tmux_version_cache is not None:
+            return self._tmux_version_cache
+        if self.tmux_bridge is not None and self.tmux_bridge.connected:
+            with contextlib.suppress(Exception):
+                ver = self.tmux_bridge.server_version(timeout=2.0)
+                if ver and ver != (0,):
+                    self._tmux_version_cache = ".".join(str(x) for x in ver)
+                    return self._tmux_version_cache
+        if shutil.which("tmux"):
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                r = subprocess.run(["tmux", "-V"], capture_output=True, text=True, timeout=2.0, check=False)
+                if r.returncode == 0 and r.stdout.strip():
+                    m = re.search(r"(\d+(?:\.\d+)+[a-z]?)", r.stdout.strip())
+                    self._tmux_version_cache = m.group(1) if m else r.stdout.strip()
+                    return self._tmux_version_cache
+        self._tmux_version_cache = ""
+        return ""
+
+    def server_info(self) -> dict[str, Any]:
+        cfg = self._read_config()
+        reg = self._read_registry()
+        hostname = socket.gethostname()
+        server_id = str(cfg.get("server_id") or hostname or "local")
+        session_name = str(cfg.get("tmux_session") or "agentsec")
+        remote_hosts = self._collect_remote_hosts(reg)
+        return {
+            "server_id": server_id,
+            "hostname": hostname,
+            "platform": sys.platform,
+            "version": DAEMON_API_VERSION,
+            "tmux_version": self._detect_tmux_version(),
+            "session_name": session_name,
+            "home": str(self.home),
+            "daemon_url": self.url,
+            "capabilities": list(DAEMON_CAPABILITIES),
+            "remote_hosts": remote_hosts,
+            "uptime_sec": int(max(0.0, time.monotonic() - self._started_monotonic)),
+        }
+
+    def _collect_remote_hosts(self, reg: Mapping[str, Any]) -> list[dict[str, Any]]:
+        workers = reg.get("workers") if isinstance(reg.get("workers"), dict) else {}
+        counts: dict[str, int] = {}
+        labels: dict[str, str] = {}
+        for meta in workers.values():
+            if not isinstance(meta, dict):
+                continue
+            host = str(meta.get("host") or "").strip()
+            if not host:
+                continue
+            counts[host] = counts.get(host, 0) + 1
+            if meta.get("host_alias"):
+                labels[host] = str(meta["host_alias"])
+        return [
+            {
+                "host": host,
+                "label": labels.get(host, host),
+                "connected": True,
+                "via": "tmux-cc",
+                "worker_count": cnt,
+            }
+            for host, cnt in sorted(counts.items())
+        ]
+
+    def _session_meta(self, name: str) -> dict[str, Any]:
+        cfg = self._read_config()
+        reg = self._read_registry()
+        sec_name = str(cfg.get("secretary_name") or "secretary")
+        if name in ("secretary", sec_name):
+            sec_reg = reg.get("secretary") if isinstance(reg.get("secretary"), dict) else {}
+            engine = str(sec_reg.get("agent") or cfg.get("secretary_agent") or "claude")
+            model = str(sec_reg.get("model") or cfg.get("secretary_model") or "")
+            if self.secretary is not None:
+                snap = self.secretary.status_snapshot()
+                model = str(snap.get("model") or model)
+            return {
+                "name": "secretary",
+                "role": "secretary",
+                "agent": engine,
+                "engine": engine,
+                "model": model,
+                "dir": str(sec_reg.get("dir") or self.home),
+                "window": sec_reg.get("window") or "secretary",
+                "pane_id": sec_reg.get("pane_id") or sec_reg.get("pane") or "",
+                "session": sec_reg.get("session") or sec_reg.get("session_id") or sec_reg.get("conv_id") or "",
+                "transcript_path": sec_reg.get("transcript_path") or "",
+                "host": "",
+                "status": "running" if (self.secretary and self.secretary.status_snapshot().get("busy")) else "idle",
+            }
+        workers = reg.get("workers") if isinstance(reg.get("workers"), dict) else {}
+        meta = workers.get(name)
+        if isinstance(meta, dict):
+            out = dict(meta)
+            out.setdefault("name", name)
+            out.setdefault("role", "worker")
+            out.setdefault("engine", str(meta.get("agent") or "claude"))
+            return out
+        ps = self.pty_host.get_session(name)
+        if ps is not None:
+            sd = ps.to_dict()
+            return {
+                "name": sd["name"],
+                "role": "worker",
+                "agent": "pty",
+                "engine": "pty",
+                "model": "",
+                "dir": sd["cwd"],
+                "status": "running" if sd["alive"] else "exited",
+                "has_pty": True,
+            }
+        return {
+            "name": name,
+            "role": "worker",
+            "agent": "claude",
+            "engine": "claude",
+            "dir": "",
+            "status": "idle",
+        }
+
+    def _allowed_file_roots(self) -> list[Path]:
+        """Strictly allowlist `<state_dir>/reports`, `<state_dir>/work`, `<state_dir>/history`,
+        and registered worker working directories."""
+        roots: list[Path] = [
+            self.home / "reports",
+            self.home / "work",
+            self.home / "history",
+        ]
+        reg = self._read_registry()
+        workers = reg.get("workers") if isinstance(reg.get("workers"), dict) else {}
+        for meta in workers.values():
+            if not isinstance(meta, dict):
+                continue
+            wdir = str(meta.get("dir") or "").strip()
+            if wdir:
+                roots.append(Path(wdir))
+        return roots
+
+    def _resolve_tmux_target(self, name: str) -> tuple[Optional[str], str]:
+        """Resolve `(pane_id, window_id)` for session `<name>` when `tmux_bridge` is connected."""
+        if name.startswith("%"):
+            return name, ""
+        meta = self._session_meta(name)
+        pane_id = str(meta.get("pane_id") or meta.get("pane") or "").strip()
+        win_id = str(meta.get("window") or "").strip()
+        if pane_id.startswith("%"):
+            return pane_id, win_id if win_id.startswith("@") else ""
+
+        if self.tmux_bridge is None or not self.tmux_bridge.connected:
+            return (pane_id or win_id or None), win_id
+
+        cfg = self._read_config()
+        tmux_sess = str(cfg.get("tmux_session") or "agentsec")
+        candidates: list[str] = []
+        if win_id:
+            candidates.append(win_id)
+        candidates.append(f"{tmux_sess}:{name}")
+        for cand in candidates:
+            with contextlib.suppress(TmuxControlError, ValueError):
+                raw = self.tmux_bridge.send_command(
+                    f'list-panes -t "{cand}" -F "#{{pane_id}} #{{window_id}}"',
+                    timeout=2.0,
+                )
+                first = (raw.splitlines()[0].strip() if raw.strip() else "")
+                if first:
+                    parts = first.split()
+                    pid = parts[0]
+                    wid = parts[1] if len(parts) > 1 else win_id
+                    if pid:
+                        return pid, wid
+        return None, ""
+
     # ---------- Aggregated Domain Operations ----------
 
     def list_workers(self) -> list[dict[str, Any]]:
-        reg = _read_json_file(self.home / "registry.json", {})
+        reg = self._read_registry()
         reg_workers = reg.get("workers") if isinstance(reg, dict) else {}
         if not isinstance(reg_workers, dict):
             reg_workers = {}
@@ -594,19 +1333,23 @@ class AgentSecDaemon:
                 continue
             seen.add(name)
             ps = pty_by_name.get(name)
-            alive = ps["alive"] if ps else (meta.get("state") not in ("shelved", "closed", "archived"))
+            raw_st = str(meta.get("status") or meta.get("state") or "").lower()
+            alive = ps["alive"] if ps else (raw_st not in ("shelved", "closed", "archived", "exited"))
+            discuss = bool(meta.get("discuss")) or str(meta.get("mode") or "").lower() == "discuss"
             result.append({
                 "name": name,
-                "session_id": ps["id"] if ps else meta.get("window") or name,
+                "session_id": ps["id"] if ps else (meta.get("window") or name),
                 "dir": meta.get("dir") or (ps["cwd"] if ps else ""),
                 "agent": meta.get("agent") or "claude",
                 "model": meta.get("model") or "",
-                "state": meta.get("state") or ("running" if alive else "shelved"),
+                "state": meta.get("state") or meta.get("status") or ("running" if alive else "shelved"),
+                "status": meta.get("status") or meta.get("state") or ("running" if alive else "shelved"),
                 "alive": bool(alive),
                 "has_pty": ps is not None,
                 "pty": ps,
-                "discuss": bool(meta.get("discuss")),
+                "discuss": discuss,
                 "delegated_by": meta.get("for") or meta.get("delegated_by") or "",
+                "host": meta.get("host") or "",
             })
 
         for s in pty_sessions:
@@ -619,23 +1362,303 @@ class AgentSecDaemon:
                 "agent": "pty",
                 "model": "",
                 "state": "running" if s["alive"] else "exited",
+                "status": "running" if s["alive"] else "exited",
                 "alive": bool(s["alive"]),
                 "has_pty": True,
                 "pty": s,
                 "discuss": False,
                 "delegated_by": "",
+                "host": "",
             })
         return result
 
+    def list_sessions(self) -> list[dict[str, Any]]:
+        """Build unified Daemon v1 `SessionSummary[]` (secretary + active + shelved + PTY)."""
+        cfg = self._read_config()
+        reg = self._read_registry()
+        tmux_sess = str(cfg.get("tmux_session") or "agentsec")
+        reg_workers = reg.get("workers") if isinstance(reg.get("workers"), dict) else {}
+
+        # Compute children mapping from delegated_by / for
+        children_map: dict[str, list[str]] = {}
+        for wname, meta in reg_workers.items():
+            if not isinstance(meta, dict):
+                continue
+            parent = str(meta.get("delegated_by") or meta.get("for") or "").strip()
+            if parent:
+                children_map.setdefault(parent, []).append(wname)
+
+        pty_by_name = {s["name"]: s for s in self.pty_host.list_sessions()}
+        sessions: list[dict[str, Any]] = []
+
+        # 1. Secretary session
+        sec_meta = self._session_meta("secretary")
+        sec_snap = self.secretary.status_snapshot() if self.secretary is not None else {}
+        sec_busy = bool(sec_snap.get("busy"))
+        sec_has_pty = ("secretary" in pty_by_name) or bool(self.tmux_bridge and self.tmux_bridge.connected)
+        sessions.append({
+            "name": "secretary",
+            "role": "secretary",
+            "engine": str(sec_meta.get("engine") or "claude"),
+            "model": str(sec_snap.get("model") or sec_meta.get("model") or ""),
+            "status": "running" if sec_busy else "idle",
+            "dir": str(sec_meta.get("dir") or self.home),
+            "repo_name": _infer_repo_name(str(sec_meta.get("dir") or self.home)) or "agentsec",
+            "children": children_map.get("secretary", []),
+            "has_pty": sec_has_pty,
+            "pending_dialog": bool((self._last_tui_states.get("secretary") or {}).get("prompt_dialog")),
+            "summary": "Secretary coordinator",
+            "ssh_attach_cmd": f"tmux attach -t {tmux_sess}",
+        })
+
+        # 2. Registry workers (active + shelved)
+        seen: set[str] = {"secretary"}
+        for name, meta in reg_workers.items():
+            if not isinstance(meta, dict):
+                continue
+            seen.add(name)
+            ps = pty_by_name.get(name)
+            raw_st = str(meta.get("status") or meta.get("state") or "").lower()
+            alive = ps["alive"] if ps else (raw_st not in ("shelved", "closed", "archived", "exited"))
+            cached_tui = self._last_tui_states.get(name) or {}
+            has_dialog = bool(cached_tui.get("prompt_dialog"))
+            status = _map_worker_status(meta, alive=alive, has_dialog=has_dialog)
+            wdir = str(meta.get("dir") or (ps["cwd"] if ps else ""))
+            host = str(meta.get("host") or "")
+            discuss = bool(meta.get("discuss")) or str(meta.get("mode") or "").lower() == "discuss"
+            delegated_by = str(meta.get("delegated_by") or meta.get("for") or "")
+            remote_sess = str(meta.get("remote_session") or tmux_sess)
+            attach_cmd = (
+                f'ssh -t {host} "tmux attach -t {remote_sess}:{name}"'
+                if host
+                else f"tmux attach -t {tmux_sess}:{name}"
+            )
+            entry: dict[str, Any] = {
+                "name": name,
+                "role": "worker",
+                "engine": str(meta.get("agent") or "claude"),
+                "model": str(meta.get("model") or ""),
+                "status": status,
+                "dir": wdir,
+                "repo_name": _infer_repo_name(wdir),
+                "discuss": discuss,
+                "delegated_by": delegated_by,
+                "children": children_map.get(name, []),
+                "has_pty": (ps is not None) or (status != "shelved" and bool(self.tmux_bridge and self.tmux_bridge.connected)),
+                "pending_dialog": has_dialog,
+                "last_activity_at": str(meta.get("last_report_at") or meta.get("shelved_at") or meta.get("started_at") or ""),
+                "summary": str(meta.get("last_summary") or meta.get("shelved_note") or meta.get("task") or "")[:200],
+                "ssh_attach_cmd": attach_cmd,
+            }
+            if host:
+                entry["host"] = host
+            if meta.get("branch"):
+                entry["branch"] = str(meta["branch"])
+            wt = _infer_worktree_name(wdir)
+            if wt:
+                entry["worktree_name"] = wt
+            sessions.append(entry)
+
+        # 3. Standalone PTY sessions not in registry.json
+        for name, ps in pty_by_name.items():
+            if name in seen:
+                continue
+            wdir = str(ps.get("cwd") or "")
+            sessions.append({
+                "name": name,
+                "role": "worker",
+                "engine": "pty",
+                "model": "",
+                "status": "running" if ps.get("alive") else "exited",
+                "dir": wdir,
+                "repo_name": _infer_repo_name(wdir),
+                "discuss": False,
+                "delegated_by": "",
+                "children": [],
+                "has_pty": True,
+                "pending_dialog": False,
+                "summary": "",
+            })
+
+        return sessions
+
     def list_decisions(self) -> list[dict[str, Any]]:
-        items = _parse_queue_md(self.home)
+        items = _parse_queue_md(self.home, store=self.queue_store)
         if self.secretary is not None:
             for d in self.secretary.list_decisions():
                 if d.get("status") == "pending":
                     items.insert(0, {**d, "source": "direct_secretary"})
         return items
 
+    def list_todos(self) -> list[dict[str, Any]]:
+        return _parse_notices_md(self.home, store=self.queue_store)
+
+    def _deliver_text(
+        self,
+        session_name: str,
+        text: str,
+        *,
+        submit: bool = True,
+        force: bool = False,
+        source: str = "user:desktop",
+        kind: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Deliver text to a session via Direct Secretary, live PTY, TmuxControlBridge
+        (with draft protection), or UMB/watch queue fallback."""
+        safe_name = _validate_worker_name(session_name)
+
+        if safe_name == "secretary" and self.secretary is not None:
+            reply = self.secretary.handle_user_message(text)
+            return {"ok": True, "via": "direct_secretary", "session": safe_name, "reply": reply}
+
+        sess = self.pty_host.get_session(safe_name)
+        if sess is not None and sess.is_alive():
+            sess.send_input(text, bracketed_paste=True, submit=submit)
+            return {"ok": True, "via": "pty", "session": safe_name}
+
+        if self.tmux_bridge is not None and self.tmux_bridge.connected:
+            pane_target, _ = self._resolve_tmux_target(safe_name)
+            if pane_target:
+                engine = str(self._session_meta(safe_name).get("engine") or "claude")
+
+                def _check_draft(tgt: str) -> dict[str, Any]:
+                    screen = self.tmux_bridge.capture_pane(tgt, join_wrapped=True, keep_ansi=True)
+                    return self.tui_projector.project(screen, engine=engine)
+
+                res = self.tmux_bridge.inject_text(
+                    pane_target,
+                    text,
+                    submit=submit,
+                    check_draft_fn=None if force else _check_draft,
+                )
+                if not res.get("ok"):
+                    return {
+                        "ok": False,
+                        "via": "tmux_cc",
+                        "session": safe_name,
+                        "reason": res.get("reason", "inject_failed"),
+                        "draft": res.get("draft", ""),
+                    }
+                return {"ok": True, "via": "tmux_cc", "session": safe_name, "target": pane_target}
+
+        # Fallback: UMB / watch queue (works cleanly without tmux or for offline/watch-driven sessions)
+        target_addr = "secretary" if safe_name == "secretary" else f"worker:{safe_name}"
+        ev_kind = kind or ("user_message" if safe_name == "secretary" else "send")
+        ev = self.umb.publish(
+            text,
+            source=source,
+            target=target_addr,
+            kind=ev_kind,
+            wake_policy="immediate",
+            enforce_acl=False,
+        )
+        return {"ok": True, "via": "umb", "session": safe_name, "event": ev}
+
+    def decide_queue_item(
+        self,
+        num: int,
+        answer: str,
+        *,
+        target_worker: Optional[str] = None,
+        move_to: str = "done",
+    ) -> dict[str, Any]:
+        """Atomically decide `#num` in `queue.md` via `QueueStore`, forward to worker, and broadcast."""
+        ans = str(answer or "").strip()
+        if not ans and str(move_to or "done").strip().lower() in ("done", "已处理", "已决定"):
+            raise ValueError("answer must not be empty")
+
+        # Resolve target worker before moving the item
+        inferred_worker = ""
+        loaded_before = self.queue_store.load_queue()
+        for sec_items in loaded_before.values():
+            for it in sec_items:
+                if it.get("num") == int(num) and it.get("worker"):
+                    inferred_worker = str(it["worker"])
+                    break
+            if inferred_worker:
+                break
+
+        worker_target = str(target_worker or inferred_worker or "").strip()
+        if worker_target:
+            worker_target = _validate_worker_name(worker_target)
+
+        updated = self.queue_store.decide_item(int(num), ans, move_to=move_to)
+
+        delivery: Optional[dict[str, Any]] = None
+        msg = f"用户决策：{ans}"
+        if worker_target:
+            delivery = self._deliver_text(
+                worker_target,
+                msg,
+                source="system:daemon",
+                kind="decision",
+            )
+            if not delivery.get("ok"):
+                # Draft was present in tmux; ensure decision still lands in UMB queue
+                ev = self.umb.publish(
+                    msg,
+                    source="system:daemon",
+                    target=f"worker:{worker_target}",
+                    kind="decision",
+                    wake_policy="immediate",
+                    enforce_acl=False,
+                )
+                delivery = {"ok": True, "via": "umb_fallback", "session": worker_target, "event": ev}
+
+        self.umb.publish(
+            f"[决策已拍板 #{num}] {msg}" + (f" (已转发给 {worker_target})" if worker_target else ""),
+            source="system:daemon",
+            target="secretary",
+            kind="decision",
+            wake_policy="immediate",
+            enforce_acl=False,
+        )
+
+        queue_after = self.queue_store.load_queue()
+        decisions_after = self.list_decisions()
+        res = {
+            "id": f"q-{int(num)}",
+            "number": int(num),
+            "status": "answered" if updated.get("section") == "done" else "pending",
+            "answer": ans,
+            "worker": worker_target,
+            "item": updated,
+            "delivery": delivery,
+        }
+        self.broadcast_event(
+            "queue.updated",
+            {
+                "number": int(num),
+                "answer": ans,
+                "move_to": updated.get("section"),
+                "target_worker": worker_target,
+                "queue": queue_after,
+                "decisions": decisions_after,
+            },
+        )
+        self.broadcast_event("state.updated", {"state": self.state_snapshot()})
+        return res
+
+    def complete_notice(self, num: int) -> dict[str, Any]:
+        """Atomically complete `#num` in `notices.md` via `QueueStore` and broadcast."""
+        completed = self.queue_store.complete_notice(int(num))
+        notices_after = self.queue_store.load_notices()
+        todos_after = self.list_todos()
+        self.broadcast_event("todo_done", {"number": int(num)})
+        self.broadcast_event(
+            "queue.updated",
+            {
+                "notice_completed": int(num),
+                "notices": notices_after,
+                "todos": todos_after,
+                "decisions": self.list_decisions(),
+            },
+        )
+        self.broadcast_event("state.updated", {"state": self.state_snapshot()})
+        return {"number": int(num), "item": completed}
+
     def answer_decision(self, decision_id: str, answer: str) -> dict[str, Any]:
+        """Phase-1 compatible decision answering (supports Direct Secretary, legacy `[ ]`, and `QueueStore`)."""
         ans = str(answer or "").strip()
         if not ans:
             raise ValueError("answer must not be empty")
@@ -648,10 +1671,12 @@ class AgentSecDaemon:
                 worker_target = str(resolved.get("worker") or "")
         if resolved is None:
             m = re.match(r"^(?:q-)?(\d+)$", str(decision_id))
-            if m:
-                num = int(m.group(1))
-                # Look up worker tag before marking answered
-                for item in _parse_queue_md(self.home):
+            if not m:
+                raise KeyError(f"decision {decision_id!r} not found")
+            num = int(m.group(1))
+            # If queue.md has legacy Phase-1 `- [ ] #num` checkbox format, keep Phase-1 rewrite
+            if _has_legacy_checkbox_line(self.home / "queue.md", num):
+                for item in _parse_queue_md(self.home, store=self.queue_store):
                     if item.get("number") == num:
                         worker_target = str(item.get("worker") or "")
                         break
@@ -660,7 +1685,9 @@ class AgentSecDaemon:
                     raise KeyError(f"decision {decision_id!r} not found")
                 resolved = {"id": f"q-{num}", "number": num, "status": "answered", "answer": ans, "worker": worker_target}
             else:
-                raise KeyError(f"decision {decision_id!r} not found")
+                res = self.decide_queue_item(num, ans)
+                self.broadcast_event("decision_answered", res)
+                return res
 
         # Route decision to target worker if alive in PTY, and notify secretary via UMB
         msg = f"用户决策（{decision_id}）：{ans}"
@@ -689,9 +1716,727 @@ class AgentSecDaemon:
         self.broadcast_event("decision_answered", resolved)
         return resolved
 
+    # ---------- Session Turns, Inspector, Send, TUI Action, Control ----------
+
+    def _capture_session_screen(self, name: str) -> str:
+        if self.tmux_bridge is not None and self.tmux_bridge.connected:
+            pane_target, _ = self._resolve_tmux_target(name)
+            if pane_target:
+                with contextlib.suppress(TmuxControlError, ValueError):
+                    return self.tmux_bridge.capture_pane(pane_target, join_wrapped=True, keep_ansi=True)
+        sess = self.pty_host.get_session(name)
+        if sess is not None:
+            return sess.snapshot_text()
+        return ""
+
+    def _resolve_transcript_source(self, name: str, meta: Mapping[str, Any]) -> tuple[Optional[str], Optional[str | Path]]:
+        """Determine `(source, path_or_id)` for `TranscriptStreamer` from session metadata."""
+        engine = str(meta.get("engine") or meta.get("agent") or "").lower()
+        tpath = str(meta.get("transcript_path") or "").strip()
+        if tpath:
+            src = engine if engine in ("agy", "claude", "codex") else "agentsec"
+            p = Path(tpath)
+            if p.is_file():
+                return src, p
+
+        conv_id = str(
+            meta.get("agy_conv_id")
+            or meta.get("conv_id")
+            or meta.get("conversation_id")
+            or meta.get("claude_session_id")
+            or meta.get("codex_session_id")
+            or meta.get("session")
+            or meta.get("session_id")
+            or ""
+        ).strip()
+
+        if engine in ("agy", "claude", "ttadk", "codex") and conv_id:
+            src = "claude" if engine == "ttadk" else engine
+            resolved = self.transcripts.resolve_source_path(src, conv_id)
+            if resolved is not None and resolved.is_file():
+                return src, resolved
+
+        # Fallback: agentsec canonical `reports/<name>.log`
+        rep = self.home / "reports" / f"{name}.log"
+        if rep.is_file():
+            return "agentsec", rep
+
+        return None, None
+
+    def get_session_turns(
+        self,
+        name: str,
+        *,
+        after: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> dict[str, Any]:
+        safe_name = _validate_worker_name(name)
+        meta = self._session_meta(safe_name)
+        engine = str(meta.get("engine") or meta.get("agent") or "claude").lower()
+
+        since_turn_id: Optional[str] = None
+        since_offset: Optional[int] = None
+        if after:
+            a_str = str(after).strip()
+            if a_str.startswith("offset:"):
+                with contextlib.suppress(ValueError):
+                    since_offset = int(a_str.split(":", 1)[1])
+            else:
+                since_turn_id = a_str
+
+        src, target_path = self._resolve_transcript_source(safe_name, meta)
+        turns: list[dict[str, Any]] = []
+        offset = 0
+        live_steps: list[dict[str, Any]] = []
+        live_thinking = ""
+        live_model = str(meta.get("model") or "")
+
+        if src is not None and target_path is not None:
+            res = self.transcripts.read_turns(
+                src,
+                target_path,
+                since_offset=since_offset,
+                since_turn_id=since_turn_id,
+                limit=limit,
+            )
+            turns = [_normalize_turn(t) for t in res.get("turns") or []]
+            offset = int(res.get("offset") or 0)
+            live_steps = list(res.get("live_steps") or [])
+            live_thinking = str(res.get("live_thinking") or "")
+            if res.get("live_model"):
+                live_model = str(res["live_model"])
+
+        screen = self._capture_session_screen(safe_name)
+        raw_tui = self.tui_projector.project(screen, engine=engine)
+        tui_state = _normalize_tui_state(raw_tui)
+        self._last_tui_states[safe_name] = tui_state
+
+        # Fallback for engines without open JSONL transcripts (e.g. Cursor) when no turns were loaded
+        if not turns and not after and screen:
+            clean_blocks = extract_clean_body_blocks(screen, engine=engine)
+            turns = _clean_blocks_to_turns(clean_blocks)
+            if limit is not None and limit > 0 and len(turns) > limit:
+                turns = turns[-limit:]
+
+        next_after = turns[-1]["turn_id"] if turns else (after or "")
+        return {
+            "session": safe_name,
+            "engine": engine,
+            "turns": turns,
+            "tui_state": tui_state,
+            "next_after": next_after,
+            "offset": offset,
+            "live_steps": live_steps,
+            "live_thinking": live_thinking,
+            "live_model": live_model,
+        }
+
+    def get_session_inspector(self, name: str) -> dict[str, Any]:
+        safe_name = _validate_worker_name(name)
+        meta = self._session_meta(safe_name)
+        cfg = self._read_config()
+        reg = self._read_registry()
+        tmux_sess = str(cfg.get("tmux_session") or "agentsec")
+
+        workdir = str(meta.get("dir") or "").strip()
+        if not workdir and safe_name == "secretary":
+            workdir = str(self.home)
+
+        # Live steps from agy transcript or worker steps.json / reports.log
+        live_steps: list[dict[str, Any]] = []
+        src, target_path = self._resolve_transcript_source(safe_name, meta)
+        if src == "agy" and target_path is not None:
+            with contextlib.suppress(Exception):
+                t_res = self.transcripts.read_turns(src, target_path)
+                live_steps = [
+                    {
+                        "index": i + 1,
+                        "title": str(s.get("title") or ""),
+                        "status": str(s.get("status") or "pending"),
+                    }
+                    for i, s in enumerate(t_res.get("live_steps") or [])
+                    if isinstance(s, dict)
+                ]
+        if not live_steps:
+            with contextlib.suppress(Exception):
+                ws = _read_worker_steps(self.home, safe_name)
+                live_steps = list(ws.get("steps") or [])
+
+        # Children workers delegated by this session
+        reg_workers = reg.get("workers") if isinstance(reg.get("workers"), dict) else {}
+        children: list[dict[str, Any]] = []
+        for cname, cmeta in reg_workers.items():
+            if not isinstance(cmeta, dict):
+                continue
+            parent = str(cmeta.get("delegated_by") or cmeta.get("for") or "").strip()
+            if parent != safe_name:
+                continue
+            raw_st = str(cmeta.get("status") or cmeta.get("state") or "").lower()
+            calive = raw_st not in ("shelved", "closed", "archived", "exited")
+            child_entry: dict[str, Any] = {
+                "name": cname,
+                "status": _map_worker_status(cmeta, alive=calive),
+                "engine": str(cmeta.get("agent") or "claude"),
+                "summary": str(cmeta.get("last_summary") or cmeta.get("task") or "")[:160],
+            }
+            if cmeta.get("host"):
+                child_entry["host"] = str(cmeta["host"])
+            children.append(child_entry)
+
+        allowed_roots = self._allowed_file_roots()
+        report_dirs: list[Path] = [self.home / "reports", self.home / "work"]
+        insp = self.inspector.inspect_session(
+            workdir=workdir or None,
+            report_dirs=report_dirs,
+            allowed_roots=allowed_roots,
+            live_steps=live_steps,
+        )
+
+        # Normalize git_diff to include `repo_dir` and `branch` expected by desktop
+        git_diff = dict(insp.get("git_diff") or {})
+        git_diff["repo_dir"] = str(git_diff.get("workdir") or workdir or "")
+        branch = str(meta.get("branch") or "")
+        if not branch and workdir and git_diff.get("is_git_repo"):
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                br = subprocess.run(
+                    ["git", "-C", workdir, "rev-parse", "--abbrev-ref", "HEAD"],
+                    capture_output=True, text=True, timeout=2.0, check=False,
+                )
+                if br.returncode == 0:
+                    branch = br.stdout.strip()
+        if branch:
+            git_diff["branch"] = branch
+
+        # Normalize reports to include `title`
+        reports: list[dict[str, Any]] = []
+        for rf in insp.get("report_files") or []:
+            rpath = Path(str(rf.get("path") or ""))
+            reports.append({
+                "path": str(rf.get("path") or ""),
+                "title": _extract_markdown_title(rpath),
+                "name": str(rf.get("name") or rpath.name),
+                "mtime": str(rf.get("mtime") or ""),
+                "size": int(rf.get("size") or 0),
+                "sha256": str(rf.get("sha256") or ""),
+            })
+
+        # Leftovers detection (from registry metadata / leftovers.json)
+        leftovers: list[dict[str, Any]] = []
+        raw_lv = meta.get("leftovers")
+        if isinstance(raw_lv, list):
+            for item in raw_lv:
+                if isinstance(item, dict):
+                    leftovers.append({
+                        "kind": str(item.get("kind") or "process"),
+                        "message": str(item.get("message") or item),
+                        "severity": str(item.get("severity") or "warn"),
+                    })
+                elif item:
+                    leftovers.append({"kind": "leftover", "message": str(item), "severity": "warn"})
+        lv_file = _read_json_file(self.home / "leftovers.json", None)
+        if isinstance(lv_file, dict) and isinstance(lv_file.get(safe_name), list):
+            for item in lv_file[safe_name]:
+                if isinstance(item, dict):
+                    leftovers.append({
+                        "kind": str(item.get("kind") or "process"),
+                        "message": str(item.get("message") or item),
+                        "severity": str(item.get("severity") or "warn"),
+                    })
+
+        host = str(meta.get("host") or "")
+        remote_sess = str(meta.get("remote_session") or tmux_sess)
+        attach_cmd = (
+            f'ssh -t {host} "tmux attach -t {remote_sess}:{safe_name}"'
+            if host
+            else f"tmux attach -t {tmux_sess}:{safe_name}"
+        )
+        raw_st = str(meta.get("status") or meta.get("state") or "").lower()
+        alive = raw_st not in ("shelved", "closed", "archived", "exited")
+        worker_meta: dict[str, Any] = {
+            "name": safe_name,
+            "role": str(meta.get("role") or ("secretary" if safe_name == "secretary" else "worker")),
+            "engine": str(meta.get("engine") or meta.get("agent") or "claude"),
+            "model": str(meta.get("model") or ""),
+            "dir": workdir,
+            "branch": branch,
+            "delegated_by": str(meta.get("delegated_by") or meta.get("for") or ""),
+            "discuss": bool(meta.get("discuss")) or str(meta.get("mode") or "").lower() == "discuss",
+            "status": _map_worker_status(meta, alive=alive),
+            "ssh_attach_cmd": attach_cmd,
+        }
+        if host:
+            worker_meta["host"] = host
+
+        return {
+            "session": safe_name,
+            "worker_meta": worker_meta,
+            "steps": insp.get("live_steps") or [],
+            "children": children,
+            "git_diff": git_diff,
+            "reports": reports,
+            "leftovers": leftovers,
+        }
+
+    def read_safe_file(self, file_path: str) -> dict[str, Any]:
+        if not str(file_path or "").strip():
+            raise ValueError("path query parameter is required")
+        allowed_roots = self._allowed_file_roots()
+        res = self.inspector.read_safe_file(file_path, allowed_roots)
+        mime_type, _ = mimetypes.guess_type(res["path"])
+        res["mime_type"] = mime_type or "text/plain; charset=utf-8"
+        return res
+
+    def _resolve_attachment_paths_for_session(
+        self,
+        session_name: str,
+        *,
+        attachment_ids: Optional[Sequence[Any]] = None,
+        attachments: Optional[Sequence[Any]] = None,
+    ) -> list[str]:
+        meta = self._session_meta(session_name)
+        remote_host = str(meta.get("host") or "").strip()
+
+        ids: list[str] = []
+        direct_paths: list[str] = []
+        for aid in attachment_ids or []:
+            s = str(aid or "").strip()
+            if s and s not in ids:
+                ids.append(s)
+        for att in attachments or []:
+            if isinstance(att, str) and att.strip():
+                if att.strip() not in ids:
+                    ids.append(att.strip())
+            elif isinstance(att, Mapping):
+                aid = str(att.get("id") or "").strip()
+                if aid:
+                    if aid not in ids:
+                        ids.append(aid)
+                elif att.get("remote_path"):
+                    direct_paths.append(str(att["remote_path"]))
+                elif att.get("path"):
+                    direct_paths.append(str(att["path"]))
+
+        resolved: list[str] = list(direct_paths)
+        for aid in ids:
+            rec = self.attachments.get_attachment(aid)
+            if rec is None:
+                continue
+            if remote_host:
+                rpaths = rec.get("remote_paths") or {}
+                rpath = rpaths.get(remote_host)
+                if not rpath:
+                    sync_res = self.attachments.sync_to_remote(aid, remote_host)
+                    rpath = sync_res["remote_path"]
+                resolved.append(str(rpath))
+            else:
+                resolved.append(str(rec["path"]))
+        return resolved
+
+    def send_session_message(
+        self,
+        name: str,
+        *,
+        text: str = "",
+        attachment_ids: Optional[Sequence[Any]] = None,
+        attachments: Optional[Sequence[Any]] = None,
+        submit: bool = True,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        safe_name = _validate_worker_name(name)
+        clean_text = str(text or "")
+        resolved_paths = self._resolve_attachment_paths_for_session(
+            safe_name,
+            attachment_ids=attachment_ids,
+            attachments=attachments,
+        )
+        if not clean_text.strip() and not resolved_paths:
+            raise ValueError("text or attachments is required")
+
+        final_text = clean_text
+        if resolved_paths:
+            att_block = "\n".join(f"- {p}" for p in resolved_paths)
+            if final_text.strip():
+                final_text = f"{final_text.rstrip()}\n\n[Attachments]\n{att_block}"
+            else:
+                final_text = f"[Attachments]\n{att_block}"
+
+        res = self._deliver_text(safe_name, final_text, submit=submit, force=force)
+        res["attachments"] = resolved_paths
+        return res
+
+    def send_tui_action(self, name: str, keys: Any) -> dict[str, Any]:
+        safe_name = _validate_worker_name(name)
+        if isinstance(keys, str):
+            key_list = [k for k in keys.split() if k]
+        elif isinstance(keys, (list, tuple)):
+            key_list = [str(k) for k in keys if str(k)]
+        else:
+            key_list = []
+
+        if not key_list:
+            raise ValueError("keys must be a non-empty string or list of key names")
+        for k in key_list:
+            if len(k) > 32 or "\n" in k or "\r" in k or "\x00" in k:
+                raise ValueError(f"invalid key name: {k!r}")
+
+        via = ""
+        if self.tmux_bridge is not None and self.tmux_bridge.connected:
+            pane_target, _ = self._resolve_tmux_target(safe_name)
+            if pane_target:
+                self.tmux_bridge.send_keys(pane_target, *key_list)
+                via = "tmux_cc"
+
+        if not via:
+            sess = self.pty_host.get_session(safe_name)
+            if sess is not None and sess.is_alive():
+                for k in key_list:
+                    if len(k) == 1:
+                        sess.write(k)
+                    else:
+                        sess.send_key(k)
+                via = "pty"
+
+        if not via and shutil.which("tmux"):
+            cfg = self._read_config()
+            tmux_sess = str(cfg.get("tmux_session") or "agentsec")
+            meta = self._session_meta(safe_name)
+            target = str(meta.get("pane_id") or meta.get("window") or f"{tmux_sess}:{safe_name}")
+            proc = subprocess.run(
+                ["tmux", "send-keys", "-t", target, "--", *key_list],
+                capture_output=True, text=True, timeout=5.0, check=False,
+            )
+            if proc.returncode == 0:
+                via = "tmux_cli"
+
+        if not via:
+            raise KeyError(f"session {safe_name!r} has no active tmux or PTY target")
+
+        # Refresh projected TUI state if possible and broadcast
+        screen = self._capture_session_screen(safe_name)
+        engine = str(self._session_meta(safe_name).get("engine") or "claude")
+        tui_state = _normalize_tui_state(self.tui_projector.project(screen, engine=engine))
+        self._last_tui_states[safe_name] = tui_state
+        self.broadcast_event("tui.state", {"session": safe_name, "tui_state": tui_state}, session=safe_name)
+        return {"ok": True, "session": safe_name, "keys": key_list, "via": via}
+
+    def control_session(self, name: str, action: str, body: Mapping[str, Any]) -> dict[str, Any]:
+        safe_name = _validate_worker_name(name)
+        act = str(action or "").strip().lower()
+        if act not in _VALID_CONTROL_ACTIONS:
+            raise ValueError(f"unsupported control action: {action!r}")
+
+        if act == "interrupt":
+            key = str(body.get("key") or "Escape")
+            if self.tmux_bridge is not None and self.tmux_bridge.connected:
+                pane_target, _ = self._resolve_tmux_target(safe_name)
+                if pane_target:
+                    self.tmux_bridge.send_keys(pane_target, key)
+                    return {"ok": True, "session": safe_name, "action": act, "via": "tmux_cc"}
+            sess = self.pty_host.get_session(safe_name)
+            if sess is not None and sess.is_alive():
+                sess.send_key(key)
+                return {"ok": True, "session": safe_name, "action": act, "via": "pty"}
+            res = self._run_cli_action(["interrupt", safe_name])
+            self.broadcast_event("state.updated", {"state": self.state_snapshot()})
+            return {**res, "session": safe_name, "action": act}
+
+        if act == "shelve":
+            sess = self.pty_host.get_session(safe_name)
+            if sess is not None and sess.is_alive():
+                sess.kill()
+                self.broadcast_event("worker_shelved", {"worker": safe_name})
+                self.broadcast_event("state.updated", {"state": self.state_snapshot()})
+                return {"ok": True, "session": safe_name, "action": act, "via": "pty"}
+            cli_args = ["shelve", safe_name]
+            if body.get("note"):
+                cli_args += ["--note", str(body["note"])]
+            if body.get("force"):
+                cli_args.append("--force")
+            res = self._run_cli_action(cli_args)
+            self.broadcast_event("state.updated", {"state": self.state_snapshot()})
+            return {**res, "session": safe_name, "action": act}
+
+        if act == "wake":
+            cli_args = ["wake", safe_name]
+            if body.get("model"):
+                cli_args += ["--model", str(body["model"])]
+            if body.get("dir"):
+                cli_args += ["--dir", str(body["dir"])]
+            res = self._run_cli_action(cli_args)
+            self.broadcast_event("state.updated", {"state": self.state_snapshot()})
+            return {**res, "session": safe_name, "action": act}
+
+        if act == "close":
+            sess = self.pty_host.get_session(safe_name)
+            if sess is not None and sess.is_alive():
+                sess.kill()
+                self.broadcast_event("state.updated", {"state": self.state_snapshot()})
+                return {"ok": True, "session": safe_name, "action": act, "via": "pty"}
+            cli_args = ["close", safe_name]
+            if body.get("force"):
+                cli_args.append("--force")
+            if body.get("kill_leftovers"):
+                cli_args.append("--kill-leftovers")
+            res = self._run_cli_action(cli_args)
+            self.broadcast_event("state.updated", {"state": self.state_snapshot()})
+            return {**res, "session": safe_name, "action": act}
+
+        if act in ("discuss_on", "discuss_off"):
+            state_arg = "on" if act == "discuss_on" else "off"
+            res = self._run_cli_action(["discuss", safe_name, state_arg])
+            self.broadcast_event("state.updated", {"state": self.state_snapshot()})
+            return {**res, "session": safe_name, "action": act}
+
+        # act == "model"
+        model_name = str(body.get("model") or "").strip()
+        if not model_name or model_name.startswith("-"):
+            raise ValueError("model is required for action='model'")
+        cli_args = ["model", safe_name, model_name]
+        if body.get("force"):
+            cli_args.append("--force")
+        res = self._run_cli_action(cli_args)
+        self.broadcast_event("state.updated", {"state": self.state_snapshot()})
+        return {**res, "session": safe_name, "action": act, "model": model_name}
+
+    def spawn_session(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        name = _validate_worker_name(str(body.get("name") or "").strip())
+        task = str(body.get("task") or "").strip()
+        if not task:
+            raise ValueError("task is required")
+
+        cli_args = ["spawn", name]
+        if body.get("dir"):
+            d = str(body["dir"]).strip()
+            if d.startswith("-"):
+                raise ValueError("invalid dir")
+            cli_args += ["--dir", d]
+        if body.get("engine"):
+            eng = str(body["engine"]).strip()
+            if eng.startswith("-"):
+                raise ValueError("invalid engine")
+            cli_args += ["--agent", eng]
+        if body.get("model"):
+            mod = str(body["model"]).strip()
+            if mod.startswith("-"):
+                raise ValueError("invalid model")
+            cli_args += ["--model", mod]
+        if body.get("host"):
+            host = validate_ssh_host(str(body["host"]).strip())
+            cli_args += ["--host", host]
+        if body.get("discuss"):
+            cli_args.append("--discuss")
+        if body.get("delegated_by"):
+            parent = _validate_worker_name(str(body["delegated_by"]).strip())
+            cli_args += ["--for", parent]
+        cli_args.append("--no-wait")
+
+        res = self._run_cli_action(cli_args, stdin_text=task + "\n")
+        if res.get("ok"):
+            self.broadcast_event("state.updated", {"state": self.state_snapshot()})
+        return {**res, "session": name}
+
+    # ---------- Review Drafts & Batch Submit ----------
+
+    def _enrich_review_draft(self, target: str, raw: Mapping[str, Any]) -> dict[str, Any]:
+        with self._draft_meta_lock:
+            extra = dict(self._draft_meta.get(target) or {})
+        items = []
+        for idx, it in enumerate(raw.get("items") or [], start=1):
+            if not isinstance(it, Mapping):
+                continue
+            item = dict(it)
+            item.setdefault("index", idx)
+            item.setdefault("updated_at", item.get("created_at") or raw.get("updated_at") or _utc_now_iso())
+            items.append(item)
+        return {
+            "schema_version": str(raw.get("schema_version") or "v1"),
+            "target": str(raw.get("target") or target),
+            "target_session": str(raw.get("target") or target),
+            "origin_session": extra.get("origin_session"),
+            "route_mode": str(extra.get("route_mode") or "direct"),
+            "summary_note": str(raw.get("summary_note") or ""),
+            "items": items,
+            "updated_at": raw.get("updated_at") or "",
+        }
+
+    def get_review_draft(self, target: str) -> dict[str, Any]:
+        raw = self.reviews.get_draft(target)
+        enriched = self._enrich_review_draft(raw["target"], raw)
+        return {"draft": enriched, **enriched}
+
+    def save_review_draft(self, target: str, body: Mapping[str, Any]) -> dict[str, Any]:
+        summary_note = str(body.get("summary_note") or "")
+        items = body.get("items")
+        if items is None:
+            items = []
+        if not isinstance(items, list):
+            raise ValueError("items must be a list")
+        saved = self.reviews.save_draft(target, summary_note=summary_note, items=items)
+        with self._draft_meta_lock:
+            self._draft_meta[saved["target"]] = {
+                "route_mode": str(body.get("route_mode") or "direct"),
+                "origin_session": body.get("origin_session"),
+            }
+        enriched = self._enrich_review_draft(saved["target"], saved)
+        return {"ok": True, "draft": enriched}
+
+    def submit_review(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        target_session = str(body.get("target_session") or body.get("target") or "").strip()
+        if not target_session:
+            raise ValueError("target_session is required")
+        route_mode = str(body.get("route_mode") or "direct").strip().lower()
+        origin_session = body.get("origin_session")
+        summary_note = str(body.get("summary_note") or "")
+        raw_items = body.get("items")
+        if not isinstance(raw_items, list) or not raw_items:
+            raise ValueError("items must be a non-empty list")
+
+        # Collect attachment IDs from items (accept both `attachment_ids` and `attachments`)
+        normalized_input_items: list[dict[str, Any]] = []
+        all_att_ids: list[str] = []
+        for it in raw_items:
+            if not isinstance(it, Mapping):
+                raise ValueError("each review item must be an object")
+            item_copy = dict(it)
+            aids: list[str] = []
+            for a in item_copy.get("attachment_ids") or []:
+                s = str(a or "").strip()
+                if s and s not in aids:
+                    aids.append(s)
+            for att in item_copy.get("attachments") or []:
+                if isinstance(att, Mapping) and att.get("id"):
+                    s = str(att["id"]).strip()
+                    if s and s not in aids:
+                        aids.append(s)
+            item_copy["attachment_ids"] = aids
+            for s in aids:
+                if s not in all_att_ids:
+                    all_att_ids.append(s)
+            normalized_input_items.append(item_copy)
+
+        # Resolve attachment paths (and sync to remote host when delivering directly to a remote worker)
+        target_host: Optional[str] = None
+        if route_mode == "direct":
+            h = str(self._session_meta(target_session).get("host") or "").strip()
+            if h:
+                target_host = h
+                for aid in all_att_ids:
+                    rec = self.attachments.get_attachment(aid)
+                    if rec and not (rec.get("remote_paths") or {}).get(target_host):
+                        with contextlib.suppress(Exception):
+                            self.attachments.sync_to_remote(aid, target_host)
+
+        attachments_map = self.attachments.build_attachments_map(all_att_ids, ssh_host=target_host)
+
+        def _deliver(effective_target: str, formatted_text: str) -> dict[str, Any]:
+            res = self._deliver_text(
+                effective_target,
+                formatted_text,
+                submit=True,
+                force=False,
+                source="user:review",
+                kind="review_bundle",
+            )
+            if not res.get("ok"):
+                # Never lose a submitted review if target tmux has an unsent user draft; queue via UMB.
+                target_addr = "secretary" if effective_target == "secretary" else f"worker:{effective_target}"
+                ev = self.umb.publish(
+                    formatted_text,
+                    source="user:review",
+                    target=target_addr,
+                    kind="review_bundle",
+                    wake_policy="immediate",
+                    enforce_acl=False,
+                )
+                return {"ok": True, "via": "umb_fallback", "session": effective_target, "event": ev}
+            return res
+
+        result = self.reviews.submit_review(
+            target_session=target_session,
+            route_mode=route_mode,
+            items=normalized_input_items,
+            summary_note=summary_note,
+            origin_session=str(origin_session) if origin_session else None,
+            attachments_map=attachments_map,
+            deliver_fn=_deliver,
+        )
+        with self._draft_meta_lock:
+            self._draft_meta.pop(result["target_session"], None)
+
+        routed_to = result["effective_target"]
+        self.broadcast_event(
+            "review.submitted",
+            {
+                "review_id": result["review_id"],
+                "target_session": result["target_session"],
+                "effective_target": routed_to,
+                "routed_to": routed_to,
+                "route_mode": result["route_mode"],
+                "origin_session": result["origin_session"],
+                "count": result["item_count"],
+                "item_count": result["item_count"],
+                "spilled": result["spilled"],
+            },
+            session=routed_to,
+        )
+        return {"ok": True, "routed_to": routed_to, **result}
+
+    # ---------- Attachments ----------
+
+    def upload_attachment(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        b64 = str(body.get("data_base64") or "").strip()
+        if not b64:
+            raise ValueError("data_base64 is required")
+        filename = str(body.get("filename") or "paste.png")
+        mime = body.get("mime_type") or body.get("content_type")
+        rec = self.attachments.save_from_base64(
+            b64,
+            filename=filename,
+            content_type=str(mime) if mime else None,
+        )
+        out: dict[str, Any] = {
+            "id": rec["id"],
+            "filename": rec["filename"],
+            "mime_type": rec["content_type"],
+            "content_type": rec["content_type"],
+            "path": rec["path"],
+            "relative_path": rec["relative_path"],
+            "size": rec["size"],
+            "sha256": rec["sha256"],
+            "created_at": rec["created_at"],
+        }
+        target_host = str(body.get("target_host") or "").strip()
+        if target_host:
+            sync_info = self.attachments.sync_to_remote(rec["id"], target_host)
+            out["remote_path"] = sync_info["remote_path"]
+            out["remote_sync"] = sync_info
+        return out
+
+    # ---------- Unified State Snapshot ----------
+
     def state_snapshot(self) -> dict[str, Any]:
         self.umb.sync_from_legacy_events(self.home, target="secretary")
+        srv = self.server_info()
+        queue_data = self.queue_store.load_queue()
+        notices_data = self.queue_store.load_notices()
+        decisions = self.list_decisions()
+        todos = self.list_todos()
+        reminders = _read_reminders(self.home)
+        cost = _read_cost_and_quota(self.home)
+        sessions = self.list_sessions()
         return {
+            # Unified Daemon v1 fields (aligned with desktop/src/types/protocol.ts)
+            "server": srv,
+            "sessions": sessions,
+            "queue": queue_data,
+            "notices": notices_data,
+            "decisions": decisions,
+            "todos": todos,
+            "reminders": reminders,
+            "cost": cost,
+            "remote_hosts": srv.get("remote_hosts", []),
+            "updated_at": _utc_now_iso(),
+            # Phase-1 backwards-compatible fields
             "daemon": {
                 "host": self.host,
                 "port": self.port,
@@ -711,21 +2456,25 @@ class AgentSecDaemon:
                 "messages": [],
                 "pending_decisions": [],
             },
-            "decisions": self.list_decisions(),
-            "todos": _parse_notices_md(self.home),
-            "reminders": _read_reminders(self.home),
             "recent_events": self.umb.list_events(limit=40),
         }
 
-    def _run_cli_action(self, cli_args: list[str]) -> dict[str, Any]:
+    def _run_cli_action(self, cli_args: list[str], *, stdin_text: Optional[str] = None) -> dict[str, Any]:
         env = os.environ.copy()
         env["AGENTSEC_HOME"] = str(self.home)
+        kwargs: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "env": env,
+            "timeout": 30,
+        }
+        if stdin_text is not None:
+            kwargs["input"] = stdin_text
+        else:
+            kwargs["stdin"] = subprocess.DEVNULL
         proc = subprocess.run(
             [sys.executable, str(self.agentsec_bin), *cli_args],
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=30,
+            **kwargs,
         )
         return {
             "ok": proc.returncode == 0,
@@ -733,6 +2482,102 @@ class AgentSecDaemon:
             "stdout": proc.stdout,
             "stderr": proc.stderr,
         }
+
+    # ---------- Background Event Poller ----------
+
+    def _file_sig(self, path: Path) -> tuple[int, int]:
+        try:
+            st = path.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return (0, 0)
+
+    def _poll_once(self, prev_sigs: dict[str, tuple[int, int]]) -> None:
+        watched = {
+            "registry": self.home / "registry.json",
+            "queue": self.home / "queue.md",
+            "notices": self.home / "notices.md",
+            "reminders": self.home / "reminders.json",
+        }
+        changed: set[str] = set()
+        for key, path in watched.items():
+            sig = self._file_sig(path)
+            if key in prev_sigs and prev_sigs[key] != sig:
+                changed.add(key)
+            prev_sigs[key] = sig
+
+        with self._ws_lock:
+            has_clients = bool(self._event_clients)
+        if not has_clients:
+            return
+
+        if "queue" in changed or "notices" in changed:
+            self.broadcast_event(
+                "queue.updated",
+                {
+                    "queue": self.queue_store.load_queue(),
+                    "notices": self.queue_store.load_notices(),
+                    "decisions": self.list_decisions(),
+                    "todos": self.list_todos(),
+                },
+            )
+        if changed:
+            self.broadcast_event("state.updated", {"state": self.state_snapshot()})
+
+        # Incremental transcript & TUI state change detection for active sessions
+        reg = self._read_registry()
+        session_names = ["secretary"]
+        workers = reg.get("workers") if isinstance(reg.get("workers"), dict) else {}
+        for wname, meta in workers.items():
+            if not isinstance(meta, dict):
+                continue
+            raw_st = str(meta.get("status") or meta.get("state") or "").lower()
+            if raw_st not in ("shelved", "closed", "archived", "exited"):
+                session_names.append(wname)
+
+        for sname in session_names:
+            meta = self._session_meta(sname)
+            src, tpath = self._resolve_transcript_source(sname, meta)
+            if src is not None and tpath is not None:
+                with contextlib.suppress(Exception):
+                    delta = self.transcripts.read_delta_turns(src, tpath)
+                    seen_set = self._seen_turn_ids.setdefault(sname, set())
+                    for raw_turn in delta.get("turns") or []:
+                        nt = _normalize_turn(raw_turn)
+                        tid = nt["turn_id"]
+                        ev_type = "turn.updated" if tid in seen_set else "turn.appended"
+                        seen_set.add(tid)
+                        self.broadcast_event(ev_type, {"session": sname, "turn": nt}, session=sname)
+
+            if self.tmux_bridge is not None and self.tmux_bridge.connected:
+                screen = self._capture_session_screen(sname)
+                if screen:
+                    engine = str(meta.get("engine") or meta.get("agent") or "claude")
+                    tui = _normalize_tui_state(self.tui_projector.project(screen, engine=engine))
+                    prev_tui = self._last_tui_states.get(sname)
+                    if prev_tui != tui:
+                        self._last_tui_states[sname] = tui
+                        self.broadcast_event("tui.state", {"session": sname, "tui_state": tui}, session=sname)
+                        if tui.get("prompt_dialog") and (not prev_tui or prev_tui.get("prompt_dialog") != tui["prompt_dialog"]):
+                            self.broadcast_event(
+                                "tui.dialog",
+                                {"session": sname, "dialog": tui["prompt_dialog"], "tui_state": tui},
+                                session=sname,
+                            )
+
+    def _event_poller_loop(self) -> None:
+        sigs: dict[str, tuple[int, int]] = {}
+        # Initialize file signatures without emitting spurious startup diffs
+        for key, fname in (
+            ("registry", "registry.json"),
+            ("queue", "queue.md"),
+            ("notices", "notices.md"),
+            ("reminders", "reminders.json"),
+        ):
+            sigs[key] = self._file_sig(self.home / fname)
+        while not self._stop_event.wait(self._poll_interval):
+            with contextlib.suppress(Exception):
+                self._poll_once(sigs)
 
     # ---------- HTTP Server Lifecycle ----------
 
@@ -748,6 +2593,7 @@ class AgentSecDaemon:
             "url": self.url,
             "token_file": str(self.home / "daemon.token"),
             "started_at": self._started_at,
+            "version": DAEMON_API_VERSION,
         }
         path = self.home / "daemon.json"
         tmp = path.with_name(f".daemon.json.{os.getpid()}.tmp")
@@ -762,6 +2608,28 @@ class AgentSecDaemon:
                 if isinstance(data, dict) and data.get("pid") == os.getpid():
                     path.unlink(missing_ok=True)
 
+    def _send_tmux_pty_input(self, pane_id: str, data: str) -> None:
+        """Forward terminal input bytes/text to a tmux pane over `TmuxControlBridge`."""
+        if not data or self.tmux_bridge is None or not self.tmux_bridge.connected:
+            return
+        special_map = {
+            "\r": "Enter",
+            "\n": "Enter",
+            "\x03": "C-c",
+            "\x04": "C-d",
+            "\x1b": "Escape",
+            "\x7f": "BSpace",
+            "\t": "Tab",
+        }
+        if data in special_map:
+            self.tmux_bridge.send_keys(pane_id, special_map[data])
+            return
+        # Handle embedded trailing Enter cleanly, otherwise paste/send literal text
+        if data.endswith(("\r", "\n")) and len(data) > 1 and "\r" not in data[:-1] and "\n" not in data[:-1]:
+            self.tmux_bridge.inject_text(pane_id, data[:-1], submit=True, submit_delay=0.01)
+            return
+        self.tmux_bridge.inject_text(pane_id, data, submit=False)
+
     def _build_handler_cls(self):
         daemon = self
 
@@ -774,6 +2642,15 @@ class AgentSecDaemon:
             def _parsed(self) -> tuple[str, dict[str, list[str]]]:
                 u = urllib.parse.urlsplit(self.path)
                 return u.path, urllib.parse.parse_qs(u.query)
+
+            def _add_cors_headers(self) -> None:
+                origin = self.headers.get("Origin")
+                if origin and daemon.is_allowed_origin(origin):
+                    self.send_header("Access-Control-Allow-Origin", origin)
+                    self.send_header("Vary", "Origin")
+                    self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+                    self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+                    self.send_header("Access-Control-Max-Age", "600")
 
             def _extract_token(self, query: dict[str, list[str]], *, allow_query: bool = True) -> Optional[str]:
                 auth = self.headers.get("Authorization") or ""
@@ -798,11 +2675,13 @@ class AgentSecDaemon:
                     return False
                 return True
 
-            def _read_json_body(self) -> dict[str, Any]:
+            def _read_json_body(self, *, max_bytes: int = MAX_JSON_BODY_BYTES) -> dict[str, Any]:
                 length = int(self.headers.get("Content-Length") or 0)
                 if length <= 0:
                     return {}
-                raw = self.rfile.read(min(length, 2 * 1024 * 1024))
+                if length > max_bytes:
+                    raise OverflowError(f"request body too large ({length} > {max_bytes} bytes)")
+                raw = self.rfile.read(length)
                 try:
                     obj = json.loads(raw.decode("utf-8"))
                     return obj if isinstance(obj, dict) else {}
@@ -812,6 +2691,7 @@ class AgentSecDaemon:
             def _send_json(self, obj: Any, status: int = HTTPStatus.OK) -> None:
                 body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
                 self.send_response(int(status))
+                self._add_cors_headers()
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
@@ -821,6 +2701,7 @@ class AgentSecDaemon:
             def _send_html(self, html: str, status: int = HTTPStatus.OK) -> None:
                 body = html.encode("utf-8")
                 self.send_response(int(status))
+                self._add_cors_headers()
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
@@ -845,14 +2726,39 @@ class AgentSecDaemon:
                 self.close_connection = True
                 return WebSocketConnection(self.connection)
 
-            def _handle_ws_events(self) -> None:
+            def _handle_ws_events(self, query: dict[str, list[str]]) -> None:
                 ws = self._upgrade_websocket()
                 if ws is None:
                     return
-                with daemon._ws_lock:
-                    daemon._event_clients.append(ws)
+
+                since_param = (query.get("since_id") or [None])[0]
+                since_id: Optional[int] = None
+                if since_param is not None and str(since_param).strip() != "":
+                    with contextlib.suppress(ValueError):
+                        since_id = int(str(since_param).strip())
+
+                sub = _EventSubscriber(ws, last_seq=since_id or 0)
                 try:
-                    ws.send_json({"type": "hello", "payload": {"daemon": daemon.url}, "at": _utc_now_iso()})
+                    with sub.lock:
+                        with daemon._ws_lock:
+                            cur_seq = daemon._event_seq
+                            replay = (
+                                [e for e in daemon._event_history if int(e.get("seq") or 0) > since_id]
+                                if since_id is not None
+                                else []
+                            )
+                            daemon._event_clients.append(sub)
+                        ws.send_json({
+                            "type": "hello",
+                            "id": cur_seq,
+                            "seq": cur_seq,
+                            "payload": {"daemon": daemon.url, "version": DAEMON_API_VERSION},
+                            "at": _utc_now_iso(),
+                        })
+                        for ev in replay:
+                            ws.send_json(ev)
+                            sub.last_seq = max(sub.last_seq, int(ev.get("seq") or 0))
+
                     while not ws.closed:
                         try:
                             msg = ws.recv_message(timeout=1.0)
@@ -864,30 +2770,119 @@ class AgentSecDaemon:
                     ws.close()
                     with daemon._ws_lock:
                         with contextlib.suppress(ValueError):
-                            daemon._event_clients.remove(ws)
+                            daemon._event_clients.remove(sub)
 
-            def _handle_ws_pty(self, session_ref: str) -> None:
+            def _handle_ws_pty(self, session_ref: str, query: dict[str, list[str]]) -> None:
+                # Priority 1: Local PtyDaemonHost session (Phase 1 compatibility)
                 sess = daemon.pty_host.get_session(session_ref)
-                if sess is None:
+                if sess is not None:
+                    ws = self._upgrade_websocket()
+                    if ws is None:
+                        return
+                    with daemon._ws_lock:
+                        daemon._pty_clients.append(ws)
+
+                    def _on_chunk(_sid: str, chunk: bytes) -> None:
+                        with contextlib.suppress(WebSocketClosed, OSError):
+                            ws.send_json({"type": "output", "data": chunk.decode("utf-8", errors="replace")})
+
+                    detach = sess.attach(_on_chunk)
+                    try:
+                        cols_q = (query.get("cols") or [None])[0]
+                        rows_q = (query.get("rows") or [None])[0]
+                        if cols_q and rows_q:
+                            with contextlib.suppress(Exception):
+                                sess.resize(int(cols_q), int(rows_q))
+                        ws.send_json({
+                            "type": "snapshot",
+                            "session": sess.to_dict(),
+                            "data": sess.snapshot_text(),
+                        })
+                        while not ws.closed:
+                            try:
+                                raw = ws.recv_message(timeout=0.5)
+                            except WebSocketClosed:
+                                break
+                            if raw is None:
+                                continue
+                            try:
+                                cmd = json.loads(raw)
+                            except ValueError:
+                                continue
+                            if not isinstance(cmd, dict):
+                                continue
+                            ctype = cmd.get("type")
+                            if ctype == "input" and sess.is_alive():
+                                with contextlib.suppress(Exception):
+                                    sess.write(str(cmd.get("data") or ""))
+                            elif ctype == "key" and sess.is_alive():
+                                with contextlib.suppress(Exception):
+                                    sess.send_key(str(cmd.get("key") or ""))
+                            elif ctype == "resize":
+                                with contextlib.suppress(Exception):
+                                    sess.resize(int(cmd.get("cols") or 120), int(cmd.get("rows") or 36))
+                    finally:
+                        detach()
+                        ws.close()
+                        with daemon._ws_lock:
+                            with contextlib.suppress(ValueError):
+                                daemon._pty_clients.remove(ws)
+                    return
+
+                # Priority 2: On-demand tmux -CC `%output` gated stream
+                if daemon.tmux_bridge is None or not daemon.tmux_bridge.connected:
                     self._send_json({"error": f"unknown PTY session: {session_ref}"}, status=HTTPStatus.NOT_FOUND)
                     return
+
+                try:
+                    if not session_ref.startswith("%"):
+                        _validate_worker_name(session_ref)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                    return
+
+                pane_id, window_id = daemon._resolve_tmux_target(session_ref)
+                if not pane_id:
+                    self._send_json({"error": f"unknown tmux session pane: {session_ref}"}, status=HTTPStatus.NOT_FOUND)
+                    return
+
                 ws = self._upgrade_websocket()
                 if ws is None:
                     return
                 with daemon._ws_lock:
                     daemon._pty_clients.append(ws)
 
-                def _on_chunk(_sid: str, chunk: bytes) -> None:
+                def _on_tmux_output(pid: str, data: bytes) -> None:
+                    if pid != pane_id:
+                        return
                     with contextlib.suppress(WebSocketClosed, OSError):
-                        ws.send_json({"type": "output", "data": chunk.decode("utf-8", errors="replace")})
+                        ws.send_json({"type": "output", "data": data.decode("utf-8", errors="replace")})
 
-                detach = sess.attach(_on_chunk)
+                unsub_output = daemon.tmux_bridge.on_output(_on_tmux_output)
+                with daemon._pane_sub_lock:
+                    daemon._pane_subscribers[pane_id] = daemon._pane_subscribers.get(pane_id, 0) + 1
+
                 try:
+                    with contextlib.suppress(TmuxControlError, ValueError):
+                        daemon.tmux_bridge.set_pane_output(pane_id, True)
+
+                    cols_q = (query.get("cols") or [None])[0]
+                    rows_q = (query.get("rows") or [None])[0]
+                    if cols_q and rows_q:
+                        with contextlib.suppress(TmuxControlError, ValueError):
+                            c_i, r_i = int(cols_q), int(rows_q)
+                            if c_i > 0 and r_i > 0:
+                                daemon.tmux_bridge.set_window_size(window_id, c_i, r_i)
+
+                    snap = ""
+                    with contextlib.suppress(TmuxControlError, ValueError):
+                        snap = daemon.tmux_bridge.capture_pane(pane_id, join_wrapped=False, keep_ansi=True)
                     ws.send_json({
                         "type": "snapshot",
-                        "session": sess.to_dict(),
-                        "data": sess.snapshot_text(),
+                        "session": {"name": session_ref, "pane_id": pane_id, "window_id": window_id},
+                        "data": snap,
                     })
+
                     while not ws.closed:
                         try:
                             raw = ws.recv_message(timeout=0.5)
@@ -898,25 +2893,54 @@ class AgentSecDaemon:
                         try:
                             cmd = json.loads(raw)
                         except ValueError:
+                            # Plain-text keyboard input passthrough
+                            with contextlib.suppress(TmuxControlError, ValueError):
+                                daemon._send_tmux_pty_input(pane_id, raw)
                             continue
                         if not isinstance(cmd, dict):
                             continue
                         ctype = cmd.get("type")
-                        if ctype == "input" and sess.is_alive():
-                            with contextlib.suppress(Exception):
-                                sess.write(str(cmd.get("data") or ""))
-                        elif ctype == "key" and sess.is_alive():
-                            with contextlib.suppress(Exception):
-                                sess.send_key(str(cmd.get("key") or ""))
+                        if ctype == "input":
+                            with contextlib.suppress(TmuxControlError, ValueError):
+                                daemon._send_tmux_pty_input(pane_id, str(cmd.get("data") or ""))
+                        elif ctype == "key":
+                            k = str(cmd.get("key") or "")
+                            if k:
+                                with contextlib.suppress(TmuxControlError, ValueError):
+                                    daemon.tmux_bridge.send_keys(pane_id, k)
                         elif ctype == "resize":
-                            with contextlib.suppress(Exception):
-                                sess.resize(int(cmd.get("cols") or 120), int(cmd.get("rows") or 36))
+                            with contextlib.suppress(TmuxControlError, ValueError):
+                                c_i = int(cmd.get("cols") or 0)
+                                r_i = int(cmd.get("rows") or 0)
+                                if c_i > 0 and r_i > 0:
+                                    daemon.tmux_bridge.set_window_size(window_id, c_i, r_i)
                 finally:
-                    detach()
+                    unsub_output()
+                    should_disable = False
+                    with daemon._pane_sub_lock:
+                        rem = daemon._pane_subscribers.get(pane_id, 1) - 1
+                        if rem <= 0:
+                            daemon._pane_subscribers.pop(pane_id, None)
+                            should_disable = True
+                        else:
+                            daemon._pane_subscribers[pane_id] = rem
+                    if should_disable and daemon.tmux_bridge is not None and daemon.tmux_bridge.connected:
+                        with contextlib.suppress(TmuxControlError, ValueError):
+                            daemon.tmux_bridge.set_pane_output(pane_id, False)
                     ws.close()
                     with daemon._ws_lock:
                         with contextlib.suppress(ValueError):
                             daemon._pty_clients.remove(ws)
+
+            # ---------- OPTIONS (Loopback CORS Preflight) ----------
+
+            def do_OPTIONS(self) -> None:
+                if not self._check_origin():
+                    return
+                self.send_response(int(HTTPStatus.NO_CONTENT))
+                self._add_cors_headers()
+                self.send_header("Content-Length", "0")
+                self.end_headers()
 
             # ---------- GET ----------
 
@@ -929,76 +2953,145 @@ class AgentSecDaemon:
                         self._send_html("<h1>Agent Secretary Cockpit</h1>")
                     return
                 if path == "/api/health":
-                    self._send_json({"ok": True, "version": "phase1", "pid": os.getpid()})
+                    if not self._check_origin():
+                        return
+                    self._send_json({"ok": True, "version": DAEMON_API_VERSION, "pid": os.getpid()})
                     return
 
+                if not self._check_origin():
+                    return
                 if not self._require_auth(query):
                     return
 
                 # WebSocket upgrades
                 if path == "/ws/events":
-                    self._handle_ws_events()
+                    self._handle_ws_events(query)
                     return
                 if path.startswith("/ws/pty/"):
                     ref = urllib.parse.unquote(path[len("/ws/pty/"):])
-                    self._handle_ws_pty(ref)
+                    self._handle_ws_pty(ref, query)
                     return
 
-                if path == "/api/state":
-                    self._send_json(daemon.state_snapshot())
-                    return
-                if path == "/api/workers":
-                    self._send_json({"workers": daemon.list_workers()})
-                    return
-                if path == "/api/decisions":
-                    self._send_json({"decisions": daemon.list_decisions()})
-                    return
-                if path == "/api/todos":
-                    self._send_json({"todos": _parse_notices_md(daemon.home)})
-                    return
-                if path == "/api/reminders":
-                    self._send_json({"reminders": _read_reminders(daemon.home)})
-                    return
-                if path == "/api/events":
-                    target = (query.get("target") or [None])[0]
-                    status = (query.get("status") or [None])[0]
-                    limit = int((query.get("limit") or ["100"])[0])
-                    since_id = int((query.get("since_id") or ["0"])[0])
-                    daemon.umb.sync_from_legacy_events(daemon.home, target="secretary")
-                    evs = daemon.umb.list_events(target=target, status=status, since_id=since_id, limit=limit)
-                    self._send_json({"events": evs})
-                    return
-                if path == "/api/secretary":
-                    if daemon.secretary is None:
-                        self._send_json({"runtime": "external", "messages": [], "pending_decisions": []})
-                    else:
-                        self._send_json(daemon.secretary.status_snapshot())
-                    return
+                try:
+                    # Unified Daemon v1 GET routes
+                    if path == "/api/server/info":
+                        self._send_json(daemon.server_info())
+                        return
+                    if path == "/api/state":
+                        self._send_json(daemon.state_snapshot())
+                        return
+                    if path == "/api/files/content":
+                        fpath = (query.get("path") or [""])[0]
+                        self._send_json(daemon.read_safe_file(fpath))
+                        return
+                    if path == "/api/reviews/drafts":
+                        target = (query.get("target") or [""])[0].strip()
+                        if target:
+                            self._send_json(daemon.get_review_draft(target))
+                        else:
+                            self._send_json({"drafts": daemon.reviews.list_drafts()})
+                        return
 
-                m_steps = re.match(r"^/api/workers/([^/]+)/steps$", path)
-                if m_steps:
-                    name = urllib.parse.unquote(m_steps.group(1))
-                    try:
+                    m_turns = re.match(r"^/api/sessions/([^/]+)/turns$", path)
+                    if m_turns:
+                        sname = urllib.parse.unquote(m_turns.group(1))
+                        after = (query.get("after") or [None])[0]
+                        limit_raw = (query.get("limit") or [None])[0]
+                        limit = int(limit_raw) if limit_raw not in (None, "") else None
+                        self._send_json(daemon.get_session_turns(sname, after=after, limit=limit))
+                        return
+
+                    m_insp = re.match(r"^/api/sessions/([^/]+)/inspector$", path)
+                    if m_insp:
+                        sname = urllib.parse.unquote(m_insp.group(1))
+                        self._send_json(daemon.get_session_inspector(sname))
+                        return
+
+                    # Phase-1 compatible GET routes
+                    if path == "/api/workers":
+                        self._send_json({"workers": daemon.list_workers()})
+                        return
+                    if path == "/api/decisions":
+                        self._send_json({"decisions": daemon.list_decisions()})
+                        return
+                    if path == "/api/todos":
+                        self._send_json({"todos": daemon.list_todos()})
+                        return
+                    if path == "/api/reminders":
+                        self._send_json({"reminders": _read_reminders(daemon.home)})
+                        return
+                    if path == "/api/events":
+                        target = (query.get("target") or [None])[0]
+                        status = (query.get("status") or [None])[0]
+                        limit = int((query.get("limit") or ["100"])[0])
+                        since_id = int((query.get("since_id") or ["0"])[0])
+                        daemon.umb.sync_from_legacy_events(daemon.home, target="secretary")
+                        evs = daemon.umb.list_events(target=target, status=status, since_id=since_id, limit=limit)
+                        self._send_json({"events": evs})
+                        return
+                    if path == "/api/secretary":
+                        if daemon.secretary is None:
+                            self._send_json({"runtime": "external", "messages": [], "pending_decisions": []})
+                        else:
+                            self._send_json(daemon.secretary.status_snapshot())
+                        return
+
+                    m_steps = re.match(r"^/api/workers/([^/]+)/steps$", path)
+                    if m_steps:
+                        name = urllib.parse.unquote(m_steps.group(1))
                         _validate_worker_name(name)
                         self._send_json(_read_worker_steps(daemon.home, name))
-                    except (ValueError, PermissionError) as exc:
-                        self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-                    return
-
-                m_peek = re.match(r"^/api/workers/([^/]+)/peek$", path)
-                if m_peek:
-                    name = urllib.parse.unquote(m_peek.group(1))
-                    try:
-                        _validate_worker_name(name)
-                    except ValueError as exc:
-                        self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
                         return
-                    lines = int((query.get("lines") or ["80"])[0])
-                    text = daemon.pty_host.capture_screen(name, lines=lines)
-                    self._send_json({"worker": name, "lines": lines, "text": text})
+
+                    m_peek = re.match(r"^/api/workers/([^/]+)/peek$", path)
+                    if m_peek:
+                        name = urllib.parse.unquote(m_peek.group(1))
+                        _validate_worker_name(name)
+                        lines = int((query.get("lines") or ["80"])[0])
+                        text = daemon.pty_host.capture_screen(name, lines=lines)
+                        self._send_json({"worker": name, "lines": lines, "text": text})
+                        return
+
+                    self._send_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
+                except PathAccessError as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
+                except FileNotFoundError as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.NOT_FOUND)
+                except (ValueError, PermissionError) as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+
+            # ---------- PUT ----------
+
+            def do_PUT(self) -> None:
+                path, query = self._parsed()
+                if not self._check_origin():
+                    return
+                if not self._require_auth(query, allow_query=False):
+                    return
+                ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                length = int(self.headers.get("Content-Length") or 0)
+                if (ctype and ctype != "application/json") or (length > 0 and ctype != "application/json"):
+                    self._send_json({"error": "Content-Type must be application/json"}, status=HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
                     return
 
-                self._send_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
+                try:
+                    body = self._read_json_body()
+                    m_draft = re.match(r"^/api/reviews/drafts/([^/]+)$", path)
+                    if m_draft:
+                        target = urllib.parse.unquote(m_draft.group(1))
+                        self._send_json(daemon.save_review_draft(target, body))
+                        return
+                    self._send_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
+                except OverflowError as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+                except KeyError as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.NOT_FOUND)
+                except (ValueError, PermissionError) as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
 
             # ---------- POST ----------
 
@@ -1013,9 +3106,80 @@ class AgentSecDaemon:
                 if (ctype and ctype != "application/json") or (length > 0 and ctype != "application/json"):
                     self._send_json({"error": "Content-Type must be application/json"}, status=HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
                     return
-                body = self._read_json_body()
 
                 try:
+                    max_cap = MAX_ATTACHMENT_BODY_BYTES if path == "/api/attachments" else MAX_JSON_BODY_BYTES
+                    body = self._read_json_body(max_bytes=max_cap)
+
+                    # ----- Unified Daemon v1 POST routes -----
+
+                    m_qdec = re.match(r"^/api/queue/(\d+)/decide$", path)
+                    if m_qdec:
+                        num = int(m_qdec.group(1))
+                        res = daemon.decide_queue_item(
+                            num,
+                            str(body.get("answer") or ""),
+                            target_worker=body.get("target_worker"),
+                            move_to=str(body.get("move_to") or "done"),
+                        )
+                        self._send_json({"ok": True, "decision": res})
+                        return
+
+                    m_ndone = re.match(r"^/api/notices/(\d+)/done$", path)
+                    if m_ndone:
+                        num = int(m_ndone.group(1))
+                        res = daemon.complete_notice(num)
+                        self._send_json({"ok": True, **res})
+                        return
+
+                    if path == "/api/sessions/spawn":
+                        res = daemon.spawn_session(body)
+                        status_code = HTTPStatus.CREATED if res.get("ok") else HTTPStatus.BAD_REQUEST
+                        self._send_json(res, status=status_code)
+                        return
+
+                    m_ssend = re.match(r"^/api/sessions/([^/]+)/send$", path)
+                    if m_ssend:
+                        sname = urllib.parse.unquote(m_ssend.group(1))
+                        res = daemon.send_session_message(
+                            sname,
+                            text=str(body.get("text") or ""),
+                            attachment_ids=body.get("attachment_ids"),
+                            attachments=body.get("attachments"),
+                            submit=bool(body.get("submit", True)),
+                            force=bool(body.get("force", False)),
+                        )
+                        status_code = HTTPStatus.OK if res.get("ok") else HTTPStatus.CONFLICT
+                        self._send_json(res, status=status_code)
+                        return
+
+                    m_stui = re.match(r"^/api/sessions/([^/]+)/tui-action$", path)
+                    if m_stui:
+                        sname = urllib.parse.unquote(m_stui.group(1))
+                        keys = body.get("keys") if "keys" in body else body.get("key")
+                        res = daemon.send_tui_action(sname, keys)
+                        self._send_json(res)
+                        return
+
+                    m_sctrl = re.match(r"^/api/sessions/([^/]+)/control$", path)
+                    if m_sctrl:
+                        sname = urllib.parse.unquote(m_sctrl.group(1))
+                        res = daemon.control_session(sname, str(body.get("action") or ""), body)
+                        self._send_json(res)
+                        return
+
+                    if path == "/api/reviews/submit":
+                        res = daemon.submit_review(body)
+                        self._send_json(res)
+                        return
+
+                    if path == "/api/attachments":
+                        res = daemon.upload_attachment(body)
+                        self._send_json(res, status=HTTPStatus.CREATED)
+                        return
+
+                    # ----- Phase-1 compatible POST routes -----
+
                     if path == "/api/workers":
                         name = _validate_worker_name(str(body.get("name") or "").strip())
                         cmd = body.get("cmd")
@@ -1095,12 +3259,16 @@ class AgentSecDaemon:
                     m_todo = re.match(r"^/api/todos/([^/]+)/done$", path)
                     if m_todo:
                         num = int(urllib.parse.unquote(m_todo.group(1)))
-                        ok = _mark_notice_done(daemon.home, num)
-                        if not ok:
-                            self._send_json({"error": f"todo #{num} not found"}, status=HTTPStatus.NOT_FOUND)
-                            return
-                        daemon.broadcast_event("todo_done", {"number": num})
-                        self._send_json({"ok": True, "number": num})
+                        if _has_legacy_checkbox_line(daemon.home / "notices.md", num):
+                            ok = _mark_notice_done(daemon.home, num)
+                            if not ok:
+                                self._send_json({"error": f"todo #{num} not found"}, status=HTTPStatus.NOT_FOUND)
+                                return
+                            daemon.broadcast_event("todo_done", {"number": num})
+                            self._send_json({"ok": True, "number": num})
+                        else:
+                            res = daemon.complete_notice(num)
+                            self._send_json({"ok": True, **res})
                         return
 
                     m_rem = re.match(r"^/api/reminders/([^/]+)/cancel$", path)
@@ -1170,7 +3338,9 @@ class AgentSecDaemon:
                             return
 
                     self._send_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
-                except KeyError as exc:
+                except OverflowError as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+                except (KeyError, FileNotFoundError) as exc:
                     self._send_json({"error": str(exc)}, status=HTTPStatus.NOT_FOUND)
                 except (ValueError, PermissionError) as exc:
                     self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
@@ -1180,20 +3350,30 @@ class AgentSecDaemon:
         return DaemonHandler
 
     def start(self, *, background: bool = True) -> dict[str, Any]:
-        """Start the HTTP/WS server (and Path B secretary background loop if attached)."""
+        """Start the HTTP/WS server (and Path B secretary / event poller background loops)."""
         handler_cls = self._build_handler_cls()
 
         class _ReuseThreadingServer(ThreadingHTTPServer):
             allow_reuse_address = True
             daemon_threads = True
 
+        self._stop_event.clear()
         self._httpd = _ReuseThreadingServer((self.host, self.port), handler_cls)
         self.port = int(self._httpd.server_address[1])
         self._started_at = _utc_now_iso()
+        self._started_monotonic = time.monotonic()
         self._write_pid_info()
 
         if self.secretary is not None:
             self.secretary.start_background_loop()
+
+        if self._enable_event_poller:
+            self._poller_thread = threading.Thread(
+                target=self._event_poller_loop,
+                name="agentsec-daemon-poller",
+                daemon=True,
+            )
+            self._poller_thread.start()
 
         if background:
             self._server_thread = threading.Thread(
@@ -1224,6 +3404,11 @@ class AgentSecDaemon:
             if self._stopped:
                 return
             self._stopped = True
+            self._stop_event.set()
+            for unsub in self._tmux_event_unsubs:
+                with contextlib.suppress(Exception):
+                    unsub()
+            self._tmux_event_unsubs.clear()
             if self._sec_unsub is not None:
                 self._sec_unsub()
                 self._sec_unsub = None
@@ -1233,8 +3418,8 @@ class AgentSecDaemon:
             if self.secretary is not None:
                 self.secretary.stop_background_loop()
             with self._ws_lock:
-                for ws in list(self._event_clients):
-                    ws.close()
+                for sub in list(self._event_clients):
+                    sub.ws.close()
                 self._event_clients.clear()
                 for ws in list(self._pty_clients):
                     ws.close()
@@ -1246,6 +3431,9 @@ class AgentSecDaemon:
                 with contextlib.suppress(Exception):
                     self._httpd.server_close()
                 self._httpd = None
+            if self._poller_thread is not None and self._poller_thread.is_alive():
+                if threading.current_thread() is not self._poller_thread:
+                    self._poller_thread.join(timeout=2.0)
             if self._server_thread is not None and self._server_thread.is_alive():
                 if threading.current_thread() is not self._server_thread:
                     self._server_thread.join(timeout=2.0)
