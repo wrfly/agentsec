@@ -89,6 +89,9 @@ def tmux_quote(text: str) -> str:
             out.append('\\"')
         elif ch == "$":
             out.append("\\$")
+        elif ch == "~":
+            # tmux expands leading `~`/`~user` even inside double quotes; octal \176 stays literal.
+            out.append("\\176")
         elif ch == "\n":
             out.append("\\n")
         elif ch == "\r":
@@ -101,6 +104,56 @@ def tmux_quote(text: str) -> str:
             out.append(ch)
     out.append('"')
     return "".join(out)
+
+
+def _validate_control_command(cmd_str: str) -> None:
+    """Validate a single control-mode command to prevent FIFO response desynchronization.
+
+    Rejects empty lines, multiline strings, `#` comments (tmux emits no `%begin`/`%end`
+    frame for comments), and unquoted `;` separators (which split into multiple commands
+    and emit extra `%begin`/`%end` frames).
+    """
+    if not cmd_str:
+        raise ValueError("tmux command must not be empty")
+    if "\n" in cmd_str or "\r" in cmd_str:
+        raise ValueError("tmux control command must be a single line")
+    if cmd_str.startswith("#"):
+        raise ValueError("tmux control command must not start with '#' comment")
+
+    in_single = False
+    in_double = False
+    brace_depth = 0
+    escaped = False
+    for ch in cmd_str:
+        if escaped:
+            escaped = False
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            continue
+        if in_double:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+            continue
+        if brace_depth > 0:
+            if ch == "{":
+                brace_depth += 1
+            elif ch == "}":
+                brace_depth -= 1
+            continue
+        if ch == "\\":
+            escaped = True
+        elif ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch == "{":
+            brace_depth += 1
+        elif ch == ";":
+            raise ValueError("tmux control command must not contain unquoted ';' command separator")
 
 
 def _normalize_pipe_command(cmd: Sequence[str]) -> list[str]:
@@ -384,11 +437,12 @@ class TmuxControlBridge:
         self._write_lock = threading.Lock()
         self._proc: Any = None
         self._reader_thread: Optional[threading.Thread] = None
+        self._stderr_thread: Optional[threading.Thread] = None
         self._reconnect_thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
         self._connected = False
         self._pending: deque[_PendingCommand] = deque()
-        self._parser = ControlProtocolParser()
+        self._stderr_tail: deque[str] = deque(maxlen=64)
 
         self._event_handlers: dict[str, list[Callable[[dict[str, Any]], Any]]] = {}
         self._disconnect_handlers: list[Callable[[str], Any]] = []
@@ -404,6 +458,11 @@ class TmuxControlBridge:
     def connected(self) -> bool:
         with self._lock:
             return self._connected and self._proc is not None and self._proc.poll() is None
+
+    def last_stderr(self) -> str:
+        """Return recent drained stderr lines from the control-mode subprocess."""
+        with self._lock:
+            return "\n".join(self._stderr_tail)
 
     def on_event(
         self,
@@ -462,8 +521,8 @@ class TmuxControlBridge:
         return self
 
     def _spawn_locked(self) -> None:
-        self._parser.reset()
         self._version_cache = None
+        self._stderr_tail.clear()
         if self._process_factory is not None:
             proc = self._process_factory(list(self.command))
         else:
@@ -476,6 +535,15 @@ class TmuxControlBridge:
             )
         self._proc = proc
         self._connected = True
+        stderr_thread = threading.Thread(
+            target=self._stderr_loop,
+            args=(proc,),
+            name="tmux-cc-stderr",
+            daemon=True,
+        )
+        self._stderr_thread = stderr_thread
+        stderr_thread.start()
+
         reader = threading.Thread(
             target=self._reader_loop,
             args=(proc,),
@@ -485,15 +553,24 @@ class TmuxControlBridge:
         self._reader_thread = reader
         reader.start()
 
-    def reconnect(self) -> "TmuxControlBridge":
-        """Cleanly terminate any stale connection and open a fresh control stream."""
+    def reconnect(self, timeout: float = 1.5) -> "TmuxControlBridge":
+        """Cleanly terminate any stale connection, isolate old threads, and open a fresh stream."""
         with self._lock:
             old_proc = self._proc
+            old_reader = self._reader_thread
+            old_stderr = self._stderr_thread
             self._proc = None
             self._connected = False
+            self._reader_thread = None
+            self._stderr_thread = None
             self._fail_all_pending_locked("reconnecting")
         if old_proc is not None:
-            self._reap_process(old_proc)
+            self._reap_process(old_proc, timeout=timeout)
+        current = threading.current_thread()
+        if old_reader is not None and old_reader is not current:
+            old_reader.join(timeout=timeout)
+        if old_stderr is not None and old_stderr is not current:
+            old_stderr.join(timeout=timeout)
         with self._lock:
             if self._stop_event.is_set():
                 raise TmuxDisconnectedError("bridge has been stopped")
@@ -510,8 +587,10 @@ class TmuxControlBridge:
             self._connected = False
             self._fail_all_pending_locked("bridge stopped")
             reader = self._reader_thread
+            stderr_t = self._stderr_thread
             reconnector = self._reconnect_thread
             self._reader_thread = None
+            self._stderr_thread = None
             self._reconnect_thread = None
 
         if proc is not None:
@@ -525,6 +604,8 @@ class TmuxControlBridge:
         current = threading.current_thread()
         if reader is not None and reader is not current:
             reader.join(timeout=timeout)
+        if stderr_t is not None and stderr_t is not current:
+            stderr_t.join(timeout=timeout)
         if reconnector is not None and reconnector is not current:
             reconnector.join(timeout=timeout)
 
@@ -588,20 +669,60 @@ class TmuxControlBridge:
             with contextlib.suppress(Exception):
                 cb()
 
+    def _stderr_loop(self, proc: Any) -> None:
+        """Continuously drain `proc.stderr` in chunks to prevent >64KB pipe buffer deadlocks."""
+        stderr = getattr(proc, "stderr", None)
+        if stderr is None:
+            return
+        read_fn = getattr(stderr, "read1", None) or getattr(stderr, "read", None)
+        buf = bytearray()
+        try:
+            while True:
+                chunk = read_fn(4096) if callable(read_fn) else stderr.readline()
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                lines: list[str] = []
+                while b"\n" in buf:
+                    nl = buf.index(b"\n")
+                    line = bytes(buf[:nl]).decode("utf-8", errors="replace").rstrip("\r")
+                    del buf[:nl + 1]
+                    if line:
+                        lines.append(line[:512])
+                if len(buf) > 8192:
+                    lines.append(bytes(buf[-512:]).decode("utf-8", errors="replace"))
+                    buf.clear()
+                if lines:
+                    with self._lock:
+                        if self._proc is proc:
+                            self._stderr_tail.extend(lines[-64:])
+            if buf:
+                tail = bytes(buf).decode("utf-8", errors="replace").rstrip("\r")
+                if tail:
+                    with self._lock:
+                        if self._proc is proc:
+                            self._stderr_tail.append(tail[:512])
+        except Exception:
+            pass
+
     def _reader_loop(self, proc: Any) -> None:
         exit_reason = "eof"
         stdout = getattr(proc, "stdout", None)
+        parser = ControlProtocolParser()
         try:
             while stdout is not None:
                 raw_line = stdout.readline()
                 if not raw_line:
                     break
-                parsed = self._parser.feed_line(raw_line)
+                parsed = parser.feed_line(raw_line)
                 if parsed is None:
                     continue
                 if parsed["kind"] == "response":
-                    self._handle_response(parsed)
+                    self._handle_response(proc, parsed)
                 elif parsed["kind"] == "event":
+                    with self._lock:
+                        if self._proc is not proc:
+                            continue
                     ev = parsed["event"]
                     if ev.get("type") == "exit":
                         exit_reason = ev.get("reason") or "exit"
@@ -614,6 +735,8 @@ class TmuxControlBridge:
             should_reconnect = False
             with self._lock:
                 if self._proc is proc:
+                    if exit_reason == "eof" and self._stderr_tail:
+                        exit_reason = f"eof: {self._stderr_tail[-1]}"
                     self._proc = None
                     self._connected = False
                     self._fail_all_pending_locked(exit_reason)
@@ -625,17 +748,17 @@ class TmuxControlBridge:
             if should_reconnect:
                 self._schedule_reconnect()
 
-    def _handle_response(self, frame: dict[str, Any]) -> None:
+    def _handle_response(self, proc: Any, frame: dict[str, Any]) -> None:
         # In tmux Control Mode, flags & 1 marks responses to client stdin commands;
         # flags == 0 belongs to unsolicited attach-session or keybinding blocks.
         if (int(frame["flags"]) & 1) == 0:
             return
         with self._lock:
-            if not self._pending:
+            if self._proc is not proc or not self._pending:
                 return
             pending = self._pending.popleft()
-        if pending.timed_out:
-            return
+            if pending.timed_out:
+                return
         if frame["ok"]:
             pending.output = frame["output"]
         else:
@@ -668,10 +791,7 @@ class TmuxControlBridge:
     def send_command(self, cmd: str, timeout: float = 5.0) -> str:
         """Send one tmux command over the control stream and wait for its `%end` response."""
         cmd_str = str(cmd or "").strip()
-        if not cmd_str:
-            raise ValueError("tmux command must not be empty")
-        if "\n" in cmd_str or "\r" in cmd_str:
-            raise ValueError("tmux control command must be a single line")
+        _validate_control_command(cmd_str)
 
         pending = _PendingCommand(command=cmd_str)
         payload = (cmd_str + "\n").encode("utf-8")
@@ -685,7 +805,7 @@ class TmuxControlBridge:
             try:
                 proc.stdin.write(payload)
                 proc.stdin.flush()
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 with self._lock:
                     if pending in self._pending:
                         self._pending.remove(pending)
@@ -831,7 +951,7 @@ class TmuxControlBridge:
         if not keys:
             return
         quoted_keys = " ".join(tmux_quote(str(k)) for k in keys)
-        self.send_command(f"send-keys -t {tmux_quote(tgt)} {quoted_keys}", timeout=timeout)
+        self.send_command(f"send-keys -t {tmux_quote(tgt)} -- {quoted_keys}", timeout=timeout)
 
     def _set_buffer_chunked(self, buf_name: str, text: str, *, timeout: float = 5.0) -> None:
         """Populate a named tmux paste buffer atomically over the control stream."""

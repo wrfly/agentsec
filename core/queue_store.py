@@ -141,6 +141,7 @@ _ANSWER_PREFIX_RE = re.compile(r"^(?:用户答|选择框|user\s+answered|choice\
 
 _PROCESS_LOCK_MAP_GUARD = threading.Lock()
 _PROCESS_LOCKS: dict[Path, threading.RLock] = {}
+_FLOCK_STATE = threading.local()
 
 
 def _get_thread_lock(home: Path) -> threading.RLock:
@@ -500,15 +501,30 @@ class QueueStore:
     @contextlib.contextmanager
     def _locked(self) -> Iterator[None]:
         self.home.mkdir(parents=True, exist_ok=True)
+        resolved = self.home.resolve()
         with self._thread_lock:
             if _fcntl is None:
                 yield
                 return
-            with self.lock_path.open("a+") as lf:
-                _fcntl.flock(lf.fileno(), _fcntl.LOCK_EX)
+            depths: dict[Path, int] = getattr(_FLOCK_STATE, "depths", None)
+            if depths is None:
+                depths = {}
+                _FLOCK_STATE.depths = depths
+            depth = depths.get(resolved, 0)
+            if depth > 0:
+                depths[resolved] = depth + 1
                 try:
                     yield
                 finally:
+                    depths[resolved] = depth
+                return
+            with self.lock_path.open("a+") as lf:
+                _fcntl.flock(lf.fileno(), _fcntl.LOCK_EX)
+                depths[resolved] = 1
+                try:
+                    yield
+                finally:
+                    depths.pop(resolved, None)
                     _fcntl.flock(lf.fileno(), _fcntl.LOCK_UN)
 
     def _read_config(self) -> dict[str, Any]:
@@ -842,6 +858,13 @@ class QueueStore:
 
         with self._locked():
             if not self.queue_path.is_file():
+                if self.notices_path.is_file():
+                    n_lines = self.notices_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                    if int(target_num) in self._open_notice_numbers(n_lines):
+                        raise ValueError(
+                            f"#{target_num} is an open notice in {self.notices_path}, not a queue decision; "
+                            f"use complete_notice({target_num})"
+                        )
                 raise KeyError(f"queue item #{target_num} not found (queue.md does not exist)")
 
             zh = self._is_zh()
@@ -865,6 +888,16 @@ class QueueStore:
                 if m and m.group(1) == target_num:
                     (done_found if sec == "done" else open_found).append(i)
 
+            open_notice = False
+            if not open_found and self.notices_path.is_file():
+                n_lines = self.notices_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                open_notice = int(target_num) in self._open_notice_numbers(n_lines)
+
+            if not open_found and open_notice:
+                raise ValueError(
+                    f"#{target_num} is an open notice in {self.notices_path}, not a queue decision; "
+                    f"use complete_notice({target_num})"
+                )
             if not open_found and not done_found:
                 raise KeyError(f"queue item #{target_num} not found in {self.queue_path}")
 

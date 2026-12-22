@@ -73,6 +73,42 @@ class TuiStateProjectorTests(unittest.TestCase):
         self.assertEqual(state["user_draft_text"], "please also check")
         self.assertIsNone(state["prompt_dialog"])
 
+    def test_extended_sgr38_truecolor_and_256color_gray_vs_user_draft(self) -> None:
+        # Truecolor white after bright-black prompt MUST clear gray and preserve user draft
+        for prompt_line, expected_draft in [
+            ("\x1b[90m❯ \x1b[38;2;255;255;255mplease fix\x1b[0m", "please fix"),
+            ("\x1b[90m❯ \x1b[38:2::255:255:255mcolon truecolor\x1b[0m", "colon truecolor"),
+            ("\x1b[90m❯ \x1b[38;5;15mbright white 256\x1b[0m", "bright white 256"),
+            ("\x1b[90m❯ \x1b[38;5;39mcolored text\x1b[0m", "colored text"),
+            ("\x1b[90m❯ \x1b[38;2;255;255;255mfix bug \x1b[38;2;136;136;136min auth.py\x1b[0m", "fix bug"),
+        ]:
+            screen = (
+                "● Ready.\n"
+                "────────────────────────────────────────\n"
+                f"{prompt_line}\n"
+                "────────────────────────────────────────\n"
+            )
+            st = self.proj.project(screen, engine="claude")
+            self.assertTrue(st["has_user_draft"], f"expected draft for: {prompt_line!r}")
+            self.assertEqual(st["user_draft_text"], expected_draft)
+
+        # Extended muted grays (256-color 244, RGB 136/136/136, colon forms) MUST be stripped as placeholders
+        for ghost_line in [
+            "❯ \x1b[38;5;244mTry \"run tests\"\x1b[0m",
+            "❯ \x1b[38;2;136;136;136mgray rgb placeholder\x1b[0m",
+            "❯ \x1b[38:5:244mcolon 256 gray\x1b[0m",
+            "❯ \x1b[38:2:0:128:128:128mcolon rgb gray\x1b[0m",
+        ]:
+            screen = (
+                "● Ready.\n"
+                "────────────────────────────────────────\n"
+                f"{ghost_line}\n"
+                "────────────────────────────────────────\n"
+            )
+            st = self.proj.project(screen, engine="claude")
+            self.assertFalse(st["has_user_draft"], f"expected no draft for: {ghost_line!r}")
+            self.assertEqual(st["user_draft_text"], "")
+
     def test_claude_tool_running_enriches_bash_header(self) -> None:
         screen = (
             "● Bash(python3 -m unittest discover -s tests)\n"

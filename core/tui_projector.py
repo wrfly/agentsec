@@ -51,8 +51,58 @@ def dim_runs(line: str) -> list[tuple[str, bool]]:
     return [(t, d) for t, d in cleaned if t]
 
 
+def _is_gray_rgb(r: int, g: int, b: int) -> bool:
+    """True when `(r, g, b)` is a muted/neutral mid-dark placeholder gray (not white, black, or vivid color)."""
+    if not (0 <= r <= 255 and 0 <= g <= 255 and 0 <= b <= 255):
+        return False
+    if max(r, g, b) - min(r, g, b) > 24:
+        return False
+    lum = (r + g + b) / 3.0
+    return 45.0 <= lum <= 185.0
+
+
+def _is_gray_256(idx: int) -> bool:
+    """True when an xterm-256 foreground color index represents a muted gray placeholder."""
+    if idx == 8:
+        return True
+    if idx < 16 or idx > 255:
+        return False
+    if idx >= 232:
+        v = 8 + (idx - 232) * 10
+        return _is_gray_rgb(v, v, v)
+    # 6x6x6 color cube (16..231)
+    c = idx - 16
+    levels = (0, 95, 135, 175, 215, 255)
+    r, g, b = levels[c // 36], levels[(c // 6) % 6], levels[c % 6]
+    return _is_gray_rgb(r, g, b)
+
+
+def _eval_colon_fg_gray(token: str) -> Optional[bool]:
+    """Evaluate ITU T.416 colon-separated `38:...` extended foreground color -> is_gray or None."""
+    parts = token.split(":")
+    if len(parts) < 3 or parts[0] != "38":
+        return None
+    mode = parts[1]
+    if mode == "5":
+        try:
+            return _is_gray_256(int(parts[2]))
+        except ValueError:
+            return False
+    if mode == "2":
+        # Supports both `38:2:r:g:b` (len 5) and `38:2:colorspace:r:g:b` (len >= 6)
+        rgb_parts = parts[3:6] if len(parts) >= 6 else parts[2:5]
+        if len(rgb_parts) == 3:
+            try:
+                return _is_gray_rgb(int(rgb_parts[0]), int(rgb_parts[1]), int(rgb_parts[2]))
+            except ValueError:
+                return False
+    return False
+
+
 def _prompt_ghost_runs(line: str) -> list[tuple[str, bool]]:
-    """Like `dim_runs`, also treating bright-black (`90`) as ghost/placeholder styling in input boxes."""
+    """Like `dim_runs`, also treating muted gray foregrounds (`90`, `38;5;n`, `38;2;r;g;b`,
+    and colon `38:...`) as ghost/placeholder styling in input boxes, while clearing `gray`
+    whenever a bright/white/colored extended foreground is set."""
     runs: list[tuple[str, bool]] = []
     dim = False
     gray = False
@@ -63,8 +113,30 @@ def _prompt_ghost_runs(line: str) -> list[tuple[str, bool]]:
         i = 0
         while i < len(params):
             p = params[i]
-            if p in ("38", "48", "58"):
+            if p == "38":
+                nxt = params[i + 1:i + 2]
+                if nxt == ["5"] and i + 2 < len(params):
+                    try:
+                        gray = _is_gray_256(int(params[i + 2]))
+                    except ValueError:
+                        gray = False
+                    i += 2
+                elif nxt == ["2"] and i + 4 < len(params):
+                    try:
+                        gray = _is_gray_rgb(int(params[i + 2]), int(params[i + 3]), int(params[i + 4]))
+                    except ValueError:
+                        gray = False
+                    i += 4
+                else:
+                    gray = False
+            elif p.startswith("38:"):
+                res = _eval_colon_fg_gray(p)
+                if res is not None:
+                    gray = res
+            elif p in ("48", "58"):
                 i += 2 if params[i + 1:i + 2] == ["5"] else 4 if params[i + 1:i + 2] == ["2"] else 0
+            elif p.startswith(("48:", "58:")):
+                pass
             elif p in ("", "0"):
                 dim = False
                 gray = False

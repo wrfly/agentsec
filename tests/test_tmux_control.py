@@ -206,8 +206,8 @@ class TmuxProtocolUnitTests(unittest.TestCase):
         self.assertIn("tmux -C -u", b_ssh.command[-1])
 
     def test_tmux_quote_escapes_special_chars(self) -> None:
-        q = tmux_quote('a\\b"c$d\ne\tf')
-        self.assertEqual(q, '"a\\\\b\\"c\\$d\\ne\\tf"')
+        q = tmux_quote('a\\b"c$d\ne\tf~/home ~root')
+        self.assertEqual(q, '"a\\\\b\\"c\\$d\\ne\\tf\\176/home \\176root"')
 
 
 class TmuxBridgeSyntheticTests(unittest.TestCase):
@@ -299,7 +299,103 @@ class TmuxBridgeSyntheticTests(unittest.TestCase):
             buf = ok["buffer"]
             self.assertTrue(any(f"set-buffer -b \"{buf}\"" in c for c in fake.sent_commands))
             self.assertTrue(any(f"paste-buffer -p -d -b \"{buf}\" -t \"%0\"" in c for c in fake.sent_commands))
-            self.assertTrue(any(c == 'send-keys -t "%0" "Enter"' for c in fake.sent_commands))
+            self.assertTrue(any(c == 'send-keys -t "%0" -- "Enter"' for c in fake.sent_commands))
+
+            # send_keys includes `--` so keys starting with `-` are never parsed as flags
+            bridge.send_keys("%0", "-a", "-l", "Escape")
+            self.assertTrue(any(c == 'send-keys -t "%0" -- "-a" "-l" "Escape"' for c in fake.sent_commands))
+
+    def test_send_command_rejects_comments_unquoted_semicolon_and_handles_closed_stdin_value_error(self) -> None:
+        fake = _FakeTmuxProc(lambda cmd, proc: proc.emit_ok("ok"))
+        bridge = TmuxControlBridge(cmd=["tmux", "-CC", "-u"], process_factory=lambda _: fake)
+        with bridge:
+            for bad in ("# comment", "   # indented comment", "list-panes ; list-windows", "a;b"):
+                with self.assertRaises(ValueError, msg=f"should reject: {bad!r}"):
+                    bridge.send_command(bad)
+
+            # Quoted `;` and format strings `#{...}` must remain allowed
+            self.assertEqual(bridge.send_command('display-message -p "a;b"'), "ok")
+            self.assertEqual(bridge.send_command("display-message -p '#{version};x'"), "ok")
+
+            # Simulate stdlib BufferedWriter raising ValueError("write to closed file")
+            def _raise_val_err(_data: bytes) -> int:
+                raise ValueError("write to closed file")
+
+            fake.stdin.write = _raise_val_err  # type: ignore[assignment]
+            with self.assertRaises(TmuxDisconnectedError):
+                bridge.send_command("list-panes")
+            self.assertEqual(len(bridge._pending), 0)
+
+    def test_reconnect_isolates_parser_and_old_reader_from_new_connection(self) -> None:
+        procs: list[_FakeTmuxProc] = []
+        late_send_gate = threading.Event()
+
+        def factory(_cmd: list[str]) -> _FakeTmuxProc:
+            idx = len(procs)
+
+            def _resp(cmd: str, proc: _FakeTmuxProc) -> None:
+                if idx == 0 and cmd == "first":
+                    # Emit partial %begin on proc0 and hold %end to try polluting proc1
+                    proc.stdout.push(b"%begin 1700000000 101 1\n")
+                    proc.stdout.push(b"stale-partial-line\n")
+                else:
+                    proc.emit_ok(f"p{idx}:{cmd}")
+
+            p = _FakeTmuxProc(_resp)
+            procs.append(p)
+            return p
+
+        bridge = TmuxControlBridge(cmd=["tmux", "-CC", "-u"], process_factory=factory)
+        with bridge:
+            # Start an in-flight command on proc0 that leaves proc0's parser mid-%begin block
+            t = threading.Thread(
+                target=lambda: self.assertRaises(TmuxDisconnectedError, bridge.send_command, "first", 2.0)
+            )
+            t.start()
+            time.sleep(0.05)
+
+            # Reconnect while proc0 is mid-frame; verify proc1 gets a fresh parser and clean pending queue
+            bridge.reconnect()
+            t.join(timeout=2.0)
+            self.assertEqual(len(procs), 2)
+
+            # Even if an old frame were somehow fed directly to _handle_response for proc0, it is ignored
+            bridge._handle_response(
+                procs[0],
+                {"kind": "response", "ok": True, "output": "poison", "timestamp": 1, "number": 1, "flags": 1},
+            )
+            self.assertEqual(bridge.send_command("second"), "p1:second")
+            self.assertFalse(late_send_gate.is_set())
+
+    def test_stderr_drain_prevents_deadlock_over_64kb(self) -> None:
+        import sys
+
+        helper = (
+            "import sys\n"
+            "# Write >128KB to stderr (exceeds Linux 64KB pipe buffer) before serving stdout\n"
+            "chunk = ('STDERR_LINE_' + 'x' * 100 + '\\n') * 1400\n"
+            "sys.stderr.write(chunk)\n"
+            "sys.stderr.write('FINAL_STDERR_MARKER\\n')\n"
+            "sys.stderr.flush()\n"
+            "for idx, line in enumerate(sys.stdin, 1):\n"
+            "    cmd = line.strip()\n"
+            "    if cmd == 'detach-client':\n"
+            "        sys.stdout.write('%exit\\n')\n"
+            "        sys.stdout.flush()\n"
+            "        break\n"
+            "    sys.stdout.write(f'%begin 1700000000 {idx} 1\\n')\n"
+            "    sys.stdout.write(f'echo:{cmd}\\n')\n"
+            "    sys.stdout.write(f'%end 1700000000 {idx} 1\\n')\n"
+            "    sys.stdout.flush()\n"
+        )
+        bridge = TmuxControlBridge(cmd=[sys.executable, "-u", "-c", helper])
+        with bridge:
+            self.assertEqual(bridge.send_command("ping", timeout=5.0), "echo:ping")
+            # Wait briefly for stderr thread to finish reading trailing marker
+            deadline = time.time() + 2.0
+            while "FINAL_STDERR_MARKER" not in bridge.last_stderr() and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertIn("FINAL_STDERR_MARKER", bridge.last_stderr())
 
     def test_disconnect_and_auto_reconnect_callbacks(self) -> None:
         procs: list[_FakeTmuxProc] = []
@@ -413,11 +509,23 @@ class TmuxBridgeLiveIntegrationTests(unittest.TestCase):
             captured = bridge.capture_pane(pane_id, join_wrapped=True, keep_ansi=True)
             self.assertIn(marker, captured)
 
-            # Send keys directly (e.g. GUI permission button pressing '1' + Enter)
-            bridge.send_keys(pane_id, "1", "Enter")
+            # Send keys directly (including `-`-prefixed key names via `--` separator)
+            bridge.send_keys(pane_id, "-l", "1", "Enter")
             time.sleep(0.1)
             captured2 = bridge.capture_pane(pane_id, join_wrapped=True, keep_ansi=False)
-            self.assertIn("1", captured2)
+            self.assertIn("-l1", captured2)
+
+            # Verify `~` is NEVER tilde-expanded by tmux 3.6, including word-start & 4096 chunk boundary
+            for buf_idx, payload in enumerate([
+                "~/foo/bar",
+                "~root/secret",
+                "A" * 4096 + "~/boundary_tilde",
+            ]):
+                bname = f"tilde-test-{buf_idx}"
+                bridge._set_buffer_chunked(bname, payload)
+                got = bridge.send_command(f"show-buffer -b {tmux_quote(bname)}")
+                bridge.send_command(f"delete-buffer -b {tmux_quote(bname)}")
+                self.assertEqual(got, payload, f"tilde payload corrupted for idx={buf_idx}")
 
             proc_ref = bridge._proc
         finally:

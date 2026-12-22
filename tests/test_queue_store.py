@@ -227,6 +227,26 @@ class QueueStoreMutationAndWrapTests(unittest.TestCase):
         with self.assertRaises(KeyError):
             self.store.decide_item(9999, "不存在")
 
+    def test_decide_item_blocks_open_notice_number_even_when_old_done_queue_exists(self) -> None:
+        (self.home / "queue.md").write_text(
+            "# 决策队列\n\n## 待问（按优先级）\n\n## 已处理\n\n- #52 [old] 2026-10-01 用户答：旧决策\n",
+            encoding="utf-8",
+        )
+        (self.home / "notices.md").write_text(REAL_NOTICES_ZH, encoding="utf-8")
+        with self.assertRaises(ValueError) as ctx:
+            self.store.decide_item(52, "误当成决策")
+        self.assertIn("complete_notice(52)", str(ctx.exception))
+
+    def test_nested_locked_reentrancy_does_not_deadlock(self) -> None:
+        with self.store._locked():
+            with self.store._locked():
+                item = self.store.add_queue_item("嵌套锁内写入", worker="reentrant")
+        self.assertEqual(item["num"], 1)
+        # Outer lock was cleanly released and can be re-acquired
+        with self.store._locked():
+            q = self.store.load_queue()
+        self.assertEqual(len(q["todo"]), 1)
+
     def test_wrap_around_and_cross_file_retirement(self) -> None:
         (self.home / "config.json").write_text(
             json.dumps({"language": "zh", "queue_max_number": 4}), encoding="utf-8"
