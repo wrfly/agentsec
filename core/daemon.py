@@ -34,6 +34,7 @@ from pathlib import Path
 import re
 import secrets
 import select
+import shlex
 import shutil
 import signal
 import socket
@@ -50,13 +51,31 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 
 from core.attachments import AttachmentService, validate_ssh_host
 from core.direct_secretary import DirectApiSecretaryRuntime
+from core.memory_engine import (
+    MemoryEngine,
+    _first_heading,
+    _is_forbidden_filename,
+    _is_safe_regular_file,
+    _iso_from_mtime,
+    _safe_read_text_and_mtime,
+    parse_frontmatter,
+)
 from core.pty_host import PtyDaemonHost
 from core.queue_store import QueueStore
 from core.review_bundles import ReviewBundleService
-from core.tmux_control import TmuxControlBridge, TmuxControlError
+from core.sim_agents import (
+    DEFAULT_MODELS as SIM_DEFAULT_MODELS,
+    VALID_ENGINES as SIM_VALID_ENGINES,
+    VALID_SCENARIOS as SIM_VALID_SCENARIOS,
+    _SOCKET_NAME_RE as SIM_SOCKET_NAME_RE,
+    _slugify_path as _sim_slugify_path,
+    sanitize_sim_env,
+)
+from core.tmux_control import TmuxControlBridge, TmuxControlError, tmux_quote
 from core.transcript_streamer import PathAccessError, SessionInspector, TranscriptStreamer
 from core.tui_projector import TuiStateProjector, extract_clean_body_blocks
 from core.umb_store import UmbSqliteStore
+from core.user_insights import UserInsightsAnalyzer
 
 DEFAULT_DAEMON_HOST = "127.0.0.1"
 DEFAULT_DAEMON_PORT = 17830
@@ -69,7 +88,16 @@ DAEMON_CAPABILITIES: tuple[str, ...] = (
     "transcript_stream",
     "batch_review",
     "attachments",
+    "memory_v2",
+    "user_insights",
+    "sim_harness",
 )
+INSIGHTS_CACHE_TTL_SECONDS = 300.0
+_INACTIVE_WORKER_STATUSES = frozenset({"shelved", "closed", "archived", "exited"})
+
+
+class SessionConflictError(Exception):
+    """Raised when attempting to create or overwrite an already active session."""
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _WORKER_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _PANE_ID_RE = re.compile(r"^%\d+$")
@@ -78,6 +106,7 @@ _REMINDER_EVERY_RE = re.compile(r"^[1-9]\d*[mhd]$")
 _URL_RE = re.compile(r"https?://[^\s<>()\"']+")
 _STREAM_TOK_RE = re.compile(r"^\s*(\d[\d,]*(?:\.\d+)?)\s*([kKmMbB])?\s*$")
 _STATE_FILE_LOCK = threading.RLock()
+_SIM_LAUNCH_LOCK = threading.Lock()
 _VALID_CONTROL_ACTIONS = frozenset({
     "interrupt",
     "shelve",
@@ -981,6 +1010,303 @@ def _extract_markdown_title(path: Path) -> str:
     return path.name
 
 
+def _validate_sim_socket_name(socket_name: Optional[str]) -> Optional[str]:
+    if socket_name is None:
+        return None
+    s = str(socket_name).strip()
+    if not s:
+        return None
+    if not SIM_SOCKET_NAME_RE.fullmatch(s) or ".." in s:
+        raise ValueError(f"invalid tmux socket name: {socket_name!r}")
+    return s
+
+
+def _validate_tmux_session_name(session_name: str) -> str:
+    s = str(session_name or "").strip() or "agentsec"
+    if s.startswith("-") or any(c in s for c in ("\n", "\r", "\x00", ":")):
+        raise ValueError(f"invalid tmux session name: {session_name!r}")
+    return s
+
+
+def _expected_sim_transcript_path(
+    engine: str,
+    session_id: str,
+    work_dir: Path,
+    *,
+    claude_dir: Path,
+    agy_dir: Path,
+) -> str:
+    if engine == "claude":
+        return str(claude_dir / "projects" / _sim_slugify_path(work_dir) / f"{session_id}.jsonl")
+    if engine == "agy":
+        return str(agy_dir / "brain" / session_id / ".system_generated" / "logs" / "transcript.jsonl")
+    return ""
+
+
+def launch_simulated_worker(
+    home: Path,
+    *,
+    engine: str,
+    scenario: str,
+    name: Optional[str] = None,
+    task: Optional[str] = None,
+    tmux_session: Optional[str] = None,
+    tmux_socket: Optional[str] = None,
+    tmux_bridge: Optional[TmuxControlBridge] = None,
+    pty_host: Optional[PtyDaemonHost] = None,
+    step_delay: float = 0.05,
+    retry_delay: float = 0.6,
+) -> dict[str, Any]:
+    """Validate and launch a zero-subscription simulated worker in tmux (or PTY fallback),
+    registering it atomically in `<home>/registry.json` with `"simulated": True`.
+
+    Shared by `POST /api/sim/run` and `agentsec sim`.
+    """
+    state_dir = Path(home)
+    state_dir.mkdir(parents=True, exist_ok=True)
+
+    eng = str(engine or "").strip().lower()
+    if eng not in SIM_VALID_ENGINES:
+        raise ValueError(
+            f"unsupported sim engine: {engine!r} (expected one of {', '.join(SIM_VALID_ENGINES)})"
+        )
+    scen = str(scenario or "").strip()
+    if scen not in SIM_VALID_SCENARIOS:
+        raise ValueError(
+            f"unsupported sim scenario: {scenario!r} (expected one of {', '.join(SIM_VALID_SCENARIOS)})"
+        )
+
+    cfg = _read_json_file(state_dir / "config.json", {})
+    if not isinstance(cfg, dict):
+        cfg = {}
+    resolved_tmux_session = _validate_tmux_session_name(
+        tmux_session if tmux_session is not None else str(cfg.get("tmux_session") or "agentsec")
+    )
+    resolved_socket = _validate_sim_socket_name(
+        tmux_socket if tmux_socket is not None else cfg.get("tmux_socket")
+    )
+
+    with _SIM_LAUNCH_LOCK:
+        with _STATE_FILE_LOCK:
+            reg_path = state_dir / "registry.json"
+            reg = _read_json_file(reg_path, {})
+            if not isinstance(reg, dict):
+                reg = {}
+            workers = reg.get("workers") if isinstance(reg.get("workers"), dict) else {}
+
+            raw_name = "" if name is None else str(name).strip()
+            if raw_name:
+                worker_name = _validate_worker_name(raw_name)
+                if len(worker_name) > 64:
+                    raise ValueError(f"worker name too long (max 64 chars): {worker_name!r}")
+                if worker_name.lower() == "secretary":
+                    raise ValueError("cannot use reserved session name 'secretary'")
+            else:
+                worker_name = f"sim-{eng}-{secrets.token_hex(3)}"
+                while worker_name in workers or (pty_host is not None and pty_host.get_session(worker_name) is not None):
+                    worker_name = f"sim-{eng}-{secrets.token_hex(3)}"
+
+            # Never overwrite an existing active session in registry.json or live PTY host
+            existing_meta = workers.get(worker_name)
+            if isinstance(existing_meta, dict):
+                ex_status = str(existing_meta.get("status") or existing_meta.get("state") or "").strip().lower()
+                if ex_status not in _INACTIVE_WORKER_STATUSES:
+                    raise SessionConflictError(f"active session already exists: {worker_name!r}")
+            if pty_host is not None:
+                ex_pty = pty_host.get_session(worker_name)
+                if ex_pty is not None and ex_pty.is_alive():
+                    raise SessionConflictError(f"active PTY session already exists: {worker_name!r}")
+
+        sim_root = state_dir / "sim" / worker_name
+        work_dir = sim_root / "workspace"
+        claude_dir = sim_root / "claude"
+        agy_dir = sim_root / "agy"
+        codex_dir = sim_root / "codex"
+        for d in (work_dir, claude_dir, agy_dir, codex_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+        sid = f"sim-{worker_name}-{secrets.token_hex(4)}"
+        repo_root = Path(__file__).resolve().parent.parent
+        sim_args: list[str] = [
+            "--engine", eng,
+            "--scenario", scen,
+            "--session-id", sid,
+            "--work-dir", str(work_dir),
+            "--state-dir", str(state_dir),
+            "--claude-dir", str(claude_dir),
+            "--agy-dir", str(agy_dir),
+            "--codex-dir", str(codex_dir),
+            "--worker-name", worker_name,
+            "--step-delay", str(float(step_delay)),
+            "--retry-delay", str(float(retry_delay)),
+        ]
+        clean_task = str(task or "").strip()
+        if clean_task:
+            sim_args += ["--task", clean_task]
+
+        cmd_argv: list[str] = [
+            "env",
+            "-u", "TMUX",
+            "-u", "TMUX_PANE",
+            "-u", "ANTIGRAVITY_CONVERSATION_ID",
+            "-u", "AGENTSEC_HOME",
+            f"PYTHONPATH={repo_root}",
+            "TERM=xterm-256color",
+            sys.executable,
+            "-m", "core.sim_agents",
+            *sim_args,
+        ]
+        shell_cmd = " ".join(shlex.quote(a) for a in cmd_argv)
+
+        window_id = ""
+        pane_id = ""
+        launched_via = ""
+
+        # 1. Prefer an already connected TmuxControlBridge when attached to the daemon
+        if tmux_bridge is not None and tmux_bridge.connected and resolved_socket is None:
+            with contextlib.suppress(TmuxControlError, ValueError):
+                raw_out = tmux_bridge.send_command(
+                    f'new-window -d -t {tmux_quote(resolved_tmux_session)} '
+                    f'-n {tmux_quote(worker_name)} '
+                    '-P -F "#{window_id} #{pane_id}" '
+                    f'{tmux_quote(shell_cmd)}',
+                    timeout=5.0,
+                )
+                parts = raw_out.strip().split()
+                if len(parts) >= 2 and parts[0].startswith("@") and parts[1].startswith("%"):
+                    window_id, pane_id = parts[0], parts[1]
+                    launched_via = "tmux_cc"
+
+        # 2. Launch directly via tmux CLI (creating the managed session if missing)
+        if not launched_via and shutil.which("tmux"):
+            tmux_base: list[str] = ["tmux"]
+            if resolved_socket:
+                tmux_base += ["-L", resolved_socket]
+            clean_env = sanitize_sim_env()
+            has_sess = subprocess.run(
+                [*tmux_base, "has-session", "-t", resolved_tmux_session],
+                capture_output=True,
+                text=True,
+                env=clean_env,
+                timeout=5.0,
+                check=False,
+            )
+            if has_sess.returncode == 0:
+                res = subprocess.run(
+                    [
+                        *tmux_base, "new-window", "-d",
+                        "-t", resolved_tmux_session,
+                        "-n", worker_name,
+                        "-P", "-F", "#{window_id} #{pane_id}",
+                        shell_cmd,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=clean_env,
+                    timeout=10.0,
+                    check=False,
+                )
+            else:
+                res = subprocess.run(
+                    [
+                        *tmux_base, "new-session", "-d",
+                        "-s", resolved_tmux_session,
+                        "-n", worker_name,
+                        "-x", "120",
+                        "-y", "40",
+                        "-P", "-F", "#{window_id} #{pane_id}",
+                        shell_cmd,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=clean_env,
+                    timeout=10.0,
+                    check=False,
+                )
+            if res.returncode != 0:
+                err_msg = (res.stderr or res.stdout or "tmux launch failed").strip()
+                raise RuntimeError(f"failed to launch simulated worker in tmux: {err_msg}")
+            parts = res.stdout.strip().split()
+            if len(parts) >= 2:
+                window_id, pane_id = parts[0], parts[1]
+            launched_via = "tmux_cli"
+
+        # 3. Fallback when tmux binary is unavailable: launch inside PtyDaemonHost
+        if not launched_via:
+            if pty_host is None:
+                raise RuntimeError("tmux is not installed and no PTY host is available")
+            pty_env = sanitize_sim_env(overrides={"PYTHONPATH": str(repo_root), "TERM": "xterm-256color"})
+            pty_host.spawn(
+                worker_name,
+                str(work_dir),
+                [sys.executable, "-m", "core.sim_agents", *sim_args],
+                env=pty_env,
+                cols=120,
+                rows=40,
+            )
+            launched_via = "pty"
+
+        transcript_path = _expected_sim_transcript_path(
+            eng,
+            sid,
+            work_dir,
+            claude_dir=claude_dir,
+            agy_dir=agy_dir,
+        )
+        entry: dict[str, Any] = {
+            "agent": eng,
+            "engine": eng,
+            "model": SIM_DEFAULT_MODELS.get(eng, "sim"),
+            "dir": str(work_dir),
+            "window": window_id or worker_name,
+            "pane_id": pane_id,
+            "session": sid,
+            "status": "working",
+            "simulated": True,
+            "sim_scenario": scen,
+            "started_at": _utc_now_iso(),
+            "task": clean_task or f"[sim:{eng}/{scen}] zero-subscription simulation",
+        }
+        if transcript_path:
+            entry["transcript_path"] = transcript_path
+        if eng == "agy":
+            entry["agy_conv_id"] = sid
+        elif eng == "claude":
+            entry["claude_session_id"] = sid
+        elif eng == "codex":
+            entry["codex_session_id"] = sid
+            entry["codex_dir"] = str(codex_dir)
+
+        with _STATE_FILE_LOCK:
+            reg_path = state_dir / "registry.json"
+            reg = _read_json_file(reg_path, {})
+            if not isinstance(reg, dict):
+                reg = {}
+            workers = reg.setdefault("workers", {})
+            if not isinstance(workers, dict):
+                workers = {}
+                reg["workers"] = workers
+            workers[worker_name] = entry
+            tmp = _unique_tmp_path(reg_path)
+            tmp.write_text(json.dumps(reg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            tmp.replace(reg_path)
+
+    return {
+        "ok": True,
+        "session": worker_name,
+        "engine": eng,
+        "scenario": scen,
+        "simulated": True,
+        "via": launched_via,
+        "tmux_session": resolved_tmux_session,
+        "window": window_id,
+        "pane_id": pane_id,
+        "session_id": sid,
+        "dir": str(work_dir),
+        "transcript_path": transcript_path,
+    }
+
+
 # ---------- Daemon Core ----------
 
 
@@ -1005,6 +1331,9 @@ class AgentSecDaemon:
         attachment_service: Optional[AttachmentService] = None,
         tui_projector: Optional[TuiStateProjector] = None,
         tmux_bridge: Optional[TmuxControlBridge] = None,
+        memory_engine: Optional[MemoryEngine] = None,
+        insights_analyzer: Optional[UserInsightsAnalyzer] = None,
+        sim_tmux_socket: Optional[str] = None,
         enable_event_poller: bool = True,
         poll_interval: float = 1.0,
     ):
@@ -1027,6 +1356,9 @@ class AgentSecDaemon:
         self.attachments = attachment_service or AttachmentService(self.home)
         self.tui_projector = tui_projector or TuiStateProjector()
         self.tmux_bridge: Optional[TmuxControlBridge] = tmux_bridge
+        self.memory_engine = memory_engine or MemoryEngine(self.home)
+        self.insights_analyzer = insights_analyzer or UserInsightsAnalyzer(self.home)
+        self.sim_tmux_socket = _validate_sim_socket_name(sim_tmux_socket)
 
         # Draft UI metadata sidecar (preserves route_mode / origin_session alongside ReviewBundleService)
         self._draft_meta: dict[str, dict[str, Any]] = {}
@@ -1407,6 +1739,7 @@ class AgentSecDaemon:
                 "discuss": discuss,
                 "delegated_by": meta.get("for") or meta.get("delegated_by") or "",
                 "host": meta.get("host") or "",
+                "simulated": bool(meta.get("simulated")),
             })
 
         for s in pty_sessions:
@@ -1509,6 +1842,10 @@ class AgentSecDaemon:
             }
             if host:
                 entry["host"] = host
+            if meta.get("simulated"):
+                entry["simulated"] = True
+                if meta.get("sim_scenario"):
+                    entry["sim_scenario"] = str(meta["sim_scenario"])
             if meta.get("branch"):
                 entry["branch"] = str(meta["branch"])
             wt = _infer_worktree_name(wdir)
@@ -1809,6 +2146,12 @@ class AgentSecDaemon:
 
         if engine in ("agy", "claude", "ttadk", "codex") and conv_id:
             src = "claude" if engine == "ttadk" else engine
+            if src == "codex" and meta.get("codex_dir"):
+                c_sessions = Path(str(meta["codex_dir"])) / "sessions"
+                if c_sessions.is_dir():
+                    matches = sorted(c_sessions.rglob(f"*{conv_id}*.jsonl"))
+                    if matches and matches[-1].is_file():
+                        return "codex", matches[-1]
             resolved = self.transcripts.resolve_source_path(src, conv_id)
             if resolved is not None and resolved.is_file():
                 return src, resolved
@@ -2041,6 +2384,163 @@ class AgentSecDaemon:
         res = self.inspector.read_safe_file(file_path, allowed_roots)
         mime_type, _ = mimetypes.guess_type(res["path"])
         res["mime_type"] = mime_type or "text/plain; charset=utf-8"
+        return res
+
+    # ---------- Memory v2, User Insights & Zero-Sub Simulation ----------
+
+    def query_memory(
+        self,
+        *,
+        q: str = "",
+        project: str = "",
+        mem_type: str = "",
+        limit: int = 200,
+    ) -> dict[str, Any]:
+        if limit < 0:
+            raise ValueError("limit must be >= 0")
+        return self.memory_engine.query_catalog(
+            q=q,
+            project=project,
+            mem_type=mem_type,
+            limit=limit or 200,
+        )
+
+    def read_memory_item(self, file_name: str) -> dict[str, Any]:
+        """Safely read a single `<state_dir>/memory/<filename>` file using MemoryEngine guards."""
+        raw = str(file_name or "").strip()
+        if not raw:
+            raise ValueError("file query parameter is required")
+        if (
+            "/" in raw
+            or "\\" in raw
+            or "\x00" in raw
+            or ".." in raw
+            or raw in (".", "..")
+        ):
+            raise PathAccessError(f"invalid memory filename: {file_name!r}")
+        if _is_forbidden_filename(raw):
+            raise PathAccessError(f"access to forbidden file is denied: {raw!r}")
+        if raw.startswith(".") or not raw.lower().endswith(".md"):
+            raise PathAccessError(f"memory item must be a regular .md file: {raw!r}")
+
+        mem_dir = self.memory_engine.memory_dir
+        if mem_dir.is_symlink():
+            raise PathAccessError("memory directory must not be a symlink")
+        target = mem_dir / raw
+
+        # Check symlink before existence so broken or out-of-tree symlinks always return 403
+        try:
+            if target.is_symlink():
+                raise PathAccessError(f"symlink memory file is forbidden: {raw!r}")
+        except OSError as exc:
+            raise PathAccessError(f"unable to stat memory file: {raw!r}") from exc
+
+        try:
+            target.lstat()
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"memory item not found: {raw}") from exc
+        except OSError as exc:
+            raise PathAccessError(f"unable to stat memory file: {raw!r}") from exc
+
+        if not _is_safe_regular_file(target, mem_dir):
+            raise PathAccessError(f"unsafe memory file access denied: {raw!r}")
+        loaded = _safe_read_text_and_mtime(target, mem_dir)
+        if loaded is None:
+            raise PathAccessError(f"failed to safely read memory file: {raw!r}")
+        content, mtime = loaded
+        fm, body = parse_frontmatter(content)
+        title = (
+            str(fm.get("title") or "").strip()
+            or _first_heading(body)
+            or str(fm.get("name") or "").strip()
+            or target.stem
+        )
+        return {
+            "file": raw,
+            "title": title,
+            "content": content,
+            "updated_at": _iso_from_mtime(mtime),
+        }
+
+    def build_memory_brief(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        project_dir = str(body.get("project_dir") or "").strip()
+        if not project_dir:
+            raise ValueError("project_dir is required")
+        prompt = str(body.get("prompt") or "")
+        raw_top_k = body.get("top_k", 5)
+        if isinstance(raw_top_k, bool):
+            raise ValueError("top_k must be an integer")
+        try:
+            top_k = int(raw_top_k)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid top_k: {raw_top_k!r}") from exc
+        if top_k < 0 or top_k > 50:
+            raise ValueError("top_k must be between 0 and 50")
+        return self.memory_engine.build_project_brief(project_dir, prompt=prompt, top_k=top_k)
+
+    def _insights_sources_newer_than(self, profile_mtime_ns: int) -> bool:
+        """Return True if any insights input source has been modified after `profile_mtime_ns`."""
+        candidates: list[Path] = [
+            self.insights_analyzer.queue_path,
+            self.insights_analyzer.lessons_path,
+        ]
+        hdir = self.insights_analyzer.history_dir
+        if hdir.is_dir() and not hdir.is_symlink():
+            candidates.append(hdir)
+            with contextlib.suppress(OSError):
+                for mdir in hdir.iterdir():
+                    if mdir.is_dir() and not mdir.is_symlink():
+                        candidates.append(mdir)
+                        for p in mdir.glob("*.md"):
+                            if not p.is_symlink():
+                                candidates.append(p)
+        mdir = self.insights_analyzer.memory_dir
+        if mdir.is_dir() and not mdir.is_symlink():
+            candidates.append(mdir)
+            with contextlib.suppress(OSError):
+                for p in mdir.glob("*.md"):
+                    if not p.is_symlink() and not _is_forbidden_filename(p.name):
+                        candidates.append(p)
+        for p in candidates:
+            with contextlib.suppress(OSError):
+                if p.lstat().st_mtime_ns > profile_mtime_ns:
+                    return True
+        return False
+
+    def get_user_insights(self, *, refresh: bool = False) -> dict[str, Any]:
+        if not refresh:
+            profile_path = self.insights_analyzer.profile_path
+            if _is_safe_regular_file(profile_path, self.home):
+                with contextlib.suppress(OSError):
+                    st = profile_path.lstat()
+                    age = time.time() - st.st_mtime
+                    if 0.0 <= age <= INSIGHTS_CACHE_TTL_SECONDS and not self._insights_sources_newer_than(st.st_mtime_ns):
+                        cached = self.insights_analyzer.load_cached_profile()
+                        if (
+                            isinstance(cached, dict)
+                            and isinstance(cached.get("profile"), dict)
+                            and isinstance(cached.get("activity"), dict)
+                            and "generated_at" in cached
+                        ):
+                            return cached
+        return self.insights_analyzer.analyze(persist=True)
+
+    def run_simulation(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        res = launch_simulated_worker(
+            self.home,
+            engine=str(body.get("engine") or ""),
+            scenario=str(body.get("scenario") or ""),
+            name=body.get("name"),
+            task=body.get("task"),
+            tmux_socket=self.sim_tmux_socket,
+            tmux_bridge=self.tmux_bridge,
+            pty_host=self.pty_host,
+        )
+        self.broadcast_event(
+            "state.updated",
+            {"reason": "sim.run", "session": res["session"], "state": self.state_snapshot()},
+            session=res["session"],
+        )
         return res
 
     def _resolve_attachment_paths_for_session(
@@ -3134,6 +3634,31 @@ class AgentSecDaemon:
                         fpath = (query.get("path") or [""])[0]
                         self._send_json(daemon.read_safe_file(fpath))
                         return
+                    if path == "/api/memory":
+                        if not self._require_auth(query, allow_query=False):
+                            return
+                        q_val = (query.get("q") or [""])[0]
+                        proj_val = (query.get("project") or [""])[0]
+                        type_val = (query.get("type") or [""])[0]
+                        limit_raw = (query.get("limit") or [""])[0].strip()
+                        limit_val = int(limit_raw) if limit_raw else 200
+                        self._send_json(
+                            daemon.query_memory(q=q_val, project=proj_val, mem_type=type_val, limit=limit_val)
+                        )
+                        return
+                    if path == "/api/memory/item":
+                        if not self._require_auth(query, allow_query=False):
+                            return
+                        fname = (query.get("file") or [""])[0]
+                        self._send_json(daemon.read_memory_item(fname))
+                        return
+                    if path == "/api/insights":
+                        if not self._require_auth(query, allow_query=False):
+                            return
+                        ref_raw = (query.get("refresh") or [""])[0].strip().lower()
+                        force_refresh = ref_raw in ("1", "true", "yes")
+                        self._send_json(daemon.get_user_insights(refresh=force_refresh))
+                        return
                     if path == "/api/reviews/drafts":
                         target = (query.get("target") or [""])[0].strip()
                         if target:
@@ -3262,6 +3787,8 @@ class AgentSecDaemon:
                         self._send_json(daemon.save_review_draft(target, body))
                         return
                     self._send_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
+                except SessionConflictError as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.CONFLICT)
                 except OverflowError as exc:
                     self._send_json({"error": str(exc)}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
                 except KeyError as exc:
@@ -3362,6 +3889,16 @@ class AgentSecDaemon:
 
                     if path == "/api/reminders":
                         res = daemon.create_reminder(body)
+                        self._send_json(res, status=HTTPStatus.CREATED)
+                        return
+
+                    if path == "/api/memory/brief":
+                        res = daemon.build_memory_brief(body)
+                        self._send_json(res)
+                        return
+
+                    if path == "/api/sim/run":
+                        res = daemon.run_simulation(body)
                         self._send_json(res, status=HTTPStatus.CREATED)
                         return
 
@@ -3521,6 +4058,8 @@ class AgentSecDaemon:
                             return
 
                     self._send_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
+                except SessionConflictError as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.CONFLICT)
                 except OverflowError as exc:
                     self._send_json({"error": str(exc)}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
                 except (KeyError, FileNotFoundError) as exc:

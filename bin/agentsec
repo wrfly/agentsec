@@ -68,7 +68,13 @@ Commands (the secretary calls these; you mostly only run `agentsec`):
                                     [--since DATE] [--until DATE] [--no-delegated] [--no-review] [--limit N] [--json]
   agentsec history tail [N] [--month YYYY-MM] [--no-delegated] [--no-review] [--json]
   agentsec history reindex [--no-backup] [--json]   shard history/INDEX.md into YYYY-MM/INDEX.md + hot window
-  agentsec memory search QUERY... [--limit N] [--json]   search memory/INDEX.md and memory/*.md
+  agentsec memory search QUERY... [--v2] [--project P] [--type T] [--limit N] [--json]
+                                    search memory/INDEX.md and memory/*.md (--v2: hybrid BM25 + graph)
+  agentsec memory doctor [--json]   audit memory health (total, orphans, broken links, near-duplicates)
+  agentsec memory brief PROJECT_DIR [PROMPT...] [--top-k N] [--json]   high-signal dispatch memory brief
+  agentsec memory rebuild [--dry-run] [--no-backup] [--json]   losslessly rebuild canonical INDEX.md
+  agentsec insights [--json]        analyze communication habits, decision preferences & attention leverage
+  agentsec sim ENGINE [SCENARIO] [--name NAME]   launch a zero-subscription simulated worker in tmux
   agentsec lesson TYPE SITUATION CORRECTION
   agentsec hook EVENT [NAME]            internal; called by Claude Code hooks
   agentsec watch [--timeout SECS] [--once]   an agy session's blocking watch: wait for one unread
@@ -177,9 +183,17 @@ from core.daemon import (  # noqa: E402
     AgentSecDaemon,
     DEFAULT_DAEMON_HOST,
     DEFAULT_DAEMON_PORT,
+    SessionConflictError,
     daemon_status,
+    launch_simulated_worker,
     stop_daemon,
 )
+from core.memory_engine import MemoryEngine  # noqa: E402
+from core.sim_agents import (  # noqa: E402
+    VALID_ENGINES as SIM_VALID_ENGINES,
+    VALID_SCENARIOS as SIM_VALID_SCENARIOS,
+)
+from core.user_insights import UserInsightsAnalyzer  # noqa: E402
 
 
 class _SelfView:
@@ -10300,11 +10314,52 @@ def _trim_snippet(line, max_len=MEMORY_SNIPPET_MAX):
     return s if len(s) <= max_len else s[:max(1, max_len - 1)].rstrip() + "…"
 
 
+def _memory_engine_for_cli():
+    """Resolve `MemoryEngine` for the active memory directory with graceful `HOME/memory` fallback."""
+    sec_mem = secretary_memory_dir()
+    if sec_mem.is_dir():
+        return MemoryEngine.from_memory_dir(sec_mem)
+    home_mem = HOME / "memory"
+    if home_mem.is_dir():
+        return MemoryEngine(HOME)
+    return MemoryEngine.from_memory_dir(sec_mem)
+
+
 def cmd_memory_search(args):
     limit = args.limit if args.limit is not None else MEMORY_SEARCH_LIMIT_DEFAULT
     if limit < 0:
         sys.exit(tr(f"无效的 --limit 参数：{limit}（需要 >= 0，0 表示不限）",
                     f"invalid --limit value: {limit} (expected >= 0; 0 = all)"))
+    use_v2 = bool(getattr(args, "v2", False) or getattr(args, "project", None) or getattr(args, "type", None))
+    if use_v2:
+        eng = _memory_engine_for_cli()
+        q_text = " ".join(args.query or []).strip()
+        proj = getattr(args, "project", None) or ""
+        mtype = getattr(args, "type", None) or ""
+        items = eng.search(query=q_text, project=proj, mem_type=mtype, limit=limit if limit > 0 else 200)
+        if args.json:
+            print(json.dumps({
+                "dir": str(eng.memory_dir),
+                "engine": "v2",
+                "total": len(items),
+                "shown": len(items),
+                "matches": items,
+                "items": items,
+            }, ensure_ascii=False, indent=2))
+            return
+        if not items:
+            print(tr("未找到匹配的记忆。", "No matching memory entries."))
+            return
+        print(tr(f"命中 {len(items)} 条记忆 [v2]（{eng.memory_dir}）：",
+                 f"{len(items)} memory matches [v2] ({eng.memory_dir}):"))
+        for it in items:
+            score_s = f" (score={it['score']:.2f})" if it.get("score") else ""
+            tags_s = f" [{', '.join(it['tags'])}]" if it.get("tags") else ""
+            print(f"- [{it['type']}] {it['file']} — {it['title']}{tags_s}{score_s}")
+            if it.get("excerpt"):
+                print(f"  > {it['excerpt']}")
+        return
+
     mem_dir = secretary_memory_dir()
     if not mem_dir.is_dir():
         if args.json:
@@ -10396,8 +10451,167 @@ def cmd_memory_search(args):
             print(f"  > {snip}")
 
 
+def cmd_memory_doctor(args):
+    eng = _memory_engine_for_cli()
+    health = eng.inspect_health()
+    if args.json:
+        print(json.dumps({"dir": str(eng.memory_dir), **health}, ensure_ascii=False, indent=2))
+        return
+    orphans = health["orphans"]
+    broken = health["broken_links"]
+    dups = health["duplicates"]
+    print(tr(f"记忆库健康检查（{eng.memory_dir}）：", f"Memory Health Check ({eng.memory_dir}):"))
+    print(tr(
+        f"- 总条目：{health['total']}（已索引 {health['indexed']} / 孤儿 {len(orphans)}）",
+        f"- Total entries: {health['total']} (indexed {health['indexed']} / orphans {len(orphans)})",
+    ))
+    print(tr(f"- 断链数：{len(broken)}", f"- Broken links: {len(broken)}"))
+    print(tr(f"- 近似重复对：{len(dups)}", f"- Near-duplicate pairs: {len(dups)}"))
+    if orphans:
+        print(tr("\n孤儿文件（未收录进 INDEX.md）：", "\nOrphan files (not listed in INDEX.md):"))
+        for f in orphans:
+            print(f"  - {f}")
+    if broken:
+        print(tr("\n断链详情：", "\nBroken links:"))
+        for b in broken:
+            print(f"  - {b['source']} -> {b['target']} ({b['kind']})")
+    if dups:
+        print(tr("\n近似重复提醒：", "\nNear-duplicate candidates:"))
+        for d in dups:
+            f1, f2 = d["files"][0], d["files"][1]
+            print(f"  - {f1} <-> {f2} (similarity={d['similarity']:.2f})")
+    if orphans or broken:
+        print(tr(
+            "\n建议执行 `agentsec memory rebuild --dry-run` 预览规范化索引修复。",
+            "\nTip: run `agentsec memory rebuild --dry-run` to preview lossless index repair.",
+        ))
+
+
+def cmd_memory_brief(args):
+    top_k = getattr(args, "top_k", 5)
+    if top_k < 0:
+        sys.exit(tr(f"无效的 --top-k 参数：{top_k}（需要 >= 0）",
+                    f"invalid --top-k value: {top_k} (expected >= 0)"))
+    eng = _memory_engine_for_cli()
+    prompt_text = " ".join(args.prompt or []).strip()
+    brief = eng.build_project_brief(args.project_dir, prompt=prompt_text, top_k=top_k)
+    if args.json:
+        print(json.dumps(brief, ensure_ascii=False, indent=2))
+        return
+    if brief["markdown_brief"]:
+        print(brief["markdown_brief"])
+    else:
+        print(tr(f"未找到与项目 {args.project_dir} 匹配的高信号记忆。",
+                 f"No high-signal memories matched project {args.project_dir}."))
+
+
+def cmd_memory_rebuild(args):
+    eng = _memory_engine_for_cli()
+    try:
+        res = eng.rebuild_index(dry_run=bool(args.dry_run), backup=not bool(getattr(args, "no_backup", False)))
+    except ValueError as exc:
+        sys.exit(f"agentsec memory rebuild: {exc}")
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+    mode = tr("预览（--dry-run，未写入）", "dry-run (no files written)") if res["dry_run"] else tr("已重建", "rebuilt")
+    status = tr("有变更", "changed") if res["changed"] else tr("无变更", "unchanged")
+    print(tr(
+        f"记忆索引{mode}（{status}）：共索引 {res['total_indexed']} 条，收录孤儿 {len(res['added_orphans'])} 条，清理断链 {len(res['removed_broken'])} 条。",
+        f"Memory index {mode} ({status}): {res['total_indexed']} indexed, {len(res['added_orphans'])} orphans adopted, {len(res['removed_broken'])} broken links removed.",
+    ))
+    print(f"- index: {res['index_path']}")
+    if res.get("backup_path"):
+        print(f"- backup: {res['backup_path']}")
+    if res["dry_run"] and res["changed"] and res.get("rendered"):
+        print("\n" + res["rendered"].rstrip())
+
+
 def cmd_memory(args):
-    {"search": cmd_memory_search}[args.action](args)
+    {
+        "search": cmd_memory_search,
+        "doctor": cmd_memory_doctor,
+        "brief": cmd_memory_brief,
+        "rebuild": cmd_memory_rebuild,
+    }[args.action](args)
+
+
+def cmd_insights(args):
+    analyzer = UserInsightsAnalyzer(HOME)
+    data = analyzer.analyze(persist=True)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return
+    prof = data["profile"]
+    act = data["activity"]
+    recs = data.get("recommendations") or []
+    print(tr(f"用户沟通画像与注意力洞察（{data['generated_at']}）",
+             f"User Communication & Attention Insights ({data['generated_at']})"))
+    print(tr(
+        f"- 沟通简洁度：{prof['brevity_level']}（平均 {prof['avg_prompt_chars']} 字/条）",
+        f"- Brevity: {prof['brevity_level']} (avg {prof['avg_prompt_chars']} chars/prompt)",
+    ))
+    print(tr(
+        f"- 决策偏好：自动决策/委托率 {prof['auto_decide_rate']:.0%} · 推荐方案采纳率 {prof['recommend_adopt_rate']:.0%}",
+        f"- Decision style: auto-decide {prof['auto_decide_rate']:.0%}, recommend-adopt {prof['recommend_adopt_rate']:.0%}",
+    ))
+    print(tr(
+        f"- 注意力杠杆：{act['attention_leverage']}x（总任务 {act['total_tasks']} · 自主 {act['autonomous_ratio']:.0%} / 讨论 {act['discuss_ratio']:.0%}）",
+        f"- Attention leverage: {act['attention_leverage']}x ({act['total_tasks']} tasks · {act['autonomous_ratio']:.0%} autonomous / {act['discuss_ratio']:.0%} discuss)",
+    ))
+    if prof.get("code_switching_terms"):
+        print(tr(
+            f"- 高频技术术语：{', '.join(prof['code_switching_terms'][:8])}",
+            f"- Code-switching terms: {', '.join(prof['code_switching_terms'][:8])}",
+        ))
+    if act.get("top_projects"):
+        top_p = ", ".join(f"{p['project']}({p['count']})" for p in act["top_projects"][:5])
+        print(tr(f"- 主要项目：{top_p}", f"- Top projects: {top_p}"))
+    if act.get("peak_hours"):
+        peaks = ", ".join(f"{int(h['hour']):02d}:00({h['count']})" for h in act["peak_hours"])
+        print(tr(f"- 活跃高峰：{peaks}", f"- Peak hours: {peaks}"))
+    if prof.get("preferred_style"):
+        print(tr("\n偏好风格：", "\nPreferred style:"))
+        for item in prof["preferred_style"][:4]:
+            print(f"  - {item}")
+    if prof.get("anti_patterns"):
+        print(tr("\n硬禁区 / 避免事项：", "\nAnti-patterns:"))
+        for item in prof["anti_patterns"][:4]:
+            print(f"  - {item}")
+    if recs:
+        print(tr("\n优化建议：", "\nRecommendations:"))
+        for rec in recs[:5]:
+            print(f"  - {rec}")
+    print(tr(f"\n完整报告：{data['report_path']}", f"\nFull report: {data['report_path']}"))
+    print(tr(f"画像 JSON：{analyzer.profile_path}", f"Profile JSON: {analyzer.profile_path}"))
+
+
+def cmd_sim(args):
+    cfg = config()
+    tmux_sess = str(cfg.get("tmux_session") or "agentsec")
+    tmux_sock = getattr(args, "socket", None) or os.environ.get("AGENTSEC_SIM_TMUX_SOCKET") or cfg.get("tmux_socket")
+    try:
+        res = launch_simulated_worker(
+            HOME,
+            engine=args.engine,
+            scenario=args.scenario,
+            name=getattr(args, "name", None),
+            task=getattr(args, "task", None),
+            tmux_session=tmux_sess,
+            tmux_socket=tmux_sock,
+        )
+    except (ValueError, SessionConflictError, RuntimeError) as exc:
+        sys.exit(f"agentsec sim: {exc}")
+    if getattr(args, "json", False):
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+    print(tr(
+        f"已启动零订阅模拟 worker：{res['session']}（engine={res['engine']}, scenario={res['scenario']}）",
+        f"Simulated worker started: {res['session']} (engine={res['engine']}, scenario={res['scenario']})",
+    ))
+    sock_flag = f"-L {shlex.quote(str(tmux_sock))} " if tmux_sock else ""
+    print(f"- tmux: {res['tmux_session']}:{res['session']} ({res.get('window') or '-'} / {res.get('pane_id') or '-'})")
+    print(f"- attach: tmux {sock_flag}attach -t {shlex.quote(res['tmux_session'])}:{shlex.quote(res['session'])}")
 
 
 def history_file(date, name, previous):
@@ -16601,14 +16815,41 @@ def main():
     hr = hist_sub.add_parser("reindex", help="rebuild monthly history/YYYY-MM/INDEX.md shards and top-level hot window")
     hr.add_argument("--no-backup", action="store_true", help="skip backing up previous top-level history/INDEX.md")
     hr.add_argument("--json", action="store_true", help="output structured JSON")
-    s = sub.add_parser("memory", help="search secretary memory files")
+    s = sub.add_parser("memory", help="search, audit, brief, or rebuild secretary memory")
     s.set_defaults(fn=cmd_memory)
     mem_sub = s.add_subparsers(dest="action", required=True)
     ms = mem_sub.add_parser("search", help="search memory/INDEX.md and memory/*.md")
-    ms.add_argument("query", nargs="+", help="case-insensitive AND keywords")
+    ms.add_argument("query", nargs="+", help="search keywords")
+    ms.add_argument("--v2", action="store_true", help="use MemoryEngine v2 hybrid BM25 + 1-hop graph ranking")
+    ms.add_argument("--project", help="filter/boost by project name (enables v2 search)")
+    ms.add_argument("--type", help="filter by memory type e.g. feedback|project|architecture (enables v2 search)")
     ms.add_argument("--limit", type=int, default=MEMORY_SEARCH_LIMIT_DEFAULT, metavar="N",
                     help=f"max results to show (default {MEMORY_SEARCH_LIMIT_DEFAULT}; 0 = all)")
     ms.add_argument("--json", action="store_true", help="output structured JSON")
+    md = mem_sub.add_parser("doctor", help="audit memory health (orphans, broken links, near-duplicates)")
+    md.add_argument("--json", action="store_true", help="output structured JSON")
+    mb = mem_sub.add_parser("brief", help="build a high-signal project memory brief for worker dispatch")
+    mb.add_argument("project_dir", help="project directory or name")
+    mb.add_argument("prompt", nargs="*", help="optional task prompt keywords")
+    mb.add_argument("--top-k", dest="top_k", type=int, default=5, metavar="N",
+                    help="max memories to include (default 5)")
+    mb.add_argument("--json", action="store_true", help="output structured JSON")
+    mr = mem_sub.add_parser("rebuild", help="losslessly rebuild canonical memory/INDEX.md")
+    mr.add_argument("--dry-run", action="store_true", help="preview changes without modifying INDEX.md")
+    mr.add_argument("--no-backup", action="store_true", help="skip creating timestamped INDEX.md.bak backup")
+    mr.add_argument("--json", action="store_true", help="output structured JSON")
+    s = sub.add_parser("insights", help="analyze user communication habits & attention efficiency")
+    s.add_argument("--json", action="store_true", help="output structured JSON")
+    s.set_defaults(fn=cmd_insights)
+    s = sub.add_parser("sim", help="launch a zero-subscription simulated worker in tmux")
+    s.add_argument("engine", choices=list(SIM_VALID_ENGINES), help="simulated CLI engine (claude|agy|codex|cursor)")
+    s.add_argument("scenario", nargs="?", default="normal_lifecycle", choices=list(SIM_VALID_SCENARIOS),
+                   help="simulation scenario (default: normal_lifecycle)")
+    s.add_argument("--name", help="custom worker session name (auto-generated if omitted)")
+    s.add_argument("--task", help="optional task prompt for the simulated worker")
+    s.add_argument("--socket", help="optional isolated tmux -L socket name")
+    s.add_argument("--json", action="store_true", help="output structured JSON")
+    s.set_defaults(fn=cmd_sim)
     s = sub.add_parser("lesson"); s.add_argument("type"); s.add_argument("situation")
     s.add_argument("correction"); s.set_defaults(fn=cmd_lesson)
     s = sub.add_parser("hook"); s.add_argument("event", choices=HOOKS); s.add_argument("name", nargs="?")
