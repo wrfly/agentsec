@@ -90,7 +90,7 @@ export interface DecisionOption {
 export interface DecisionItem {
   id: string;
   number: number;
-  status: 'pending' | 'answered';
+  status: 'pending' | 'todo' | 'doing' | 'answered';
   section?: string;
   question: string;
   details: string[];
@@ -428,6 +428,7 @@ export type MemoryType =
 export interface MemoryItem {
   name: string;
   file: string;
+  path?: string;
   title: string;
   description: string;
   type: MemoryType;
@@ -437,6 +438,15 @@ export interface MemoryItem {
   score?: number;
   excerpt?: string;
   content?: string;
+  body?: string;
+}
+
+export interface MemoryItemContentResponse {
+  file?: string;
+  path?: string;
+  content?: string;
+  body?: string;
+  item?: MemoryItem;
 }
 
 export interface MemoryDuplicatePair {
@@ -447,11 +457,17 @@ export interface MemoryDuplicatePair {
   reason?: string;
 }
 
+export interface MemoryBrokenLink {
+  source: string;
+  target: string;
+  kind?: string;
+}
+
 export interface MemoryHealth {
   total: number;
   indexed: number;
   orphans: number | string[];
-  broken_links: number | string[];
+  broken_links: number | Array<string | MemoryBrokenLink>;
   duplicates: number | string[] | MemoryDuplicatePair[];
 }
 
@@ -515,7 +531,7 @@ export interface InsightsActivity {
   discuss_ratio: number;
   attention_leverage: number;
   top_projects: InsightsProjectStat[] | Record<string, number>;
-  peak_hours: InsightsHourStat[] | Record<string, number>;
+  peak_hours: Array<InsightsHourStat | number> | Record<string, number>;
 }
 
 export interface InsightsResponse {

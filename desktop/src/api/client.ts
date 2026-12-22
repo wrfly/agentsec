@@ -7,6 +7,7 @@ import type {
   InsightsResponse,
   MemoryBriefRequest,
   MemoryBriefResponse,
+  MemoryItemContentResponse,
   MemoryListResponse,
   MemoryQueryParams,
   ReminderItem,
@@ -76,6 +77,7 @@ export interface DaemonClient {
   submitReview(payload: ReviewSubmitPayload): Promise<{ ok: boolean; routed_to?: string }>;
   uploadAttachment(req: AttachmentUploadRequest): Promise<UploadedAttachment>;
   getMemory(params?: MemoryQueryParams): Promise<MemoryListResponse>;
+  getMemoryItem(file: string): Promise<MemoryItemContentResponse>;
   getMemoryBrief(req: MemoryBriefRequest): Promise<MemoryBriefResponse>;
   getInsights(): Promise<InsightsResponse>;
   runSimulation(req: SimRunRequest): Promise<SimRunResponse>;
@@ -354,6 +356,13 @@ export class HttpDaemonClient implements DaemonClient {
     if (params?.type) qs.set('type', params.type);
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return this.request<MemoryListResponse>('GET', `/api/memory${suffix}`);
+  }
+
+  async getMemoryItem(file: string): Promise<MemoryItemContentResponse> {
+    return this.request<MemoryItemContentResponse>(
+      'GET',
+      `/api/memory/item?file=${encodeURIComponent(file)}`,
+    );
   }
 
   async getMemoryBrief(req: MemoryBriefRequest): Promise<MemoryBriefResponse> {

@@ -7,6 +7,7 @@ import type {
   MemoryBriefRequest,
   MemoryBriefResponse,
   MemoryItem,
+  MemoryItemContentResponse,
   MemoryListResponse,
   MemoryQueryParams,
   ReminderItem,
@@ -25,7 +26,7 @@ import type {
   WorkerControlAction,
   WsEventMessage,
 } from '../types/protocol';
-import type { DaemonClient, PtyStreamHandle } from './client';
+import { DaemonHttpError, type DaemonClient, type PtyStreamHandle } from './client';
 
 export const DEMO_SERVER_PROFILES: ServerProfile[] = [
   {
@@ -1503,6 +1504,30 @@ export class MockServerAdapter implements DaemonClient {
       },
       categories,
     };
+  }
+
+  async getMemoryItem(file: string): Promise<MemoryItemContentResponse> {
+    const direct = this.data.filesByPath[file];
+    if (direct !== undefined) {
+      return { file, content: direct };
+    }
+    const base = file.split('/').pop() || file;
+    const stem = base.replace(/\.md$/i, '').toLowerCase();
+    const matched = this.data.memories.find((m) => {
+      const mBase = m.file.split('/').pop() || m.file;
+      const mStem = mBase.replace(/\.md$/i, '').toLowerCase();
+      return m.file === file || mBase === base || mStem === stem || m.name.toLowerCase() === stem;
+    });
+    if (matched) {
+      const content =
+        matched.content ??
+        matched.body ??
+        this.data.filesByPath[matched.file] ??
+        matched.excerpt ??
+        matched.description;
+      return { file: matched.file, content };
+    }
+    throw new DaemonHttpError(404, `/api/memory/item?file=${encodeURIComponent(file)}`, 'Not Found');
   }
 
   async getMemoryBrief(req: MemoryBriefRequest): Promise<MemoryBriefResponse> {

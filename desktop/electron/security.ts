@@ -1,14 +1,6 @@
-export function isSafeExternalHttpUrl(urlString: string): boolean {
-  if (typeof urlString !== 'string' || !urlString.trim()) {
-    return false;
-  }
-  try {
-    const parsed = new URL(urlString);
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
-  } catch {
-    return false;
-  }
-}
+import { isSafeExternalHttpUrl } from '../src/utils/url';
+
+export { isSafeExternalHttpUrl };
 
 export function resolveDevServerOrigin(devUrl?: string): string | null {
   if (!devUrl) return null;
@@ -50,7 +42,7 @@ export function handleWebContentsNavigation(
   }
   event.preventDefault();
   if (isSafeExternalHttpUrl(targetUrl)) {
-    void openExternal(targetUrl);
+    void Promise.resolve(openExternal(targetUrl)).catch(() => {});
   }
 }
 

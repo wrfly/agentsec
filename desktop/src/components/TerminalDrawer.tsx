@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Columns2, PanelBottom, Terminal as TerminalIcon, X } from 'lucide-react';
 import { getDesktopBridge } from '../api/bridge';
+import { isSafeExternalHttpUrl } from '../utils/url';
 import {
   getDaemonClient,
   useWorkbenchStore,
@@ -58,7 +59,9 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
       term.loadAddon(fitAddon);
       term.loadAddon(
         new WebLinksAddon((_ev, uri) => {
-          void getDesktopBridge().openExternal(uri);
+          if (isSafeExternalHttpUrl(uri)) {
+            void getDesktopBridge().openExternal(uri).catch(() => {});
+          }
         }),
       );
       term.open(mountRef.current);

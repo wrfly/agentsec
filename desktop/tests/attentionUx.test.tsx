@@ -2,8 +2,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { App } from '../src/App';
 import { DaemonHttpError, HttpDaemonClient } from '../src/api/client';
+import {
+  matchesMemoryTarget,
+  normalizeHourStats,
+} from '../src/components/MemoryInsightsDrawer';
 import { useReviewStore } from '../src/review/reviewStore';
-import { getDaemonClient, useWorkbenchStore } from '../src/store/workbenchStore';
+import {
+  getDaemonClient,
+  isClosableDoneWorker,
+  sessionCacheKey,
+  useWorkbenchStore,
+} from '../src/store/workbenchStore';
+import type { MemoryItem, SessionSummary, SessionTurnsResponse } from '../src/types/protocol';
+import { isSafeExternalHttpUrl } from '../src/utils/url';
 
 describe('Attention UX, Memory v2, Insights & Zero-Sub Sim Sandbox', () => {
   beforeEach(() => {
@@ -300,6 +311,15 @@ describe('Attention UX, Memory v2, Insights & Zero-Sub Sim Sandbox', () => {
       }),
     );
 
+    await client.getMemoryItem('notes/feedback-attention-first.md');
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      'http://127.0.0.1:17830/api/memory/item?file=notes%2Ffeedback-attention-first.md',
+      expect.objectContaining({
+        method: 'GET',
+        headers: expect.objectContaining({ Authorization: 'Bearer secret-token' }),
+      }),
+    );
+
     await client.getMemoryBrief({
       project_dir: '/home/dev/github/claudesec',
       prompt: 'attention bar',
@@ -339,5 +359,542 @@ describe('Attention UX, Memory v2, Insights & Zero-Sub Sim Sandbox', () => {
         }),
       }),
     );
+  });
+
+  // ---------- rv-as45 Regression Tests ----------
+
+  it('Close DONE strictly guards against discussing, pending_dialog, turnsCache dialog, unresolved decisions, active/dialog children, and secretary (rv-as45 #1)', async () => {
+    const baseWorker = (overrides: Partial<SessionSummary>): SessionSummary => ({
+      name: 'w-clean',
+      role: 'worker',
+      engine: 'claude',
+      status: 'done',
+      raw_state: 'DONE',
+      dir: '/tmp/repo',
+      ...overrides,
+    });
+
+    const dialogObj = {
+      kind: 'permission',
+      title: 'Allow Bash?',
+      command_or_detail: 'rm -rf /tmp/x',
+      options: [{ label: 'Approve', keys: ['1'] }],
+    };
+
+    const secretaryDone: SessionSummary = {
+      name: 'secretary',
+      role: 'secretary',
+      engine: 'agy',
+      status: 'done',
+      raw_state: 'DONE',
+      dir: '/tmp/repo',
+    };
+    const secretaryMasquerade = baseWorker({ name: 'secretary', role: 'worker' });
+    const discussingWithRawDone = baseWorker({
+      name: 'w-discuss-raw',
+      status: 'discussing',
+      discuss: true,
+      raw_state: 'DONE',
+    });
+    const doneWithDiscussFlag = baseWorker({
+      name: 'w-done-discuss',
+      status: 'done',
+      discuss: true,
+    });
+    const dialogWithRawDone = baseWorker({
+      name: 'w-dialog-raw',
+      status: 'waiting_permission',
+      pending_dialog: true,
+      raw_state: 'DONE',
+    });
+    const doneWithPendingDialog = baseWorker({
+      name: 'w-done-dialog',
+      status: 'done',
+      pending_dialog: true,
+    });
+    const doneWithTurnsDialog = baseWorker({ name: 'w-turns-dialog' });
+    const doneWithTodoDecision = baseWorker({ name: 'w-todo-dec' });
+    const doneWithDoingDecision = baseWorker({ name: 'w-doing-dec' });
+    const doneWithAnsweredDecision = baseWorker({ name: 'w-answered-dec' });
+    const doneWithRunningChild = baseWorker({
+      name: 'w-parent-running',
+      children: ['w-child-running'],
+    });
+    const childRunning = baseWorker({
+      name: 'w-child-running',
+      status: 'running',
+      raw_state: 'RUNNING',
+      delegated_by: 'w-parent-running',
+    });
+    const doneWithDialogChild = baseWorker({
+      name: 'w-parent-child-dialog',
+      children: ['w-child-dialog'],
+    });
+    const childDialog = baseWorker({
+      name: 'w-child-dialog',
+      status: 'done',
+      pending_dialog: true,
+      delegated_by: 'w-parent-child-dialog',
+    });
+    const doneWithCleanChild = baseWorker({
+      name: 'w-parent-clean',
+      children: ['w-child-done'],
+    });
+    const childDone = baseWorker({
+      name: 'w-child-done',
+      status: 'done',
+      delegated_by: 'w-parent-clean',
+    });
+
+    const allSessions: SessionSummary[] = [
+      secretaryDone,
+      discussingWithRawDone,
+      doneWithDiscussFlag,
+      dialogWithRawDone,
+      doneWithPendingDialog,
+      doneWithTurnsDialog,
+      doneWithTodoDecision,
+      doneWithDoingDecision,
+      doneWithAnsweredDecision,
+      doneWithRunningChild,
+      childRunning,
+      doneWithDialogChild,
+      childDialog,
+      doneWithCleanChild,
+      childDone,
+    ];
+
+    const turnsCache: Record<string, SessionTurnsResponse> = {
+      [sessionCacheKey('srv-1', 'w-turns-dialog')]: {
+        session: 'w-turns-dialog',
+        engine: 'claude',
+        turns: [],
+        tui_state: { status: 'waiting_permission', prompt_dialog: dialogObj },
+      },
+    };
+
+    const decisions = [
+      {
+        id: 'd-todo',
+        number: 101,
+        status: 'todo' as const,
+        worker: 'w-todo-dec',
+        question: 'Proceed?',
+        details: [],
+        options: [],
+      },
+      {
+        id: 'd-doing',
+        number: 102,
+        status: 'doing' as const,
+        worker: 'w-doing-dec',
+        question: 'Review?',
+        details: [],
+        options: [],
+      },
+      {
+        id: 'd-ans',
+        number: 103,
+        status: 'answered' as const,
+        worker: 'w-answered-dec',
+        question: 'Done?',
+        details: [],
+        options: [],
+      },
+    ];
+
+    const ctx = { serverId: 'srv-1', turnsCache, decisions };
+
+    expect(isClosableDoneWorker(secretaryDone, allSessions, ctx)).toBe(false);
+    expect(isClosableDoneWorker(secretaryMasquerade, allSessions, ctx)).toBe(false);
+    expect(isClosableDoneWorker(discussingWithRawDone, allSessions, ctx)).toBe(false);
+    expect(isClosableDoneWorker(doneWithDiscussFlag, allSessions, ctx)).toBe(false);
+    expect(isClosableDoneWorker(dialogWithRawDone, allSessions, ctx)).toBe(false);
+    expect(isClosableDoneWorker(doneWithPendingDialog, allSessions, ctx)).toBe(false);
+    expect(isClosableDoneWorker(doneWithTurnsDialog, allSessions, ctx)).toBe(false);
+    expect(isClosableDoneWorker(doneWithTodoDecision, allSessions, ctx)).toBe(false);
+    expect(isClosableDoneWorker(doneWithDoingDecision, allSessions, ctx)).toBe(false);
+    expect(isClosableDoneWorker(doneWithRunningChild, allSessions, ctx)).toBe(false);
+    expect(isClosableDoneWorker(doneWithDialogChild, allSessions, ctx)).toBe(false);
+
+    // Clean DONE workers (and answered decision / done children) ARE closable
+    expect(isClosableDoneWorker(doneWithAnsweredDecision, allSessions, ctx)).toBe(true);
+    expect(isClosableDoneWorker(doneWithCleanChild, allSessions, ctx)).toBe(true);
+    expect(isClosableDoneWorker(childDone, allSessions, ctx)).toBe(true);
+
+    // Store-level closeDoneWorkers() integration check
+    await useWorkbenchStore.getState().enterDemoMode();
+    const client = getDaemonClient('demo-syd')!;
+    const controlSpy = vi.spyOn(client, 'controlSession');
+
+    const sydEntry = useWorkbenchStore.getState().servers['demo-syd'];
+    useWorkbenchStore.setState((s) => ({
+      activeServerId: 'demo-syd',
+      servers: {
+        ...s.servers,
+        'demo-syd': {
+          ...sydEntry,
+          state: {
+            ...sydEntry.state!,
+            sessions: [
+              ...sydEntry.state!.sessions,
+              discussingWithRawDone,
+              dialogWithRawDone,
+              doneWithTurnsDialog,
+            ],
+          },
+        },
+      },
+      turnsCache: {
+        ...s.turnsCache,
+        [sessionCacheKey('demo-syd', 'w-turns-dialog')]: {
+          session: 'w-turns-dialog',
+          engine: 'claude',
+          turns: [],
+          tui_state: { status: 'waiting_permission', prompt_dialog: dialogObj },
+        },
+      },
+    }));
+
+    const closed = await useWorkbenchStore.getState().closeDoneWorkers();
+    // Only the clean demo DONE worker (as-lint-sweep) should be closed
+    expect(closed).toBe(1);
+    expect(controlSpy).toHaveBeenCalledTimes(1);
+    expect(controlSpy).toHaveBeenCalledWith('as-lint-sweep', 'close');
+  });
+
+  it('normalizeHourStats handles number[], {hour,count}[], Record, invalid values, and deduplicates hour keys (rv-as45 #2)', async () => {
+    // 1. Plain number[] format
+    expect(normalizeHourStats([21, 10, 14])).toEqual([
+      { hour: '10h', count: 1, hasCount: false },
+      { hour: '14h', count: 1, hasCount: false },
+      { hour: '21h', count: 1, hasCount: false },
+    ]);
+
+    // 2. Object {hour, count}[] format
+    expect(
+      normalizeHourStats([
+        { hour: 14, count: 12 },
+        { hour: 9, count: 5 },
+      ]),
+    ).toEqual([
+      { hour: '09h', count: 5, hasCount: true },
+      { hour: '14h', count: 12, hasCount: true },
+    ]);
+
+    // 3. Mixed array with nulls, NaN, out-of-range numbers, invalid objects, and duplicate hours
+    expect(
+      normalizeHourStats([
+        null,
+        undefined,
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        -1,
+        24,
+        10,
+        10,
+        { hour: 10, count: 8 },
+        { hour: 'bad', count: 3 },
+        { hour: 15, count: Number.NaN },
+        { hour: 15, count: -2 },
+        { hour: 15, count: 4 },
+        { hour: 15, count: 9 },
+      ]),
+    ).toEqual([
+      { hour: '10h', count: 8, hasCount: true },
+      { hour: '15h', count: 4, hasCount: true },
+    ]);
+
+    // 4. Record<string, number> with invalid entries
+    expect(
+      normalizeHourStats({
+        '9': 5,
+        '99': 1,
+        bad: 3,
+        '14': Number.NaN,
+        '21': 7,
+      }),
+    ).toEqual([
+      { hour: '09h', count: 5, hasCount: true },
+      { hour: '21h', count: 7, hasCount: true },
+    ]);
+
+    // 5. Render Insights tab with number[] peak_hours without crashing or duplicate keys
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: '并行战线总览' })).toBeInTheDocument();
+    });
+
+    const client = getDaemonClient('demo-syd')!;
+    const baseInsights = await client.getInsights();
+    vi.spyOn(client, 'getInsights').mockResolvedValue({
+      ...baseInsights,
+      activity: {
+        ...baseInsights.activity,
+        peak_hours: [10, 14, 21, 14, null as unknown as number, Number.NaN],
+      },
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '记忆与洞察' }));
+    const drawer = await screen.findByRole('dialog', { name: '记忆与洞察中心' });
+    fireEvent.click(within(drawer).getByRole('tab', { name: /注意力与沟通洞察/ }));
+
+    const chart = await within(drawer).findByLabelText('活跃时段条形图');
+    expect(within(chart).getByText('10h')).toBeInTheDocument();
+    expect(within(chart).getByText('14h')).toBeInTheDocument();
+    expect(within(chart).getByText('21h')).toBeInTheDocument();
+    expect(within(chart).getAllByText('14h')).toHaveLength(1);
+  });
+
+  it('strictly restricts todo external links to http/https in AttentionTriageBar and RightInspector and catches openExternal errors (rv-as45 #3)', async () => {
+    expect(isSafeExternalHttpUrl('https://github.com/wrfly/agentsec/pull/45')).toBe(true);
+    expect(isSafeExternalHttpUrl('http://localhost:8080/docs')).toBe(true);
+    expect(isSafeExternalHttpUrl('javascript:alert(1)')).toBe(false);
+    expect(isSafeExternalHttpUrl('file:///etc/passwd')).toBe(false);
+    expect(isSafeExternalHttpUrl('data:text/html,<script>alert(1)</script>')).toBe(false);
+    expect(isSafeExternalHttpUrl('')).toBe(false);
+    expect(isSafeExternalHttpUrl(undefined)).toBe(false);
+
+    const openExternal = vi.fn().mockRejectedValue(new Error('desktop bridge failed'));
+    window.desktopBridge = {
+      isElectron: true,
+      getAppInfo: vi.fn(),
+      listServers: vi.fn(),
+      saveServer: vi.fn(),
+      removeServer: vi.fn(),
+      detectLocalDaemon: vi.fn(),
+      importSshConfig: vi.fn(),
+      connectServer: vi.fn(),
+      disconnectServer: vi.fn(),
+      readClipboardImage: vi.fn(),
+      writeClipboardText: vi.fn(),
+      pickFiles: vi.fn(),
+      showNotification: vi.fn(),
+      openExternal,
+      onNavigate: vi.fn(() => () => {}),
+    };
+
+    try {
+      render(<App />);
+      await waitFor(() => {
+        expect(screen.getByRole('region', { name: '注意力焦点栏' })).toBeInTheDocument();
+      });
+
+      const sydEntry = useWorkbenchStore.getState().servers['demo-syd'];
+      useWorkbenchStore.setState((s) => ({
+        servers: {
+          ...s.servers,
+          'demo-syd': {
+            ...sydEntry,
+            state: {
+              ...sydEntry.state!,
+              todos: [
+                {
+                  id: 't-safe',
+                  number: 51,
+                  text: 'Safe HTTPS Todo',
+                  url: 'https://github.com/wrfly/agentsec/pull/45',
+                  status: 'open',
+                },
+                {
+                  id: 't-js',
+                  number: 52,
+                  text: 'Malicious JS Todo',
+                  url: 'javascript:alert(1)',
+                  status: 'open',
+                },
+                {
+                  id: 't-file',
+                  number: 53,
+                  text: 'Malicious File Todo',
+                  url: 'file:///etc/passwd',
+                  status: 'open',
+                },
+              ],
+            },
+          },
+        },
+      }));
+
+      // RightInspector: only 1 safe link button rendered across the 3 todos
+      await waitFor(() => {
+        expect(screen.getByText('Malicious JS Todo')).toBeInTheDocument();
+      });
+      const inspectorLinks = screen.getAllByRole('button', { name: '打开外链' });
+      expect(inspectorLinks).toHaveLength(1);
+      fireEvent.click(inspectorLinks[0]);
+
+      // AttentionTriageBar: expand todos panel and verify only 1 safe link button is rendered
+      const triage = screen.getByRole('region', { name: '注意力焦点栏' });
+      fireEvent.click(within(triage).getByRole('button', { name: /待办事项\s*4/ }));
+      const todoPanel = await screen.findByRole('region', { name: '待办快速处理面板' });
+      const triageLinks = within(todoPanel).getAllByRole('button', { name: '打开外链' });
+      expect(triageLinks).toHaveLength(1);
+      fireEvent.click(triageLinks[0]);
+
+      await waitFor(() => {
+        expect(openExternal).toHaveBeenCalledTimes(2);
+      });
+      expect(openExternal).toHaveBeenNthCalledWith(
+        1,
+        'https://github.com/wrfly/agentsec/pull/45',
+      );
+      expect(openExternal).toHaveBeenNthCalledWith(
+        2,
+        'https://github.com/wrfly/agentsec/pull/45',
+      );
+    } finally {
+      delete window.desktopBridge;
+    }
+  });
+
+  it('supports [[wikilink]] file stem jumping, memory body loading fallbacks without red alerts, structured broken_links, and safe demo switch (rv-as45 #4)', async () => {
+    const sampleItem: MemoryItem = {
+      name: 'Display Name',
+      file: 'notes/Auth_Flow.md',
+      title: 'Authentication Architecture',
+      description: 'Auth overview',
+      type: 'architecture',
+      tags: ['auth'],
+      related: [],
+      updated_at: '2026-12-22T00:00:00Z',
+    };
+    expect(matchesMemoryTarget(sampleItem, 'auth_flow')).toBe(true);
+    expect(matchesMemoryTarget(sampleItem, 'AUTH_FLOW.md')).toBe(true);
+    expect(matchesMemoryTarget(sampleItem, 'notes/Auth_Flow.md')).toBe(true);
+    expect(matchesMemoryTarget(sampleItem, 'display name')).toBe(true);
+    expect(matchesMemoryTarget(sampleItem, 'authentication architecture')).toBe(true);
+    expect(matchesMemoryTarget(sampleItem, 'unrelated')).toBe(false);
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: '并行战线总览' })).toBeInTheDocument();
+    });
+
+    const client = getDaemonClient('demo-syd')!;
+    const memItems: MemoryItem[] = [
+      {
+        name: 'Entry A',
+        file: 'alpha-note.md',
+        title: 'Alpha Memory',
+        description: 'Alpha description',
+        type: 'project',
+        tags: ['alpha'],
+        related: ['beta_stem_only'],
+        updated_at: '2026-12-22T10:00:00Z',
+        body: 'Inline body linking to [[BETA_STEM_ONLY]] directly.',
+      },
+      {
+        name: 'Entry B',
+        file: 'sub/beta_stem_only.md',
+        path: '/home/dev/.agentsec/memory/beta_stem_only.md',
+        title: 'Beta Memory',
+        description: 'Beta description fallback',
+        excerpt: 'Beta excerpt fallback',
+        type: 'reference',
+        tags: ['beta'],
+        related: ['gamma_no_abs_path'],
+        updated_at: '2026-12-22T11:00:00Z',
+      },
+      {
+        name: 'Entry C',
+        file: 'gamma_no_abs_path.md',
+        title: 'Gamma Memory',
+        description: 'Gamma description text',
+        excerpt: 'Gamma excerpt text',
+        type: 'feedback',
+        tags: ['gamma'],
+        related: [],
+        updated_at: '2026-12-22T12:00:00Z',
+      },
+    ];
+
+    vi.spyOn(client, 'getMemory').mockResolvedValue({
+      items: memItems,
+      health: {
+        total: 3,
+        indexed: 3,
+        orphans: [],
+        broken_links: [
+          { source: 'alpha-note.md', target: 'missing.md', kind: 'wikilink' },
+          'legacy-broken.md',
+        ],
+        duplicates: 0,
+      },
+      categories: { project: 1, reference: 1, feedback: 1 },
+    });
+
+    const getMemoryItemSpy = vi
+      .spyOn(client, 'getMemoryItem')
+      .mockRejectedValue(new DaemonHttpError(404, '/api/memory/item', 'Not Found'));
+    const getFileContentSpy = vi
+      .spyOn(client, 'getFileContent')
+      .mockResolvedValue({
+        path: '/home/dev/.agentsec/memory/beta_stem_only.md',
+        content: 'Loaded via absolute path fallback! Link to [[gamma_no_abs_path]]',
+      });
+
+    fireEvent.click(screen.getByRole('button', { name: '记忆与洞察' }));
+    const drawer = await screen.findByRole('dialog', { name: '记忆与洞察中心' });
+
+    // 1. Entry A uses inline `body` without calling getMemoryItem/getFileContent
+    await waitFor(() => {
+      expect(within(drawer).getByText(/Inline body linking to/)).toBeInTheDocument();
+    });
+    expect(getMemoryItemSpy).not.toHaveBeenCalled();
+    expect(getFileContentSpy).not.toHaveBeenCalled();
+
+    // Structured broken_links array length (2) displayed cleanly
+    expect(within(drawer).getByText(/2 处断链/)).toBeInTheDocument();
+
+    // 2. Click [[BETA_STEM_ONLY]] -> matches Entry B via case-insensitive file stem!
+    // Entry B has no inline content; getMemoryItem returns 404 -> falls back to getFileContent(item.path)
+    fireEvent.click(within(drawer).getByRole('button', { name: /\[\[BETA_STEM_ONLY\]\]/ }));
+    await waitFor(() => {
+      expect(within(drawer).getByText(/Loaded via absolute path fallback!/)).toBeInTheDocument();
+    });
+    expect(getMemoryItemSpy).toHaveBeenCalledWith('sub/beta_stem_only.md');
+    expect(getFileContentSpy).toHaveBeenCalledWith('/home/dev/.agentsec/memory/beta_stem_only.md');
+
+    // 3. Click [[gamma_no_abs_path]] -> Entry C has NO absolute path; getMemoryItem returns 404
+    // Must NOT call getFileContent; must gracefully show description + excerpt with NO alert role
+    getFileContentSpy.mockClear();
+    const gammaLinks = within(drawer).getAllByRole('button', {
+      name: /\[\[gamma_no_abs_path\]\]/,
+    });
+    fireEvent.click(gammaLinks[0]);
+    const detailPane = within(drawer).getByLabelText('记忆详情阅读器');
+    await waitFor(() => {
+      expect(within(detailPane).getByText('Gamma description text')).toBeInTheDocument();
+      expect(within(detailPane).getByText('Gamma excerpt text')).toBeInTheDocument();
+    });
+    expect(getFileContentSpy).not.toHaveBeenCalled();
+    expect(within(drawer).queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('catches enterDemoMode rejection cleanly when switching to demo preview from 404 memory fallback (rv-as45 #4)', async () => {
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: '并行战线总览' })).toBeInTheDocument();
+    });
+
+    const client = getDaemonClient('demo-syd')!;
+    vi.spyOn(client, 'getMemory').mockRejectedValue(
+      new DaemonHttpError(404, '/api/memory', 'Not Found'),
+    );
+    const enterDemoSpy = vi
+      .spyOn(useWorkbenchStore.getState(), 'enterDemoMode')
+      .mockRejectedValueOnce(new Error('demo init failed'));
+
+    fireEvent.click(screen.getByRole('button', { name: '记忆与洞察' }));
+    const drawer = await screen.findByRole('dialog', { name: '记忆与洞察中心' });
+    const switchBtn = await within(drawer).findByRole('button', {
+      name: /切换演示数据预览/,
+    });
+    fireEvent.click(switchBtn);
+
+    await waitFor(() => {
+      expect(enterDemoSpy).toHaveBeenCalledTimes(1);
+    });
   });
 });

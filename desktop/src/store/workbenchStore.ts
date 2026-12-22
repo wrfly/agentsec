@@ -664,15 +664,29 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   async closeDoneWorkers() {
-    const { servers, serverOrder, activeServerId, selectedServerId, activeSessionName } =
-      get();
+    const {
+      servers,
+      serverOrder,
+      activeServerId,
+      selectedServerId,
+      activeSessionName,
+      turnsCache,
+    } = get();
     const visibleIds = activeServerId === 'all' ? serverOrder : [activeServerId];
     const targets: Array<{ serverId: string; sessionName: string }> = [];
 
     for (const sid of visibleIds) {
-      const sessions = servers[sid]?.state?.sessions ?? [];
+      const state = servers[sid]?.state;
+      const sessions = state?.sessions ?? [];
+      const decisions = state?.decisions ?? [];
       for (const sess of sessions) {
-        if (isClosableDoneWorker(sess, sessions)) {
+        if (
+          isClosableDoneWorker(sess, sessions, {
+            serverId: sid,
+            turnsCache,
+            decisions,
+          })
+        ) {
           targets.push({ serverId: sid, sessionName: sess.name });
         }
       }
@@ -1082,6 +1096,21 @@ export function isSessionBlockedOrPermission(
   return turnsResp?.tui_state?.status === 'waiting_permission';
 }
 
+const UNRESOLVED_DECISION_STATUSES = new Set(['pending', 'todo', 'doing']);
+
+function hasUnresolvedDecisionForWorker(
+  workerName: string,
+  decisions?: DaemonState['decisions'],
+): boolean {
+  return Boolean(
+    decisions?.some(
+      (d) =>
+        d.worker === workerName &&
+        UNRESOLVED_DECISION_STATUSES.has(String(d.status || '').toLowerCase()),
+    ),
+  );
+}
+
 export function isSessionNeedsFocus(
   session: SessionSummary,
   turnsResp?: SessionTurnsResponse,
@@ -1089,24 +1118,51 @@ export function isSessionNeedsFocus(
 ): boolean {
   if (isSessionBlockedOrPermission(session, turnsResp)) return true;
   if (session.status === 'needs_attention') return true;
-  if (
-    serverState?.decisions?.some(
-      (d) => d.status === 'pending' && d.worker === session.name,
-    )
-  ) {
+  if (hasUnresolvedDecisionForWorker(session.name, serverState?.decisions)) {
     return true;
   }
   return false;
 }
 
+export interface ClosableDoneContext {
+  serverId?: string;
+  turnsCache?: Record<string, SessionTurnsResponse>;
+  sessionTurns?: SessionTurnsResponse;
+  decisions?: DaemonState['decisions'];
+}
+
 export function isClosableDoneWorker(
   session: SessionSummary,
   allServerSessions: SessionSummary[],
+  context?: ClosableDoneContext,
 ): boolean {
-  if (session.role !== 'worker') return false;
+  if (session.role !== 'worker' || session.name === 'secretary') return false;
   const status = String(session.status || '').toLowerCase();
-  const raw = String(session.raw_state || '').toUpperCase();
-  if (status !== 'done' && raw !== 'DONE') return false;
+  if (status !== 'done') return false;
+  if (session.discuss) return false;
+  if (session.pending_dialog || session.prompt_dialog) return false;
+
+  const resolveTurns = (sName: string): SessionTurnsResponse | undefined => {
+    if (sName === session.name && context?.sessionTurns) {
+      return context.sessionTurns;
+    }
+    if (context?.turnsCache && context.serverId) {
+      return context.turnsCache[sessionCacheKey(context.serverId, sName)];
+    }
+    return undefined;
+  };
+
+  const selfTurns = resolveTurns(session.name);
+  if (
+    selfTurns?.tui_state?.prompt_dialog ||
+    selfTurns?.tui_state?.status === 'waiting_permission'
+  ) {
+    return false;
+  }
+
+  if (hasUnresolvedDecisionForWorker(session.name, context?.decisions)) {
+    return false;
+  }
 
   const activeStatuses = new Set([
     'running',
@@ -1115,12 +1171,33 @@ export function isClosableDoneWorker(
     'waiting_permission',
     'blocked',
   ]);
-  const childNames = new Set(session.children ?? []);
-  const hasActiveChildren = allServerSessions.some((other) => {
-    if (other.name === session.name) return false;
-    const isChild =
-      childNames.has(other.name) || other.delegated_by === session.name;
-    return isChild && activeStatuses.has(String(other.status || '').toLowerCase());
-  });
-  return !hasActiveChildren;
+  const visited = new Set<string>([session.name]);
+  const queue: SessionSummary[] = [session];
+
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    const childNames = new Set(current.children ?? []);
+    for (const other of allServerSessions) {
+      if (visited.has(other.name)) continue;
+      const isChild =
+        childNames.has(other.name) || other.delegated_by === current.name;
+      if (!isChild) continue;
+      visited.add(other.name);
+
+      const childStatus = String(other.status || '').toLowerCase();
+      const childTurns = resolveTurns(other.name);
+      if (
+        activeStatuses.has(childStatus) ||
+        other.discuss ||
+        other.pending_dialog ||
+        Boolean(other.prompt_dialog) ||
+        Boolean(childTurns?.tui_state?.prompt_dialog) ||
+        childTurns?.tui_state?.status === 'waiting_permission'
+      ) {
+        return false;
+      }
+      queue.push(other);
+    }
+  }
+  return true;
 }

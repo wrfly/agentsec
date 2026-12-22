@@ -17,6 +17,7 @@ import {
   sessionCacheKey,
   useWorkbenchStore,
 } from '../store/workbenchStore';
+import { isSafeExternalHttpUrl } from '../utils/url';
 
 type TriageSection = 'blocked' | 'decisions' | 'todos' | null;
 
@@ -402,13 +403,17 @@ export const AttentionTriageBar: React.FC = () => {
                   </div>
                 </div>
                 <div className="triage-card-actions">
-                  {item.url && (
+                  {isSafeExternalHttpUrl(item.url) && (
                     <button
                       type="button"
                       className="btn btn-ghost btn-sm"
-                      onClick={() =>
-                        void getDesktopBridge().openExternal(item.url!).catch(() => {})
-                      }
+                      onClick={() => {
+                        if (item.url && isSafeExternalHttpUrl(item.url)) {
+                          void getDesktopBridge()
+                            .openExternal(item.url.trim())
+                            .catch(() => {});
+                        }
+                      }}
                     >
                       <ExternalLink size={12} />
                       <span>打开外链</span>

@@ -80,13 +80,23 @@ export const SessionSidebar: React.FC = () => {
     let count = 0;
     const ids = activeServerId === 'all' ? serverOrder : [activeServerId];
     for (const sid of ids) {
-      const serverSessions = servers[sid]?.state?.sessions ?? [];
+      const state = servers[sid]?.state;
+      const serverSessions = state?.sessions ?? [];
+      const decisions = state?.decisions ?? [];
       for (const s of serverSessions) {
-        if (isClosableDoneWorker(s, serverSessions)) count += 1;
+        if (
+          isClosableDoneWorker(s, serverSessions, {
+            serverId: sid,
+            turnsCache,
+            decisions,
+          })
+        ) {
+          count += 1;
+        }
       }
     }
     return count;
-  }, [servers, serverOrder, activeServerId]);
+  }, [servers, serverOrder, activeServerId, turnsCache]);
 
   const flatSessions = useMemo(() => {
     if (!focusOnly) return allFlatSessions;

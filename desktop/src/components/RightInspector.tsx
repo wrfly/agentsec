@@ -20,6 +20,7 @@ import {
   sessionCacheKey,
   useWorkbenchStore,
 } from '../store/workbenchStore';
+import { isSafeExternalHttpUrl } from '../utils/url';
 
 function pad2(n: number): string {
   return String(n).padStart(2, '0');
@@ -396,12 +397,18 @@ export const RightInspector: React.FC = () => {
                   </strong>
                   {item.text}
                 </span>
-                {item.url && (
+                {isSafeExternalHttpUrl(item.url) && (
                   <button
                     type="button"
                     className="btn btn-ghost btn-sm"
                     style={{ alignSelf: 'flex-start', padding: '1px 4px', color: 'var(--accent)' }}
-                    onClick={() => void getDesktopBridge().openExternal(item.url!)}
+                    onClick={() => {
+                      if (item.url && isSafeExternalHttpUrl(item.url)) {
+                        void getDesktopBridge()
+                          .openExternal(item.url.trim())
+                          .catch(() => {});
+                      }
+                    }}
                   >
                     <ExternalLink size={11} />
                     <span>打开外链</span>

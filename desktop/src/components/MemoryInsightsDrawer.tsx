@@ -87,25 +87,122 @@ function normalizeCategoryStats(
     .sort((a, b) => b.count - a.count);
 }
 
-function normalizeHourStats(
-  raw: InsightsHourStat[] | Record<string, number> | undefined,
-): Array<{ hour: string; count: number }> {
-  if (!raw) return [];
-  if (Array.isArray(raw)) {
-    return raw.map((item) => ({
-      hour:
-        typeof item.hour === 'number'
-          ? `${String(item.hour).padStart(2, '0')}h`
-          : String(item.hour),
-      count: Number(item.count) || 0,
-    }));
+export interface NormalizedHourStat {
+  hour: string;
+  count: number;
+  hasCount: boolean;
+}
+
+function parseNormalizedHour(rawHour: unknown): string | null {
+  if (typeof rawHour === 'number') {
+    if (!Number.isInteger(rawHour) || rawHour < 0 || rawHour > 23) return null;
+    return `${String(rawHour).padStart(2, '0')}h`;
   }
-  return Object.entries(raw)
-    .map(([hour, count]) => ({
-      hour: /^\d+$/.test(hour) ? `${hour.padStart(2, '0')}h` : hour,
-      count: Number(count) || 0,
-    }))
-    .sort((a, b) => a.hour.localeCompare(b.hour));
+  if (typeof rawHour === 'string') {
+    const trimmed = rawHour.trim();
+    if (!trimmed) return null;
+    const m = trimmed.match(/^(\d{1,2})(?:h|:00)?$/i);
+    if (!m) return null;
+    const n = Number.parseInt(m[1], 10);
+    if (!Number.isInteger(n) || n < 0 || n > 23) return null;
+    return `${String(n).padStart(2, '0')}h`;
+  }
+  return null;
+}
+
+export function normalizeHourStats(
+  raw: Array<InsightsHourStat | number | null | undefined> | Record<string, number> | undefined,
+): NormalizedHourStat[] {
+  if (!raw) return [];
+  const deduped = new Map<string, NormalizedHourStat>();
+
+  const upsert = (hourKey: string, count: number, hasCount: boolean) => {
+    const existing = deduped.get(hourKey);
+    if (!existing) {
+      deduped.set(hourKey, { hour: hourKey, count, hasCount });
+      return;
+    }
+    if (!existing.hasCount && hasCount) {
+      deduped.set(hourKey, { hour: hourKey, count, hasCount });
+    }
+  };
+
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (item === null || item === undefined) continue;
+      if (typeof item === 'number' || typeof item === 'string') {
+        const hourKey = parseNormalizedHour(item);
+        if (hourKey) {
+          upsert(hourKey, 1, false);
+        }
+        continue;
+      }
+      if (typeof item === 'object') {
+        const hourKey = parseNormalizedHour((item as InsightsHourStat).hour);
+        if (!hourKey) continue;
+        const rawCount = (item as InsightsHourStat).count;
+        if (rawCount === undefined || rawCount === null) {
+          upsert(hourKey, 1, false);
+          continue;
+        }
+        const countNum = Number(rawCount);
+        if (!Number.isFinite(countNum) || countNum < 0) continue;
+        upsert(hourKey, countNum, true);
+      }
+    }
+  } else if (typeof raw === 'object') {
+    for (const [hour, rawCount] of Object.entries(raw)) {
+      const hourKey = parseNormalizedHour(hour);
+      if (!hourKey) continue;
+      const countNum = Number(rawCount);
+      if (!Number.isFinite(countNum) || countNum < 0) continue;
+      upsert(hourKey, countNum, true);
+    }
+  }
+
+  return Array.from(deduped.values()).sort((a, b) => a.hour.localeCompare(b.hour));
+}
+
+export function getMemoryFileStem(filePath: string): string {
+  const normalized = (filePath || '').trim().replace(/\\/g, '/');
+  const base = normalized.split('/').pop() || normalized;
+  return base.replace(/\.md$/i, '').trim().toLowerCase();
+}
+
+export function matchesMemoryTarget(item: MemoryItem, targetName: string): boolean {
+  const rawTarget = targetName.trim().toLowerCase();
+  if (!rawTarget) return false;
+  const noExtTarget = rawTarget.replace(/\.md$/i, '').trim();
+  const stemTarget = getMemoryFileStem(rawTarget);
+
+  const itemName = (item.name || '').trim().toLowerCase();
+  const itemTitle = (item.title || '').trim().toLowerCase();
+  const itemFile = (item.file || '').trim().toLowerCase();
+  const itemFileNoExt = itemFile.replace(/\.md$/i, '').trim();
+  const itemFileStem = getMemoryFileStem(item.file || '');
+
+  return (
+    itemName === rawTarget ||
+    itemName === noExtTarget ||
+    itemTitle === rawTarget ||
+    itemTitle === noExtTarget ||
+    itemFile === rawTarget ||
+    itemFileNoExt === noExtTarget ||
+    (itemFileStem.length > 0 && (itemFileStem === rawTarget || itemFileStem === stemTarget))
+  );
+}
+
+function isAbsoluteFilePath(filePath?: string): filePath is string {
+  return typeof filePath === 'string' && (/^\//.test(filePath) || /^[a-zA-Z]:[\\/]/.test(filePath));
+}
+
+function buildMemoryFallbackBody(item: MemoryItem): string {
+  const parts: string[] = [];
+  const desc = item.description?.trim();
+  const excerpt = item.excerpt?.trim();
+  if (desc) parts.push(desc);
+  if (excerpt && excerpt !== desc) parts.push(excerpt);
+  return parts.join('\n\n');
 }
 
 function renderContentWithWikiLinks(
@@ -278,28 +375,63 @@ export const MemoryInsightsDrawer: React.FC = () => {
   useEffect(() => {
     if (!memoryInsightsOpen || !selectedMemory || !effectiveServerId) {
       setSelectedBody('');
+      setLoadingBody(false);
       return;
     }
-    if (selectedMemory.content) {
-      setSelectedBody(selectedMemory.content);
+    const inlineBody = selectedMemory.content || selectedMemory.body;
+    if (inlineBody) {
+      setSelectedBody(inlineBody);
+      setLoadingBody(false);
       return;
     }
+    const fallbackBody = buildMemoryFallbackBody(selectedMemory);
     const client = getDaemonClient(effectiveServerId);
-    if (!client || !selectedMemory.file) {
-      setSelectedBody(selectedMemory.excerpt || selectedMemory.description || '');
+    if (!client || (!selectedMemory.file && !isAbsoluteFilePath(selectedMemory.path))) {
+      setSelectedBody(fallbackBody);
+      setLoadingBody(false);
       return;
     }
     let cancelled = false;
     setLoadingBody(true);
-    client
-      .getFileContent(selectedMemory.file)
-      .then((res) => {
-        if (!cancelled) setSelectedBody(res.content);
+
+    const loadBody = async (): Promise<string> => {
+      if (selectedMemory.file) {
+        try {
+          const itemResp = await client.getMemoryItem(selectedMemory.file);
+          const resolved =
+            itemResp.content ||
+            itemResp.body ||
+            itemResp.item?.content ||
+            itemResp.item?.body;
+          if (resolved) return resolved;
+        } catch (err) {
+          if (isNotFoundError(err) && isAbsoluteFilePath(selectedMemory.path)) {
+            try {
+              const fileResp = await client.getFileContent(selectedMemory.path);
+              if (fileResp.content) return fileResp.content;
+            } catch {
+              return fallbackBody;
+            }
+          }
+          return fallbackBody;
+        }
+      } else if (isAbsoluteFilePath(selectedMemory.path)) {
+        try {
+          const fileResp = await client.getFileContent(selectedMemory.path);
+          if (fileResp.content) return fileResp.content;
+        } catch {
+          return fallbackBody;
+        }
+      }
+      return fallbackBody;
+    };
+
+    void loadBody()
+      .then((content) => {
+        if (!cancelled) setSelectedBody(content);
       })
       .catch(() => {
-        if (!cancelled) {
-          setSelectedBody(selectedMemory.excerpt || selectedMemory.description || '');
-        }
+        if (!cancelled) setSelectedBody(fallbackBody);
       })
       .finally(() => {
         if (!cancelled) setLoadingBody(false);
@@ -324,12 +456,7 @@ export const MemoryInsightsDrawer: React.FC = () => {
 
   const handleJumpToMemory = useCallback(
     async (targetName: string) => {
-      const normalized = targetName.replace(/\.md$/i, '').trim().toLowerCase();
-      const currentMatch = memoryData?.items.find(
-        (m) =>
-          m.name.toLowerCase() === normalized ||
-          m.title.toLowerCase() === normalized,
-      );
+      const currentMatch = memoryData?.items.find((m) => matchesMemoryTarget(m, targetName));
       if (currentMatch) {
         setSelectedMemory(currentMatch);
         return;
@@ -341,11 +468,7 @@ export const MemoryInsightsDrawer: React.FC = () => {
       try {
         const fresh = await fetchMemory(effectiveServerId);
         setMemoryData(fresh);
-        const found = fresh.items.find(
-          (m) =>
-            m.name.toLowerCase() === normalized ||
-            m.title.toLowerCase() === normalized,
-        );
+        const found = fresh.items.find((m) => matchesMemoryTarget(m, targetName));
         if (found) {
           setSelectedMemory(found);
         }
@@ -512,9 +635,11 @@ export const MemoryInsightsDrawer: React.FC = () => {
                         type="button"
                         className="btn btn-sm btn-primary"
                         onClick={() => {
-                          void enterDemoMode().then(() => {
-                            setTargetServerId('demo-syd');
-                          });
+                          void enterDemoMode()
+                            .then(() => {
+                              setTargetServerId('demo-syd');
+                            })
+                            .catch(() => {});
                         }}
                       >
                         <Sparkles size={12} />
@@ -924,20 +1049,38 @@ export const MemoryInsightsDrawer: React.FC = () => {
                         </span>
                       </div>
                       <div className="vbar-chart" aria-label="活跃时段条形图">
-                        {hourStats.map((h) => (
-                          <div key={h.hour} className="vbar-col" title={`${h.hour}: ${h.count} 次`}>
-                            <span className="vbar-count mono">{h.count}</span>
-                            <div className="vbar-track">
-                              <div
-                                className="vbar-fill"
-                                style={{
-                                  height: `${Math.max(12, (h.count / maxHourCount) * 100)}%`,
-                                }}
-                              />
-                            </div>
-                            <span className="vbar-label mono">{h.hour}</span>
+                        {hourStats.length === 0 ? (
+                          <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                            暂无活跃时段数据
                           </div>
-                        ))}
+                        ) : (
+                          hourStats.map((h) => (
+                            <div
+                              key={h.hour}
+                              className="vbar-col"
+                              title={
+                                h.hasCount
+                                  ? `${h.hour}: ${h.count} 次`
+                                  : `${h.hour}: 活跃高峰时段`
+                              }
+                            >
+                              <span className="vbar-count mono">
+                                {h.hasCount ? h.count : '峰值'}
+                              </span>
+                              <div className="vbar-track">
+                                <div
+                                  className="vbar-fill"
+                                  style={{
+                                    height: h.hasCount
+                                      ? `${Math.max(12, (h.count / maxHourCount) * 100)}%`
+                                      : '75%',
+                                  }}
+                                />
+                              </div>
+                              <span className="vbar-label mono">{h.hour}</span>
+                            </div>
+                          ))
+                        )}
                       </div>
                     </div>
 
