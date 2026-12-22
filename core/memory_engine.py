@@ -23,6 +23,7 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 import threading
 import uuid
 from typing import Any, Iterator, Optional, Sequence, Union
@@ -110,10 +111,125 @@ def _is_forbidden_filename(name: str) -> bool:
     return name.strip().upper() in _FORBIDDEN_FILENAMES_UPPER
 
 
-def _atomic_write_text(path: Path, content: str, *, mode: int = 0o600) -> None:
+def _is_safe_regular_file(path: Path, base_dir: Path) -> bool:
+    """Return True iff `path` is a non-symlink regular file strictly inside `base_dir`
+    whose name and resolved target are never forbidden (e.g. `GEMINI.md`).
+    """
+    if _is_forbidden_filename(path.name):
+        return False
+    try:
+        if base_dir.is_symlink() or path.is_symlink():
+            return False
+    except OSError:
+        return False
+    try:
+        rel_parts = path.relative_to(base_dir).parts
+    except ValueError:
+        return False
+    if not rel_parts or ".." in rel_parts:
+        return False
+    cur = base_dir
+    for part in rel_parts[:-1]:
+        cur = cur / part
+        try:
+            if cur.is_symlink():
+                return False
+        except OSError:
+            return False
+    try:
+        resolved_base = base_dir.resolve()
+        resolved_path = path.resolve()
+    except OSError:
+        return False
+    if not resolved_path.is_relative_to(resolved_base):
+        return False
+    if _is_forbidden_filename(resolved_path.name):
+        return False
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode)
+
+
+def _safe_read_text_and_mtime(path: Path, base_dir: Path) -> Optional[tuple[str, float]]:
+    """Read UTF-8 text and mtime from a verified non-symlink regular file inside `base_dir`."""
+    if not _is_safe_regular_file(path, base_dir):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            return None
+        mtime = st.st_mtime
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        return None
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read(), mtime
+    except OSError:
+        return None
+
+
+def _safe_read_text(path: Path, base_dir: Path) -> Optional[str]:
+    res = _safe_read_text_and_mtime(path, base_dir)
+    return res[0] if res is not None else None
+
+
+def _sanitize_index_title(title: str, fallback: str = "") -> str:
+    """Sanitize a title for single-line `INDEX.md` link rendering.
+
+    Collapses CR/LF and runs of whitespace to single spaces and replaces
+    square brackets so `[title](file.md)` stays parseable by `MEMORY_LINK_RE`
+    in both `MemoryEngine` and `bin/agentsec`.
+    """
+    cleaned = " ".join(str(title or "").split())
+    cleaned = cleaned.replace("[", "(").replace("]", ")")
+    cleaned = " ".join(cleaned.split())
+    if cleaned:
+        return cleaned
+    fb = " ".join(str(fallback or "").split()).replace("[", "(").replace("]", ")")
+    return " ".join(fb.split()) or "untitled"
+
+
+def _atomic_write_text(
+    path: Path,
+    content: str,
+    *,
+    mode: int = 0o600,
+    base_dir: Optional[Path] = None,
+) -> None:
     if _is_forbidden_filename(path.name):
         raise ValueError(f"refusing to write forbidden file: {path.name!r}")
+    if path.is_symlink():
+        raise ValueError(f"refusing to write symlink target: {path}")
+    if base_dir is not None:
+        if base_dir.is_symlink():
+            raise ValueError(f"refusing to write inside symlinked directory: {base_dir}")
+        try:
+            rel_parts = path.relative_to(base_dir).parts
+        except ValueError as exc:
+            raise ValueError(f"refusing to write outside base_dir: {path}") from exc
+        if not rel_parts or ".." in rel_parts:
+            raise ValueError(f"refusing to write unsafe relative path: {path}")
+        cur = base_dir
+        for part in rel_parts[:-1]:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(f"refusing to traverse symlinked directory: {cur}")
     path.parent.mkdir(parents=True, exist_ok=True)
+    if base_dir is not None:
+        if not path.parent.resolve().is_relative_to(base_dir.resolve()):
+            raise ValueError(f"refusing to write outside resolved base_dir: {path}")
+        if path.exists() and _is_forbidden_filename(path.resolve().name):
+            raise ValueError(f"refusing to write resolved forbidden file: {path}")
     tmp = path.with_name(
         f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}.tmp"
     )
@@ -611,6 +727,8 @@ class MemoryEngine:
 
     @contextlib.contextmanager
     def _locked(self) -> Iterator[None]:
+        if self.memory_dir.is_symlink():
+            raise ValueError(f"refusing to lock symlinked memory_dir: {self.memory_dir}")
         self.memory_dir.mkdir(parents=True, exist_ok=True)
         resolved = self.memory_dir.resolve()
         with self._thread_lock:
@@ -629,7 +747,11 @@ class MemoryEngine:
                 finally:
                     depths[resolved] = depth
                 return
-            with open(self.lock_path, "a+", encoding="utf-8") as lock_fh:
+            if self.lock_path.is_symlink():
+                raise ValueError(f"refusing to open symlinked lock file: {self.lock_path}")
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            lock_fd = os.open(str(self.lock_path), flags, 0o600)
+            with os.fdopen(lock_fd, "a+", encoding="utf-8") as lock_fh:
                 _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_EX)
                 depths[resolved] = 1
                 try:
@@ -641,19 +763,16 @@ class MemoryEngine:
     # ---------- Loading, Parsing & Graph Construction ----------
 
     def _read_index_entries(self) -> tuple[dict[str, _IndexEntry], list[_IndexEntry]]:
-        """Parse `INDEX.md` and legacy `MEMORY.md` (strictly ignoring `GEMINI.md`)."""
+        """Parse `INDEX.md` and legacy `MEMORY.md` (strictly ignoring symlinks and `GEMINI.md`)."""
         by_file: dict[str, _IndexEntry] = {}
         all_entries: list[_IndexEntry] = []
-        if not self.memory_dir.is_dir():
+        if self.memory_dir.is_symlink() or not self.memory_dir.is_dir():
             return by_file, all_entries
 
         for idx_name in (INDEX_FILENAME, LEGACY_INDEX_FILENAME):
             idx_path = self.memory_dir / idx_name
-            if not idx_path.is_file():
-                continue
-            try:
-                text = idx_path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
+            text = _safe_read_text(idx_path, self.memory_dir)
+            if text is None:
                 continue
             for raw_line in text.splitlines():
                 s = raw_line.strip()
@@ -683,27 +802,24 @@ class MemoryEngine:
     def _load_corpus(self) -> tuple[list[MemoryDoc], dict[str, _IndexEntry], list[_IndexEntry], list[dict[str, str]]]:
         """Load all disk memories, build bidirectional graph, and collect broken links.
 
-        Never reads or touches `GEMINI.md`.
+        Never reads or touches symlinks, out-of-directory paths, or `GEMINI.md`.
         """
         index_by_file, all_index_entries = self._read_index_entries()
         docs: list[MemoryDoc] = []
         broken_links: list[dict[str, str]] = []
 
-        if not self.memory_dir.is_dir():
+        if self.memory_dir.is_symlink() or not self.memory_dir.is_dir():
             return docs, index_by_file, all_index_entries, broken_links
 
-        # Scan disk `*.md` files (excluding INDEX.md, MEMORY.md, GEMINI.md, hidden files)
+        # Scan disk `*.md` files (excluding symlinks, INDEX.md, MEMORY.md, GEMINI.md, hidden files)
         for path in sorted(self.memory_dir.glob("*.md")):
             name = path.name
             if name.startswith(".") or name in _INDEX_FILENAMES or _is_forbidden_filename(name):
                 continue
-            if not path.is_file():
+            loaded = _safe_read_text_and_mtime(path, self.memory_dir)
+            if loaded is None:
                 continue
-            try:
-                stat_res = path.stat()
-                text = path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
+            text, mtime = loaded
 
             fm, body = parse_frontmatter(text)
             idx_entry = index_by_file.get(name)
@@ -746,8 +862,8 @@ class MemoryEngine:
                 tags=tags,
                 scope=scope,
                 body=body,
-                mtime=stat_res.st_mtime,
-                updated_at=_iso_from_mtime(stat_res.st_mtime),
+                mtime=mtime,
+                updated_at=_iso_from_mtime(mtime),
                 raw_links=raw_links,
                 indexed=idx_entry is not None,
                 index_source=idx_entry.source if idx_entry else None,
@@ -950,11 +1066,10 @@ class MemoryEngine:
             for d in docs:
                 p_strength = self._project_match_strength(d, proj_aliases)
                 if p_strength > 0:
-                    if q_tokens:
+                    if q_clean:
+                        # Only boost documents that already matched the non-empty query
                         if base_scores[d.stem] > 0:
                             base_scores[d.stem] += p_strength * 0.6
-                        else:
-                            base_scores[d.stem] += p_strength * 0.25
                     else:
                         base_scores[d.stem] += p_strength * (1.25 if d.mem_type == "feedback" else 1.0)
 
@@ -1256,7 +1371,8 @@ class MemoryEngine:
     ) -> dict[str, Any]:
         """Atomically write a normalized memory `.md` file and idempotently update `INDEX.md`."""
         clean_slug = sanitize_slug(slug)
-        clean_title = str(title or "").strip() or clean_slug
+        clean_title = " ".join(str(title or "").split()) or clean_slug
+        index_title = _sanitize_index_title(clean_title, fallback=clean_slug)
         clean_summary = " ".join(str(summary or "").split())
         clean_type = str(mem_type or "feedback").strip().lower() or "feedback"
         clean_tags = _normalize_str_list(tags)
@@ -1292,10 +1408,18 @@ class MemoryEngine:
         else:
             content = "\n".join(fm_lines) + f"\n\n# {clean_title}\n"
 
-        index_line = f"- [{clean_title}]({filename}) — {clean_summary}" if clean_summary else f"- [{clean_title}]({filename})"
+        index_line = (
+            f"- [{index_title}]({filename}) — {clean_summary}"
+            if clean_summary
+            else f"- [{index_title}]({filename})"
+        )
 
         with self._locked():
-            _atomic_write_text(target_path, content)
+            if self.index_path.is_symlink():
+                raise ValueError(f"refusing to update symlinked index: {self.index_path}")
+            if target_path.is_symlink():
+                raise ValueError(f"refusing to overwrite symlinked memory file: {target_path}")
+            _atomic_write_text(target_path, content, base_dir=self.memory_dir)
             self._upsert_index_line(filename, index_line)
 
         return {
@@ -1312,9 +1436,16 @@ class MemoryEngine:
 
     def _upsert_index_line(self, filename: str, index_line: str) -> None:
         """Idempotently insert or update a single memory link line in `INDEX.md`."""
+        if self.memory_dir.is_symlink():
+            raise ValueError(f"refusing to update index inside symlinked memory_dir: {self.memory_dir}")
         idx_path = self.index_path
-        if idx_path.is_file():
-            existing = idx_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if idx_path.is_symlink():
+            raise ValueError(f"refusing to update symlinked index: {idx_path}")
+        if idx_path.exists():
+            raw_text = _safe_read_text(idx_path, self.memory_dir)
+            if raw_text is None:
+                raise ValueError(f"refusing to update unsafe index path: {idx_path}")
+            existing = raw_text.splitlines()
         else:
             existing = ["# Memory Index", ""]
 
@@ -1336,7 +1467,7 @@ class MemoryEngine:
             out.append(index_line)
 
         rendered = "\n".join(out).rstrip("\n") + "\n"
-        _atomic_write_text(idx_path, rendered)
+        _atomic_write_text(idx_path, rendered, base_dir=self.memory_dir)
 
     def rebuild_index(
         self,
@@ -1345,8 +1476,17 @@ class MemoryEngine:
         backup: bool = True,
     ) -> dict[str, Any]:
         """Losslessly rebuild `INDEX.md`, adopting orphans and pruning dead links."""
+        if self.memory_dir.is_symlink():
+            raise ValueError(f"refusing to rebuild index in symlinked memory_dir: {self.memory_dir}")
+        if self.index_path.is_symlink():
+            raise ValueError(f"refusing to rebuild symlinked index: {self.index_path}")
+        if self.index_path.exists() and not _is_safe_regular_file(self.index_path, self.memory_dir):
+            raise ValueError(f"refusing to rebuild unsafe index path: {self.index_path}")
+
         lock_ctx = contextlib.nullcontext() if (dry_run and not self.memory_dir.exists()) else self._locked()
         with lock_ctx:
+            if self.index_path.is_symlink():
+                raise ValueError(f"refusing to rebuild symlinked index: {self.index_path}")
             docs, _, all_index_entries, _ = self._load_corpus()
             disk_files = {d.file for d in docs}
 
@@ -1369,29 +1509,37 @@ class MemoryEngine:
                 lines.append(f"## {heading}")
                 lines.append("")
                 for d in sorted(by_type[mtype], key=lambda item: item.file):
+                    idx_title = _sanitize_index_title(d.title, fallback=d.stem)
                     desc = " ".join((d.description or "").split())
                     if desc:
-                        lines.append(f"- [{d.title}]({d.file}) — {desc}")
+                        lines.append(f"- [{idx_title}]({d.file}) — {desc}")
                     else:
-                        lines.append(f"- [{d.title}]({d.file})")
+                        lines.append(f"- [{idx_title}]({d.file})")
                 lines.append("")
 
             rendered = "\n".join(lines).rstrip("\n") + "\n"
-            prev_text = self.index_path.read_text(encoding="utf-8", errors="replace") if self.index_path.is_file() else ""
+            has_existing_index = self.index_path.exists()
+            if has_existing_index:
+                prev_loaded = _safe_read_text(self.index_path, self.memory_dir)
+                if prev_loaded is None:
+                    raise ValueError(f"refusing to read unsafe index path: {self.index_path}")
+                prev_text = prev_loaded
+            else:
+                prev_text = ""
             changed = rendered != prev_text
 
             backup_path: Optional[str] = None
             if not dry_run and changed:
-                if backup and self.index_path.is_file():
+                if backup and has_existing_index:
                     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
                     bak = self.memory_dir / f"{INDEX_FILENAME}.bak.{stamp}"
                     suffix = 2
-                    while bak.exists():
+                    while bak.exists() or bak.is_symlink():
                         bak = self.memory_dir / f"{INDEX_FILENAME}.bak.{stamp}.{suffix}"
                         suffix += 1
-                    _atomic_write_text(bak, prev_text)
+                    _atomic_write_text(bak, prev_text, base_dir=self.memory_dir)
                     backup_path = str(bak)
-                _atomic_write_text(self.index_path, rendered)
+                _atomic_write_text(self.index_path, rendered, base_dir=self.memory_dir)
 
             return {
                 "dry_run": bool(dry_run),

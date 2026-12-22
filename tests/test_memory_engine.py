@@ -14,6 +14,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from core.memory_engine import (
+    MEMORY_LINK_RE,
     MemoryEngine,
     body_shingles,
     parse_frontmatter,
@@ -453,6 +454,185 @@ class TestMemoryEngine(unittest.TestCase):
         self.assertEqual(len(brief["items"]), 3)
         self.assertTrue(any(it["file"] == "fb_global_strict.md" for it in brief["items"]))
         self.assertTrue(any(it["file"].startswith("proj_kfd_") for it in brief["items"]))
+
+    def test_symlink_attacks_and_gemini_escape_blocked(self) -> None:
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.mem_dir.mkdir(parents=True, exist_ok=True)
+
+        outside_dir = Path(self.tmp.name) / "outside"
+        outside_dir.mkdir(parents=True, exist_ok=True)
+        outside_secret = outside_dir / "secret.txt"
+        outside_secret_text = (
+            "---\nname: secret\ntitle: Outside Secret\ndescription: OUTSIDE_SECRET_SENTINEL\ntype: feedback\n---\n"
+            "OUTSIDE_SECRET_SENTINEL_BODY\n"
+        )
+        outside_secret.write_text(outside_secret_text, encoding="utf-8")
+
+        state_gemini = self.state_dir / "GEMINI.md"
+        gemini_text = (
+            "---\nname: gemini\ntitle: Gemini System\ndescription: GEMINI_ESCAPE_SENTINEL\ntype: feedback\n---\n"
+            "GEMINI_ESCAPE_SENTINEL_BODY\n"
+        )
+        state_gemini.write_text(gemini_text, encoding="utf-8")
+
+        self._write_raw(
+            "valid_note.md",
+            "---\nname: valid_note\ntitle: Valid Note\ndescription: Safe memory\ntype: reference\n---\nSafe body.\n",
+        )
+
+        # Attack 1 & 2: memory/leak_ext.md -> /outside/secret.txt and memory/leak_gemini.md -> ../GEMINI.md
+        (self.mem_dir / "leak_ext.md").symlink_to(outside_secret)
+        (self.mem_dir / "leak_gemini.md").symlink_to(Path("..") / "GEMINI.md")
+
+        self.assertEqual(self.engine.search("OUTSIDE_SECRET_SENTINEL"), [])
+        self.assertEqual(self.engine.search("GEMINI_ESCAPE_SENTINEL"), [])
+        cat = self.engine.query_catalog()
+        self.assertEqual([it["file"] for it in cat["items"]], ["valid_note.md"])
+        self.assertEqual(cat["health"]["total"], 1)
+        self.assertEqual(cat["health"]["orphans"], ["valid_note.md"])
+
+        rebuilt = self.engine.rebuild_index(dry_run=False, backup=False)
+        self.assertEqual(rebuilt["total_indexed"], 1)
+        idx_content = (self.mem_dir / "INDEX.md").read_text(encoding="utf-8")
+        self.assertIn("valid_note.md", idx_content)
+        self.assertNotIn("leak_ext.md", idx_content)
+        self.assertNotIn("leak_gemini.md", idx_content)
+        self.assertNotIn("OUTSIDE_SECRET_SENTINEL", idx_content)
+        self.assertNotIn("GEMINI_ESCAPE_SENTINEL", idx_content)
+
+        # record_memory must also refuse overwriting a symlinked memory file
+        with self.assertRaises(ValueError):
+            self.engine.record_memory("leak_ext", "Overwrite", "Attempt", "Body")
+        self.assertEqual(outside_secret.read_text(encoding="utf-8"), outside_secret_text)
+
+        # Attack 3: memory/INDEX.md -> /outside/secret.txt
+        (self.mem_dir / "INDEX.md").unlink()
+        outside_idx_secret = outside_dir / "secret_index.txt"
+        outside_idx_text = "- [Leaked Index](leaked_target.md) — SECRET_INDEX_SENTINEL\n"
+        outside_idx_secret.write_text(outside_idx_text, encoding="utf-8")
+        (self.mem_dir / "INDEX.md").symlink_to(outside_idx_secret)
+
+        # Reads must ignore symlinked INDEX.md (never leak into broken_links or search)
+        cat_sym_idx = self.engine.query_catalog()
+        self.assertEqual(cat_sym_idx["health"]["broken_links"], [])
+        self.assertEqual(cat_sym_idx["health"]["indexed"], 0)
+        self.assertEqual(self.engine.search("SECRET_INDEX_SENTINEL"), [])
+
+        # rebuild_index must refuse both dry_run and write/backup when INDEX.md is a symlink
+        with self.assertRaises(ValueError):
+            self.engine.rebuild_index(dry_run=True, backup=True)
+        with self.assertRaises(ValueError):
+            self.engine.rebuild_index(dry_run=False, backup=True)
+        self.assertEqual(list(self.mem_dir.glob("INDEX.md.bak.*")), [])
+        self.assertEqual(outside_idx_secret.read_text(encoding="utf-8"), outside_idx_text)
+
+        # record_memory must also refuse when INDEX.md is a symlink
+        with self.assertRaises(ValueError):
+            self.engine.record_memory("new_note", "New", "Summary", "Body")
+        self.assertFalse((self.mem_dir / "new_note.md").exists())
+        self.assertEqual(outside_idx_secret.read_text(encoding="utf-8"), outside_idx_text)
+        self.assertEqual(outside_secret.read_text(encoding="utf-8"), outside_secret_text)
+        self.assertEqual(state_gemini.read_text(encoding="utf-8"), gemini_text)
+
+    def test_search_non_empty_query_zero_match_does_not_return_project_only_docs(self) -> None:
+        self.engine.record_memory(
+            "proj_lodge_retry",
+            "AgentLodge Worker Retry",
+            "Configure exponential retry backoff for workers",
+            "When AgentLodge workers fail, apply exponential retry backoff.",
+            mem_type="project",
+            tags=["AgentLodge", "retry"],
+            scope="AgentLodge",
+        )
+        self.engine.record_memory(
+            "proj_other_retry",
+            "Other Service Retry",
+            "Configure exponential retry backoff for other service",
+            "When other service jobs fail, apply exponential retry backoff.",
+            mem_type="project",
+            tags=["other", "retry"],
+            scope="other",
+        )
+
+        # Non-empty query with zero textual/BM25 match must return [] even with project filter
+        self.assertEqual(
+            self.engine.search(query="totally_unrelated_xyz", project="AgentLodge"),
+            [],
+        )
+        self.assertEqual(
+            self.engine.search(query="!!!", project="AgentLodge"),
+            [],
+        )
+
+        # Empty query with project filter still returns project docs normally
+        proj_only = self.engine.search(query="", project="AgentLodge")
+        self.assertEqual([it["file"] for it in proj_only], ["proj_lodge_retry.md"])
+
+        # Non-empty matching query with project gets project boost on top of BM25
+        with_proj = self.engine.search(query="retry", project="AgentLodge")
+        without_proj = self.engine.search(query="retry")
+        self.assertEqual([it["file"] for it in with_proj], ["proj_lodge_retry.md"])
+        lodge_no_proj = next(it for it in without_proj if it["file"] == "proj_lodge_retry.md")
+        self.assertGreater(with_proj[0]["score"], lodge_no_proj["score"])
+
+    def test_index_title_sanitization_strips_newlines_and_brackets(self) -> None:
+        # 1. record_memory with CR/LF and square brackets in title
+        self.engine.record_memory(
+            "rule_multiline_title",
+            "Fix [P0]\r\nSymlink [Leak]\nGuard",
+            "Single\nline\rsummary",
+            "Detailed body.",
+            mem_type="feedback",
+        )
+        idx_lines = [
+            l for l in (self.mem_dir / "INDEX.md").read_text(encoding="utf-8").splitlines()
+            if l.startswith("- ")
+        ]
+        self.assertEqual(len(idx_lines), 1)
+        m = MEMORY_LINK_RE.match(idx_lines[0])
+        self.assertIsNotNone(m, f"INDEX line failed MEMORY_LINK_RE: {idx_lines[0]!r}")
+        assert m is not None
+        self.assertEqual(m.group(1), "Fix (P0) Symlink (Leak) Guard")
+        self.assertEqual(m.group(2), "rule_multiline_title.md")
+        self.assertEqual(m.group(3), "Single line summary")
+        self.assertEqual(self.engine.inspect_health()["orphans"], [])
+
+        # Idempotent re-record replaces the same line instead of duplicating
+        self.engine.record_memory(
+            "rule_multiline_title",
+            "Updated [v2]\nTitle",
+            "Updated summary",
+            "Updated body.",
+            mem_type="feedback",
+        )
+        idx_lines_after = [
+            l for l in (self.mem_dir / "INDEX.md").read_text(encoding="utf-8").splitlines()
+            if l.startswith("- ")
+        ]
+        self.assertEqual(len(idx_lines_after), 1)
+        self.assertIn("[Updated (v2) Title](rule_multiline_title.md)", idx_lines_after[0])
+
+        # 2. rebuild_index on raw disk file with multiline/bracketed frontmatter title
+        self._write_raw(
+            "raw_brackets.md",
+            '---\nname: raw_brackets\ntitle: "Alpha [Beta]\\nGamma [Delta]"\ndescription: "Desc\\nLine 2"\ntype: reference\n---\n\nBody.\n',
+        )
+        res1 = self.engine.rebuild_index(dry_run=False, backup=False)
+        self.assertTrue(res1["changed"])
+        self.assertEqual(self.engine.inspect_health()["orphans"], [])
+        rebuilt_lines = [
+            l for l in (self.mem_dir / "INDEX.md").read_text(encoding="utf-8").splitlines()
+            if "raw_brackets.md" in l
+        ]
+        self.assertEqual(len(rebuilt_lines), 1)
+        m2 = MEMORY_LINK_RE.match(rebuilt_lines[0])
+        self.assertIsNotNone(m2, f"rebuilt INDEX line failed MEMORY_LINK_RE: {rebuilt_lines[0]!r}")
+        assert m2 is not None
+        self.assertEqual(m2.group(1), "Alpha (Beta) Gamma (Delta)")
+
+        # Second rebuild_index is strictly idempotent
+        res2 = self.engine.rebuild_index(dry_run=False, backup=False)
+        self.assertFalse(res2["changed"])
 
 
 if __name__ == "__main__":

@@ -32,7 +32,13 @@ import threading
 import uuid
 from typing import Any, Optional, Sequence, Union
 
-from core.memory_engine import parse_frontmatter
+from core.memory_engine import (
+    _is_forbidden_filename,
+    _is_safe_regular_file,
+    _safe_read_text,
+    _safe_read_text_and_mtime,
+    parse_frontmatter,
+)
 from core.queue_store import QueueStore
 
 
@@ -137,10 +143,36 @@ def _ensure_private_dir(path: Path) -> Path:
     return path
 
 
-def _atomic_write_private(path: Path, text: str) -> None:
-    if path.name.upper() in _FORBIDDEN_FILENAMES_UPPER:
+def _atomic_write_private(
+    path: Path,
+    text: str,
+    *,
+    base_dir: Optional[Path] = None,
+) -> None:
+    if _is_forbidden_filename(path.name):
         raise ValueError(f"refusing to write forbidden file: {path.name!r}")
+    if path.is_symlink():
+        raise ValueError(f"refusing to write symlink target: {path}")
+    if base_dir is not None:
+        if base_dir.is_symlink():
+            raise ValueError(f"refusing to write inside symlinked directory: {base_dir}")
+        try:
+            rel_parts = path.relative_to(base_dir).parts
+        except ValueError as exc:
+            raise ValueError(f"refusing to write outside base_dir: {path}") from exc
+        if not rel_parts or ".." in rel_parts:
+            raise ValueError(f"refusing to write unsafe relative path: {path}")
+        cur = base_dir
+        for part in rel_parts[:-1]:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(f"refusing to traverse symlinked directory: {cur}")
     _ensure_private_dir(path.parent)
+    if base_dir is not None:
+        if not path.parent.resolve().is_relative_to(base_dir.resolve()):
+            raise ValueError(f"refusing to write outside resolved base_dir: {path}")
+        if path.exists() and _is_forbidden_filename(path.resolve().name):
+            raise ValueError(f"refusing to write resolved forbidden file: {path}")
     tmp = path.with_name(
         f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}.tmp"
     )
@@ -281,29 +313,46 @@ class UserInsightsAnalyzer:
     def _scan_history(self) -> list[_TaskRecord]:
         records: list[_TaskRecord] = []
         hdir = self.history_dir
-        if not hdir.is_dir():
+        if self.state_dir.is_symlink() or hdir.is_symlink() or not hdir.is_dir():
+            return records
+        try:
+            resolved_state = self.state_dir.resolve()
+            resolved_hdir = hdir.resolve()
+        except OSError:
+            return records
+        if not resolved_hdir.is_relative_to(resolved_state):
             return records
 
-        month_dirs = sorted(
-            p for p in hdir.iterdir()
-            if p.is_dir() and _MONTH_DIR_RE.match(p.name)
-        )
+        month_dirs: list[Path] = []
+        for p in sorted(hdir.iterdir()):
+            try:
+                if p.is_symlink() or not p.is_dir() or not _MONTH_DIR_RE.match(p.name):
+                    continue
+                if not p.resolve().is_relative_to(resolved_hdir):
+                    continue
+            except OSError:
+                continue
+            month_dirs.append(p)
         for mdir in month_dirs:
             for path in sorted(mdir.glob("*.md")):
-                if path.name == "INDEX.md" or path.name.startswith(".") or path.name.upper() in _FORBIDDEN_FILENAMES_UPPER:
+                if path.name == "INDEX.md" or path.name.startswith(".") or _is_forbidden_filename(path.name):
                     continue
-                if not path.is_file():
+                loaded = _safe_read_text_and_mtime(path, self.state_dir)
+                if loaded is None:
                     continue
-                try:
-                    text = path.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    continue
-                rec = self._parse_history_file(path, text)
+                text, mtime = loaded
+                rec = self._parse_history_file(path, text, mtime=mtime)
                 if rec is not None:
                     records.append(rec)
         return records
 
-    def _parse_history_file(self, path: Path, text: str) -> Optional[_TaskRecord]:
+    def _parse_history_file(
+        self,
+        path: Path,
+        text: str,
+        *,
+        mtime: Optional[float] = None,
+    ) -> Optional[_TaskRecord]:
         fm, body = parse_frontmatter(text)
         sections = _extract_sections(body)
 
@@ -370,8 +419,11 @@ class UserInsightsAnalyzer:
         if hour is None:
             hour = first_log_hour
         if hour is None:
-            with contextlib.suppress(OSError):
-                hour = datetime.fromtimestamp(path.stat().st_mtime).astimezone().hour
+            if mtime is not None:
+                hour = datetime.fromtimestamp(mtime).astimezone().hour
+            else:
+                with contextlib.suppress(OSError):
+                    hour = datetime.fromtimestamp(path.lstat().st_mtime).astimezone().hour
 
         return _TaskRecord(
             file=path.name,
@@ -390,7 +442,7 @@ class UserInsightsAnalyzer:
         )
 
     def _scan_queue(self) -> list[_QueueDecisionRecord]:
-        if not self.queue_path.is_file():
+        if not _is_safe_regular_file(self.queue_path, self.state_dir):
             return []
         try:
             qs = QueueStore(self.state_dir)
@@ -429,11 +481,8 @@ class UserInsightsAnalyzer:
         return records
 
     def _scan_lessons(self) -> list[_LessonRecord]:
-        if not self.lessons_path.is_file():
-            return []
-        try:
-            text = self.lessons_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        text = _safe_read_text(self.lessons_path, self.state_dir)
+        if text is None:
             return []
 
         records: list[_LessonRecord] = []
@@ -478,23 +527,25 @@ class UserInsightsAnalyzer:
     def _scan_feedback_memories(self) -> tuple[list[str], list[str]]:
         """Read-only scan of `memory/*.md` feedback/preference titles & descriptions.
 
-        Strictly skips `INDEX.md`, `MEMORY.md`, and `GEMINI.md`.
+        Strictly skips symlinks, out-of-directory paths, `INDEX.md`, `MEMORY.md`, and `GEMINI.md`.
         """
         anti: list[str] = []
         prefs: list[str] = []
         mdir = self.memory_dir
-        if not mdir.is_dir():
+        if self.state_dir.is_symlink() or mdir.is_symlink() or not mdir.is_dir():
+            return anti, prefs
+        try:
+            if not mdir.resolve().is_relative_to(self.state_dir.resolve()):
+                return anti, prefs
+        except OSError:
             return anti, prefs
 
         for path in sorted(mdir.glob("*.md")):
             name = path.name
-            if name.startswith(".") or name in ("INDEX.md", "MEMORY.md") or name.upper() in _FORBIDDEN_FILENAMES_UPPER:
+            if name.startswith(".") or name in ("INDEX.md", "MEMORY.md") or _is_forbidden_filename(name):
                 continue
-            if not path.is_file():
-                continue
-            try:
-                text = path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
+            text = _safe_read_text(path, mdir)
+            if text is None:
                 continue
             fm, _ = parse_frontmatter(text)
             mtype = str(fm.get("type") or "").strip().lower()
@@ -653,7 +704,7 @@ class UserInsightsAnalyzer:
         auto_decide_rate: float,
         recommend_adopt_rate: float,
         top_correction_categories: Sequence[dict[str, Any]],
-        peak_hours: Sequence[int],
+        peak_hours: Sequence[Union[dict[str, Any], int]],
         top_projects: Sequence[dict[str, Any]],
         brevity_level: str,
     ) -> list[str]:
@@ -685,7 +736,10 @@ class UserInsightsAnalyzer:
             )
 
         if peak_hours:
-            hours_str = ", ".join(f"{h:02d}:00" for h in peak_hours)
+            hours_str = ", ".join(
+                f"{int(item['hour']):02d}:00" if isinstance(item, dict) else f"{int(item):02d}:00"
+                for item in peak_hours
+            )
             recs.append(
                 f"用户活跃高峰集中在 {hours_str}：可将需要拍板的汇总简报安排在高峰时段前，长耗时自主任务错峰后台执行。"
             )
@@ -759,6 +813,16 @@ class UserInsightsAnalyzer:
         recommendations: Sequence[str],
         guide_md: str,
     ) -> str:
+        peak_hours_fmt = (
+            ", ".join(
+                f"{int(item['hour']):02d}:00 ({int(item['count'])})"
+                if isinstance(item, dict)
+                else f"{int(item):02d}:00"
+                for item in activity["peak_hours"]
+            )
+            if activity["peak_hours"]
+            else "N/A"
+        )
         lines: list[str] = [
             "# User Communication & Attention Insights",
             "",
@@ -772,7 +836,7 @@ class UserInsightsAnalyzer:
             f"- **Autonomous Ratio**: {activity['autonomous_ratio']:.1%}",
             f"- **Discuss Ratio**: {activity['discuss_ratio']:.1%}",
             f"- **Attention Leverage**: {activity['attention_leverage']}x",
-            f"- **Peak Active Hours**: {', '.join(f'{h:02d}:00' for h in activity['peak_hours']) if activity['peak_hours'] else 'N/A'}",
+            f"- **Peak Active Hours**: {peak_hours_fmt}",
             "",
         ]
 
@@ -800,12 +864,13 @@ class UserInsightsAnalyzer:
 
     def load_cached_profile(self) -> Optional[dict[str, Any]]:
         """Read the persisted JSON profile if available and valid."""
-        if not self.profile_path.is_file():
+        raw = _safe_read_text(self.profile_path, self.state_dir)
+        if raw is None:
             return None
         try:
-            data = json.loads(self.profile_path.read_text(encoding="utf-8"))
+            data = json.loads(raw)
             return data if isinstance(data, dict) else None
-        except (OSError, ValueError):
+        except ValueError:
             return None
 
     def analyze(self, *, persist: bool = True) -> dict[str, Any]:
@@ -911,7 +976,10 @@ class UserInsightsAnalyzer:
         hour_counter: Counter[int] = Counter(t.hour for t in tasks if t.hour is not None)
         if hour_counter:
             top_hour_pairs = sorted(hour_counter.items(), key=lambda kv: (-kv[1], kv[0]))[:4]
-            peak_hours = sorted(h for h, _ in top_hour_pairs)
+            peak_hours = [
+                {"hour": h, "count": cnt}
+                for h, cnt in sorted(top_hour_pairs, key=lambda kv: kv[0])
+            ]
         else:
             peak_hours = []
 
@@ -977,6 +1045,7 @@ class UserInsightsAnalyzer:
             _atomic_write_private(
                 self.profile_path,
                 json.dumps(result, ensure_ascii=False, indent=2) + "\n",
+                base_dir=self.state_dir,
             )
             full_report = self._render_full_report(
                 generated_at=generated_at,
@@ -985,6 +1054,6 @@ class UserInsightsAnalyzer:
                 recommendations=recommendations,
                 guide_md=guide_md,
             )
-            _atomic_write_private(self.report_path, full_report)
+            _atomic_write_private(self.report_path, full_report, base_dir=self.state_dir)
 
         return result

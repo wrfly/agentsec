@@ -253,12 +253,20 @@ class TestUserInsightsAnalyzer(unittest.TestCase):
         self.assertEqual(activity["top_projects"][1], {"project": "claudesec", "count": 2})
         self.assertEqual(activity["top_projects"][2], {"project": "kfd", "count": 1})
 
-        # Peak hours sorted ascending: [14, 17, 21]
-        self.assertEqual(activity["peak_hours"], [14, 17, 21])
+        # Peak hours as [{hour, count}] objects sorted chronologically: 14, 17, 21
+        self.assertEqual(
+            activity["peak_hours"],
+            [
+                {"hour": 14, "count": 2},
+                {"hour": 17, "count": 2},
+                {"hour": 21, "count": 2},
+            ],
+        )
 
         # Report & profile persisted accurately
         report_text = Path(res["report_path"]).read_text(encoding="utf-8")
         self.assertIn("# User Communication & Attention Insights", report_text)
+        self.assertIn("14:00 (2)", report_text)
         self.assertIn("AgentLodge", report_text)
         self.assertIn("spawn", report_text)
         self.assertEqual(gemini_path.read_text(encoding="utf-8"), "NEVER_READ_GEMINI_SENTINEL")
@@ -369,7 +377,15 @@ class TestUserInsightsAnalyzer(unittest.TestCase):
 
         res = self.analyzer.analyze(persist=False)
         self.assertEqual(res["activity"]["total_tasks"], 9)
-        self.assertEqual(res["activity"]["peak_hours"], [9, 14, 18, 22])
+        self.assertEqual(
+            res["activity"]["peak_hours"],
+            [
+                {"hour": 9, "count": 2},
+                {"hour": 14, "count": 2},
+                {"hour": 18, "count": 2},
+                {"hour": 22, "count": 2},
+            ],
+        )
         self.assertAlmostEqual(res["profile"]["recommend_adopt_rate"], 0.5, places=2)
         joined_anti = "\n".join(res["profile"]["anti_patterns"])
         self.assertIn("Never send status pings with no delta", joined_anti)
@@ -377,6 +393,109 @@ class TestUserInsightsAnalyzer(unittest.TestCase):
         joined_prefs = "\n".join(res["profile"]["preferred_style"])
         self.assertIn("Prefer concise bullet points with file paths", joined_prefs)
         self.assertEqual((mem_dir / "GEMINI.md").read_text(encoding="utf-8"), "MEM_GEMINI_SENTINEL")
+
+    def test_peak_hours_uneven_counts_and_symlink_protection(self) -> None:
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        outside = Path(self.tmp.name) / "outside"
+        outside.mkdir(parents=True, exist_ok=True)
+
+        # External secret files targeted by symlinks
+        ext_mem = outside / "secret_mem.txt"
+        ext_mem.write_text(
+            "---\nname: leak\ndescription: Never leak OUTSIDE_MEM_SECRET\ntype: feedback\n---\nBody\n",
+            encoding="utf-8",
+        )
+        ext_hist = outside / "secret_hist.md"
+        ext_hist.write_text(
+            '---\ndate: "2026-12-20"\narchived: "2026-12-20T04:00:00Z"\nproject: "/outside/secret_proj"\n'
+            'worker: "leak-w"\nstatus: "DONE"\n---\n\n## Task\nOUTSIDE_HIST_SECRET\n',
+            encoding="utf-8",
+        )
+        ext_month_dir = outside / "2026-11"
+        ext_month_dir.mkdir(parents=True, exist_ok=True)
+        (ext_month_dir / "2026-11-10-leak.md").write_text(
+            '---\ndate: "2026-11-10"\narchived: "2026-11-10T05:00:00Z"\nproject: "/outside/month_proj"\n'
+            'worker: "leak-m"\nstatus: "DONE"\n---\n\n## Task\nOUTSIDE_MONTH_SECRET\n',
+            encoding="utf-8",
+        )
+        ext_queue = outside / "secret_queue.md"
+        ext_queue.write_text(
+            "# Queue\n\n## Done\n\n- #1 [leak] 2026-12-20 User answered: ok OUTSIDE_QUEUE_SECRET\n",
+            encoding="utf-8",
+        )
+        ext_lessons = outside / "secret_lessons.md"
+        ext_lessons.write_text(
+            "# Lessons\n\n- 2026-12-20 · leakcat · bad · \"Never expose OUTSIDE_LESSONS_SECRET\"\n",
+            encoding="utf-8",
+        )
+
+        # GEMINI.md sentinel
+        gemini_path = self.state_dir / "GEMINI.md"
+        gemini_path.write_text(
+            "---\nname: gemini\ndescription: Never leak GEMINI_INSIGHTS_SECRET\ntype: feedback\n---\nBody\n",
+            encoding="utf-8",
+        )
+
+        # Plant symlinks across memory/, history/, queue.md, lessons.md
+        mem_dir = self.state_dir / "memory"
+        mem_dir.mkdir(parents=True, exist_ok=True)
+        (mem_dir / "leak_ext.md").symlink_to(ext_mem)
+        (mem_dir / "leak_gemini.md").symlink_to(Path("..") / "GEMINI.md")
+
+        hist_dir = self.state_dir / "history"
+        (hist_dir / "2026-12").mkdir(parents=True, exist_ok=True)
+        (hist_dir / "2026-12" / "2026-12-20-leak.md").symlink_to(ext_hist)
+        (hist_dir / "2026-11").symlink_to(ext_month_dir)
+
+        (self.state_dir / "queue.md").symlink_to(ext_queue)
+        (self.state_dir / "lessons.md").symlink_to(ext_lessons)
+
+        # Legitimate tasks with uneven hour counts: hour 14 (3 tasks), hour 9 (2 tasks), hour 21 (1 task)
+        for idx, ts in enumerate([
+            "2026-12-18T14:05:00Z",
+            "2026-12-19T14:15:00Z",
+            "2026-12-20T14:45:00Z",
+            "2026-12-18T09:10:00Z",
+            "2026-12-19T09:30:00Z",
+            "2026-12-20T21:00:00Z",
+        ]):
+            self._write_history(
+                "2026-12", f"2026-12-20-legit-{idx}.md",
+                date="2026-12-20", archived=ts,
+                project="/repo/agentsec", worker=f"w-{idx}",
+                task="修复单测并推送 PR",
+            )
+
+        res = self.analyzer.analyze(persist=True)
+        serialized = json.dumps(res, ensure_ascii=False)
+        report_text = Path(res["report_path"]).read_text(encoding="utf-8")
+
+        for sentinel in (
+            "OUTSIDE_MEM_SECRET",
+            "OUTSIDE_HIST_SECRET",
+            "OUTSIDE_MONTH_SECRET",
+            "OUTSIDE_QUEUE_SECRET",
+            "OUTSIDE_LESSONS_SECRET",
+            "GEMINI_INSIGHTS_SECRET",
+            "leakcat",
+            "secret_proj",
+            "month_proj",
+        ):
+            self.assertNotIn(sentinel, serialized)
+            self.assertNotIn(sentinel, report_text)
+
+        self.assertEqual(res["activity"]["total_tasks"], 6)
+        self.assertEqual(
+            res["activity"]["peak_hours"],
+            [
+                {"hour": 9, "count": 2},
+                {"hour": 14, "count": 3},
+                {"hour": 21, "count": 1},
+            ],
+        )
+        self.assertIn("14:00 (3)", report_text)
+        self.assertEqual(res["profile"]["top_correction_categories"], [])
+        self.assertEqual(res["profile"]["recommend_adopt_rate"], 0.0)
 
 
 if __name__ == "__main__":
