@@ -10,13 +10,43 @@ import {
   ExternalLink,
   GitFork,
   Loader2,
+  Plus,
+  Repeat,
   Scale,
+  X,
 } from 'lucide-react';
 import { getDesktopBridge } from '../api/bridge';
 import {
   sessionCacheKey,
   useWorkbenchStore,
 } from '../store/workbenchStore';
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+export function formatReminderTime(rawWhen: string): string {
+  const s = (rawWhen || '').trim();
+  if (!s) return '--';
+  if (/^\d{4}-\d{2}-\d{2}[T ]/.test(s)) {
+    const d = new Date(s);
+    if (!Number.isNaN(d.getTime())) {
+      const now = new Date();
+      const mmdd = `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+      const hhmm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+      return d.getFullYear() !== now.getFullYear()
+        ? `${d.getFullYear()}-${mmdd} ${hhmm}`
+        : `${mmdd} ${hhmm}`;
+    }
+  }
+  return s;
+}
+
+function formatEveryBadge(every?: string): string {
+  const s = (every || '').trim();
+  if (!s) return '';
+  return s.startsWith('每') ? s : `每 ${s}`;
+}
 
 export const RightInspector: React.FC = () => {
   const {
@@ -28,10 +58,19 @@ export const RightInspector: React.FC = () => {
     inspectorCache,
     decideQueueItem,
     completeNotice,
+    createReminder,
+    cancelReminder,
     diveIntoWorker,
   } = useWorkbenchStore();
 
   const [customAnswers, setCustomAnswers] = useState<Record<string, string>>({});
+  const [reminderFormOpen, setReminderFormOpen] = useState(false);
+  const [remWhen, setRemWhen] = useState('');
+  const [remTarget, setRemTarget] = useState('secretary');
+  const [remEvery, setRemEvery] = useState('');
+  const [remText, setRemText] = useState('');
+  const [remError, setRemError] = useState('');
+  const [remSubmitting, setRemSubmitting] = useState(false);
 
   const visibleServerIds =
     activeServerId === 'all' ? serverOrder : [activeServerId];
@@ -56,9 +95,61 @@ export const RightInspector: React.FC = () => {
       })),
   );
 
+  const reminders = visibleServerIds.flatMap((sid) =>
+    (servers[sid]?.state?.reminders ?? []).map((item) => ({
+      serverId: sid,
+      serverName: servers[sid]?.profile.name.split(' ')[0] || sid,
+      item,
+    })),
+  );
+
   const activeServer = servers[selectedServerId];
   const cost = activeServer?.state?.cost;
   const inspector = inspectorCache[sessionCacheKey(selectedServerId, activeSessionName)];
+
+  const targetServerId =
+    activeServerId === 'all' ? selectedServerId || serverOrder[0] || '' : activeServerId;
+  const targetSessions = Array.from(
+    new Set([
+      'secretary',
+      ...(servers[targetServerId]?.state?.sessions ?? []).map((s) => s.name),
+    ]),
+  );
+
+  const handleCreateReminder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const when = remWhen.trim();
+    const target = remTarget.trim() || 'secretary';
+    const text = remText.trim();
+    const every = remEvery.trim();
+    if (!when || !text) {
+      setRemError('请填写触发时间与提醒内容');
+      return;
+    }
+    if (!targetServerId) {
+      setRemError('当前没有可用服务器');
+      return;
+    }
+    setRemError('');
+    setRemSubmitting(true);
+    try {
+      await createReminder(targetServerId, {
+        when,
+        target,
+        text,
+        ...(every ? { every } : {}),
+      });
+      setRemWhen('');
+      setRemTarget('secretary');
+      setRemEvery('');
+      setRemText('');
+      setReminderFormOpen(false);
+    } catch (err) {
+      setRemError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRemSubmitting(false);
+    }
+  };
 
   const handleCustomDecide = async (serverId: string, num: number, key: string) => {
     const val = (customAnswers[key] || '').trim();
@@ -325,6 +416,142 @@ export const RightInspector: React.FC = () => {
         )}
       </section>
 
+      {/* Scheduled Reminders */}
+      <section className="inspector-section" aria-label="定时任务">
+        <div className="inspector-heading">
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+            <Clock size={13} style={{ color: 'var(--accent)' }} />
+            <span>定时任务</span>
+            <span className="tag">{reminders.length}</span>
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            aria-expanded={reminderFormOpen}
+            onClick={() => {
+              setReminderFormOpen((open) => !open);
+              setRemError('');
+            }}
+          >
+            {!reminderFormOpen && <Plus size={12} />}
+            <span>{reminderFormOpen ? '收起' : '新建提醒'}</span>
+          </button>
+        </div>
+
+        {reminderFormOpen && (
+          <form className="reminder-form" onSubmit={(e) => void handleCreateReminder(e)}>
+            <div className="reminder-form-row">
+              <input
+                className="input"
+                style={{ fontSize: 12, padding: '4px 7px' }}
+                aria-label="触发时间"
+                placeholder="+30m / 17:00"
+                value={remWhen}
+                onChange={(e) => setRemWhen(e.target.value)}
+              />
+              <input
+                className="input"
+                style={{ fontSize: 12, padding: '4px 7px' }}
+                aria-label="重复周期"
+                placeholder="周期（可选 如 1d）"
+                value={remEvery}
+                onChange={(e) => setRemEvery(e.target.value)}
+              />
+            </div>
+
+            <div>
+              <input
+                className="input"
+                style={{ fontSize: 12, padding: '4px 7px' }}
+                list="reminder-target-sessions"
+                aria-label="目标会话"
+                placeholder="目标会话（如 secretary）"
+                value={remTarget}
+                onChange={(e) => setRemTarget(e.target.value)}
+              />
+              <datalist id="reminder-target-sessions">
+                {targetSessions.map((sname) => (
+                  <option key={sname} value={sname} />
+                ))}
+              </datalist>
+            </div>
+
+            <input
+              className="input"
+              style={{ fontSize: 12, padding: '4px 7px' }}
+              aria-label="提醒内容"
+              placeholder="提醒内容..."
+              value={remText}
+              onChange={(e) => setRemText(e.target.value)}
+            />
+
+            {remError && (
+              <div style={{ fontSize: 11.5, color: 'var(--red)' }}>{remError}</div>
+            )}
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  setReminderFormOpen(false);
+                  setRemError('');
+                }}
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                className="btn btn-sm btn-primary"
+                disabled={remSubmitting}
+              >
+                {remSubmitting ? '创建中...' : '创建提醒'}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {reminders.length === 0 ? (
+          <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+            暂无未到点的定时任务。
+          </div>
+        ) : (
+          <div className="reminder-list">
+            {reminders.map(({ serverId, serverName, item }) => (
+              <div key={`${serverId}::${item.id}`} className="reminder-card">
+                <div className="reminder-card-top">
+                  <div className="reminder-meta">
+                    <span className="mono reminder-id">{item.id}</span>
+                    <span className="mono reminder-time" title={item.due || item.when}>
+                      {formatReminderTime(item.due || item.when)}
+                    </span>
+                    {item.every && (
+                      <span className="tag ok" style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                        <Repeat size={10} />
+                        <span>{formatEveryBadge(item.every)}</span>
+                      </span>
+                    )}
+                    <span className="tag">{item.target || 'secretary'}</span>
+                    {activeServerId === 'all' && <span className="tag">{serverName}</span>}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    style={{ padding: '2px 4px', flexShrink: 0 }}
+                    aria-label={`取消定时任务 ${item.id}`}
+                    title={`取消定时任务 ${item.id}`}
+                    onClick={() => void cancelReminder(serverId, item.id)}
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+                <div className="reminder-text">{item.text}</div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
       {/* Cost & agy 5h/7d Quota */}
       {cost && (
         <section className="inspector-section">
@@ -387,14 +614,6 @@ export const RightInspector: React.FC = () => {
                   }}
                 />
               </div>
-            </div>
-          )}
-
-          {(activeServer?.state?.reminders?.length ?? 0) > 0 && (
-            <div style={{ marginTop: 4, fontSize: 11.5, color: 'var(--text-secondary)' }}>
-              <Clock size={11} style={{ verticalAlign: -1, marginRight: 4 }} />
-              下次定时：{activeServer!.state!.reminders[0].when} —{' '}
-              {activeServer!.state!.reminders[0].text}
             </div>
           )}
         </section>

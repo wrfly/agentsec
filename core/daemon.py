@@ -72,6 +72,9 @@ DAEMON_CAPABILITIES: tuple[str, ...] = (
 )
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _WORKER_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_PANE_ID_RE = re.compile(r"^%\d+$")
+_REMINDER_ID_RE = re.compile(r"^r\d+$")
+_REMINDER_EVERY_RE = re.compile(r"^[1-9]\d*[mhd]$")
 _URL_RE = re.compile(r"https?://[^\s<>()\"']+")
 _STREAM_TOK_RE = re.compile(r"^\s*(\d[\d,]*(?:\.\d+)?)\s*([kKmMbB])?\s*$")
 _STATE_FILE_LOCK = threading.RLock()
@@ -754,25 +757,77 @@ def _mark_notice_done(home: Path, number: int) -> bool:
         return changed
 
 
+def _format_every_period(every: Any) -> Optional[str]:
+    if every is None or isinstance(every, bool):
+        return None
+    if isinstance(every, (int, float)):
+        secs = int(every)
+        if secs <= 0:
+            return None
+        for unit, n in (("d", 86400), ("h", 3600), ("m", 60)):
+            if secs % n == 0:
+                return f"{secs // n}{unit}"
+        return f"{secs}s"
+    s = str(every).strip()
+    return s or None
+
+
+def _reminder_sort_key(item: Mapping[str, Any], idx: int) -> tuple[int, float, int, int]:
+    raw_when = str(item.get("due") or item.get("when") or "").strip()
+    ts: Optional[float] = None
+    if raw_when:
+        with contextlib.suppress(ValueError):
+            dt_val = datetime.fromisoformat(raw_when.replace("Z", "+00:00"))
+            if dt_val.tzinfo is None:
+                dt_val = dt_val.astimezone()
+            ts = dt_val.timestamp()
+    rid = str(item.get("id") or "")
+    m = re.fullmatch(r"r(\d+)", rid)
+    num = int(m.group(1)) if m else 0
+    if ts is not None:
+        return (0, ts, num, idx)
+    return (1, 0.0, num, idx)
+
+
 def _read_reminders(home: Path) -> list[dict[str, Any]]:
     raw = _read_json_file(home / "reminders.json", [])
     if isinstance(raw, dict):
-        items = list(raw.get("reminders") or raw.values())
+        if isinstance(raw.get("items"), list):
+            items = raw["items"]
+        elif isinstance(raw.get("reminders"), list):
+            items = raw["reminders"]
+        else:
+            items = [v for v in raw.values() if isinstance(v, dict)]
     elif isinstance(raw, list):
         items = raw
     else:
         items = []
-    out: list[dict[str, Any]] = []
-    for r in items:
-        if not isinstance(r, dict) or r.get("done") or r.get("cancelled"):
+    indexed_out: list[tuple[int, dict[str, Any]]] = []
+    for idx, r in enumerate(items):
+        if not isinstance(r, dict):
+            continue
+        status = r.get("status")
+        if status is not None:
+            if str(status).strip().lower() != "pending":
+                continue
+        elif r.get("done") or r.get("cancelled"):
             continue
         item = dict(r)
-        if "when" not in item:
-            item["when"] = str(item.get("at") or item.get("fire_at") or "")
-        if "target" not in item:
-            item["target"] = str(item.get("worker") or "secretary")
-        out.append(item)
-    return out
+        item["id"] = str(item.get("id") or "")
+        when = str(item.get("due") or item.get("when") or item.get("at") or item.get("fire_at") or "")
+        item["when"] = when
+        if "due" not in item and when:
+            item["due"] = when
+        item["target"] = str(item.get("target") or item.get("worker") or "secretary")
+        item["text"] = str(item.get("text") or "")
+        every_str = _format_every_period(item.get("every"))
+        if every_str:
+            item["every"] = every_str
+        else:
+            item.pop("every", None)
+        indexed_out.append((idx, item))
+    indexed_out.sort(key=lambda pair: _reminder_sort_key(pair[1], pair[0]))
+    return [item for _, item in indexed_out]
 
 
 def _cancel_reminder(home: Path, rem_id: str) -> bool:
@@ -1282,6 +1337,8 @@ class AgentSecDaemon:
     def _resolve_tmux_target(self, name: str) -> tuple[Optional[str], str]:
         """Resolve `(pane_id, window_id)` for session `<name>` when `tmux_bridge` is connected."""
         if name.startswith("%"):
+            if not _PANE_ID_RE.fullmatch(name):
+                raise ValueError(f"invalid tmux pane id: {name!r}")
             return name, ""
         meta = self._session_meta(name)
         pane_id = str(meta.get("pane_id") or meta.get("pane") or "").strip()
@@ -2159,9 +2216,15 @@ class AgentSecDaemon:
         if act == "wake":
             cli_args = ["wake", safe_name]
             if body.get("model"):
-                cli_args += ["--model", str(body["model"])]
+                mod = str(body["model"]).strip()
+                if not mod or mod.startswith("-"):
+                    raise ValueError("invalid model")
+                cli_args += ["--model", mod]
             if body.get("dir"):
-                cli_args += ["--dir", str(body["dir"])]
+                d = str(body["dir"]).strip()
+                if not d or d.startswith("-"):
+                    raise ValueError("invalid dir")
+                cli_args += ["--dir", d]
             res = self._run_cli_action(cli_args)
             self.broadcast_event("state.updated", {"state": self.state_snapshot()})
             return {**res, "session": safe_name, "action": act}
@@ -2234,6 +2297,78 @@ class AgentSecDaemon:
         if res.get("ok"):
             self.broadcast_event("state.updated", {"state": self.state_snapshot()})
         return {**res, "session": name}
+
+    # ---------- Reminders Management ----------
+
+    def create_reminder(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        when = str(body.get("when") or "").strip()
+        if not when or when.startswith("-") or any(c in when for c in ("\n", "\r", "\x00")):
+            raise ValueError("invalid reminder time: 'when' is required and must not start with '-'")
+        target_raw = body.get("target")
+        if target_raw is None:
+            target = "secretary"
+        else:
+            target = _validate_worker_name(str(target_raw))
+        text = str(body.get("text") or "").strip()
+        if not text or text.startswith("-") or "\x00" in text:
+            raise ValueError("invalid reminder text: 'text' is required and must not start with '-'")
+        every_raw = body.get("every")
+        every: Optional[str] = None
+        if every_raw is not None and str(every_raw).strip() != "":
+            every_s = str(every_raw).strip()
+            if every_s.startswith("-") or not _REMINDER_EVERY_RE.fullmatch(every_s):
+                raise ValueError(
+                    f"invalid reminder period 'every': {every_raw!r} (expected e.g. 30m, 12h, 1d)"
+                )
+            every = every_s
+
+        cli_args = ["remind"]
+        if every:
+            cli_args += ["--every", every]
+        cli_args += ["--", when, target, text]
+        res = self._run_cli_action(cli_args)
+        if not res.get("ok"):
+            err = (res.get("stderr") or res.get("stdout") or "failed to create reminder").strip()
+            raise ValueError(err)
+
+        reminders_after = _read_reminders(self.home)
+        created_id = ""
+        m = re.match(r"^(r\d+)\b", (res.get("stdout") or "").strip())
+        if m:
+            created_id = m.group(1)
+        created_item = next((r for r in reminders_after if r.get("id") == created_id), None)
+        if created_item is None and reminders_after:
+            created_item = reminders_after[-1]
+
+        self.broadcast_event("state.updated", {"state": self.state_snapshot()})
+        return {
+            "ok": True,
+            "id": created_id or (created_item["id"] if created_item else ""),
+            "reminder": created_item,
+            "reminders": reminders_after,
+            "stdout": res.get("stdout", ""),
+        }
+
+    def cancel_reminder(self, rid: str, *, allow_legacy: bool = False) -> dict[str, Any]:
+        clean_rid = str(rid or "").strip()
+        if _REMINDER_ID_RE.fullmatch(clean_rid):
+            res = self._run_cli_action(["remind", "--cancel", clean_rid])
+            if not res.get("ok"):
+                err = (res.get("stderr") or res.get("stdout") or f"reminder {clean_rid!r} not found").strip()
+                if "no pending reminder" in err.lower() or "not found" in err.lower():
+                    raise KeyError(err)
+                raise ValueError(err)
+            self.broadcast_event("reminder_cancelled", {"id": clean_rid})
+            self.broadcast_event("state.updated", {"state": self.state_snapshot()})
+            return {"ok": True, "id": clean_rid, "reminders": _read_reminders(self.home)}
+
+        if allow_legacy and clean_rid and not clean_rid.startswith("-") and _WORKER_NAME_RE.fullmatch(clean_rid):
+            if _cancel_reminder(self.home, clean_rid):
+                self.broadcast_event("reminder_cancelled", {"id": clean_rid})
+                self.broadcast_event("state.updated", {"state": self.state_snapshot()})
+                return {"ok": True, "id": clean_rid, "reminders": _read_reminders(self.home)}
+
+        raise ValueError(f"invalid reminder id: {rid!r} (expected r<number>)")
 
     # ---------- Review Drafts & Batch Submit ----------
 
@@ -2675,8 +2810,20 @@ class AgentSecDaemon:
                     return False
                 return True
 
+            def _parse_content_length(self) -> int:
+                raw = self.headers.get("Content-Length")
+                if raw is None or not str(raw).strip():
+                    return 0
+                try:
+                    val = int(str(raw).strip())
+                except ValueError as exc:
+                    raise ValueError(f"invalid Content-Length header: {raw!r}") from exc
+                if val < 0:
+                    raise ValueError(f"invalid negative Content-Length header: {raw!r}")
+                return val
+
             def _read_json_body(self, *, max_bytes: int = MAX_JSON_BODY_BYTES) -> dict[str, Any]:
-                length = int(self.headers.get("Content-Length") or 0)
+                length = self._parse_content_length()
                 if length <= 0:
                     return {}
                 if length > max_bytes:
@@ -2835,7 +2982,10 @@ class AgentSecDaemon:
                     return
 
                 try:
-                    if not session_ref.startswith("%"):
+                    if session_ref.startswith("%"):
+                        if not _PANE_ID_RE.fullmatch(session_ref):
+                            raise ValueError(f"invalid tmux pane id: {session_ref!r}")
+                    else:
                         _validate_worker_name(session_ref)
                 except ValueError as exc:
                     self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
@@ -3062,6 +3212,30 @@ class AgentSecDaemon:
                 except Exception as exc:
                     self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
 
+            # ---------- DELETE ----------
+
+            def do_DELETE(self) -> None:
+                path, query = self._parsed()
+                if not self._check_origin():
+                    return
+                if not self._require_auth(query, allow_query=False):
+                    return
+                try:
+                    self._parse_content_length()
+                    m_rem = re.match(r"^/api/reminders/([^/]+)$", path)
+                    if m_rem:
+                        rid = urllib.parse.unquote(m_rem.group(1))
+                        res = daemon.cancel_reminder(rid, allow_legacy=False)
+                        self._send_json(res)
+                        return
+                    self._send_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
+                except (KeyError, FileNotFoundError) as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.NOT_FOUND)
+                except (ValueError, PermissionError) as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+
             # ---------- PUT ----------
 
             def do_PUT(self) -> None:
@@ -3071,7 +3245,11 @@ class AgentSecDaemon:
                 if not self._require_auth(query, allow_query=False):
                     return
                 ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-                length = int(self.headers.get("Content-Length") or 0)
+                try:
+                    length = self._parse_content_length()
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                    return
                 if (ctype and ctype != "application/json") or (length > 0 and ctype != "application/json"):
                     self._send_json({"error": "Content-Type must be application/json"}, status=HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
                     return
@@ -3102,7 +3280,11 @@ class AgentSecDaemon:
                 if not self._require_auth(query, allow_query=False):
                     return
                 ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-                length = int(self.headers.get("Content-Length") or 0)
+                try:
+                    length = self._parse_content_length()
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                    return
                 if (ctype and ctype != "application/json") or (length > 0 and ctype != "application/json"):
                     self._send_json({"error": "Content-Type must be application/json"}, status=HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
                     return
@@ -3175,6 +3357,11 @@ class AgentSecDaemon:
 
                     if path == "/api/attachments":
                         res = daemon.upload_attachment(body)
+                        self._send_json(res, status=HTTPStatus.CREATED)
+                        return
+
+                    if path == "/api/reminders":
+                        res = daemon.create_reminder(body)
                         self._send_json(res, status=HTTPStatus.CREATED)
                         return
 
@@ -3274,12 +3461,8 @@ class AgentSecDaemon:
                     m_rem = re.match(r"^/api/reminders/([^/]+)/cancel$", path)
                     if m_rem:
                         rid = urllib.parse.unquote(m_rem.group(1))
-                        ok = _cancel_reminder(daemon.home, rid)
-                        if not ok:
-                            self._send_json({"error": f"reminder {rid!r} not found"}, status=HTTPStatus.NOT_FOUND)
-                            return
-                        daemon.broadcast_event("reminder_cancelled", {"id": rid})
-                        self._send_json({"ok": True, "id": rid})
+                        res = daemon.cancel_reminder(rid, allow_legacy=True)
+                        self._send_json(res)
                         return
 
                     m_wact = re.match(r"^/api/workers/([^/]+)/(send|interrupt|wake|shelve|kill|resize)$", path)

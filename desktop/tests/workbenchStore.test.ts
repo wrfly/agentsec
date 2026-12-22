@@ -97,4 +97,27 @@ describe('workbenchStore', () => {
       '确认部署？',
     );
   });
+
+  it('creates and cancels reminders via workbenchStore actions', async () => {
+    const before = useWorkbenchStore.getState().servers['demo-syd'].state!.reminders;
+    expect(before.map((r) => r.id)).toEqual(['r147', 'r148']);
+
+    await useWorkbenchStore.getState().createReminder('demo-syd', {
+      when: '+1h',
+      target: 'secretary',
+      text: '检查 CI 状态',
+      every: '1d',
+    });
+
+    const afterCreate = useWorkbenchStore.getState().servers['demo-syd'].state!.reminders;
+    expect(afterCreate).toHaveLength(3);
+    const created = afterCreate[afterCreate.length - 1];
+    expect(created.id).toBe('r149');
+    expect(created.every).toBe('1d');
+    expect(created.text).toBe('检查 CI 状态');
+
+    await useWorkbenchStore.getState().cancelReminder('demo-syd', 'r147');
+    const afterCancel = useWorkbenchStore.getState().servers['demo-syd'].state!.reminders;
+    expect(afterCancel.map((r) => r.id)).toEqual(['r148', 'r149']);
+  });
 });

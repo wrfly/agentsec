@@ -381,6 +381,36 @@ class TestDaemonV1AuthAndCors(unittest.TestCase):
         )
         self.assertEqual(code, 415)
 
+    def test_invalid_content_length_returns_400_on_post_and_put(self) -> None:
+        for method, path, bad_cl in (
+            ("POST", "/api/reminders", "not-a-number"),
+            ("POST", "/api/reminders", "-12"),
+            ("PUT", "/api/reviews/drafts/w1", "abc"),
+            ("PUT", "/api/reviews/drafts/w1", "-1"),
+        ):
+            with socket.create_connection(("127.0.0.1", self.daemon.port), timeout=5.0) as s:
+                raw_req = (
+                    f"{method} {path} HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{self.daemon.port}\r\n"
+                    f"Authorization: Bearer {self.token}\r\n"
+                    "Content-Type: application/json\r\n"
+                    f"Content-Length: {bad_cl}\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("ascii")
+                s.sendall(raw_req)
+                chunks: list[bytes] = []
+                while True:
+                    c = s.recv(4096)
+                    if not c:
+                        break
+                    chunks.append(c)
+                resp = b"".join(chunks).decode("utf-8", errors="replace")
+            status_line = resp.split("\r\n", 1)[0]
+            self.assertIn("400", status_line, f"expected 400 for {method} Content-Length={bad_cl}, got {status_line!r}")
+            body_txt = resp.split("\r\n\r\n", 1)[1]
+            parsed = json.loads(body_txt)
+            self.assertIn("Content-Length", parsed.get("error", ""))
+
 
 class TestDaemonV1QueueStateAndDecisions(unittest.TestCase):
     def setUp(self) -> None:
@@ -1164,6 +1194,19 @@ class TestDaemonV1SendControlSpawnReviewsAndAttachments(unittest.TestCase):
         )
         self.assertEqual(code, 400)
 
+        # Wake branch rejects leading '-' option injection in model / dir -> 400
+        for bad_wake in (
+            {"action": "wake", "model": "--force"},
+            {"action": "wake", "dir": "-bad"},
+        ):
+            code, _, _ = _http_req(
+                f"{self.base}/api/sessions/w-local/control",
+                method="POST",
+                token=self.token,
+                body=bad_wake,
+            )
+            self.assertEqual(code, 400, f"expected 400 for {bad_wake}")
+
         # Interrupt goes through tmux_bridge.send_keys
         code, _, res = _http_req(
             f"{self.base}/api/sessions/w-local/control",
@@ -1343,6 +1386,29 @@ class TestDaemonV1WebSockets(unittest.TestCase):
             if ws2 is not None:
                 ws2.close()
 
+    def test_ws_pty_invalid_percent_pane_id_returns_400(self) -> None:
+        for bad_ref in ("%abc", "%-1", "%41;rm", "%"):
+            with self.assertRaises(RuntimeError) as cm:
+                _MiniWsClient(
+                    "127.0.0.1",
+                    self.daemon.port,
+                    f"/ws/pty/{urllib.parse.quote(bad_ref)}?token={self.token}",
+                )
+            self.assertIn("400", str(cm.exception), f"expected 400 for {bad_ref}, got {cm.exception}")
+
+        # Valid %41 pane id still connects cleanly
+        ws = _MiniWsClient(
+            "127.0.0.1",
+            self.daemon.port,
+            f"/ws/pty/{urllib.parse.quote('%41')}?token={self.token}",
+        )
+        try:
+            snap = ws.recv_json(timeout=3.0)
+            self.assertEqual(snap["type"], "snapshot")
+            self.assertEqual(snap["session"]["pane_id"], "%41")
+        finally:
+            ws.close()
+
     def test_ws_pty_graceful_404_without_tmux(self) -> None:
         d_notmux = AgentSecDaemon(self.home, host="127.0.0.1", port=0, tmux_bridge=None, enable_event_poller=False)
         d_notmux.start(background=True)
@@ -1352,6 +1418,190 @@ class TestDaemonV1WebSockets(unittest.TestCase):
             self.assertIn("404", str(cm.exception))
         finally:
             d_notmux.stop()
+
+
+class TestDaemonV1RemindersApi(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="agentsec-v1-reminders-")
+        self.home = Path(self.tmp.name)
+        (self.home / "config.json").write_text(json.dumps({"lang": "zh"}), encoding="utf-8")
+        # Uses real bin/agentsec so remind creation/cancellation & reminders.json schema are verified end-to-end
+        self.daemon = AgentSecDaemon(
+            self.home,
+            host="127.0.0.1",
+            port=0,
+            enable_event_poller=False,
+        )
+        self.info = self.daemon.start(background=True)
+        self.base = self.info["url"]
+        self.token = self.daemon.token
+
+    def tearDown(self) -> None:
+        self.daemon.stop()
+        self.tmp.cleanup()
+
+    def test_canonical_reminders_state_create_cancel_and_ws_broadcast(self) -> None:
+        # Seed canonical reminders.json with pending, fired, and cancelled items (mixed TZ offsets)
+        (self.home / "reminders.json").write_text(
+            json.dumps({
+                "next_id": 149,
+                "items": [
+                    {
+                        "id": "r146",
+                        "due": "2026-12-22T09:00:00+00:00",
+                        "target": "secretary",
+                        "text": "Already fired",
+                        "every": None,
+                        "status": "fired",
+                    },
+                    {
+                        "id": "r148",
+                        "due": "2026-12-23T12:00:00+08:00",
+                        "target": "w-core",
+                        "text": "Later task",
+                        "every": 1800,
+                        "status": "pending",
+                    },
+                    {
+                        "id": "r147",
+                        "due": "2026-12-23T02:00:00+00:00",
+                        "target": "secretary",
+                        "text": "Earlier task (10:00+08)",
+                        "every": 86400,
+                        "status": "pending",
+                    },
+                    {
+                        "id": "r145",
+                        "due": "2026-12-23T01:00:00+00:00",
+                        "target": "secretary",
+                        "text": "Cancelled task",
+                        "every": None,
+                        "status": "cancelled",
+                    },
+                ],
+                "outbox": [],
+            }),
+            encoding="utf-8",
+        )
+
+        # GET /api/state returns only pending items, sorted soonest-first, with formatted `every`
+        code, _, state = _http_req(f"{self.base}/api/state", token=self.token)
+        self.assertEqual(code, 200)
+        rems = state["reminders"]
+        self.assertEqual([r["id"] for r in rems], ["r147", "r148"])
+        self.assertEqual(rems[0]["when"], "2026-12-23T02:00:00+00:00")
+        self.assertEqual(rems[0]["every"], "1d")
+        self.assertEqual(rems[0]["target"], "secretary")
+        self.assertEqual(rems[0]["text"], "Earlier task (10:00+08)")
+        self.assertEqual(rems[1]["every"], "30m")
+        self.assertEqual(rems[1]["target"], "w-core")
+
+        ws = _MiniWsClient("127.0.0.1", self.daemon.port, f"/ws/events?token={self.token}")
+        try:
+            self.assertEqual(ws.recv_json(timeout=3.0)["type"], "hello")
+
+            # POST /api/reminders -> creates r149 via real `agentsec remind` and broadcasts state.updated
+            code, _, created = _http_req(
+                f"{self.base}/api/reminders",
+                method="POST",
+                token=self.token,
+                body={
+                    "when": "+45m",
+                    "target": "w-core",
+                    "text": "检查桌面端单测结果",
+                    "every": "12h",
+                },
+            )
+            self.assertEqual(code, 201, f"create failed: {created}")
+            self.assertTrue(created["ok"])
+            self.assertEqual(created["id"], "r149")
+            self.assertEqual(created["reminder"]["target"], "w-core")
+            self.assertEqual(created["reminder"]["every"], "12h")
+            self.assertEqual(created["reminder"]["text"], "检查桌面端单测结果")
+
+            ev_create = ws.recv_json(timeout=3.0)
+            self.assertEqual(ev_create["type"], "state.updated")
+            self.assertTrue(
+                any(r["id"] == "r149" for r in ev_create["payload"]["state"]["reminders"])
+            )
+
+            # DELETE /api/reminders/r149 -> cancels via `agentsec remind --cancel r149` and broadcasts state.updated
+            code, _, del_res = _http_req(
+                f"{self.base}/api/reminders/r149",
+                method="DELETE",
+                token=self.token,
+            )
+            self.assertEqual(code, 200, f"delete failed: {del_res}")
+            self.assertTrue(del_res["ok"])
+            self.assertEqual(del_res["id"], "r149")
+            self.assertFalse(any(r["id"] == "r149" for r in del_res["reminders"]))
+
+            seen_types: list[str] = []
+            for _ in range(4):
+                ev = ws.recv_json(timeout=3.0)
+                seen_types.append(ev["type"])
+                if "state.updated" in seen_types:
+                    self.assertFalse(any(r["id"] == "r149" for r in ev["payload"]["state"]["reminders"]))
+                    break
+            self.assertIn("state.updated", seen_types)
+
+            # POST /api/reminders/r148/cancel also works for canonical rN
+            code, _, can_res = _http_req(
+                f"{self.base}/api/reminders/r148/cancel",
+                method="POST",
+                token=self.token,
+                body={},
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual([r["id"] for r in can_res["reminders"]], ["r147"])
+
+            # Cancelling non-existent pending r999 -> 404
+            code, _, _ = _http_req(
+                f"{self.base}/api/reminders/r999",
+                method="DELETE",
+                token=self.token,
+            )
+            self.assertEqual(code, 404)
+        finally:
+            ws.close()
+
+    def test_reminders_param_validation_and_option_injection_guards(self) -> None:
+        # POST /api/reminders rejects leading '-' flag injection and invalid fields
+        bad_payloads = [
+            {"when": "--cancel", "target": "secretary", "text": "x"},
+            {"when": "-30m", "target": "secretary", "text": "x"},
+            {"when": "+30m", "target": "--all", "text": "x"},
+            {"when": "+30m", "target": "../evil", "text": "x"},
+            {"when": "+30m", "target": "secretary", "text": "--cancel r1"},
+            {"when": "+30m", "target": "secretary", "text": ""},
+            {"when": "", "target": "secretary", "text": "hello"},
+            {"when": "+30m", "target": "secretary", "text": "hello", "every": "-1d"},
+            {"when": "+30m", "target": "secretary", "text": "hello", "every": "0d"},
+            {"when": "+30m", "target": "secretary", "text": "hello", "every": "1w"},
+        ]
+        for payload in bad_payloads:
+            code, _, _ = _http_req(
+                f"{self.base}/api/reminders",
+                method="POST",
+                token=self.token,
+                body=payload,
+            )
+            self.assertEqual(code, 400, f"expected 400 for payload {payload}")
+
+        # DELETE /api/reminders/<rid> strictly enforces ^r\d+$ and Bearer auth
+        code, _, _ = _http_req(
+            f"{self.base}/api/reminders/r1?token={self.token}",
+            method="DELETE",
+        )
+        self.assertEqual(code, 401)
+
+        for bad_rid in ("--all", "rem-1", "r", "r12;ls", "r-1"):
+            code, _, _ = _http_req(
+                f"{self.base}/api/reminders/{urllib.parse.quote(bad_rid)}",
+                method="DELETE",
+                token=self.token,
+            )
+            self.assertEqual(code, 400, f"expected 400 for DELETE rid={bad_rid!r}")
 
 
 if __name__ == "__main__":

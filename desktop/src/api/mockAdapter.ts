@@ -1,7 +1,9 @@
 import type {
   AttachmentUploadRequest,
+  CreateReminderRequest,
   DaemonState,
   FileContentResponse,
+  ReminderItem,
   ReviewDraft,
   ReviewSubmitPayload,
   ServerInfo,
@@ -246,10 +248,17 @@ function buildSydDataset(): MockDataset {
     ],
     reminders: [
       {
-        id: 'rem-1',
-        when: '18:00',
+        id: 'r147',
+        when: new Date(Date.now() + 45 * 60_000).toISOString(),
         target: 'secretary',
         text: '汇总三条战线 PR 状态并生成今日进展简报',
+        every: '1d',
+      },
+      {
+        id: 'r148',
+        when: new Date(Date.now() + 3 * 3600_000).toISOString(),
+        target: 'as-tmux-core',
+        text: '检查 tmux -CC 断线重连压测结果并确认是否合入',
       },
     ],
     cost: {
@@ -829,6 +838,7 @@ export class MockServerAdapter implements DaemonClient {
   private drafts = new Map<string, ReviewDraft>();
   private listeners = new Set<(event: WsEventMessage) => void>();
   private eventSeq = 100;
+  private nextReminderNum = 149;
 
   constructor(serverId: string) {
     this.serverId = serverId;
@@ -1073,6 +1083,64 @@ export class MockServerAdapter implements DaemonClient {
     this.data.state.todos = this.data.state.todos.filter((t) => t.number !== num);
     this.emit({ type: 'state.updated', payload: { state: this.data.state } });
     return { ok: true };
+  }
+
+  async createReminder(
+    req: CreateReminderRequest,
+  ): Promise<{ ok: boolean; id?: string; reminder?: ReminderItem }> {
+    const rawWhen = req.when.trim();
+    const target = (req.target || 'secretary').trim();
+    const text = req.text.trim();
+    const every = req.every?.trim() || undefined;
+    if (!rawWhen || !text) {
+      throw new Error('触发时间和提醒内容不能为空');
+    }
+    let resolvedWhen = rawWhen;
+    const rel = rawWhen.match(/^\+(\d+)([smhd])$/);
+    if (rel) {
+      const mult =
+        rel[2] === 's' ? 1000 : rel[2] === 'm' ? 60_000 : rel[2] === 'h' ? 3_600_000 : 86_400_000;
+      resolvedWhen = new Date(Date.now() + Number(rel[1]) * mult).toISOString();
+    } else {
+      const hm = rawWhen.match(/^(\d{1,2}):(\d{2})$/);
+      if (hm) {
+        const d = new Date();
+        d.setHours(Number(hm[1]), Number(hm[2]), 0, 0);
+        if (d.getTime() <= Date.now()) {
+          d.setDate(d.getDate() + 1);
+        }
+        resolvedWhen = d.toISOString();
+      }
+    }
+    const id = `r${this.nextReminderNum++}`;
+    const reminder: ReminderItem = {
+      id,
+      when: resolvedWhen,
+      due: resolvedWhen,
+      target,
+      text,
+      ...(every ? { every } : {}),
+    };
+    this.data.state.reminders = [...this.data.state.reminders, reminder];
+    this.emit({
+      type: 'state.updated',
+      payload: { state: structuredClone(this.data.state) },
+    });
+    return { ok: true, id, reminder: structuredClone(reminder) };
+  }
+
+  async cancelReminder(rid: string): Promise<{ ok: boolean; id?: string }> {
+    const before = this.data.state.reminders.length;
+    this.data.state.reminders = this.data.state.reminders.filter((r) => r.id !== rid);
+    if (this.data.state.reminders.length === before) {
+      throw new Error(`reminder ${rid} not found`);
+    }
+    this.emit({ type: 'reminder_cancelled', payload: { id: rid } });
+    this.emit({
+      type: 'state.updated',
+      payload: { state: structuredClone(this.data.state) },
+    });
+    return { ok: true, id: rid };
   }
 
   async getReviewDraft(target: string): Promise<ReviewDraft | null> {
