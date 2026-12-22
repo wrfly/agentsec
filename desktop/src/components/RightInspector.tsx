@@ -1,0 +1,404 @@
+import React, { useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowUpRight,
+  Check,
+  CheckCircle2,
+  Circle,
+  Clock,
+  DollarSign,
+  ExternalLink,
+  GitFork,
+  Loader2,
+  Scale,
+} from 'lucide-react';
+import { getDesktopBridge } from '../api/bridge';
+import {
+  sessionCacheKey,
+  useWorkbenchStore,
+} from '../store/workbenchStore';
+
+export const RightInspector: React.FC = () => {
+  const {
+    servers,
+    serverOrder,
+    activeServerId,
+    selectedServerId,
+    activeSessionName,
+    inspectorCache,
+    decideQueueItem,
+    completeNotice,
+    diveIntoWorker,
+  } = useWorkbenchStore();
+
+  const [customAnswers, setCustomAnswers] = useState<Record<string, string>>({});
+
+  const visibleServerIds =
+    activeServerId === 'all' ? serverOrder : [activeServerId];
+
+  const decisions = visibleServerIds.flatMap((sid) =>
+    (servers[sid]?.state?.decisions ?? [])
+      .filter((d) => d.status === 'pending')
+      .map((item) => ({
+        serverId: sid,
+        serverName: servers[sid]?.profile.name.split(' ')[0] || sid,
+        item,
+      })),
+  );
+
+  const todos = visibleServerIds.flatMap((sid) =>
+    (servers[sid]?.state?.todos ?? [])
+      .filter((t) => t.status === 'open')
+      .map((item) => ({
+        serverId: sid,
+        serverName: servers[sid]?.profile.name.split(' ')[0] || sid,
+        item,
+      })),
+  );
+
+  const activeServer = servers[selectedServerId];
+  const cost = activeServer?.state?.cost;
+  const inspector = inspectorCache[sessionCacheKey(selectedServerId, activeSessionName)];
+
+  const handleCustomDecide = async (serverId: string, num: number, key: string) => {
+    const val = (customAnswers[key] || '').trim();
+    if (!val) return;
+    await decideQueueItem(serverId, num, val);
+    setCustomAnswers((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  };
+
+  return (
+    <aside className="right-inspector" aria-label="秘书与下钻工作台">
+      {/* Decision Queue */}
+      <section className="inspector-section">
+        <div className="inspector-heading">
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+            <Scale size={13} style={{ color: 'var(--amber)' }} />
+            <span>决策队列</span>
+          </span>
+          <span className={decisions.length > 0 ? 'tag warn' : 'tag'}>
+            {decisions.length}
+          </span>
+        </div>
+
+        {decisions.length === 0 ? (
+          <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+            暂无待拍板决策。
+          </div>
+        ) : (
+          decisions.map(({ serverId, serverName, item }) => {
+            const key = `${serverId}::${item.number}`;
+            return (
+              <div key={key} className="decision-card">
+                <div className="sidebar-title-row" style={{ fontSize: 11.5 }}>
+                  <span className="mono" style={{ fontWeight: 700, color: 'var(--amber)' }}>
+                    #{item.number}
+                  </span>
+                  <div style={{ display: 'inline-flex', gap: 4 }}>
+                    {item.worker && <span className="tag">{item.worker}</span>}
+                    {activeServerId === 'all' && <span className="tag">{serverName}</span>}
+                  </div>
+                </div>
+
+                <div style={{ fontSize: 12.5, fontWeight: 600 }}>{item.question}</div>
+
+                {item.options.length > 0 && (
+                  <div className="decision-options">
+                    {item.options.map((opt) => (
+                      <button
+                        key={opt.label}
+                        type="button"
+                        className={`decision-opt-btn ${opt.recommended ? 'recommended' : ''}`}
+                        onClick={() =>
+                          void decideQueueItem(
+                            serverId,
+                            item.number,
+                            `${opt.label}. ${opt.description}`,
+                          )
+                        }
+                      >
+                        <strong>{opt.label}.</strong> {opt.description}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <div style={{ display: 'flex', gap: 5 }}>
+                  <input
+                    className="input"
+                    style={{ fontSize: 12, padding: '4px 7px' }}
+                    placeholder="自定义决策意见..."
+                    value={customAnswers[key] || ''}
+                    onChange={(e) =>
+                      setCustomAnswers((prev) => ({ ...prev, [key]: e.target.value }))
+                    }
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        void handleCustomDecide(serverId, item.number, key);
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    onClick={() => void handleCustomDecide(serverId, item.number, key)}
+                  >
+                    拍板
+                  </button>
+                </div>
+              </div>
+            );
+          })
+        )}
+      </section>
+
+      {/* Dive into Workers: Steps & Sub-Worker Tree */}
+      {inspector && (
+        <section className="inspector-section">
+          <div className="inspector-heading">
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+              <GitFork size={13} style={{ color: 'var(--accent)' }} />
+              <span>步骤与子 Worker 树</span>
+            </span>
+            <span className="mono">{activeSessionName}</span>
+          </div>
+
+          {inspector.steps.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+              {inspector.steps.map((st, idx) => (
+                <div
+                  key={idx}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'flex-start',
+                    gap: 6,
+                    fontSize: 12,
+                  }}
+                >
+                  {st.status === 'done' ? (
+                    <CheckCircle2 size={13} style={{ color: 'var(--green)', marginTop: 2, flexShrink: 0 }} />
+                  ) : st.status === 'in_progress' ? (
+                    <Loader2 size={13} style={{ color: 'var(--accent)', marginTop: 2, flexShrink: 0 }} />
+                  ) : (
+                    <Circle size={13} style={{ color: 'var(--text-muted)', marginTop: 2, flexShrink: 0 }} />
+                  )}
+                  <span
+                    style={{
+                      color:
+                        st.status === 'done'
+                          ? 'var(--text-secondary)'
+                          : 'var(--text-primary)',
+                    }}
+                  >
+                    {st.title}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {inspector.children.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 5, marginTop: 4 }}>
+              <div style={{ fontSize: 11, color: 'var(--text-muted)', fontWeight: 600 }}>
+                下属 / 委托 Worker（点击下钻）
+              </div>
+              {inspector.children.map((child) => (
+                <button
+                  key={child.name}
+                  type="button"
+                  className="decision-opt-btn"
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 6,
+                  }}
+                  onClick={() => void diveIntoWorker(selectedServerId, child.name)}
+                >
+                  <span style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontWeight: 600 }}>
+                      <span className={`status-dot ${child.status}`} />
+                      <span>{child.name}</span>
+                      {child.host && <span className="tag host">{child.host}</span>}
+                    </span>
+                    {child.summary && (
+                      <span
+                        style={{
+                          fontSize: 11,
+                          color: 'var(--text-muted)',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {child.summary}
+                      </span>
+                    )}
+                  </span>
+                  <ArrowUpRight size={14} style={{ flexShrink: 0, color: 'var(--accent)' }} />
+                </button>
+              ))}
+            </div>
+          )}
+
+          {inspector.leftovers.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              {inspector.leftovers.map((lv, idx) => (
+                <div
+                  key={idx}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'flex-start',
+                    gap: 6,
+                    fontSize: 11.5,
+                    color: 'var(--amber)',
+                  }}
+                >
+                  <AlertTriangle size={13} style={{ flexShrink: 0, marginTop: 2 }} />
+                  <span>{lv.message}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* To-Do Notices */}
+      <section className="inspector-section">
+        <div className="inspector-heading">
+          <span>待办事项</span>
+          <span className="tag">{todos.length}</span>
+        </div>
+
+        {todos.length === 0 ? (
+          <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+            所有待办均已完成。
+          </div>
+        ) : (
+          todos.map(({ serverId, item }) => (
+            <div
+              key={`${serverId}::${item.number}`}
+              style={{
+                display: 'flex',
+                alignItems: 'flex-start',
+                justifyContent: 'space-between',
+                gap: 8,
+                fontSize: 12.2,
+                padding: '4px 0',
+                borderBottom: '1px solid var(--border-subtle)',
+              }}
+            >
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                <span>
+                  <strong className="mono" style={{ color: 'var(--text-muted)', marginRight: 4 }}>
+                    #{item.number}
+                  </strong>
+                  {item.text}
+                </span>
+                {item.url && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    style={{ alignSelf: 'flex-start', padding: '1px 4px', color: 'var(--accent)' }}
+                    onClick={() => void getDesktopBridge().openExternal(item.url!)}
+                  >
+                    <ExternalLink size={11} />
+                    <span>打开外链</span>
+                  </button>
+                )}
+              </div>
+
+              <button
+                type="button"
+                className="btn btn-sm"
+                aria-label={`完成待办 #${item.number}`}
+                onClick={() => void completeNotice(serverId, item.number)}
+              >
+                <Check size={12} />
+              </button>
+            </div>
+          ))
+        )}
+      </section>
+
+      {/* Cost & agy 5h/7d Quota */}
+      {cost && (
+        <section className="inspector-section">
+          <div className="inspector-heading">
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+              <DollarSign size={13} style={{ color: 'var(--green)' }} />
+              <span>今日花费 & agy 额度</span>
+            </span>
+            <span className="mono" style={{ color: 'var(--text-primary)' }}>
+              ${cost.today_usd.toFixed(2)}
+              {cost.daily_budget_usd ? ` / $${cost.daily_budget_usd.toFixed(0)}` : ''}
+            </span>
+          </div>
+
+          {cost.daily_budget_usd && cost.daily_budget_usd > 0 && (
+            <div className="progress-track">
+              <div
+                className="progress-fill"
+                style={{
+                  width: `${Math.min(100, (cost.today_usd / cost.daily_budget_usd) * 100)}%`,
+                  background: 'var(--green)',
+                }}
+              />
+            </div>
+          )}
+
+          {cost.agy_5h_used_pct !== undefined && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11.5 }}>
+              <div className="sidebar-title-row">
+                <span>agy 5h 窗口</span>
+                <span className="mono">
+                  {cost.agy_5h_used_pct}%
+                  {cost.agy_5h_reset_at ? ` · 重置 ${cost.agy_5h_reset_at}` : ''}
+                </span>
+              </div>
+              <div className="progress-track">
+                <div
+                  className="progress-fill"
+                  style={{ width: `${Math.min(100, cost.agy_5h_used_pct)}%` }}
+                />
+              </div>
+            </div>
+          )}
+
+          {cost.agy_7d_used_pct !== undefined && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11.5 }}>
+              <div className="sidebar-title-row">
+                <span>agy 7d 窗口</span>
+                <span className="mono">
+                  {cost.agy_7d_used_pct}%
+                  {cost.agy_7d_reset_at ? ` · 重置 ${cost.agy_7d_reset_at}` : ''}
+                </span>
+              </div>
+              <div className="progress-track">
+                <div
+                  className="progress-fill"
+                  style={{
+                    width: `${Math.min(100, cost.agy_7d_used_pct)}%`,
+                    background: 'var(--purple)',
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
+          {(activeServer?.state?.reminders?.length ?? 0) > 0 && (
+            <div style={{ marginTop: 4, fontSize: 11.5, color: 'var(--text-secondary)' }}>
+              <Clock size={11} style={{ verticalAlign: -1, marginRight: 4 }} />
+              下次定时：{activeServer!.state!.reminders[0].when} —{' '}
+              {activeServer!.state!.reminders[0].text}
+            </div>
+          )}
+        </section>
+      )}
+    </aside>
+  );
+};

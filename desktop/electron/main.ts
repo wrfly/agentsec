@@ -1,0 +1,325 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  app,
+  BrowserWindow,
+  clipboard,
+  dialog,
+  ipcMain,
+  Notification,
+  session,
+  shell,
+} from 'electron';
+import { detectLocalDaemon, ServerConfigStore } from './serverStore';
+import { SshTunnelManager } from './sshTunnelManager';
+import type {
+  ClipboardImageResult,
+  NativeNotificationPayload,
+  PickedFileAttachment,
+  ServerConnectionResult,
+  ServerProfile,
+} from './types';
+
+// Wayland zero-white-screen & cross-platform GPU switches (must run before app.whenReady)
+app.commandLine.appendSwitch('ozone-platform-hint', 'auto');
+if (process.platform === 'linux') {
+  app.commandLine.appendSwitch(
+    'enable-features',
+    'UseOzonePlatform,WaylandWindowDecorations',
+  );
+}
+
+const tunnelManager = new SshTunnelManager();
+const allowedLoopbackPorts = new Set<number>([17830]);
+let serverStore: ServerConfigStore | null = null;
+let mainWindow: BrowserWindow | null = null;
+
+function registerLoopbackOrigin(urlString: string): void {
+  try {
+    const u = new URL(urlString);
+    if (
+      (u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]') &&
+      u.port
+    ) {
+      allowedLoopbackPorts.add(Number.parseInt(u.port, 10));
+    }
+  } catch {
+    // ignore invalid URL
+  }
+}
+
+function guessMimeType(filename: string): string {
+  const ext = path.extname(filename).toLowerCase();
+  switch (ext) {
+    case '.png':
+      return 'image/png';
+    case '.jpg':
+    case '.jpeg':
+      return 'image/jpeg';
+    case '.webp':
+      return 'image/webp';
+    case '.gif':
+      return 'image/gif';
+    case '.svg':
+      return 'image/svg+xml';
+    case '.pdf':
+      return 'application/pdf';
+    case '.md':
+      return 'text/markdown';
+    case '.json':
+      return 'application/json';
+    case '.txt':
+    case '.log':
+      return 'text/plain';
+    default:
+      return 'application/octet-stream';
+  }
+}
+
+function setupLoopbackOriginRewrite(): void {
+  session.defaultSession.webRequest.onBeforeSendHeaders(
+    {
+      urls: [
+        'http://127.0.0.1:*/*',
+        'http://localhost:*/*',
+        'ws://127.0.0.1:*/*',
+        'ws://localhost:*/*',
+      ],
+    },
+    (details, callback) => {
+      try {
+        const target = new URL(details.url);
+        const port = Number.parseInt(target.port || '80', 10);
+        if (allowedLoopbackPorts.has(port)) {
+          const headers = { ...details.requestHeaders };
+          const expectedOrigin = `http://${target.hostname}:${port}`;
+          if ('Origin' in headers) headers.Origin = expectedOrigin;
+          if ('origin' in headers) headers.origin = expectedOrigin;
+          callback({ requestHeaders: headers });
+          return;
+        }
+      } catch {
+        // fall through
+      }
+      callback({ requestHeaders: details.requestHeaders });
+    },
+  );
+}
+
+function createWindow(): BrowserWindow {
+  const win = new BrowserWindow({
+    width: 1480,
+    height: 920,
+    minWidth: 1024,
+    minHeight: 680,
+    title: 'AgentSec Workbench',
+    backgroundColor: '#0c0e13',
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+
+  win.once('ready-to-show', () => {
+    win.show();
+  });
+
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) {
+      void shell.openExternal(url);
+    }
+    return { action: 'deny' };
+  });
+
+  const devUrl = process.env.VITE_DEV_SERVER_URL || (process.env.NODE_ENV === 'development' ? 'http://localhost:5173' : '');
+  if (devUrl) {
+    void win.loadURL(devUrl);
+  } else {
+    const indexHtml = path.resolve(__dirname, '../../dist/index.html');
+    void win.loadFile(indexHtml);
+  }
+
+  return win;
+}
+
+function registerIpcHandlers(): void {
+  ipcMain.handle('app:info', () => ({
+    platform: process.platform,
+    version: app.getVersion(),
+    electronVersion: process.versions.electron,
+  }));
+
+  ipcMain.handle('servers:list', () => serverStore?.list() ?? []);
+
+  ipcMain.handle('servers:save', (_event, profile: ServerProfile) => {
+    if (!serverStore) return [];
+    if (profile.url) registerLoopbackOrigin(profile.url);
+    return serverStore.save(profile);
+  });
+
+  ipcMain.handle('servers:remove', (_event, serverId: string) => {
+    tunnelManager.disconnect(serverId);
+    return serverStore?.remove(serverId) ?? [];
+  });
+
+  ipcMain.handle('servers:detectLocal', () => {
+    const info = detectLocalDaemon();
+    if (info.url) registerLoopbackOrigin(info.url);
+    return info;
+  });
+
+  ipcMain.handle('servers:importSshConfig', () => {
+    return SshTunnelManager.listImportedSshHosts();
+  });
+
+  ipcMain.handle(
+    'servers:connect',
+    async (_event, profile: ServerProfile): Promise<ServerConnectionResult> => {
+      if (profile.kind === 'ssh') {
+        const result = await tunnelManager.connect(profile);
+        registerLoopbackOrigin(result.localUrl);
+        return result;
+      }
+      if (profile.kind === 'local') {
+        const local = detectLocalDaemon();
+        const url = profile.url || local.url;
+        const token = profile.token || local.token;
+        registerLoopbackOrigin(url);
+        const wsBaseUrl = url.replace(/^http/i, 'ws');
+        return {
+          serverId: profile.id,
+          connected: true,
+          localUrl: url,
+          wsBaseUrl,
+          token,
+          remotePort: local.port,
+        };
+      }
+      if (profile.kind === 'direct_url' && profile.url) {
+        const cleanUrl = profile.url.replace(/\/+$/, '');
+        registerLoopbackOrigin(cleanUrl);
+        return {
+          serverId: profile.id,
+          connected: true,
+          localUrl: cleanUrl,
+          wsBaseUrl: cleanUrl.replace(/^http/i, 'ws'),
+          token: profile.token || '',
+        };
+      }
+      return {
+        serverId: profile.id,
+        connected: false,
+        localUrl: '',
+        wsBaseUrl: '',
+        token: '',
+        error: 'Unsupported server connection configuration',
+      };
+    },
+  );
+
+  ipcMain.handle('servers:disconnect', (_event, serverId: string) => {
+    tunnelManager.disconnect(serverId);
+    return { ok: true };
+  });
+
+  ipcMain.handle('clipboard:readImage', (): ClipboardImageResult | null => {
+    const img = clipboard.readImage();
+    if (img.isEmpty()) return null;
+    const png = img.toPNG();
+    const { width, height } = img.getSize();
+    return {
+      filename: `clipboard-${Date.now()}.png`,
+      mime_type: 'image/png',
+      data_base64: png.toString('base64'),
+      width,
+      height,
+    };
+  });
+
+  ipcMain.handle('clipboard:writeText', (_event, text: string) => {
+    clipboard.writeText(String(text ?? ''));
+    return { ok: true };
+  });
+
+  ipcMain.handle('dialog:pickFiles', async (): Promise<PickedFileAttachment[]> => {
+    const result = await dialog.showOpenDialog({
+      properties: ['openFile', 'multiSelections'],
+      filters: [
+        { name: 'Images & Docs', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'md', 'txt', 'log', 'json', 'pdf'] },
+        { name: 'All Files', extensions: ['*'] },
+      ],
+    });
+    if (result.canceled) return [];
+    const attachments: PickedFileAttachment[] = [];
+    for (const filePath of result.filePaths) {
+      const stat = fs.statSync(filePath);
+      if (stat.size > 15 * 1024 * 1024) continue;
+      const buf = fs.readFileSync(filePath);
+      const filename = path.basename(filePath);
+      attachments.push({
+        filename,
+        mime_type: guessMimeType(filename),
+        data_base64: buf.toString('base64'),
+        size: stat.size,
+      });
+    }
+    return attachments;
+  });
+
+  ipcMain.handle('notify:show', (_event, payload: NativeNotificationPayload) => {
+    if (!Notification.isSupported()) {
+      return { ok: false };
+    }
+    const notif = new Notification({
+      title: payload.title,
+      body: payload.body,
+    });
+    notif.on('click', () => {
+      if (mainWindow) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.focus();
+        mainWindow.webContents.send('desktop:navigate', {
+          serverId: payload.serverId,
+          sessionName: payload.sessionName,
+          decisionId: payload.decisionId,
+        });
+      }
+    });
+    notif.show();
+    return { ok: true };
+  });
+
+  ipcMain.handle('shell:openExternal', async (_event, url: string) => {
+    if (!/^https?:\/\//i.test(url)) {
+      return { ok: false };
+    }
+    await shell.openExternal(url);
+    return { ok: true };
+  });
+}
+
+void app.whenReady().then(() => {
+  serverStore = new ServerConfigStore(app.getPath('userData'));
+  setupLoopbackOriginRewrite();
+  registerIpcHandlers();
+  mainWindow = createWindow();
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      mainWindow = createWindow();
+    }
+  });
+});
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') {
+    app.quit();
+  }
+});
+
+app.on('before-quit', () => {
+  tunnelManager.disconnectAll();
+});

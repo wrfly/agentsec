@@ -1,0 +1,392 @@
+import type {
+  DesktopBridge,
+  ServerProfile,
+} from '../../electron/types';
+
+export type {
+  ClipboardImageResult,
+  DesktopBridge,
+  LocalDaemonInfo,
+  NativeNotificationPayload,
+  NavigatePayload,
+  PickedFileAttachment,
+  ServerConnectionKind,
+  ServerConnectionResult,
+  ServerProfile,
+  SshHostEntry,
+  SshJumpHop,
+} from '../../electron/types';
+
+declare global {
+  interface Window {
+    desktopBridge?: DesktopBridge;
+  }
+}
+
+export type SessionStatus =
+  | 'needs_attention'
+  | 'running'
+  | 'discussing'
+  | 'idle'
+  | 'shelved'
+  | 'exited';
+
+export type EngineKind = 'claude' | 'codex' | 'agy' | 'cursor' | 'pty' | string;
+
+export interface ServerInfo {
+  server_id: string;
+  hostname: string;
+  platform: string;
+  version: string;
+  home: string;
+  daemon_url?: string;
+  ssh_host_label?: string;
+  remote_hosts?: RemoteHostNode[];
+  uptime_sec?: number;
+}
+
+export interface RemoteHostNode {
+  host: string;
+  label?: string;
+  connected: boolean;
+  via: 'tmux-cc' | 'ssh' | 'daemon';
+  worker_count: number;
+}
+
+export interface SessionSummary {
+  name: string;
+  role: 'secretary' | 'worker';
+  engine: EngineKind;
+  model?: string;
+  status: SessionStatus;
+  dir: string;
+  repo_root?: string;
+  repo_name?: string;
+  branch?: string;
+  worktree_name?: string;
+  host?: string; // non-empty when mounted via `--host` tmux -CC
+  discuss?: boolean;
+  delegated_by?: string;
+  children?: string[];
+  has_pty?: boolean;
+  pending_dialog?: boolean;
+  unread_count?: number;
+  last_activity_at?: string;
+  summary?: string;
+  ssh_attach_cmd?: string;
+}
+
+export interface DecisionOption {
+  label: string;
+  description: string;
+  recommended?: boolean;
+}
+
+export interface DecisionItem {
+  id: string;
+  number: number;
+  status: 'pending' | 'answered';
+  section?: string;
+  question: string;
+  details: string[];
+  options: DecisionOption[];
+  worker?: string;
+  created_at?: string;
+  answer?: string;
+}
+
+export interface TodoItem {
+  id: string;
+  number: number;
+  text: string;
+  section?: string;
+  status: 'open' | 'done';
+  url?: string;
+  from_worker?: string;
+}
+
+export interface ReminderItem {
+  id: string;
+  when: string;
+  target: string;
+  text: string;
+  every?: string;
+}
+
+export interface CostQuotaSummary {
+  today_usd: number;
+  daily_budget_usd?: number;
+  agy_5h_used_pct?: number;
+  agy_5h_reset_at?: string;
+  agy_7d_used_pct?: number;
+  agy_7d_reset_at?: string;
+}
+
+export interface DaemonState {
+  server: ServerInfo;
+  sessions: SessionSummary[];
+  decisions: DecisionItem[];
+  todos: TodoItem[];
+  reminders: ReminderItem[];
+  cost?: CostQuotaSummary;
+  remote_hosts?: RemoteHostNode[];
+  updated_at: string;
+}
+
+export interface ToolCallItem {
+  id?: string;
+  name: string;
+  summary: string;
+  status: 'running' | 'done' | 'error';
+  duration_ms?: number;
+  input_preview?: string;
+  output_preview?: string;
+}
+
+export type TurnBlockType = 'markdown' | 'code' | 'tool_group' | 'report';
+
+export interface TurnBlock {
+  block_index: number;
+  type: TurnBlockType;
+  section_heading?: string;
+  language?: string;
+  raw_markdown: string;
+  tool_calls?: ToolCallItem[];
+  report_path?: string;
+}
+
+export interface Turn {
+  turn_id: string;
+  role: 'user' | 'assistant' | 'system';
+  timestamp: string;
+  author?: string;
+  blocks: TurnBlock[];
+}
+
+export interface TuiDialogOption {
+  label: string;
+  keys: string[];
+  style?: 'primary' | 'secondary' | 'danger';
+}
+
+export interface TuiPromptDialog {
+  kind: 'permission' | 'question' | 'confirm' | string;
+  title: string;
+  command_or_detail: string;
+  options: TuiDialogOption[];
+}
+
+export interface TuiState {
+  status: 'idle' | 'thinking' | 'tool' | 'streaming' | 'waiting_permission' | 'error';
+  spinner_text?: string;
+  active_tool?: string;
+  stream_tokens?: number;
+  has_user_draft?: boolean;
+  prompt_dialog?: TuiPromptDialog | null;
+}
+
+export interface SessionTurnsResponse {
+  session: string;
+  engine: EngineKind;
+  turns: Turn[];
+  tui_state: TuiState;
+  next_after?: string;
+}
+
+export interface WorkerStep {
+  index?: number;
+  title: string;
+  status: 'pending' | 'in_progress' | 'done' | 'failed' | 'skipped';
+  kind?: string;
+  detail?: string;
+}
+
+export interface WorkerChildSummary {
+  name: string;
+  status: SessionStatus;
+  engine?: EngineKind;
+  summary?: string;
+  host?: string;
+}
+
+export interface GitDiffFile {
+  path: string;
+  patch: string;
+  additions: number;
+  deletions: number;
+  status?: 'modified' | 'added' | 'deleted' | 'renamed';
+}
+
+export interface GitDiffResult {
+  repo_dir: string;
+  branch?: string;
+  files: GitDiffFile[];
+}
+
+export interface ReportFileMeta {
+  path: string;
+  title: string;
+  mtime: string;
+}
+
+export interface LeftoverItem {
+  kind: string;
+  message: string;
+  severity?: 'info' | 'warn' | 'error';
+}
+
+export interface SessionInspector {
+  session: string;
+  worker_meta: {
+    name: string;
+    role?: 'secretary' | 'worker';
+    engine?: EngineKind;
+    model?: string;
+    dir?: string;
+    branch?: string;
+    host?: string;
+    delegated_by?: string;
+    discuss?: boolean;
+    status?: SessionStatus;
+    ssh_attach_cmd?: string;
+  };
+  steps: WorkerStep[];
+  children: WorkerChildSummary[];
+  git_diff: GitDiffResult;
+  reports: ReportFileMeta[];
+  leftovers: LeftoverItem[];
+}
+
+export interface FileContentResponse {
+  path: string;
+  content: string;
+  mtime?: string;
+  mime_type?: string;
+}
+
+// ---------- Review & Multi-Selection Annotation Types ----------
+
+export interface TextQuoteSelector {
+  exact: string;
+  prefix: string;
+  suffix: string;
+}
+
+export type AnchorSourceType = 'turn_block' | 'report_file' | 'git_diff';
+
+export interface CommentAnchor {
+  source_type: AnchorSourceType;
+  /** For turn_block */
+  turn_id?: string;
+  block_index?: number;
+  section_heading?: string;
+  /** For report_file or git_diff */
+  file_path?: string;
+  line_range?: [number, number];
+  /** W3C TextQuoteSelector for drift-resistant re-anchoring */
+  selector: TextQuoteSelector;
+}
+
+export interface UploadedAttachment {
+  id: string;
+  filename: string;
+  mime_type: string;
+  url?: string;
+  remote_path?: string;
+  preview_data_url?: string;
+  size?: number;
+}
+
+export interface ReviewItem {
+  id: string;
+  index: number;
+  anchor: CommentAnchor;
+  comment: string;
+  attachments?: UploadedAttachment[];
+  created_at: string;
+  updated_at: string;
+}
+
+export type ReviewRouteMode = 'direct' | 'via_secretary';
+
+export interface ReviewDraft {
+  target_session: string;
+  origin_session?: string;
+  route_mode: ReviewRouteMode;
+  summary_note: string;
+  items: ReviewItem[];
+  updated_at: string;
+}
+
+export interface ReviewSubmitPayload {
+  target_session: string;
+  route_mode: ReviewRouteMode;
+  origin_session?: string;
+  summary_note?: string;
+  items: Array<{
+    id: string;
+    anchor: CommentAnchor;
+    comment: string;
+    attachments?: UploadedAttachment[];
+  }>;
+}
+
+export interface AttachmentUploadRequest {
+  filename: string;
+  mime_type: string;
+  data_base64: string;
+  target_host?: string;
+}
+
+export interface SpawnSessionRequest {
+  name: string;
+  dir?: string;
+  engine?: EngineKind;
+  model?: string;
+  host?: string;
+  discuss?: boolean;
+  delegated_by?: string;
+  task: string;
+}
+
+export type WorkerControlAction =
+  | 'interrupt'
+  | 'discuss_on'
+  | 'discuss_off'
+  | 'shelve'
+  | 'wake'
+  | 'close';
+
+// ---------- WebSocket Events ----------
+
+export type WsEventType =
+  | 'hello'
+  | 'pong'
+  | 'state.updated'
+  | 'turn.appended'
+  | 'turn.updated'
+  | 'tui.state'
+  | 'tui.dialog'
+  | 'queue.updated'
+  | 'review.submitted'
+  | 'decision_answered'
+  | 'todo_done'
+  | 'umb_event';
+
+export interface WsEventMessage {
+  id?: number | string;
+  type: WsEventType | string;
+  session?: string;
+  payload?: Record<string, unknown>;
+  at?: string;
+}
+
+export interface ServerRuntimeEntry {
+  profile: ServerProfile;
+  connectionStatus: 'disconnected' | 'connecting' | 'connected' | 'error';
+  localUrl?: string;
+  wsBaseUrl?: string;
+  token?: string;
+  error?: string;
+  state?: DaemonState;
+}

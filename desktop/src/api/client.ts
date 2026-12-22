@@ -1,0 +1,422 @@
+import type {
+  AttachmentUploadRequest,
+  DaemonState,
+  DecisionItem,
+  FileContentResponse,
+  ReviewDraft,
+  ReviewSubmitPayload,
+  ServerInfo,
+  SessionInspector,
+  SessionSummary,
+  SessionTurnsResponse,
+  SpawnSessionRequest,
+  TodoItem,
+  UploadedAttachment,
+  WorkerControlAction,
+  WsEventMessage,
+} from '../types/protocol';
+
+export interface PtyStreamHandle {
+  sendInput(data: string): void;
+  sendResize(cols: number, rows: number): void;
+  close(): void;
+  onOutput(listener: (chunk: string) => void): () => void;
+  onClose(listener: () => void): () => void;
+}
+
+export interface DaemonClient {
+  readonly serverId: string;
+  getServerInfo(): Promise<ServerInfo>;
+  getState(): Promise<DaemonState>;
+  getSessionTurns(
+    sessionName: string,
+    opts?: { after?: string; limit?: number },
+  ): Promise<SessionTurnsResponse>;
+  getSessionInspector(sessionName: string): Promise<SessionInspector>;
+  getFileContent(filePath: string): Promise<FileContentResponse>;
+  sendMessage(
+    sessionName: string,
+    payload: { text: string; attachments?: UploadedAttachment[] },
+  ): Promise<{ ok: boolean }>;
+  sendTuiAction(sessionName: string, keys: string[]): Promise<{ ok: boolean }>;
+  controlSession(
+    sessionName: string,
+    action: WorkerControlAction,
+  ): Promise<{ ok: boolean }>;
+  spawnSession(req: SpawnSessionRequest): Promise<{ ok: boolean; session?: string }>;
+  decideQueueItem(num: number, answer: string): Promise<{ ok: boolean }>;
+  completeNotice(num: number): Promise<{ ok: boolean }>;
+  getReviewDraft(target: string): Promise<ReviewDraft | null>;
+  saveReviewDraft(target: string, draft: ReviewDraft): Promise<{ ok: boolean }>;
+  submitReview(payload: ReviewSubmitPayload): Promise<{ ok: boolean; routed_to?: string }>;
+  uploadAttachment(req: AttachmentUploadRequest): Promise<UploadedAttachment>;
+  subscribeEvents(
+    onEvent: (event: WsEventMessage) => void,
+    onStatusChange?: (connected: boolean) => void,
+  ): () => void;
+  openPtyStream(sessionName: string, cols: number, rows: number): PtyStreamHandle;
+}
+
+function inferRepoName(dir: string): string {
+  if (!dir) return 'workspace';
+  const clean = dir.replace(/\/+$/, '');
+  const parts = clean.split('/');
+  const leaf = parts[parts.length - 1] || 'workspace';
+  return leaf.replace(/-wt-[a-zA-Z0-9._-]+$/, '');
+}
+
+/**
+ * Normalize both Daemon v1 `/api/state` and legacy Phase-1 `/api/state` payloads
+ * into a single unified `DaemonState` shape.
+ */
+export function normalizeDaemonState(
+  raw: Record<string, unknown>,
+  fallbackServerId: string,
+): DaemonState {
+  if (Array.isArray(raw.sessions) && raw.server && typeof raw.server === 'object') {
+    return raw as unknown as DaemonState;
+  }
+
+  const daemon = (raw.daemon as Record<string, unknown> | undefined) ?? {};
+  const legacyWorkers = Array.isArray(raw.workers)
+    ? (raw.workers as Array<Record<string, unknown>>)
+    : [];
+
+  const sessions: SessionSummary[] = [
+    {
+      name: 'secretary',
+      role: 'secretary',
+      engine: 'claude',
+      model: String((raw.secretary as Record<string, unknown> | undefined)?.model || ''),
+      status: (raw.secretary as Record<string, unknown> | undefined)?.busy ? 'running' : 'idle',
+      dir: String(daemon.home || '~/.agentsec'),
+      repo_name: 'agentsec',
+      has_pty: false,
+      summary: 'Secretary coordinator',
+    },
+    ...legacyWorkers.map((w): SessionSummary => {
+      const dir = String(w.dir || '');
+      const stateStr = String(w.state || 'running').toLowerCase();
+      let status: SessionSummary['status'] = 'running';
+      if (w.discuss) status = 'discussing';
+      else if (stateStr === 'shelved' || stateStr === 'closed') status = 'shelved';
+      else if (stateStr === 'exited') status = 'exited';
+      else if (!w.alive) status = 'idle';
+      return {
+        name: String(w.name || 'worker'),
+        role: 'worker',
+        engine: String(w.agent || 'claude'),
+        model: String(w.model || ''),
+        status,
+        dir,
+        repo_name: inferRepoName(dir),
+        discuss: Boolean(w.discuss),
+        delegated_by: String(w.delegated_by || ''),
+        has_pty: Boolean(w.has_pty),
+      };
+    }),
+  ];
+
+  const decisions = Array.isArray(raw.decisions) ? (raw.decisions as DecisionItem[]) : [];
+  const todos = Array.isArray(raw.todos) ? (raw.todos as TodoItem[]) : [];
+
+  return {
+    server: {
+      server_id: fallbackServerId,
+      hostname: String(daemon.host || fallbackServerId),
+      platform: 'linux',
+      version: 'v1-compat',
+      home: String(daemon.home || '~/.agentsec'),
+      daemon_url: String(daemon.url || ''),
+    },
+    sessions,
+    decisions,
+    todos,
+    reminders: Array.isArray(raw.reminders) ? (raw.reminders as DaemonState['reminders']) : [],
+    updated_at: new Date().toISOString(),
+  };
+}
+
+export class HttpDaemonClient implements DaemonClient {
+  readonly serverId: string;
+  private baseUrl: string;
+  private wsBaseUrl: string;
+  private token: string;
+
+  constructor(params: {
+    serverId: string;
+    baseUrl: string;
+    wsBaseUrl?: string;
+    token: string;
+  }) {
+    this.serverId = params.serverId;
+    this.baseUrl = params.baseUrl.replace(/\/+$/, '');
+    this.wsBaseUrl = (params.wsBaseUrl || this.baseUrl.replace(/^http/i, 'ws')).replace(
+      /\/+$/,
+      '',
+    );
+    this.token = params.token;
+  }
+
+  private async request<T>(
+    method: 'GET' | 'POST' | 'PUT',
+    path: string,
+    body?: unknown,
+  ): Promise<T> {
+    const headers: Record<string, string> = {};
+    if (this.token) {
+      headers.Authorization = `Bearer ${this.token}`;
+    }
+    if (body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+    }
+    const resp = await fetch(`${this.baseUrl}${path}`, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    if (!resp.ok) {
+      const text = await resp.text().catch(() => resp.statusText);
+      throw new Error(`HTTP ${resp.status} ${path}: ${text}`);
+    }
+    return (await resp.json()) as T;
+  }
+
+  async getServerInfo(): Promise<ServerInfo> {
+    return this.request<ServerInfo>('GET', '/api/server/info');
+  }
+
+  async getState(): Promise<DaemonState> {
+    const raw = await this.request<Record<string, unknown>>('GET', '/api/state');
+    return normalizeDaemonState(raw, this.serverId);
+  }
+
+  async getSessionTurns(
+    sessionName: string,
+    opts?: { after?: string; limit?: number },
+  ): Promise<SessionTurnsResponse> {
+    const qs = new URLSearchParams();
+    if (opts?.after) qs.set('after', opts.after);
+    if (opts?.limit) qs.set('limit', String(opts.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.request<SessionTurnsResponse>(
+      'GET',
+      `/api/sessions/${encodeURIComponent(sessionName)}/turns${suffix}`,
+    );
+  }
+
+  async getSessionInspector(sessionName: string): Promise<SessionInspector> {
+    return this.request<SessionInspector>(
+      'GET',
+      `/api/sessions/${encodeURIComponent(sessionName)}/inspector`,
+    );
+  }
+
+  async getFileContent(filePath: string): Promise<FileContentResponse> {
+    return this.request<FileContentResponse>(
+      'GET',
+      `/api/files/content?path=${encodeURIComponent(filePath)}`,
+    );
+  }
+
+  async sendMessage(
+    sessionName: string,
+    payload: { text: string; attachments?: UploadedAttachment[] },
+  ): Promise<{ ok: boolean }> {
+    return this.request<{ ok: boolean }>(
+      'POST',
+      `/api/sessions/${encodeURIComponent(sessionName)}/send`,
+      payload,
+    );
+  }
+
+  async sendTuiAction(sessionName: string, keys: string[]): Promise<{ ok: boolean }> {
+    return this.request<{ ok: boolean }>(
+      'POST',
+      `/api/sessions/${encodeURIComponent(sessionName)}/tui-action`,
+      { keys },
+    );
+  }
+
+  async controlSession(
+    sessionName: string,
+    action: WorkerControlAction,
+  ): Promise<{ ok: boolean }> {
+    return this.request<{ ok: boolean }>(
+      'POST',
+      `/api/sessions/${encodeURIComponent(sessionName)}/control`,
+      { action },
+    );
+  }
+
+  async spawnSession(req: SpawnSessionRequest): Promise<{ ok: boolean; session?: string }> {
+    return this.request<{ ok: boolean; session?: string }>('POST', '/api/sessions/spawn', req);
+  }
+
+  async decideQueueItem(num: number, answer: string): Promise<{ ok: boolean }> {
+    return this.request<{ ok: boolean }>('POST', `/api/queue/${num}/decide`, { answer });
+  }
+
+  async completeNotice(num: number): Promise<{ ok: boolean }> {
+    return this.request<{ ok: boolean }>('POST', `/api/notices/${num}/done`, {});
+  }
+
+  async getReviewDraft(target: string): Promise<ReviewDraft | null> {
+    try {
+      const resp = await this.request<{ draft?: ReviewDraft | null } | ReviewDraft>(
+        'GET',
+        `/api/reviews/drafts?target=${encodeURIComponent(target)}`,
+      );
+      if ('draft' in resp) return resp.draft ?? null;
+      return resp as ReviewDraft;
+    } catch {
+      return null;
+    }
+  }
+
+  async saveReviewDraft(target: string, draft: ReviewDraft): Promise<{ ok: boolean }> {
+    return this.request<{ ok: boolean }>(
+      'PUT',
+      `/api/reviews/drafts/${encodeURIComponent(target)}`,
+      draft,
+    );
+  }
+
+  async submitReview(
+    payload: ReviewSubmitPayload,
+  ): Promise<{ ok: boolean; routed_to?: string }> {
+    return this.request<{ ok: boolean; routed_to?: string }>(
+      'POST',
+      '/api/reviews/submit',
+      payload,
+    );
+  }
+
+  async uploadAttachment(req: AttachmentUploadRequest): Promise<UploadedAttachment> {
+    return this.request<UploadedAttachment>('POST', '/api/attachments', req);
+  }
+
+  subscribeEvents(
+    onEvent: (event: WsEventMessage) => void,
+    onStatusChange?: (connected: boolean) => void,
+  ): () => void {
+    let closed = false;
+    let ws: WebSocket | null = null;
+    let sinceId = '';
+    let retryMs = 1000;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const connect = () => {
+      if (closed) return;
+      const qs = new URLSearchParams();
+      if (sinceId) qs.set('since_id', sinceId);
+      if (this.token) qs.set('token', this.token);
+      const url = `${this.wsBaseUrl}/ws/events?${qs.toString()}`;
+
+      try {
+        ws = new WebSocket(url);
+      } catch {
+        scheduleReconnect();
+        return;
+      }
+
+      ws.onopen = () => {
+        retryMs = 1000;
+        onStatusChange?.(true);
+      };
+
+      ws.onmessage = (ev) => {
+        try {
+          const parsed = JSON.parse(String(ev.data)) as WsEventMessage;
+          if (parsed.id !== undefined) {
+            sinceId = String(parsed.id);
+          }
+          onEvent(parsed);
+        } catch {
+          // ignore malformed event frame
+        }
+      };
+
+      ws.onclose = () => {
+        onStatusChange?.(false);
+        if (!closed) scheduleReconnect();
+      };
+
+      ws.onerror = () => {
+        ws?.close();
+      };
+    };
+
+    const scheduleReconnect = () => {
+      if (closed) return;
+      timer = setTimeout(() => {
+        retryMs = Math.min(retryMs * 1.8, 15000);
+        connect();
+      }, retryMs);
+    };
+
+    connect();
+
+    return () => {
+      closed = true;
+      if (timer) clearTimeout(timer);
+      ws?.close();
+    };
+  }
+
+  openPtyStream(sessionName: string, cols: number, rows: number): PtyStreamHandle {
+    const qs = new URLSearchParams({
+      cols: String(cols),
+      rows: String(rows),
+    });
+    if (this.token) qs.set('token', this.token);
+    const url = `${this.wsBaseUrl}/ws/pty/${encodeURIComponent(sessionName)}?${qs.toString()}`;
+
+    const outListeners = new Set<(chunk: string) => void>();
+    const closeListeners = new Set<() => void>();
+    const ws = new WebSocket(url);
+
+    ws.onmessage = (ev) => {
+      if (typeof ev.data === 'string') {
+        try {
+          const parsed = JSON.parse(ev.data) as { type?: string; data?: string };
+          if (parsed && typeof parsed.data === 'string' && (parsed.type === 'output' || parsed.type === 'snapshot')) {
+            for (const l of outListeners) l(parsed.data);
+            return;
+          }
+        } catch {
+          // raw text frame fallback
+        }
+        for (const l of outListeners) l(ev.data);
+      }
+    };
+
+    ws.onclose = () => {
+      for (const l of closeListeners) l();
+    };
+
+    return {
+      sendInput(data: string) {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'input', data }));
+        }
+      },
+      sendResize(nextCols: number, nextRows: number) {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'resize', cols: nextCols, rows: nextRows }));
+        }
+      },
+      close() {
+        ws.close();
+      },
+      onOutput(listener) {
+        outListeners.add(listener);
+        return () => outListeners.delete(listener);
+      },
+      onClose(listener) {
+        closeListeners.add(listener);
+        return () => closeListeners.delete(listener);
+      },
+    };
+  }
+}
