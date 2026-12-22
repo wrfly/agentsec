@@ -1,8 +1,10 @@
 import type {
   AttachmentUploadRequest,
+  CreateReminderRequest,
   DaemonState,
   DecisionItem,
   FileContentResponse,
+  ReminderItem,
   ReviewDraft,
   ReviewSubmitPayload,
   ServerInfo,
@@ -46,6 +48,10 @@ export interface DaemonClient {
   spawnSession(req: SpawnSessionRequest): Promise<{ ok: boolean; session?: string }>;
   decideQueueItem(num: number, answer: string): Promise<{ ok: boolean }>;
   completeNotice(num: number): Promise<{ ok: boolean }>;
+  createReminder(
+    req: CreateReminderRequest,
+  ): Promise<{ ok: boolean; id?: string; reminder?: ReminderItem }>;
+  cancelReminder(rid: string): Promise<{ ok: boolean; id?: string }>;
   getReviewDraft(target: string): Promise<ReviewDraft | null>;
   saveReviewDraft(target: string, draft: ReviewDraft): Promise<{ ok: boolean }>;
   submitReview(payload: ReviewSubmitPayload): Promise<{ ok: boolean; routed_to?: string }>;
@@ -159,7 +165,7 @@ export class HttpDaemonClient implements DaemonClient {
   }
 
   private async request<T>(
-    method: 'GET' | 'POST' | 'PUT',
+    method: 'GET' | 'POST' | 'PUT' | 'DELETE',
     path: string,
     body?: unknown,
   ): Promise<T> {
@@ -259,6 +265,23 @@ export class HttpDaemonClient implements DaemonClient {
 
   async completeNotice(num: number): Promise<{ ok: boolean }> {
     return this.request<{ ok: boolean }>('POST', `/api/notices/${num}/done`, {});
+  }
+
+  async createReminder(
+    req: CreateReminderRequest,
+  ): Promise<{ ok: boolean; id?: string; reminder?: ReminderItem }> {
+    return this.request<{ ok: boolean; id?: string; reminder?: ReminderItem }>(
+      'POST',
+      '/api/reminders',
+      req,
+    );
+  }
+
+  async cancelReminder(rid: string): Promise<{ ok: boolean; id?: string }> {
+    return this.request<{ ok: boolean; id?: string }>(
+      'DELETE',
+      `/api/reminders/${encodeURIComponent(rid)}`,
+    );
   }
 
   async getReviewDraft(target: string): Promise<ReviewDraft | null> {

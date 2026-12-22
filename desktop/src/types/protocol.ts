@@ -108,6 +108,15 @@ export interface TodoItem {
 export interface ReminderItem {
   id: string;
   when: string;
+  due?: string;
+  target: string;
+  text: string;
+  every?: string;
+  status?: string;
+}
+
+export interface CreateReminderRequest {
+  when: string;
   target: string;
   text: string;
   every?: string;
@@ -380,6 +389,7 @@ export type WsEventType =
   | 'review.submitted'
   | 'decision_answered'
   | 'todo_done'
+  | 'reminder_cancelled'
   | 'umb_event';
 
 export interface WsEventMessage {

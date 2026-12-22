@@ -130,4 +130,46 @@ describe('AgentSec Desktop Workbench UI', () => {
       ).toBeInTheDocument();
     });
   });
+
+  it('renders dedicated Reminders card, creates a new reminder, and cancels an existing one', async () => {
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole('region', { name: '定时任务' })).toBeInTheDocument();
+    });
+
+    // Dedicated card displays all pending rN reminders with repeat badge, target tags, and full text
+    expect(screen.getByText('r147')).toBeInTheDocument();
+    expect(screen.getByText('r148')).toBeInTheDocument();
+    expect(screen.getByText('每 1d')).toBeInTheDocument();
+    expect(screen.getByText(/汇总三条战线 PR 状态并生成今日进展简报/)).toBeInTheDocument();
+    expect(screen.getByText(/检查 tmux -CC 断线重连压测结果并确认是否合入/)).toBeInTheDocument();
+
+    // Legacy single-line duplicate summary in Cost card is removed
+    expect(screen.queryByText(/下次定时：/)).not.toBeInTheDocument();
+
+    // Expand "+ 新建提醒" collapsible form and create a reminder
+    fireEvent.click(screen.getByRole('button', { name: '新建提醒' }));
+    fireEvent.change(screen.getByLabelText('触发时间'), { target: { value: '+30m' } });
+    fireEvent.change(screen.getByLabelText('重复周期'), { target: { value: '12h' } });
+    fireEvent.change(screen.getByLabelText('目标会话'), { target: { value: 'as-tmux-core' } });
+    fireEvent.change(screen.getByLabelText('提醒内容'), { target: { value: '核对回归测试日志' } });
+    fireEvent.click(screen.getByRole('button', { name: '创建提醒' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('r149')).toBeInTheDocument();
+    });
+    expect(screen.getByText('每 12h')).toBeInTheDocument();
+    expect(screen.getByText('核对回归测试日志')).toBeInTheDocument();
+
+    // Form collapses automatically after creation
+    expect(screen.queryByLabelText('触发时间')).not.toBeInTheDocument();
+
+    // One-click cancel removes r147 from the list
+    fireEvent.click(screen.getByRole('button', { name: '取消定时任务 r147' }));
+    await waitFor(() => {
+      expect(screen.queryByText('r147')).not.toBeInTheDocument();
+    });
+    expect(screen.getByText('r148')).toBeInTheDocument();
+    expect(screen.getByText('r149')).toBeInTheDocument();
+  });
 });

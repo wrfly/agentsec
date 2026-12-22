@@ -5,6 +5,7 @@ import { DEMO_SERVER_PROFILES, MockServerAdapter } from '../api/mockAdapter';
 import { useReviewStore } from '../review/reviewStore';
 import type {
   AttachmentUploadRequest,
+  CreateReminderRequest,
   DaemonState,
   FileContentResponse,
   ServerProfile,
@@ -121,6 +122,8 @@ interface WorkbenchState {
   spawnSession: (req: SpawnSessionRequest) => Promise<void>;
   decideQueueItem: (serverId: string, num: number, answer: string) => Promise<void>;
   completeNotice: (serverId: string, num: number) => Promise<void>;
+  createReminder: (serverId: string, req: CreateReminderRequest) => Promise<void>;
+  cancelReminder: (serverId: string, rid: string) => Promise<void>;
   uploadAttachment: (req: AttachmentUploadRequest) => Promise<UploadedAttachment>;
   handleWsEvent: (serverId: string, event: WsEventMessage) => void;
   refreshActiveSession: () => Promise<void>;
@@ -602,6 +605,57 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     if (!client) return;
     await client.completeNotice(num);
     get().showToast(`已完成待办 #${num}`, 'success');
+  },
+
+  async createReminder(serverId, req) {
+    const client = clientsRegistry.get(serverId);
+    if (!client) return;
+    try {
+      const res = await client.createReminder(req);
+      const fresh = await client.getState();
+      set((s) => {
+        const entry = s.servers[serverId];
+        if (!entry) return s;
+        return {
+          servers: {
+            ...s.servers,
+            [serverId]: { ...entry, state: fresh },
+          },
+        };
+      });
+      get().showToast(
+        `已创建定时任务${res.id ? ` ${res.id}` : res.reminder?.id ? ` ${res.reminder.id}` : ''}`,
+        'success',
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      get().showToast(`创建定时任务失败：${msg}`, 'error');
+      throw err;
+    }
+  },
+
+  async cancelReminder(serverId, rid) {
+    const client = clientsRegistry.get(serverId);
+    if (!client) return;
+    try {
+      await client.cancelReminder(rid);
+      const fresh = await client.getState();
+      set((s) => {
+        const entry = s.servers[serverId];
+        if (!entry) return s;
+        return {
+          servers: {
+            ...s.servers,
+            [serverId]: { ...entry, state: fresh },
+          },
+        };
+      });
+      get().showToast(`已取消定时任务 ${rid}`, 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      get().showToast(`取消定时任务失败：${msg}`, 'error');
+      throw err;
+    }
   },
 
   async uploadAttachment(req) {
