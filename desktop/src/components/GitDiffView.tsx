@@ -1,17 +1,39 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FileCode2, MessageSquarePlus } from 'lucide-react';
 import { buildCommentAnchor, getDomRangeTextOffsets } from '../review/anchoring';
 import {
   applyCssReviewHighlights,
   clearCssReviewHighlights,
+  scrollToResolvedAnnotation,
+  type ResolvedHighlightEntry,
 } from '../review/highlights';
 import { formatCircledNumber, makeDraftKey, useReviewStore } from '../review/reviewStore';
 import { getDaemonClient, useWorkbenchStore } from '../store/workbenchStore';
-import type { GitDiffResult } from '../types/protocol';
+import type { GitDiffResult, ReviewItem } from '../types/protocol';
 import {
   SelectionAnnotationOverlay,
   type PendingSelection,
 } from './SelectionAnnotationOverlay';
+
+export function computeLineOffsetInPatch(lines: string[], lineIdx: number): number {
+  let offset = 0;
+  for (let i = 0; i < lineIdx && i < lines.length; i += 1) {
+    offset += lines[i].length + 1;
+  }
+  return offset;
+}
+
+function getLineNumberFromNode(node: Node | null): number | undefined {
+  if (!node) return undefined;
+  const el =
+    node.nodeType === Node.ELEMENT_NODE
+      ? (node as Element)
+      : node.parentElement;
+  const lineEl = el?.closest('[data-line]');
+  if (!lineEl) return undefined;
+  const parsed = Number.parseInt(lineEl.getAttribute('data-line') || '', 10);
+  return Number.isFinite(parsed) && parsed >= 1 ? parsed : undefined;
+}
 
 interface GitDiffViewProps {
   serverId: string;
@@ -27,6 +49,7 @@ export const GitDiffView: React.FC<GitDiffViewProps> = ({
   const { sendMessage, uploadAttachment } = useWorkbenchStore();
   const drafts = useReviewStore((s) => s.drafts);
   const focusedItemId = useReviewStore((s) => s.focusedItemId);
+  const focusNonce = useReviewStore((s) => s.focusNonce);
   const addItem = useReviewStore((s) => s.addItem);
   const setFocusedItemId = useReviewStore((s) => s.setFocusedItemId);
 
@@ -34,6 +57,13 @@ export const GitDiffView: React.FC<GitDiffViewProps> = ({
   const [selectedFilePath, setSelectedFilePath] = useState<string>(files[0]?.path || '');
   const [pendingSelection, setPendingSelection] = useState<PendingSelection | null>(null);
   const patchRef = useRef<HTMLDivElement>(null);
+  const lineCodeElsRef = useRef<Map<number, HTMLElement>>(new Map());
+  const resolvedRef = useRef<Map<string, ResolvedHighlightEntry>>(new Map());
+
+  const setLineCodeRef = useCallback((lineNo: number, el: HTMLElement | null) => {
+    if (el) lineCodeElsRef.current.set(lineNo, el);
+    else lineCodeElsRef.current.delete(lineNo);
+  }, []);
 
   useEffect(() => {
     if (files.length > 0 && !files.some((f) => f.path === selectedFilePath)) {
@@ -53,20 +83,61 @@ export const GitDiffView: React.FC<GitDiffViewProps> = ({
 
   useEffect(() => {
     if (!patchRef.current || !activeFile) return;
-    applyCssReviewHighlights(
-      [
-        {
-          element: patchRef.current,
-          matchesAnchor: (item) =>
-            item.anchor.source_type === 'git_diff' &&
-            item.anchor.file_path === activeFile.path,
-        },
-      ],
-      diffItems,
-      focusedItemId,
-    );
+    const containers: Array<{
+      element: HTMLElement;
+      matchesAnchor: (item: ReviewItem) => boolean;
+    }> = [];
+    for (const [lineNo, el] of lineCodeElsRef.current.entries()) {
+      containers.push({
+        element: el,
+        matchesAnchor: (item) =>
+          item.anchor.source_type === 'git_diff' &&
+          item.anchor.file_path === activeFile.path &&
+          item.anchor.line_start === lineNo &&
+          (item.anchor.line_end === undefined || item.anchor.line_end === lineNo),
+      });
+    }
+    containers.push({
+      element: patchRef.current,
+      matchesAnchor: (item) =>
+        item.anchor.source_type === 'git_diff' &&
+        item.anchor.file_path === activeFile.path,
+    });
+
+    const resolved = applyCssReviewHighlights(containers, diffItems, focusedItemId);
+    const nextMap = new Map<string, ResolvedHighlightEntry>();
+    for (const entry of resolved) {
+      nextMap.set(entry.item.id, entry);
+    }
+    resolvedRef.current = nextMap;
     return () => clearCssReviewHighlights();
   }, [activeFile, diffItems, focusedItemId]);
+
+  useEffect(() => {
+    if (!focusedItemId) return;
+    const focusedItem = (draft?.items ?? []).find((i) => i.id === focusedItemId);
+    if (
+      focusedItem &&
+      focusedItem.anchor.source_type === 'git_diff' &&
+      focusedItem.anchor.file_path &&
+      focusedItem.anchor.file_path !== activeFile?.path &&
+      files.some((f) => f.path === focusedItem.anchor.file_path)
+    ) {
+      setSelectedFilePath(focusedItem.anchor.file_path);
+      return;
+    }
+    const hit = resolvedRef.current.get(focusedItemId);
+    if (hit?.range) {
+      scrollToResolvedAnnotation(hit.range);
+    } else if (focusedItem?.anchor.line_start) {
+      const lineEl = patchRef.current?.querySelector(
+        `[data-line="${focusedItem.anchor.line_start}"]`,
+      );
+      if (lineEl && typeof lineEl.scrollIntoView === 'function') {
+        lineEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }
+  }, [focusedItemId, focusNonce, activeFile?.path, draft, files]);
 
   if (!activeFile) {
     return (
@@ -76,13 +147,36 @@ export const GitDiffView: React.FC<GitDiffViewProps> = ({
     );
   }
 
-  const lines = activeFile.patch.split(/\r?\n/);
+  const normalizedPatch = activeFile.patch.replace(/\r\n/g, '\n');
+  const lines = normalizedPatch.split('\n');
 
   const handleMouseUp = () => {
     const sel = window.getSelection();
     if (!sel || sel.isCollapsed || !patchRef.current) return;
     const range = sel.getRangeAt(0);
-    const offsets = getDomRangeTextOffsets(patchRef.current, range);
+    if (!patchRef.current.contains(range.commonAncestorContainer)) return;
+
+    const rawStartLine = getLineNumberFromNode(range.startContainer);
+    const rawEndLine = getLineNumberFromNode(range.endContainer);
+    const lineStart =
+      rawStartLine !== undefined && rawEndLine !== undefined
+        ? Math.min(rawStartLine, rawEndLine)
+        : rawStartLine ?? rawEndLine;
+    const lineEnd =
+      rawStartLine !== undefined && rawEndLine !== undefined
+        ? Math.max(rawStartLine, rawEndLine)
+        : lineStart;
+
+    const singleLineEl =
+      lineStart !== undefined && lineStart === lineEnd
+        ? lineCodeElsRef.current.get(lineStart)
+        : undefined;
+    const offsetContainer =
+      singleLineEl && singleLineEl.contains(range.commonAncestorContainer)
+        ? singleLineEl
+        : patchRef.current;
+
+    const offsets = getDomRangeTextOffsets(offsetContainer, range);
     if (!offsets) return;
     const rect = range.getBoundingClientRect();
     const anchor = buildCommentAnchor({
@@ -91,6 +185,8 @@ export const GitDiffView: React.FC<GitDiffViewProps> = ({
       startOffset: offsets.start,
       endOffset: offsets.end,
       filePath: activeFile.path,
+      lineStart,
+      lineEnd,
     });
     setPendingSelection({
       anchor,
@@ -104,16 +200,17 @@ export const GitDiffView: React.FC<GitDiffViewProps> = ({
     lineText: string,
   ) => {
     e.stopPropagation();
-    const fullText = activeFile.patch;
-    const start = Math.max(0, fullText.indexOf(lineText));
+    const start = computeLineOffsetInPatch(lines, lineIdx);
     const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    const lineNo = lineIdx + 1;
     const anchor = buildCommentAnchor({
       sourceType: 'git_diff',
-      fullText,
+      fullText: normalizedPatch,
       startOffset: start,
       endOffset: start + lineText.length,
       filePath: activeFile.path,
-      lineRange: [lineIdx + 1, lineIdx + 1],
+      lineStart: lineNo,
+      lineEnd: lineNo,
     });
     setPendingSelection({
       anchor,
@@ -184,10 +281,16 @@ export const GitDiffView: React.FC<GitDiffViewProps> = ({
                 : line.startsWith('-')
                   ? 'del'
                   : '';
+            const lineNo = idx + 1;
             return (
-              <div key={idx} className={`diff-line ${cls}`}>
-                <span className="diff-line-no">{idx + 1}</span>
-                <span>{line}</span>
+              <div key={idx} className={`diff-line ${cls}`} data-line={lineNo}>
+                <span className="diff-line-no">{lineNo}</span>
+                <span
+                  className="diff-line-code"
+                  ref={(el) => setLineCodeRef(lineNo, el)}
+                >
+                  {line}
+                </span>
                 <button
                   type="button"
                   className="diff-line-annotate-btn"
@@ -238,7 +341,7 @@ export const GitDiffView: React.FC<GitDiffViewProps> = ({
         }}
         onAskImmediately={(anchor) => {
           void sendMessage(
-            `关于 \`${activeFile.path}\` 代码段 \`${anchor.selector.exact}\`：`,
+            `关于 \`${activeFile.path}\` 代码段 \`${anchor.quote.exact}\`：`,
           );
         }}
         onUploadAttachment={(req) => uploadAttachment(req)}

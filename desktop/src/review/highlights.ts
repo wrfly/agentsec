@@ -57,7 +57,7 @@ export function applyCssReviewHighlights(
     }
 
     const fullText = matchContainer.element.textContent ?? '';
-    const resolution = resolveTextQuoteSelector(fullText, item.anchor.selector);
+    const resolution = resolveTextQuoteSelector(fullText, item.anchor.quote);
     const range = resolution.found
       ? createDomRangeFromOffsets(matchContainer.element, resolution.start, resolution.end)
       : null;

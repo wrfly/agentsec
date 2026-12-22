@@ -37,6 +37,7 @@ export const ReportView: React.FC<ReportViewProps> = ({
 
   const drafts = useReviewStore((s) => s.drafts);
   const focusedItemId = useReviewStore((s) => s.focusedItemId);
+  const focusNonce = useReviewStore((s) => s.focusNonce);
   const addItem = useReviewStore((s) => s.addItem);
   const setFocusedItemId = useReviewStore((s) => s.setFocusedItemId);
 
@@ -85,7 +86,7 @@ export const ReportView: React.FC<ReportViewProps> = ({
     if (!focusedItemId) return;
     const hit = resolvedRef.current.get(focusedItemId);
     if (hit?.range) scrollToResolvedAnnotation(hit.range);
-  }, [focusedItemId]);
+  }, [focusedItemId, focusNonce, activePath, contentObj?.content]);
 
   const handleMouseUp = () => {
     const sel = window.getSelection();
@@ -192,7 +193,7 @@ export const ReportView: React.FC<ReportViewProps> = ({
         }}
         onAskImmediately={(anchor) => {
           void sendMessage(
-            `关于报告 \`${activePath}\` 中的「${anchor.selector.exact}」，请补充说明：`,
+            `关于报告 \`${activePath}\` 中的「${anchor.quote.exact}」，请补充说明：`,
           );
         }}
         onUploadAttachment={(req) => uploadAttachment(req)}

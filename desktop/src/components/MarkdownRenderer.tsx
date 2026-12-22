@@ -10,6 +10,55 @@ interface CodeBlockProps {
   code: string;
 }
 
+/**
+ * Strip outer Markdown code fences (```lang ... ``` or ~~~lang ... ~~~)
+ * produced by backend `split_markdown_blocks`, extracting the language identifier.
+ * Plain (unfenced) code is returned unchanged with `fallbackLanguage`.
+ */
+export function parseFencedCodeBlock(
+  rawMarkdown: string,
+  fallbackLanguage?: string,
+): { language?: string; code: string } {
+  const normalized = rawMarkdown.replace(/\r\n/g, '\n');
+  const lines = normalized.split('\n');
+  if (lines.length === 0) {
+    return { language: fallbackLanguage, code: rawMarkdown };
+  }
+  const openMatch = /^ {0,3}(`{3,}|~{3,})([^\n]*)$/.exec(lines[0]);
+  if (!openMatch) {
+    return { language: fallbackLanguage, code: rawMarkdown };
+  }
+  const fence = openMatch[1];
+  const fenceChar = fence[0];
+  const fenceLen = fence.length;
+  const info = openMatch[2].trim();
+  // CommonMark: backtick fence info strings cannot contain backticks
+  if (fenceChar === '`' && info.includes('`')) {
+    return { language: fallbackLanguage, code: rawMarkdown };
+  }
+
+  const extractedLang = info.split(/\s+/)[0] || undefined;
+  const bodyLines = lines.slice(1);
+
+  if (bodyLines.length > 0) {
+    let lastIdx = bodyLines.length - 1;
+    while (lastIdx >= 0 && bodyLines[lastIdx].trim() === '') {
+      lastIdx -= 1;
+    }
+    if (lastIdx >= 0) {
+      const closeRe = new RegExp(`^ {0,3}${fenceChar}{${fenceLen},}[ \\t]*$`);
+      if (closeRe.test(bodyLines[lastIdx])) {
+        bodyLines.splice(lastIdx);
+      }
+    }
+  }
+
+  return {
+    language: fallbackLanguage || extractedLang,
+    code: bodyLines.join('\n'),
+  };
+}
+
 export const HighlightedCodeBlock: React.FC<CodeBlockProps> = ({ language, code }) => {
   const [copied, setCopied] = useState(false);
 
@@ -86,13 +135,25 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ markdown }) 
             return <>{children}</>;
           },
           a({ href, children }) {
+            const trimmedHref = (href ?? '').trim();
+            const isInPageHash = trimmedHref.startsWith('#') && trimmedHref.length > 1;
             return (
               <a
                 href={href}
                 onClick={(e) => {
-                  if (href && /^https?:\/\//i.test(href)) {
-                    e.preventDefault();
-                    void getDesktopBridge().openExternal(href);
+                  if (isInPageHash) {
+                    return;
+                  }
+                  e.preventDefault();
+                  if (trimmedHref && /^https?:\/\//i.test(trimmedHref)) {
+                    try {
+                      const parsed = new URL(trimmedHref);
+                      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+                        void getDesktopBridge().openExternal(parsed.toString());
+                      }
+                    } catch {
+                      // ignore invalid URL
+                    }
                   }
                 }}
                 style={{ color: 'var(--accent)' }}

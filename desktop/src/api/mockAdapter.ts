@@ -554,7 +554,7 @@ const payload: ReviewSubmitPayload = {
 +        lines.append(f"总体说明：{payload['summary_note']}")
 +    for idx, item in enumerate(payload.get("items", []), start=1):
 +        anchor = item.get("anchor", {})
-+        quote = anchor.get("selector", {}).get("exact", "")
++        quote = anchor.get("quote", {}).get("exact", "")
 +        loc = anchor.get("file_path") or anchor.get("section_heading") or anchor.get("turn_id")
 +        lines.append(f"\\n{idx}. [{loc}] 引用：「{quote}」\\n   意见：{item['comment']}")
 +    return "\\n".join(lines)`,
@@ -1112,8 +1112,18 @@ export class MockServerAdapter implements DaemonClient {
         item.anchor.section_heading ||
         item.anchor.turn_id ||
         '引用片段';
+      const lineSuffix =
+        item.anchor.line_start !== undefined
+          ? item.anchor.line_end && item.anchor.line_end !== item.anchor.line_start
+            ? ` L${item.anchor.line_start}-L${item.anchor.line_end}`
+            : ` L${item.anchor.line_start}`
+          : '';
+      const attSuffix =
+        item.attachment_ids && item.attachment_ids.length > 0
+          ? `\n   - 附件：${item.attachment_ids.map((id) => `\`${id}\``).join(', ')}`
+          : '';
       lines.push(
-        `\n${idx + 1}. **[${loc}]** \`${item.anchor.selector.exact.slice(0, 72)}\`\n   - 批注：${item.comment}`,
+        `\n${idx + 1}. **[${loc}${lineSuffix}]** \`${item.anchor.quote.exact.slice(0, 72)}\`\n   - 批注：${item.comment}${attSuffix}`,
       );
     });
 

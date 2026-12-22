@@ -142,7 +142,7 @@ export const SelectionAnnotationOverlay: React.FC<SelectionAnnotationOverlayProp
           type="button"
           className="btn btn-ghost btn-sm"
           onClick={() => {
-            void getDesktopBridge().writeClipboardText(`> ${pending.anchor.selector.exact}`);
+            void getDesktopBridge().writeClipboardText(`> ${pending.anchor.quote.exact}`);
             onDismiss();
           }}
         >
@@ -170,7 +170,7 @@ export const SelectionAnnotationOverlay: React.FC<SelectionAnnotationOverlayProp
     >
       <div className="sidebar-title-row">
         <span className="draft-quote" style={{ maxWidth: 280 }}>
-          「{pending.anchor.selector.exact}」
+          「{pending.anchor.quote.exact}」
         </span>
         <button type="button" className="btn btn-ghost btn-sm" onClick={onDismiss}>
           <X size={13} />

@@ -13,7 +13,8 @@ import {
   makeDraftKey,
   useReviewStore,
 } from '../review/reviewStore';
-import { getDaemonClient } from '../store/workbenchStore';
+import { getDaemonClient, useWorkbenchStore } from '../store/workbenchStore';
+import type { ReviewItem } from '../types/protocol';
 
 interface ReviewDraftTrayProps {
   serverId: string;
@@ -26,6 +27,7 @@ export const ReviewDraftTray: React.FC<ReviewDraftTrayProps> = ({
   sessionName,
   onSubmitted,
 }) => {
+  const { setViewTab, selectReport } = useWorkbenchStore();
   const key = makeDraftKey(serverId, sessionName);
   const draft = useReviewStore((s) => s.drafts[key]);
   const focusedItemId = useReviewStore((s) => s.focusedItemId);
@@ -55,6 +57,22 @@ export const ReviewDraftTray: React.FC<ReviewDraftTrayProps> = ({
     if (res.ok) {
       onSubmitted?.(res.routed_to || sessionName);
     }
+  };
+
+  const handleFocusItem = (item: ReviewItem) => {
+    const { source_type, file_path } = item.anchor;
+    if (source_type === 'git_diff') {
+      setViewTab('diff');
+    } else if (source_type === 'report_file') {
+      if (file_path) {
+        void selectReport(file_path);
+      } else {
+        setViewTab('report');
+      }
+    } else {
+      setViewTab('stream');
+    }
+    setFocusedItemId(item.id);
   };
 
   return (
@@ -108,12 +126,20 @@ export const ReviewDraftTray: React.FC<ReviewDraftTrayProps> = ({
                       type="button"
                       className="btn btn-ghost btn-sm"
                       style={{ padding: '1px 5px', fontWeight: 700 }}
-                      onClick={() => setFocusedItemId(item.id)}
+                      onClick={() => handleFocusItem(item)}
                       title="点击双向滚动定位到原文高亮"
                     >
                       <span>{formatCircledNumber(item.index)}</span>
-                      <span className="tag">{loc}</span>
-                      <span className="draft-quote">「{item.anchor.selector.exact}」</span>
+                      <span className="tag">
+                        {loc}
+                        {item.anchor.line_start !== undefined
+                          ? item.anchor.line_end &&
+                            item.anchor.line_end !== item.anchor.line_start
+                            ? `:L${item.anchor.line_start}-L${item.anchor.line_end}`
+                            : `:L${item.anchor.line_start}`
+                          : ''}
+                      </span>
+                      <span className="draft-quote">「{item.anchor.quote.exact}」</span>
                     </button>
 
                     <div style={{ display: 'inline-flex', gap: 4 }}>

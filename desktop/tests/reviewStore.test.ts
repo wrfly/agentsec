@@ -15,7 +15,7 @@ describe('Review Draft Store & batch submission', () => {
 
   it('adds, edits, removes, and persists multi-point annotations across sessions', () => {
     const anchor1 = buildCommentAnchor({
-      sourceType: 'turn_block',
+      sourceType: 'turn',
       fullText: 'First paragraph about SSH tunnel pooling.',
       startOffset: 22,
       endOffset: 40,
@@ -29,8 +29,14 @@ describe('Review Draft Store & batch submission', () => {
       startOffset: 2,
       endOffset: 55,
       filePath: 'core/tmux_cc.py',
-      lineRange: [118, 118],
+      lineStart: 118,
+      lineEnd: 118,
     });
+
+    expect(anchor1.source_type).toBe('turn');
+    expect(anchor1.quote.exact).toBe('SSH tunnel pooling');
+    expect(anchor2.line_start).toBe(118);
+    expect(anchor2.line_end).toBe(118);
 
     const store = useReviewStore.getState();
     const item1 = store.addItem('demo-syd', 'as-tmux-core', anchor1, '加一个重连退避上限');
@@ -74,10 +80,23 @@ describe('Review Draft Store & batch submission', () => {
     });
 
     const store = useReviewStore.getState();
-    store.addItem('demo-syd', 'as-stream-review', anchor, '补充 IPv6 [::1] 说明');
+    store.addItem(
+      'demo-syd',
+      'as-stream-review',
+      anchor,
+      '补充 IPv6 [::1] 说明',
+      [
+        {
+          id: 'att-42',
+          filename: 'diagram.png',
+          mime_type: 'image/png',
+          remote_path: '/tmp/att-42.png',
+        },
+      ],
+    );
     store.setSummaryNote('demo-syd', 'as-stream-review', '请同步更新安全文档');
 
-    // Direct mode payload check
+    // Direct mode payload check (PR #37 wire contract)
     const directPayload = buildReviewSubmitPayload(
       useReviewStore.getState().getDraft('demo-syd', 'as-stream-review'),
       'as-stream-review',
@@ -89,6 +108,10 @@ describe('Review Draft Store & batch submission', () => {
     });
     expect(directPayload.origin_session).toBeUndefined();
     expect(directPayload.items).toHaveLength(1);
+    expect(directPayload.items[0].attachment_ids).toEqual(['att-42']);
+    expect('attachments' in directPayload.items[0]).toBe(false);
+    expect(directPayload.items[0].anchor.quote.exact).toContain('Bind strictly');
+    expect('selector' in directPayload.items[0].anchor).toBe(false);
 
     // Switch to via_secretary and submit
     store.setRouteMode('demo-syd', 'as-stream-review', 'via_secretary');
@@ -115,5 +138,46 @@ describe('Review Draft Store & batch submission', () => {
     const lastTurn = secTurns.turns[secTurns.turns.length - 1];
     expect(lastTurn.blocks[0].raw_markdown).toContain('as-stream-review');
     expect(lastTurn.blocks[0].raw_markdown).toContain('补充 IPv6 [::1] 说明');
+    expect(lastTurn.blocks[0].raw_markdown).toContain('att-42');
+  });
+
+  it('normalizes legacy turn_block / selector / line_range / attachments into PR #37 schema', () => {
+    const legacyAnchor = {
+      source_type: 'turn_block',
+      turn_id: 'legacy-1',
+      block_index: 2,
+      line_range: [10, 14],
+      selector: { exact: 'old quote', prefix: 'pre ', suffix: ' suf' },
+    };
+    const draft = {
+      target_session: 'worker-a',
+      route_mode: 'direct' as const,
+      summary_note: '',
+      updated_at: new Date().toISOString(),
+      items: [
+        {
+          id: 'rev-legacy',
+          index: 1,
+          anchor: legacyAnchor as unknown as ReturnType<typeof buildCommentAnchor>,
+          comment: 'migrate me',
+          attachments: [
+            { id: 'att-99', filename: 'a.png', mime_type: 'image/png' },
+          ],
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        },
+      ],
+    };
+
+    const payload = buildReviewSubmitPayload(draft);
+    expect(payload.items[0].anchor).toMatchObject({
+      source_type: 'turn',
+      turn_id: 'legacy-1',
+      block_index: 2,
+      line_start: 10,
+      line_end: 14,
+      quote: { exact: 'old quote', prefix: 'pre ', suffix: ' suf' },
+    });
+    expect(payload.items[0].attachment_ids).toEqual(['att-99']);
   });
 });

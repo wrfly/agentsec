@@ -272,19 +272,26 @@ export interface TextQuoteSelector {
   suffix: string;
 }
 
-export type AnchorSourceType = 'turn_block' | 'report_file' | 'git_diff';
+export type AnchorSourceType =
+  | 'turn'
+  | 'report_file'
+  | 'git_diff'
+  | 'tmux_capture_block';
 
 export interface CommentAnchor {
   source_type: AnchorSourceType;
-  /** For turn_block */
+  source_id?: string;
+  /** For turn */
   turn_id?: string;
   block_index?: number;
   section_heading?: string;
   /** For report_file or git_diff */
   file_path?: string;
-  line_range?: [number, number];
+  file_sha256?: string;
+  line_start?: number;
+  line_end?: number;
   /** W3C TextQuoteSelector for drift-resistant re-anchoring */
-  selector: TextQuoteSelector;
+  quote: TextQuoteSelector;
 }
 
 export interface UploadedAttachment {
@@ -302,6 +309,8 @@ export interface ReviewItem {
   index: number;
   anchor: CommentAnchor;
   comment: string;
+  attachment_ids?: string[];
+  /** Local UI preview metadata for uploaded attachments */
   attachments?: UploadedAttachment[];
   created_at: string;
   updated_at: string;
@@ -327,7 +336,7 @@ export interface ReviewSubmitPayload {
     id: string;
     anchor: CommentAnchor;
     comment: string;
-    attachments?: UploadedAttachment[];
+    attachment_ids?: string[];
   }>;
 }
 

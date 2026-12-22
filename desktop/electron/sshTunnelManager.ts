@@ -23,9 +23,74 @@ interface ActiveTunnel {
   serverId: string;
   clients: Client[];
   localServer: net.Server;
+  sockets: Set<net.Socket>;
   localPort: number;
   remotePort: number;
   token: string;
+}
+
+export interface SshTunnelManagerOptions {
+  onTunnelClosed?: (serverId: string, localPort: number) => void;
+}
+
+/**
+ * Quote an arbitrary string safely for POSIX sh using single quotes.
+ * Every embedded single quote is encoded as '\''.
+ */
+export function posixSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+/**
+ * Build a POSIX-safe shell expression for remoteAgentSecHome.
+ * - Rejects NUL/CR/LF control characters.
+ * - Explicitly recognizes default `$HOME/.agentsec`, `$HOME/...`, `${HOME}/...`, and `~/...`
+ *   prefixes, expanding only `$HOME` safely and single-quoting the suffix.
+ * - Single-quotes any other literal path (e.g. absolute paths) so shell metacharacters
+ *   (`;`, `$()`, backticks, pipes, redirects, backslashes, spaces) are never interpreted.
+ */
+export function buildRemoteHomeShellExpr(remoteHome?: string): string {
+  const raw = remoteHome ?? '$HOME/.agentsec';
+  if (/[\0\r\n]/.test(raw)) {
+    throw new Error('Invalid remoteAgentSecHome: control characters (\\0, \\r, \\n) are not allowed');
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return `"$HOME"/${posixSingleQuote('.agentsec')}`;
+  }
+  if (trimmed === '$HOME' || trimmed === '${HOME}' || trimmed === '~') {
+    return '"$HOME"';
+  }
+  if (trimmed.startsWith('$HOME/')) {
+    const rest = trimmed.slice('$HOME/'.length);
+    return rest ? `"$HOME"/${posixSingleQuote(rest)}` : '"$HOME"';
+  }
+  if (trimmed.startsWith('${HOME}/')) {
+    const rest = trimmed.slice('${HOME}/'.length);
+    return rest ? `"$HOME"/${posixSingleQuote(rest)}` : '"$HOME"';
+  }
+  if (trimmed.startsWith('~/')) {
+    const rest = trimmed.slice('~/'.length);
+    return rest ? `"$HOME"/${posixSingleQuote(rest)}` : '"$HOME"';
+  }
+  return posixSingleQuote(trimmed);
+}
+
+export function buildRemoteDaemonProbeCommand(
+  remoteHome: string,
+  autoStartDaemon: boolean,
+): string {
+  const homeExpr = buildRemoteHomeShellExpr(remoteHome);
+  return [
+    `H=${homeExpr}`,
+    `if [ ! -f "$H/daemon.json" ] && ${autoStartDaemon ? 'true' : 'false'}; then`,
+    '  (command -v agentsec >/dev/null 2>&1 && agentsec daemon start >/dev/null 2>&1) || true',
+    'fi',
+    'PORT=""; TOKEN=""',
+    'if [ -f "$H/daemon.json" ]; then PORT=$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(d.get(\'port\',\'\'))" "$H/daemon.json" 2>/dev/null || true); fi',
+    'if [ -f "$H/daemon.token" ]; then TOKEN=$(tr -d "\\r\\n" < "$H/daemon.token" 2>/dev/null || true); fi',
+    'printf "%s\\n%s\\n" "$PORT" "$TOKEN"',
+  ].join('\n');
 }
 
 interface RemoteDaemonMeta {
@@ -169,6 +234,11 @@ function buildSshConnectConfig(params: {
 
 export class SshTunnelManager {
   private tunnels = new Map<string, ActiveTunnel>();
+  private readonly onTunnelClosed?: (serverId: string, localPort: number) => void;
+
+  constructor(options: SshTunnelManagerOptions = {}) {
+    this.onTunnelClosed = options.onTunnelClosed;
+  }
 
   listActiveServerIds(): string[] {
     return Array.from(this.tunnels.keys());
@@ -218,6 +288,8 @@ export class SshTunnelManager {
       : resolvedTarget?.proxyJump ?? [];
 
     const clients: Client[] = [];
+    let localServer: net.Server | undefined;
+    let activeSockets: Set<net.Socket> | undefined;
     try {
       let currentSock: Duplex | undefined;
 
@@ -277,11 +349,13 @@ export class SshTunnelManager {
         autoStartDaemon: ssh.autoStartDaemon ?? true,
       });
 
-      const localServer = await this.createLoopbackForwarder(
+      const forwarder = await this.createLoopbackForwarder(
         targetClient,
         meta.port,
         ssh.remoteUdsPath,
       );
+      localServer = forwarder.server;
+      activeSockets = forwarder.sockets;
       const addr = localServer.address();
       if (!addr || typeof addr === 'string') {
         throw new Error('Failed to obtain loopback port for SSH tunnel');
@@ -291,6 +365,7 @@ export class SshTunnelManager {
         serverId: profile.id,
         clients,
         localServer,
+        sockets: activeSockets,
         localPort: addr.port,
         remotePort: meta.port,
         token: meta.token,
@@ -312,6 +387,23 @@ export class SshTunnelManager {
         remotePort: meta.port,
       };
     } catch (err) {
+      if (activeSockets) {
+        for (const sock of activeSockets) {
+          try {
+            sock.destroy();
+          } catch {
+            // ignore
+          }
+        }
+        activeSockets.clear();
+      }
+      if (localServer) {
+        try {
+          localServer.close();
+        } catch {
+          // ignore
+        }
+      }
       for (const c of clients.reverse()) {
         try {
           c.end();
@@ -332,17 +424,8 @@ export class SshTunnelManager {
       autoStartDaemon: boolean;
     },
   ): Promise<RemoteDaemonMeta> {
-    const safeHome = opts.remoteHome.replace(/["`$;|&<>]/g, '');
-    const probeCmd = [
-      `H="${safeHome}"`,
-      `if [ ! -f "$H/daemon.json" ] && ${opts.autoStartDaemon ? 'true' : 'false'}; then`,
-      '  (command -v agentsec >/dev/null 2>&1 && agentsec daemon start >/dev/null 2>&1) || true',
-      'fi',
-      'PORT=""; TOKEN=""',
-      'if [ -f "$H/daemon.json" ]; then PORT=$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(d.get(\'port\',\'\'))" "$H/daemon.json" 2>/dev/null || true); fi',
-      'if [ -f "$H/daemon.token" ]; then TOKEN=$(tr -d "\\r\\n" < "$H/daemon.token" 2>/dev/null || true); fi',
-      'printf "%s\\n%s\\n" "$PORT" "$TOKEN"',
-    ].join('\n');
+    // Validate & construct probe command outside catch so invalid inputs fail fast
+    const probeCmd = buildRemoteDaemonProbeCommand(opts.remoteHome, opts.autoStartDaemon);
 
     try {
       const output = await execRemoteCommand(client, probeCmd, 12000);
@@ -360,22 +443,42 @@ export class SshTunnelManager {
     }
   }
 
-  private createLoopbackForwarder(
-    client: Client,
+  createLoopbackForwarder(
+    client: Pick<Client, 'forwardOut' | 'openssh_forwardOutStreamLocal'>,
     remotePort: number,
     remoteUdsPath?: string,
-  ): Promise<net.Server> {
+  ): Promise<{ server: net.Server; sockets: Set<net.Socket> }> {
     return new Promise((resolve, reject) => {
+      const sockets = new Set<net.Socket>();
       const server = net.createServer((socket) => {
+        sockets.add(socket);
+        socket.once('close', () => {
+          sockets.delete(socket);
+        });
+
         const onForward = (err: Error | undefined, stream: Duplex) => {
           if (err) {
             socket.destroy();
             return;
           }
+          if (socket.destroyed) {
+            stream.destroy();
+            return;
+          }
           socket.pipe(stream);
           stream.pipe(socket);
-          socket.on('error', () => stream.destroy());
-          stream.on('error', () => socket.destroy());
+          socket.on('error', () => {
+            if (!stream.destroyed) stream.destroy();
+          });
+          stream.on('error', () => {
+            if (!socket.destroyed) socket.destroy();
+          });
+          socket.once('close', () => {
+            if (!stream.destroyed) stream.destroy();
+          });
+          stream.once('close', () => {
+            if (!socket.destroyed) socket.destroy();
+          });
         };
 
         if (remoteUdsPath) {
@@ -385,10 +488,17 @@ export class SshTunnelManager {
         }
       });
 
-      server.once('error', reject);
+      server.once('error', (err) => {
+        try {
+          server.close();
+        } catch {
+          // ignore
+        }
+        reject(err);
+      });
       server.listen(0, '127.0.0.1', () => {
-        server.off('error', reject);
-        resolve(server);
+        server.removeAllListeners('error');
+        resolve({ server, sockets });
       });
     });
   }
@@ -397,6 +507,14 @@ export class SshTunnelManager {
     const tunnel = this.tunnels.get(serverId);
     if (!tunnel) return;
     this.tunnels.delete(serverId);
+    for (const sock of tunnel.sockets) {
+      try {
+        sock.destroy();
+      } catch {
+        // ignore
+      }
+    }
+    tunnel.sockets.clear();
     try {
       tunnel.localServer.close();
     } catch {
@@ -409,6 +527,7 @@ export class SshTunnelManager {
         // ignore
       }
     }
+    this.onTunnelClosed?.(serverId, tunnel.localPort);
   }
 
   disconnectAll(): void {

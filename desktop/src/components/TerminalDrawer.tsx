@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Columns2, PanelBottom, Terminal as TerminalIcon, X } from 'lucide-react';
+import { getDesktopBridge } from '../api/bridge';
 import {
   getDaemonClient,
   useWorkbenchStore,
@@ -55,7 +56,11 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
 
       const fitAddon = new FitAddon();
       term.loadAddon(fitAddon);
-      term.loadAddon(new WebLinksAddon());
+      term.loadAddon(
+        new WebLinksAddon((_ev, uri) => {
+          void getDesktopBridge().openExternal(uri);
+        }),
+      );
       term.open(mountRef.current);
 
       let webgl: InstanceType<typeof WebglAddon> | null = null;

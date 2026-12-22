@@ -412,20 +412,28 @@ export function buildCommentAnchor(params: {
   fullText: string;
   startOffset: number;
   endOffset: number;
+  sourceId?: string;
   turnId?: string;
   blockIndex?: number;
   sectionHeading?: string;
   filePath?: string;
-  lineRange?: [number, number];
+  fileSha256?: string;
+  lineStart?: number;
+  lineEnd?: number;
 }): CommentAnchor {
   return {
     source_type: params.sourceType,
-    turn_id: params.turnId,
-    block_index: params.blockIndex,
-    section_heading: params.sectionHeading,
-    file_path: params.filePath,
-    line_range: params.lineRange,
-    selector: extractTextQuoteSelector(
+    ...(params.sourceId !== undefined ? { source_id: params.sourceId } : {}),
+    ...(params.turnId !== undefined ? { turn_id: params.turnId } : {}),
+    ...(params.blockIndex !== undefined ? { block_index: params.blockIndex } : {}),
+    ...(params.sectionHeading !== undefined
+      ? { section_heading: params.sectionHeading }
+      : {}),
+    ...(params.filePath !== undefined ? { file_path: params.filePath } : {}),
+    ...(params.fileSha256 !== undefined ? { file_sha256: params.fileSha256 } : {}),
+    ...(params.lineStart !== undefined ? { line_start: params.lineStart } : {}),
+    ...(params.lineEnd !== undefined ? { line_end: params.lineEnd } : {}),
+    quote: extractTextQuoteSelector(
       params.fullText,
       params.startOffset,
       params.endOffset,

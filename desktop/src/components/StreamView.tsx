@@ -18,7 +18,7 @@ import {
 import { formatCircledNumber, makeDraftKey, useReviewStore } from '../review/reviewStore';
 import { getDaemonClient, useWorkbenchStore } from '../store/workbenchStore';
 import type { Turn, TurnBlock } from '../types/protocol';
-import { HighlightedCodeBlock, MarkdownRenderer } from './MarkdownRenderer';
+import { HighlightedCodeBlock, MarkdownRenderer, parseFencedCodeBlock } from './MarkdownRenderer';
 import {
   SelectionAnnotationOverlay,
   type PendingSelection,
@@ -88,12 +88,13 @@ export const StreamView: React.FC<StreamViewProps> = ({
   const { outlineOpen, sendMessage, uploadAttachment } = useWorkbenchStore();
   const drafts = useReviewStore((s) => s.drafts);
   const focusedItemId = useReviewStore((s) => s.focusedItemId);
+  const focusNonce = useReviewStore((s) => s.focusNonce);
   const addItem = useReviewStore((s) => s.addItem);
   const setFocusedItemId = useReviewStore((s) => s.setFocusedItemId);
 
   const draft = drafts[makeDraftKey(serverId, sessionName)];
   const streamItems = useMemo(
-    () => (draft?.items ?? []).filter((i) => i.anchor.source_type === 'turn_block'),
+    () => (draft?.items ?? []).filter((i) => i.anchor.source_type === 'turn'),
     [draft],
   );
 
@@ -137,7 +138,7 @@ export const StreamView: React.FC<StreamViewProps> = ({
     if (hit?.range) {
       scrollToResolvedAnnotation(hit.range);
     }
-  }, [focusedItemId]);
+  }, [focusedItemId, focusNonce, turns]);
 
   const outlineHeadings = useMemo(() => {
     const items: Array<{ id: string; label: string }> = [];
@@ -174,7 +175,7 @@ export const StreamView: React.FC<StreamViewProps> = ({
         const rect = range.getBoundingClientRect();
 
         const anchor = buildCommentAnchor({
-          sourceType: 'turn_block',
+          sourceType: 'turn',
           fullText: offsets.fullText,
           startOffset: offsets.start,
           endOffset: offsets.end,
@@ -229,10 +230,18 @@ export const StreamView: React.FC<StreamViewProps> = ({
                   <div key={key} id={domId} className="block-wrapper">
                     <div ref={(el) => setBlockRef(key, el)}>
                       {block.type === 'code' ? (
-                        <HighlightedCodeBlock
-                          language={block.language}
-                          code={block.raw_markdown}
-                        />
+                        (() => {
+                          const parsed = parseFencedCodeBlock(
+                            block.raw_markdown,
+                            block.language,
+                          );
+                          return (
+                            <HighlightedCodeBlock
+                              language={parsed.language}
+                              code={parsed.code}
+                            />
+                          );
+                        })()
                       ) : (
                         <MarkdownRenderer markdown={block.raw_markdown} />
                       )}
@@ -310,7 +319,7 @@ export const StreamView: React.FC<StreamViewProps> = ({
           );
         }}
         onAskImmediately={(anchor) => {
-          void sendMessage(`针对引用「${anchor.selector.exact}」，请进一步说明：`);
+          void sendMessage(`针对引用「${anchor.quote.exact}」，请进一步说明：`);
         }}
         onUploadAttachment={(req) => uploadAttachment(req)}
       />

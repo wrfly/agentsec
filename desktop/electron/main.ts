@@ -10,6 +10,12 @@ import {
   session,
   shell,
 } from 'electron';
+import {
+  handleWebContentsNavigation,
+  isSafeExternalHttpUrl,
+  LoopbackPortRegistry,
+  resolveDevServerOrigin,
+} from './security';
 import { detectLocalDaemon, ServerConfigStore } from './serverStore';
 import { SshTunnelManager } from './sshTunnelManager';
 import type {
@@ -29,22 +35,20 @@ if (process.platform === 'linux') {
   );
 }
 
-const tunnelManager = new SshTunnelManager();
-const allowedLoopbackPorts = new Set<number>([17830]);
+const allowedLoopbackPorts = new LoopbackPortRegistry([17830]);
+const tunnelManager = new SshTunnelManager({
+  onTunnelClosed: (serverId) => {
+    allowedLoopbackPorts.unregisterServer(serverId);
+  },
+});
 let serverStore: ServerConfigStore | null = null;
 let mainWindow: BrowserWindow | null = null;
 
-function registerLoopbackOrigin(urlString: string): void {
-  try {
-    const u = new URL(urlString);
-    if (
-      (u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]') &&
-      u.port
-    ) {
-      allowedLoopbackPorts.add(Number.parseInt(u.port, 10));
-    }
-  } catch {
-    // ignore invalid URL
+function registerLoopbackOrigin(urlString: string, serverId?: string): void {
+  if (serverId) {
+    allowedLoopbackPorts.registerServerUrl(serverId, urlString);
+  } else {
+    allowedLoopbackPorts.registerPinnedUrl(urlString);
   }
 }
 
@@ -127,14 +131,24 @@ function createWindow(): BrowserWindow {
     win.show();
   });
 
+  const devUrl = process.env.VITE_DEV_SERVER_URL || (process.env.NODE_ENV === 'development' ? 'http://localhost:5173' : '');
+  const allowedDevOrigin = resolveDevServerOrigin(devUrl);
+
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:\/\//i.test(url)) {
+    if (isSafeExternalHttpUrl(url)) {
       void shell.openExternal(url);
     }
     return { action: 'deny' };
   });
 
-  const devUrl = process.env.VITE_DEV_SERVER_URL || (process.env.NODE_ENV === 'development' ? 'http://localhost:5173' : '');
+  const onNavigation = (event: Electron.Event, url: string) => {
+    handleWebContentsNavigation(event, url, allowedDevOrigin, (externalUrl) =>
+      shell.openExternal(externalUrl),
+    );
+  };
+  win.webContents.on('will-navigate', onNavigation);
+  win.webContents.on('will-redirect', onNavigation);
+
   if (devUrl) {
     void win.loadURL(devUrl);
   } else {
@@ -156,12 +170,13 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('servers:save', (_event, profile: ServerProfile) => {
     if (!serverStore) return [];
-    if (profile.url) registerLoopbackOrigin(profile.url);
+    if (profile.url) registerLoopbackOrigin(profile.url, profile.id);
     return serverStore.save(profile);
   });
 
   ipcMain.handle('servers:remove', (_event, serverId: string) => {
     tunnelManager.disconnect(serverId);
+    allowedLoopbackPorts.unregisterServer(serverId);
     return serverStore?.remove(serverId) ?? [];
   });
 
@@ -180,14 +195,14 @@ function registerIpcHandlers(): void {
     async (_event, profile: ServerProfile): Promise<ServerConnectionResult> => {
       if (profile.kind === 'ssh') {
         const result = await tunnelManager.connect(profile);
-        registerLoopbackOrigin(result.localUrl);
+        registerLoopbackOrigin(result.localUrl, profile.id);
         return result;
       }
       if (profile.kind === 'local') {
         const local = detectLocalDaemon();
         const url = profile.url || local.url;
         const token = profile.token || local.token;
-        registerLoopbackOrigin(url);
+        registerLoopbackOrigin(url, profile.id);
         const wsBaseUrl = url.replace(/^http/i, 'ws');
         return {
           serverId: profile.id,
@@ -200,7 +215,7 @@ function registerIpcHandlers(): void {
       }
       if (profile.kind === 'direct_url' && profile.url) {
         const cleanUrl = profile.url.replace(/\/+$/, '');
-        registerLoopbackOrigin(cleanUrl);
+        registerLoopbackOrigin(cleanUrl, profile.id);
         return {
           serverId: profile.id,
           connected: true,
@@ -222,6 +237,7 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('servers:disconnect', (_event, serverId: string) => {
     tunnelManager.disconnect(serverId);
+    allowedLoopbackPorts.unregisterServer(serverId);
     return { ok: true };
   });
 
@@ -293,7 +309,7 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('shell:openExternal', async (_event, url: string) => {
-    if (!/^https?:\/\//i.test(url)) {
+    if (!isSafeExternalHttpUrl(url)) {
       return { ok: false };
     }
     await shell.openExternal(url);
