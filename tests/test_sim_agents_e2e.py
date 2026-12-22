@@ -31,11 +31,13 @@ import os
 from pathlib import Path
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 from typing import Any, Callable, Optional
@@ -183,6 +185,150 @@ class TestSimAgentsUnitAndShims(unittest.TestCase):
             asst_md = "\n".join(b["raw_markdown"] for b in res["turns"][1]["blocks"])
             self.assertIn("| Module | Engine Role | Verification |", asst_md)
             self.assertIn("```python", asst_md)
+
+    def test_install_sim_shims_rejects_malicious_default_env_keys(self) -> None:
+        bad_keys = [
+            "",
+            "1BAD",
+            "FOO;touch /tmp/pwn",
+            "FOO=BAR",
+            "FOO BAR",
+            "FOO\nBAR",
+            "$(id)",
+            "A-B",
+            "FOO`id`",
+        ]
+        with tempfile.TemporaryDirectory(prefix="agentsec-sim-badkeys-") as td:
+            bin_dir = Path(td) / "bin"
+            for bad in bad_keys:
+                with self.subTest(bad_key=bad):
+                    with self.assertRaises(ValueError):
+                        install_sim_shims(bin_dir, default_env={bad: "val"})
+                    self.assertFalse(bin_dir.exists(), f"bin_dir should not be created for bad key {bad!r}")
+
+    def test_install_sim_shims_quotes_malicious_default_env_values(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="agentsec-sim-quote-") as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            pwn_sub = root / "pwn_sub"
+            pwn_bt = root / "pwn_bt"
+            malicious_val = f"$(touch {pwn_sub}) `touch {pwn_bt}` $HOME 'sq' \"dq\""
+
+            shims = install_sim_shims(
+                bin_dir,
+                default_env={
+                    "AGENTSEC_SIM_TASK": malicious_val,
+                    "AGENTSEC_SIM_MODEL": "default-model-sim",
+                },
+            )
+            script_text = shims["claude"].read_text(encoding="utf-8")
+            self.assertIn('if [ -z "${AGENTSEC_SIM_TASK:-}" ]; then export AGENTSEC_SIM_TASK=', script_text)
+
+            (root / "work").mkdir(parents=True, exist_ok=True)
+            env = sanitize_sim_env(
+                overrides={
+                    "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                    "AGENTSEC_SIM_SCENARIO": "normal_lifecycle",
+                    "AGENTSEC_SIM_SESSION_ID": "shim-quote-1",
+                    "AGENTSEC_SIM_CLAUDE_DIR": str(root / "claude"),
+                    "AGENTSEC_SIM_WORK_DIR": str(root / "work"),
+                    "AGENTSEC_SIM_STEP_DELAY": "0",
+                    "AGENTSEC_SIM_NON_INTERACTIVE": "1",
+                    # Verify caller-provided env still takes precedence over default_env
+                    "AGENTSEC_SIM_MODEL": "caller-override-model",
+                }
+            )
+            proc = subprocess.run(
+                ["claude"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=15.0,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertFalse(pwn_sub.exists(), "command substitution $(...) must not execute")
+            self.assertFalse(pwn_bt.exists(), "backtick command substitution must not execute")
+            self.assertIn("caller-override-model", proc.stdout)
+
+            streamer = TranscriptStreamer(claude_dir=root / "claude")
+            res = streamer.read_turns("claude", "shim-quote-1")
+            user_md = "\n".join(b["raw_markdown"] for b in res["turns"][0]["blocks"])
+            self.assertIn(malicious_val, user_md)
+
+    def test_sanitize_sim_env_preserves_tmux_tmpdir_and_scrubs_tmux(self) -> None:
+        sample_env = {
+            "PATH": "/usr/bin:/bin",
+            "TMUX": "/tmp/tmux-1000/default,1234,0",
+            "TMUX_PANE": "%1",
+            "TMUX_TMPDIR": "/tmp/custom-tmux-tmpdir",
+            "ANTIGRAVITY_CONVERSATION_ID": "conv-1",
+            "AGENTSEC_HOME": "/tmp/agentsec",
+            "AGY_DATA_DIR": "/tmp/agy",
+            "CODEX_HOME": "/tmp/codex",
+        }
+        cleaned = sanitize_sim_env(sample_env)
+        self.assertEqual(cleaned.get("TMUX_TMPDIR"), "/tmp/custom-tmux-tmpdir")
+        self.assertEqual(cleaned.get("PATH"), "/usr/bin:/bin")
+        for scrubbed in ("TMUX", "TMUX_PANE", "ANTIGRAVITY_CONVERSATION_ID", "AGENTSEC_HOME", "AGY_DATA_DIR", "CODEX_HOME"):
+            self.assertNotIn(scrubbed, cleaned)
+
+    def test_sim_harness_rejects_invalid_socket_names(self) -> None:
+        bad_names = [
+            "",
+            "../escape",
+            "../../etc/passwd",
+            "foo/bar",
+            "a..b",
+            "-leading-dash",
+            ".leading-dot",
+            "valid\n",
+            "has space",
+            "semi;colon",
+            "a" * 129,
+        ]
+        for bad in bad_names:
+            with self.subTest(socket_name=bad):
+                with self.assertRaises(ValueError):
+                    SimHarness(socket_name=bad)
+
+        # Valid boundary names should succeed
+        for good in ("a", "sim_sock-1.0", "a" * 128):
+            with self.subTest(valid_socket_name=good):
+                h = SimHarness(socket_name=good)
+                try:
+                    self.assertEqual(h.socket_name, good)
+                finally:
+                    h.cleanup()
+
+    def test_sim_harness_cleanup_only_unlinks_unix_sockets(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="agentsec-sim-non-sock-") as td:
+            custom_tmp = Path(td)
+            sock_dir = custom_tmp / f"tmux-{os.getuid()}"
+            sock_dir.mkdir(parents=True, exist_ok=True)
+
+            # 1. Regular file at socket path must NOT be unlinked
+            reg_name = f"reg-file-{os.getpid()}-{secrets.token_hex(2)}"
+            reg_path = sock_dir / reg_name
+            reg_path.write_text("keep me", encoding="utf-8")
+
+            # 2. Symlink at socket path must NOT be unlinked (nor its target)
+            target_file = custom_tmp / "victim.txt"
+            target_file.write_text("do not delete", encoding="utf-8")
+            link_name = f"sym-file-{os.getpid()}-{secrets.token_hex(2)}"
+            link_path = sock_dir / link_name
+            link_path.symlink_to(target_file)
+
+            with mock.patch.dict(os.environ, {"TMUX_TMPDIR": str(custom_tmp)}):
+                h1 = SimHarness(socket_name=reg_name)
+                h1.cleanup()
+                self.assertTrue(reg_path.is_file(), "cleanup must not delete a regular file")
+                self.assertEqual(reg_path.read_text(encoding="utf-8"), "keep me")
+
+                h2 = SimHarness(socket_name=link_name)
+                h2.cleanup()
+                self.assertTrue(link_path.is_symlink(), "cleanup must not delete a symlink")
+                self.assertTrue(target_file.is_file(), "cleanup must not delete symlink target")
 
 
 @unittest.skipUnless(HAS_TMUX, "tmux binary is required for real tmux E2E tests")
@@ -789,6 +935,44 @@ class TestSimAgentsTmuxDaemonE2E(unittest.TestCase):
         self.assertNotEqual(after_check.returncode, 0)
         sock_file = Path(os.environ.get("TMUX_TMPDIR") or "/tmp") / f"tmux-{os.getuid()}" / sock
         self.assertFalse(sock_file.exists())
+
+    def test_custom_tmux_tmpdir_connect_bridge_and_zero_leftover_cleanup(self) -> None:
+        sock = f"agentsec-sim-tmpdir-{os.getpid()}-{secrets.token_hex(3)}"
+        with tempfile.TemporaryDirectory(prefix="agentsec-custom-tmux-tmp-") as custom_td:
+            custom_tmp = Path(custom_td)
+            expected_sock = custom_tmp / f"tmux-{os.getuid()}" / sock
+            default_tmp_sock = Path("/tmp") / f"tmux-{os.getuid()}" / sock
+
+            with mock.patch.dict(os.environ, {"TMUX_TMPDIR": str(custom_tmp)}):
+                h = SimHarness(socket_name=sock, session_name="tmpdir-check")
+                try:
+                    sim = h.launch_in_tmux("tmp-cc", engine="claude", scenario="normal_lifecycle", step_delay=0.02)
+                    self.assertTrue(sim.pane_id.startswith("%"))
+                    # Socket must live under custom TMUX_TMPDIR, not /tmp
+                    self.assertTrue(expected_sock.exists(), f"expected socket at {expected_sock}")
+                    self.assertTrue(stat.S_ISSOCK(expected_sock.lstat().st_mode))
+                    self.assertFalse(default_tmp_sock.exists(), f"unexpected socket under /tmp: {default_tmp_sock}")
+
+                    # connect_bridge must connect to the same server under custom TMUX_TMPDIR
+                    bridge = h.connect_bridge()
+                    pane_out = _wait_until(
+                        lambda: bridge.capture_pane(sim.pane_id, join_wrapped=True, keep_ansi=False).strip(),
+                        timeout=6.0,
+                        desc="capture_pane over bridge with custom TMUX_TMPDIR",
+                    )
+                    self.assertTrue(pane_out)
+                finally:
+                    h.cleanup()
+
+                after_check = subprocess.run(
+                    ["tmux", "-L", sock, "list-sessions"],
+                    capture_output=True,
+                    env=sanitize_sim_env(),
+                    check=False,
+                )
+                self.assertNotEqual(after_check.returncode, 0)
+                self.assertFalse(expected_sock.exists(), f"socket leftover in custom TMUX_TMPDIR: {expected_sock}")
+                self.assertFalse(default_tmp_sock.exists(), f"socket leftover in /tmp: {default_tmp_sock}")
 
 
 if __name__ == "__main__":

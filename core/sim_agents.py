@@ -92,8 +92,10 @@ _SCRUB_ENV_PREFIXES: tuple[str, ...] = (
     "OPENAI_API_",
     "ANTHROPIC_API_",
     "GEMINI_API_",
-    "TMUX",
 )
+
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
+_SOCKET_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 
 _BATCH_REVIEW_HEADER_RE = re.compile(
     r"^\s*\[(?:BatchReview\s+[^\]]+|agentsec\s+划词批注[^\]]*)\]",
@@ -1671,6 +1673,14 @@ def install_sim_shims(
     Putting `bin_dir` at the front of `PATH` lets real `tmux` and `agentsec` launch
     the zero-subscription simulator transparently under the real CLI binary names.
     """
+    validated_default_env: list[tuple[str, str]] = []
+    if default_env:
+        for k, v in default_env.items():
+            if not isinstance(k, str) or not _ENV_KEY_RE.fullmatch(k):
+                raise ValueError(f"invalid default_env key: {k!r}")
+            if v is not None:
+                validated_default_env.append((k, str(v)))
+
     target_dir = Path(bin_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     root = Path(repo_root) if repo_root else Path(__file__).resolve().parent.parent
@@ -1681,10 +1691,8 @@ def install_sim_shims(
         env_exports: list[str] = [
             f'export PYTHONPATH={shlex.quote(str(root))}"${{PYTHONPATH:+:$PYTHONPATH}}"',
         ]
-        if default_env:
-            for k, v in default_env.items():
-                if v is not None:
-                    env_exports.append(f'export {k}="${{{k}:-{v}}}"')
+        for k, v in validated_default_env:
+            env_exports.append(f'if [ -z "${{{k}:-}}" ]; then export {k}={shlex.quote(v)}; fi')
         content = (
             "#!/usr/bin/env bash\n"
             "set -euo pipefail\n"
@@ -1740,7 +1748,19 @@ class SimHarness:
         tmux_bin: str = "tmux",
         python_bin: str = sys.executable,
     ) -> None:
-        self.socket_name = socket_name or f"agentsec-sim-{os.getpid()}-{secrets.token_hex(3)}"
+        if socket_name is None:
+            resolved_socket = f"agentsec-sim-{os.getpid()}-{secrets.token_hex(3)}"
+        else:
+            if (
+                not isinstance(socket_name, str)
+                or not _SOCKET_NAME_RE.fullmatch(socket_name)
+                or ".." in socket_name
+            ):
+                raise ValueError(
+                    f"invalid socket_name {socket_name!r}: must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,127}}$ without '..'"
+                )
+            resolved_socket = socket_name
+        self.socket_name = resolved_socket
         self.session_name = session_name
         self.tmux_bin = tmux_bin
         self.python_bin = python_bin
@@ -2054,12 +2074,13 @@ class SimHarness:
                 self._tmux_run("kill-server", check=False, timeout=5.0)
             self._tmux_started = False
 
-        # Ensure socket file under /tmp/tmux-<uid>/<socket_name> is cleaned up if stale
+        # Ensure socket file under <TMUX_TMPDIR|/tmp>/tmux-<uid>/<socket_name> is cleaned up if stale
         with contextlib.suppress(OSError):
-            sock_dir = Path(os.environ.get("TMUX_TMPDIR") or "/tmp") / f"tmux-{os.getuid()}"
-            sock_file = sock_dir / self.socket_name
-            if sock_file.exists():
-                sock_file.unlink(missing_ok=True)
+            if _SOCKET_NAME_RE.fullmatch(self.socket_name) and ".." not in self.socket_name:
+                sock_dir = Path(os.environ.get("TMUX_TMPDIR") or "/tmp") / f"tmux-{os.getuid()}"
+                sock_file = sock_dir / self.socket_name
+                if stat.S_ISSOCK(sock_file.lstat().st_mode):
+                    sock_file.unlink(missing_ok=True)
 
         for td in self._owned_tmpdirs:
             with contextlib.suppress(Exception):
