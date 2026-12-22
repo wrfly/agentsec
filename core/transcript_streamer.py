@@ -32,8 +32,10 @@ import json
 import os
 from pathlib import Path
 import re
+import selectors
 import subprocess
 import threading
+import time
 from typing import Any, Mapping, Optional, Sequence
 
 
@@ -50,6 +52,14 @@ DEFAULT_MAX_FILE_DIFF_BYTES = 128 * 1024   # 128 KiB per-file patch cap
 DEFAULT_MAX_DIFF_FILES = 200
 DEFAULT_MAX_READ_BYTES = 1024 * 1024       # 1 MiB safe file read cap
 DEFAULT_GIT_TIMEOUT_SECS = 10.0
+_MAX_GIT_STDERR_BYTES = 64 * 1024          # 64 KiB captured stderr cap (excess drained)
+_SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._:@-]+$")
+_GLOB_WILDCARD_CHARS = frozenset({"*", "?", "[", "]"})
+_ALLOWED_ENV_TEMPLATE_NAMES = frozenset({
+    ".env.example",
+    ".env.sample",
+    ".env.template",
+})
 
 # Blocked directory components (checked case-insensitively on every path segment)
 _BLOCKED_DIR_PARTS = frozenset({
@@ -360,6 +370,7 @@ def _attach_tool_result_to_turn(
                 continue
             for tc in reversed(blk["tool_calls"]):
                 if tc.get("id") and tc["id"] == call_id:
+                    tc["_resolved"] = True
                     tc["status"] = "ERROR" if is_error else status
                     tc["is_error"] = bool(is_error)
                     if preview:
@@ -380,34 +391,43 @@ def _attach_tool_result_to_turn(
     return False
 
 
+def _clean_turn(turn: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a clean deep-ish copy of one turn with internal helper keys stripped."""
+    new_blocks: list[dict[str, Any]] = []
+    for idx, blk in enumerate(turn.get("blocks") or []):
+        tcs = []
+        for tc in blk.get("tool_calls") or []:
+            tcs.append({k: v for k, v in tc.items() if not k.startswith("_")})
+        new_blk = {
+            "block_index": idx,
+            "type": blk["type"],
+            "section_heading": blk.get("section_heading", ""),
+            "raw_markdown": blk.get("raw_markdown", ""),
+            "tool_calls": tcs,
+        }
+        for extra_key in ("direction", "report_type", "report_fields"):
+            if extra_key in blk:
+                new_blk[extra_key] = blk[extra_key]
+        new_blocks.append(new_blk)
+    return {
+        "turn_id": turn["turn_id"],
+        "role": turn["role"],
+        "timestamp": turn.get("timestamp", ""),
+        "blocks": new_blocks,
+    }
+
+
 def _strip_internal_tool_keys(turns: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Return a clean deep-ish copy of turns with internal helper keys stripped."""
-    cleaned: list[dict[str, Any]] = []
-    for turn in turns:
-        new_blocks: list[dict[str, Any]] = []
-        for idx, blk in enumerate(turn.get("blocks") or []):
-            tcs = []
-            for tc in blk.get("tool_calls") or []:
-                tcs.append({k: v for k, v in tc.items() if not k.startswith("_")})
-            new_blk = {
-                "block_index": idx,
-                "type": blk["type"],
-                "section_heading": blk.get("section_heading", ""),
-                "raw_markdown": blk.get("raw_markdown", ""),
-                "tool_calls": tcs,
-            }
-            for extra_key in ("direction", "report_type", "report_fields"):
-                if extra_key in blk:
-                    new_blk[extra_key] = blk[extra_key]
-            new_blocks.append(new_blk)
-        item = {
-            "turn_id": turn["turn_id"],
-            "role": turn["role"],
-            "timestamp": turn.get("timestamp", ""),
-            "blocks": new_blocks,
-        }
-        cleaned.append(item)
-    return cleaned
+    return [_clean_turn(turn) for turn in turns]
+
+
+def _turn_fingerprint(turn: Mapping[str, Any]) -> str:
+    """Deterministic SHA-256 content fingerprint covering every block's markdown,
+    report fields, and every tool call's id/status/is_error/result_preview."""
+    cleaned = _clean_turn(turn)
+    encoded = json.dumps(cleaned, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 # ---------- Agy Full Transcript Line Hydration ----------
@@ -550,46 +570,86 @@ class TranscriptStreamer:
 
     # ----- Path Discovery Helpers -----
 
-    def resolve_source_path(self, source: str, identifier: str) -> Optional[Path]:
+    def _source_root(self, src: str) -> Path:
+        if src == "agy":
+            return self.agy_dir
+        if src == "claude":
+            return self.claude_dir
+        if src == "codex":
+            return self.codex_dir
+        if src == "agentsec":
+            return self.state_dir
+        raise ValueError(f"unsupported transcript source: {src!r}")
+
+    def resolve_source_path(
+        self,
+        source: str,
+        identifier: str,
+        *,
+        allowed_roots: Optional[Sequence[str | Path]] = None,
+    ) -> Optional[Path]:
         """Resolve a transcript/log file path from `(source, identifier)`.
 
-        `identifier` may be a session/conversation ID, worker name, or an explicit path.
+        `identifier` may be a safe session/conversation ID, worker name, or an explicit
+        path strictly contained within `allowed_roots` (defaults to the configured root
+        directory for `source`). Glob wildcards (`*`, `?`, `[`, `]`) and `..` are always
+        rejected to prevent unintended or cross-boundary matches.
         """
         src = str(source or "").strip().lower()
+        if src in ("report", "reports"):
+            src = "agentsec"
+        if src not in ("agy", "claude", "codex", "agentsec"):
+            raise ValueError(f"unsupported transcript source: {source!r}")
+
         ident = str(identifier or "").strip()
-        if not ident:
+        if (
+            not ident
+            or any(ch in ident for ch in ("\x00", "\n", "\r"))
+            or any(ch in _GLOB_WILDCARD_CHARS for ch in ident)
+            or ".." in ident
+        ):
             return None
 
-        # If an explicit existing file path was supplied, use it directly.
-        candidate = Path(ident)
-        if candidate.is_file():
-            return candidate
+        roots: list[str | Path] = list(allowed_roots) if allowed_roots is not None else [self._source_root(src)]
 
+        # Explicit path lookup: only allowed if verified inside allowed_roots & non-secret
+        if "/" in ident or "\\" in ident:
+            try:
+                return validate_safe_file_path(ident, roots)
+            except (PathAccessError, OSError):
+                return None
+
+        # Session ID / worker name lookup: enforce strict safe ID grammar
+        if ident in (".", "..") or not _SAFE_SESSION_ID_RE.fullmatch(ident):
+            return None
+
+        candidates: list[Path] = []
         if src == "agy":
             p = self.agy_dir / "brain" / ident / ".system_generated" / "logs" / "transcript.jsonl"
-            return p if p.is_file() else None
-        if src == "claude":
+            if p.is_file():
+                candidates.append(p)
+        elif src == "claude":
             projects = self.claude_dir / "projects"
             if projects.is_dir():
-                matches = sorted(projects.glob(f"*/{ident}.jsonl"))
-                if matches:
-                    return matches[0]
-            return None
-        if src == "codex":
+                candidates.extend(sorted(projects.glob(f"*/{ident}.jsonl")))
+        elif src == "codex":
             sessions = self.codex_dir / "sessions"
             if sessions.is_dir():
                 matches = sorted(sessions.glob(f"*/*/*/rollout-*-{ident}.jsonl"))
                 if not matches:
                     matches = sorted(sessions.rglob(f"*{ident}*.jsonl"))
-                if matches:
-                    return matches[-1]
-            return None
-        if src in ("agentsec", "report", "reports"):
-            if "/" in ident or "\\" in ident or ".." in ident:
-                return None
+                candidates.extend(reversed(matches))
+        elif src == "agentsec":
             p = self.state_dir / "reports" / f"{ident}.log"
-            return p if p.is_file() else None
-        raise ValueError(f"unsupported transcript source: {source!r}")
+            if p.is_file():
+                candidates.append(p)
+
+        for cand in candidates:
+            try:
+                return validate_safe_file_path(cand, roots)
+            except (PathAccessError, OSError):
+                continue
+        return None
 
     def reset(self, source: Optional[str] = None, path: Optional[Path] = None) -> None:
         """Clear cached incremental stream state (all, or for one source/path)."""
@@ -617,9 +677,12 @@ class TranscriptStreamer:
         """Incrementally read & normalize turns from `source` (`agy|claude|codex|agentsec`).
 
         Aligns with `GET /api/sessions/<name>/turns`.
-        - Uses cached byte offset by default, or resets if `since_offset == 0`.
-        - If `since_offset` is a positive byte offset that differs from cached state,
-          parses cleanly from `0` up to current EOF and reports deltas cleanly.
+        - `since_offset is None`: uses cached incremental byte offset and returns all turns
+          (optionally filtered by `since_turn_id` / `limit`).
+        - `since_offset == 0`: forces a clean re-parse from byte 0 and returns all turns.
+        - `since_offset > 0`: returns only turns created or modified after `since_offset`
+          (if `since_offset` exceeds current file size due to rotation/truncation, resets
+          and returns all turns from byte 0 so callers resync cleanly).
         - Returns `{"source", "path", "offset", "total_turns", "turns", "has_more",
           "live_steps", "live_thinking", "live_model", "live_actions"}`.
         """
@@ -628,6 +691,8 @@ class TranscriptStreamer:
             src = "agentsec"
         if src not in ("agy", "claude", "codex", "agentsec"):
             raise ValueError(f"unsupported transcript source: {source!r}")
+        if since_offset is not None and (isinstance(since_offset, bool) or not isinstance(since_offset, int) or since_offset < 0):
+            raise ValueError(f"invalid since_offset: {since_offset!r}")
 
         resolved = Path(path_or_id) if isinstance(path_or_id, Path) else self.resolve_source_path(src, path_or_id)
         if resolved is None or not resolved.is_file():
@@ -665,36 +730,61 @@ class TranscriptStreamer:
                     "live_actions": [],
                 }
 
+            def _new_state() -> _StreamState:
+                fresh = _StreamState(source=src, path=real_path, ino=st.st_ino)
+                if src == "agy":
+                    full_p = real_path.with_name("transcript_full.jsonl")
+                    fresh.agy_full_index = _AgyFullTranscriptIndex(full_p)
+                return fresh
+
             need_reset = (
                 state is None
                 or state.ino != st.st_ino
                 or st.st_size < state.offset
                 or since_offset == 0
             )
-            if need_reset:
-                state = _StreamState(source=src, path=real_path, ino=st.st_ino)
-                if src == "agy":
-                    full_p = real_path.with_name("transcript_full.jsonl")
-                    state.agy_full_index = _AgyFullTranscriptIndex(full_p)
-                self._states[key] = state
+            before_fps: Optional[dict[str, str]] = None
 
-            prev_turn_count = len(state.turns)
-            if st.st_size > state.offset:
-                self._advance_state(state, st.st_size)
+            if since_offset is not None and since_offset > 0:
+                if since_offset > st.st_size:
+                    # File was rotated/truncated past caller's cursor; resync from 0.
+                    state = _new_state()
+                    self._states[key] = state
+                    if st.st_size > 0:
+                        self._advance_state(state, st.st_size)
+                elif not need_reset and state is not None and state.offset == since_offset:
+                    before_fps = {t["turn_id"]: _turn_fingerprint(t) for t in state.turns}
+                    if st.st_size > state.offset:
+                        self._advance_state(state, st.st_size)
+                else:
+                    # Cold streamer or caller passed an earlier offset: rebuild to since_offset,
+                    # snapshot fingerprints, then advance to EOF so exact deltas are returned.
+                    state = _new_state()
+                    self._states[key] = state
+                    self._advance_state(state, since_offset)
+                    before_fps = {t["turn_id"]: _turn_fingerprint(t) for t in state.turns}
+                    if st.st_size > state.offset:
+                        self._advance_state(state, st.st_size)
+            else:
+                if need_reset:
+                    state = _new_state()
+                    self._states[key] = state
+                assert state is not None
+                if st.st_size > state.offset:
+                    self._advance_state(state, st.st_size)
 
+            assert state is not None
             all_turns = _strip_internal_tool_keys(state.turns)
             if not include_system:
                 all_turns = [t for t in all_turns if t["role"] != "system"]
 
             selected = all_turns
+            if before_fps is not None:
+                selected = [t for t in selected if before_fps.get(t["turn_id"]) != _turn_fingerprint(t)]
             if since_turn_id:
-                found_idx = next((i for i, t in enumerate(all_turns) if t["turn_id"] == since_turn_id), None)
+                found_idx = next((i for i, t in enumerate(selected) if t["turn_id"] == since_turn_id), None)
                 if found_idx is not None:
-                    selected = all_turns[found_idx + 1:]
-            elif since_offset is not None and since_offset > 0 and prev_turn_count <= len(all_turns):
-                # When caller tracks offset incrementally, return turns added/updated since previous read
-                # if caller's offset matches our previous position; otherwise return full list safely.
-                pass
+                    selected = selected[found_idx + 1:]
 
             has_more = False
             if limit is not None and limit > 0 and len(selected) > limit:
@@ -734,24 +824,18 @@ class TranscriptStreamer:
         key = (src, str(real_path))
         with self._lock:
             state = self._states.get(key)
-            before_snapshots: dict[str, tuple[int, int]] = {}
+            before_fps: dict[str, str] = {}
             if state is not None:
-                for t in state.turns:
-                    blk_len = len(t["blocks"])
-                    last_raw_len = len(t["blocks"][-1]["raw_markdown"]) if blk_len else 0
-                    last_tc_len = len(t["blocks"][-1]["tool_calls"]) if blk_len else 0
-                    before_snapshots[t["turn_id"]] = (blk_len, last_raw_len + last_tc_len)
+                try:
+                    st = real_path.stat()
+                    same_stream = state.ino == st.st_ino and st.st_size >= state.offset
+                except OSError:
+                    same_stream = False
+                if same_stream:
+                    before_fps = {t["turn_id"]: _turn_fingerprint(t) for t in state.turns}
 
             res = self.read_turns(src, real_path, include_system=include_system)
-            delta: list[dict[str, Any]] = []
-            for t in res["turns"]:
-                tid = t["turn_id"]
-                blk_len = len(t["blocks"])
-                last_raw_len = len(t["blocks"][-1]["raw_markdown"]) if blk_len else 0
-                last_tc_len = len(t["blocks"][-1]["tool_calls"]) if blk_len else 0
-                sig = (blk_len, last_raw_len + last_tc_len)
-                if before_snapshots.get(tid) != sig:
-                    delta.append(t)
+            delta = [t for t in res["turns"] if before_fps.get(t["turn_id"]) != _turn_fingerprint(t)]
             return {
                 "source": src,
                 "path": res["path"],
@@ -1205,12 +1289,36 @@ class TranscriptStreamer:
         if ptype in ("function_call_output", "custom_tool_call_output"):
             if state.turns and state.turns[-1]["role"] == "assistant":
                 output = payload.get("output")
+                raw_status = str(payload.get("status") or "DONE").upper()
+                exit_code = payload.get("exit_code")
+                if exit_code is None and isinstance(output, str):
+                    s_out = output.strip()
+                    if s_out.startswith("{") and s_out.endswith("}"):
+                        with contextlib.suppress(ValueError):
+                            parsed_out = json.loads(s_out)
+                            if isinstance(parsed_out, dict):
+                                meta = parsed_out.get("metadata")
+                                if isinstance(meta, dict) and isinstance(meta.get("exit_code"), int):
+                                    exit_code = meta["exit_code"]
+                                elif isinstance(parsed_out.get("exit_code"), int):
+                                    exit_code = parsed_out["exit_code"]
+                elif exit_code is None and isinstance(output, dict):
+                    meta = output.get("metadata")
+                    if isinstance(meta, dict) and isinstance(meta.get("exit_code"), int):
+                        exit_code = meta["exit_code"]
+                    elif isinstance(output.get("exit_code"), int):
+                        exit_code = output["exit_code"]
+                is_error = (
+                    bool(payload.get("is_error"))
+                    or raw_status in ("ERROR", "FAILED")
+                    or (isinstance(exit_code, int) and exit_code != 0)
+                )
                 _attach_tool_result_to_turn(
                     state.turns[-1],
                     call_id=payload.get("call_id"),
                     output=output,
-                    status="DONE",
-                    is_error=False,
+                    status=raw_status or "DONE",
+                    is_error=is_error,
                 )
             return
 
@@ -1352,7 +1460,7 @@ def _is_blocked_secret_path(real_path: Path) -> Optional[str]:
         return f"blocked sensitive path: {name!r}"
     if name in _BLOCKED_FILENAMES:
         return f"blocked sensitive credential file: {name!r}"
-    if name.startswith(".env.") and name not in (".env.example", ".env.sample", ".env.template"):
+    if (name == ".env" or name.startswith(".env")) and name not in _ALLOWED_ENV_TEMPLATE_NAMES:
         return f"blocked environment secret file: {name!r}"
     if name.startswith(("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")):
         return f"blocked SSH private key file: {name!r}"
@@ -1623,13 +1731,24 @@ class SessionInspector:
         # Check if base_ref resolves (unborn HEAD on fresh repo falls back to --cached)
         cmd = ["git", "-C", str(wd), "diff", "--no-ext-diff", "--no-color"]
         if safe_ref:
-            ref_chk = subprocess.run(
-                ["git", "-C", str(wd), "rev-parse", "--verify", "--quiet", safe_ref],
-                capture_output=True,
-                text=True,
-                timeout=self.git_timeout,
-                check=False,
-            )
+            try:
+                ref_chk = subprocess.run(
+                    ["git", "-C", str(wd), "rev-parse", "--verify", "--quiet", safe_ref],
+                    capture_output=True,
+                    text=True,
+                    timeout=self.git_timeout,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                return {
+                    "workdir": str(wd),
+                    "is_git_repo": True,
+                    "files": [],
+                    "total_additions": 0,
+                    "total_deletions": 0,
+                    "truncated": True,
+                    "error": str(exc),
+                }
             if ref_chk.returncode == 0:
                 cmd.append(safe_ref)
             elif safe_ref == "HEAD":
@@ -1642,33 +1761,101 @@ class SessionInspector:
                 stderr=subprocess.PIPE,
             )
             assert proc.stdout is not None and proc.stderr is not None
-            # Stream up to cap + 1 bytes so gigantic diffs never OOM the daemon
             chunks: list[bytes] = []
+            err_chunks: list[bytes] = []
             read_total = 0
+            err_total = 0
             stream_truncated = False
-            while read_total <= cap:
-                chunk = proc.stdout.read(min(65536, cap + 1 - read_total))
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                read_total += len(chunk)
-            if read_total > cap:
-                stream_truncated = True
-                proc.terminate()
+            timed_out = False
+            deadline = time.monotonic() + max(0.01, self.git_timeout)
+
+            if hasattr(os, "set_blocking"):
+                os.set_blocking(proc.stdout.fileno(), False)
+                os.set_blocking(proc.stderr.fileno(), False)
+
+            sel = selectors.DefaultSelector()
             try:
-                _, err_bytes = proc.communicate(timeout=self.git_timeout)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.communicate()
-                return {
-                    "workdir": str(wd),
-                    "is_git_repo": True,
-                    "files": [],
-                    "total_additions": 0,
-                    "total_deletions": 0,
-                    "truncated": True,
-                    "error": "git diff timed out",
-                }
+                sel.register(proc.stdout, selectors.EVENT_READ, "stdout")
+                sel.register(proc.stderr, selectors.EVENT_READ, "stderr")
+
+                while sel.get_map():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        break
+                    events = sel.select(timeout=remaining)
+                    if not events:
+                        timed_out = True
+                        break
+                    for key, _ in events:
+                        try:
+                            chunk = os.read(key.fd, 65536)
+                        except BlockingIOError:
+                            continue
+                        except OSError:
+                            chunk = b""
+
+                        if not chunk:
+                            sel.unregister(key.fileobj)
+                            continue
+
+                        if key.data == "stdout":
+                            need = (cap + 1) - read_total
+                            if need > 0:
+                                take = chunk[:need]
+                                chunks.append(take)
+                                read_total += len(take)
+                            if read_total > cap:
+                                stream_truncated = True
+                                break
+                        else:
+                            if err_total < _MAX_GIT_STDERR_BYTES:
+                                take = chunk[: _MAX_GIT_STDERR_BYTES - err_total]
+                                err_chunks.append(take)
+                                err_total += len(take)
+                    if stream_truncated:
+                        break
+            finally:
+                sel.close()
+                with contextlib.suppress(OSError):
+                    proc.stdout.close()
+                with contextlib.suppress(OSError):
+                    proc.stderr.close()
+
+            if timed_out or stream_truncated:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                    proc.wait(timeout=2.0)
+                if timed_out:
+                    return {
+                        "workdir": str(wd),
+                        "is_git_repo": True,
+                        "files": [],
+                        "total_additions": 0,
+                        "total_deletions": 0,
+                        "truncated": True,
+                        "error": "git diff timed out",
+                    }
+            else:
+                wait_rem = max(0.05, deadline - time.monotonic())
+                try:
+                    proc.wait(timeout=wait_rem)
+                except subprocess.TimeoutExpired:
+                    with contextlib.suppress(OSError):
+                        proc.kill()
+                    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                        proc.wait(timeout=2.0)
+                    return {
+                        "workdir": str(wd),
+                        "is_git_repo": True,
+                        "files": [],
+                        "total_additions": 0,
+                        "total_deletions": 0,
+                        "truncated": True,
+                        "error": "git diff timed out",
+                    }
+            err_bytes = b"".join(err_chunks)
         except OSError as exc:
             return {
                 "workdir": str(wd),

@@ -1,4 +1,4 @@
-"""Clipboard Paste & Drag-Drop Attachment Service with Remote SSH/SCP Sync.
+"""Clipboard Paste & Drag-Drop Attachment Service with Remote SSH Sync.
 
 Implements Battlefront B §3 for AgentSec Desktop:
 - Aligns with `POST /api/attachments`:
@@ -9,9 +9,10 @@ Implements Battlefront B §3 for AgentSec Desktop:
     with directory permissions `0700` and file permissions `0600`.
   - Maintains a private `0600` index at `<state_dir>/attachments/index.json` for fast lookup.
 - On-demand remote node sync (`sync_to_remote`):
-  - Synchronizes a local attachment to a remote `--host` node via `ssh` + `scp`, expanding
-    `~` on the remote host so remote CLI image/file tools receive a guaranteed readable
-    absolute path.
+  - Synchronizes a local attachment to a remote `--host` node via `ssh` stdin streaming
+    into a private remote temp file (`chmod 600` + `mv -f`), expanding `~` on the remote
+    host so remote CLI image/file tools receive a guaranteed readable absolute path
+    without any `scp` remote-shell double-parsing surface.
 
 Pure Python standard library; zero third-party dependencies.
 """
@@ -22,6 +23,7 @@ import binascii
 import contextlib
 from datetime import datetime, timezone
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -71,7 +73,10 @@ _EXECUTABLE_MAGICS = (
 )
 
 _SAFE_ATT_ID_RE = re.compile(r"^att-[0-9]{8}-[a-f0-9]{12}$")
-_SAFE_SSH_HOST_RE = re.compile(r"^[A-Za-z0-9._@:\[\]-]+$")
+_SAFE_SSH_USER_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SAFE_SSH_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SAFE_REMOTE_PATH_CHARS_RE = re.compile(r"^[A-Za-z0-9._/@+-]+$")
+_SAFE_REMOTE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _SAFE_FILENAME_CHAR_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
@@ -155,25 +160,82 @@ def sanitize_filename(filename: str, fallback_ext: str = ".png") -> str:
 
 
 def validate_ssh_host(ssh_host: str) -> str:
-    """Validate an SSH host specification against CLI flag injection and shell injection."""
-    host = str(ssh_host or "").strip()
-    if (
-        not host
-        or host.startswith("-")
-        or any(ch in host for ch in ("\x00", "\n", "\r", " ", "\t", ";", "|", "&", "$", "`", "'", '"'))
-        or not _SAFE_SSH_HOST_RE.fullmatch(host)
-    ):
+    """Validate an SSH host specification against CLI flag injection and shell injection.
+
+    Accepts `host`, `user@host`, `[ipv6]`, or `user@[ipv6]`.
+    Rejects leading `-` on either user or hostname, non-IPv6 `:` (such as `box:evil`),
+    control/whitespace characters, and shell metacharacters.
+    """
+    raw = str(ssh_host or "")
+    if not raw or any(ord(ch) < 32 or ch in (" ", "\t", "\x7f") for ch in raw):
         raise ValueError(f"invalid ssh_host: {ssh_host!r}")
-    return host
+    if raw.startswith("-"):
+        raise ValueError(f"invalid ssh_host: {ssh_host!r}")
+
+    if "@" in raw:
+        if raw.count("@") != 1:
+            raise ValueError(f"invalid ssh_host: {ssh_host!r}")
+        user, host_part = raw.split("@", 1)
+        if not user or user.startswith("-") or not _SAFE_SSH_USER_RE.fullmatch(user):
+            raise ValueError(f"invalid ssh_host: {ssh_host!r}")
+    else:
+        host_part = raw
+
+    if not host_part or host_part.startswith("-") or host_part in (".", ".."):
+        raise ValueError(f"invalid ssh_host: {ssh_host!r}")
+
+    if host_part.startswith("[") or host_part.endswith("]"):
+        if not (host_part.startswith("[") and host_part.endswith("]")):
+            raise ValueError(f"invalid ssh_host: {ssh_host!r}")
+        inner = host_part[1:-1]
+        if not inner or "[" in inner or "]" in inner:
+            raise ValueError(f"invalid ssh_host: {ssh_host!r}")
+        try:
+            ipaddress.IPv6Address(inner)
+        except ValueError as exc:
+            raise ValueError(f"invalid ssh_host: {ssh_host!r}") from exc
+    else:
+        if ":" in host_part or not _SAFE_SSH_HOSTNAME_RE.fullmatch(host_part):
+            raise ValueError(f"invalid ssh_host: {ssh_host!r}")
+
+    return raw
 
 
 def _validate_remote_state_dir(remote_state_dir: str) -> str:
-    val = str(remote_state_dir or "").strip()
-    if not val or any(ch in val for ch in ("\x00", "\n", "\r")):
+    """Strictly allowlist `remote_state_dir` as `/...`, `~`, or `~/...` with `[A-Za-z0-9._/@+-]`."""
+    raw = str(remote_state_dir or "")
+    if not raw:
         raise ValueError(f"invalid remote_state_dir: {remote_state_dir!r}")
-    if ".." in Path(val).parts:
-        raise ValueError(f"remote_state_dir must not contain '..': {remote_state_dir!r}")
-    return val.rstrip("/") or "/"
+
+    if raw == "~":
+        return "~"
+    if raw.startswith("~/"):
+        rest = raw[2:]
+        if rest:
+            if not _SAFE_REMOTE_PATH_CHARS_RE.fullmatch(rest):
+                raise ValueError(f"invalid remote_state_dir: {remote_state_dir!r}")
+            rest_norm = rest.rstrip("/")
+            if not rest_norm:
+                return "~"
+            if any(seg == ".." for seg in rest_norm.split("/")):
+                raise ValueError(f"remote_state_dir must not contain '..': {remote_state_dir!r}")
+            return f"~/{rest_norm}"
+        return "~"
+    if raw.startswith("/"):
+        if not _SAFE_REMOTE_PATH_CHARS_RE.fullmatch(raw):
+            raise ValueError(f"invalid remote_state_dir: {remote_state_dir!r}")
+        norm = raw.rstrip("/") or "/"
+        if any(seg == ".." for seg in norm.split("/")):
+            raise ValueError(f"remote_state_dir must not contain '..': {remote_state_dir!r}")
+        return norm
+
+    raise ValueError(f"remote_state_dir must be absolute ('/') or home-relative ('~/...'): {remote_state_dir!r}")
+
+
+def _decode_process_stream(val: Any) -> str:
+    if isinstance(val, (bytes, bytearray)):
+        return bytes(val).decode("utf-8", errors="replace")
+    return str(val or "")
 
 
 def _shell_expr_for_remote_dir(remote_state_dir: str) -> str:
@@ -422,11 +484,12 @@ class AttachmentService:
         *,
         timeout: float = 30.0,
     ) -> dict[str, Any]:
-        """Synchronize local attachment to a remote `--host` node via `ssh` + `scp`.
+        """Synchronize local attachment to a remote `--host` node via `ssh` stdin streaming.
 
         Creates `<remote_state_dir>/attachments/YYYY-MM` (`0700`) on the remote host,
-        resolves its absolute path (expanding `~` on the remote host), copies the file
-        with preserved `0600` permissions, and returns the remote readable absolute path.
+        streams the file payload over SSH stdin into a private temp file (`umask 077`,
+        `chmod 600`), atomically moves it into place (`mv -f`), resolves the canonical
+        absolute path (`pwd -P`), and returns the remote readable absolute path.
         """
         att_id = str(attachment_id or "").strip()
         if not _SAFE_ATT_ID_RE.fullmatch(att_id):
@@ -449,36 +512,58 @@ class AttachmentService:
 
         rel_subdir = rel.parent.as_posix()  # e.g. "2026-12"
         filename = local_path.name          # e.g. "att-20261222-abcdef123456-shot.png"
+        if (
+            not rel_subdir
+            or rel_subdir in (".", "..")
+            or rel_subdir.startswith("-")
+            or "/" in rel_subdir
+            or not _SAFE_REMOTE_SEGMENT_RE.fullmatch(rel_subdir)
+        ):
+            raise ValueError(f"invalid attachment relative subdir: {rel_subdir!r}")
+        if (
+            not filename
+            or filename in (".", "..")
+            or filename.startswith("-")
+            or not _SAFE_REMOTE_SEGMENT_RE.fullmatch(filename)
+        ):
+            raise ValueError(f"invalid attachment filename: {filename!r}")
+
+        payload = local_path.read_bytes()
         run = runner or subprocess.run
 
-        # Step 1: Ensure remote directory exists (0700) and resolve remote absolute directory path
+        # Single-step SSH stdin stream: mkdir (0700) -> temp file (umask 077 + chmod 600) -> mv -f -> pwd -P
         base_expr = _shell_expr_for_remote_dir(r_state)
-        sub_quoted = shlex.quote(f"attachments/{rel_subdir}")
         att_quoted = shlex.quote("attachments")
-        remote_mkdir_cmd = (
+        sub_quoted = shlex.quote(f"attachments/{rel_subdir}")
+        file_quoted = shlex.quote(filename)
+        tmp_name = f".{filename}.{uuid.uuid4().hex[:8]}.tmp"
+        tmp_quoted = shlex.quote(tmp_name)
+        remote_sync_cmd = (
+            f"set -e; "
             f"base={base_expr}; "
-            f"mkdir -p \"$base\"/{att_quoted} \"$base\"/{sub_quoted} && "
-            f"chmod 700 \"$base\"/{att_quoted} \"$base\"/{sub_quoted} && "
-            f"cd \"$base\"/{sub_quoted} && pwd -P"
+            f"mkdir -p -- \"$base\"/{att_quoted} \"$base\"/{sub_quoted}; "
+            f"chmod 700 -- \"$base\"/{att_quoted} \"$base\"/{sub_quoted}; "
+            f"cd -- \"$base\"/{sub_quoted}; "
+            f"tmp={tmp_quoted}; "
+            f"umask 077; "
+            f"if cat > \"$tmp\" && chmod 600 -- \"$tmp\" && mv -f -- \"$tmp\" {file_quoted}; then "
+            f"pwd -P; "
+            f"else "
+            f"rm -f -- \"$tmp\"; exit 1; "
+            f"fi"
         )
-        ssh_argv = ["ssh", "-o", "BatchMode=yes", "--", host, remote_mkdir_cmd]
-        ssh_res = run(ssh_argv, capture_output=True, text=True, timeout=timeout, check=False)
+        ssh_argv = ["ssh", "-o", "BatchMode=yes", "--", host, remote_sync_cmd]
+        ssh_res = run(ssh_argv, input=payload, capture_output=True, timeout=timeout, check=False)
         if getattr(ssh_res, "returncode", 1) != 0:
-            err = (getattr(ssh_res, "stderr", "") or getattr(ssh_res, "stdout", "") or "").strip()
-            raise RuntimeError(f"remote mkdir failed on {host}: {err or 'ssh exited non-zero'}")
+            err = (_decode_process_stream(getattr(ssh_res, "stderr", "")) or _decode_process_stream(getattr(ssh_res, "stdout", ""))).strip()
+            raise RuntimeError(f"remote attachment sync failed on {host}: {err or 'ssh exited non-zero'}")
 
-        stdout_lines = [ln.strip() for ln in str(getattr(ssh_res, "stdout", "") or "").splitlines() if ln.strip()]
-        if not stdout_lines or not stdout_lines[-1].startswith("/"):
+        stdout_text = _decode_process_stream(getattr(ssh_res, "stdout", ""))
+        stdout_lines = [ln.strip() for ln in stdout_text.splitlines() if ln.strip()]
+        if not stdout_lines or not stdout_lines[-1].startswith("/") or "\x00" in stdout_lines[-1]:
             raise RuntimeError(f"failed to resolve remote absolute path on {host}: {stdout_lines!r}")
         remote_dir_abs = stdout_lines[-1].rstrip("/")
-        remote_file_abs = f"{remote_dir_abs}/{filename}"
-
-        # Step 2: Copy file with preserved 0600 permissions via scp
-        scp_argv = ["scp", "-p", "-q", "-o", "BatchMode=yes", "--", str(local_path), f"{host}:{remote_file_abs}"]
-        scp_res = run(scp_argv, capture_output=True, text=True, timeout=timeout, check=False)
-        if getattr(scp_res, "returncode", 1) != 0:
-            err = (getattr(scp_res, "stderr", "") or getattr(scp_res, "stdout", "") or "").strip()
-            raise RuntimeError(f"scp upload failed to {host}:{remote_file_abs}: {err or 'scp exited non-zero'}")
+        remote_file_abs = f"{remote_dir_abs}/{filename}" if remote_dir_abs else f"/{filename}"
 
         # Persist remote_paths cache in index.json
         with self._lock:
