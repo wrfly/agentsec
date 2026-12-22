@@ -182,6 +182,68 @@ class TestRemoteSessionHost(unittest.TestCase):
         self.assertTrue(any("kill-window -t @2" in c for c in seen))
         self.assertTrue(any("kill-pane -t %2" in c for c in seen))
 
+    def test_remote_tmux_methods_propagate_timeout_and_raise_on_ssh_255_vs_tmux_rc1(self):
+        """alive_windows, capture_screen, resolve_worker_pane, and send_key must pass timeout
+        to subprocess.run, return normal empty/fallback values on tmux rc=1, and raise
+        CalledProcessError(255) / TimeoutExpired on SSH transport failure instead of spoofing empty."""
+        timeouts = []
+
+        def fake_rc1(argv, **kw):
+            timeouts.append((argv[-1], kw.get("timeout")))
+            return _cp(returncode=1, stdout="", stderr="can't find session")
+
+        with mock.patch("core.host.subprocess.run", side_effect=fake_rc1):
+            self.assertEqual(self.host.alive_windows(timeout=8), set())
+            self.assertEqual(self.host.capture_screen("@2", timeout=8), "")
+            self.assertEqual(self.host.resolve_worker_pane("@2", timeout=8), "@2")
+        self.assertEqual([t for _, t in timeouts], [8, 8, 8])
+
+        # send_key passes timeout to both resolve_worker_pane (list-panes) and send-keys
+        sk_calls = []
+
+        def fake_sk_ok(argv, **kw):
+            sk_calls.append((argv[-1], kw.get("timeout")))
+            if "list-panes" in argv[-1]:
+                return _cp(stdout="%7||0\n")
+            return _cp(stdout="")
+
+        with mock.patch("core.host.subprocess.run", side_effect=fake_sk_ok):
+            self.host.send_key("@2", "Enter", timeout=8)
+        self.assertEqual(len(sk_calls), 2)
+        self.assertTrue(all(t == 8 for _, t in sk_calls))
+
+        # SSH rc=255 must raise CalledProcessError (never spoof empty set / empty string)
+        def fake_rc255(argv, **kw):
+            return _cp(returncode=255, stdout="", stderr="ssh: connect to host timed out")
+
+        with mock.patch("core.host.subprocess.run", side_effect=fake_rc255):
+            with self.assertRaises(subprocess.CalledProcessError) as cm:
+                self.host.alive_windows(timeout=8)
+            self.assertEqual(cm.exception.returncode, 255)
+            with self.assertRaises(subprocess.CalledProcessError) as cm:
+                self.host.capture_screen("@2", timeout=8)
+            self.assertEqual(cm.exception.returncode, 255)
+            with self.assertRaises(subprocess.CalledProcessError) as cm:
+                self.host.resolve_worker_pane("@2", timeout=8)
+            self.assertEqual(cm.exception.returncode, 255)
+            with self.assertRaises(subprocess.CalledProcessError) as cm:
+                self.host.send_key("%7", "Enter", timeout=8)
+            self.assertEqual(cm.exception.returncode, 255)
+
+        # TimeoutExpired propagates cleanly from all 4 methods
+        def fake_timeout(argv, **kw):
+            raise subprocess.TimeoutExpired(argv, kw.get("timeout") or 8)
+
+        with mock.patch("core.host.subprocess.run", side_effect=fake_timeout):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.host.alive_windows(timeout=8)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.host.capture_screen("@2", timeout=8)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.host.resolve_worker_pane("@2", timeout=8)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.host.send_key("%7", "Enter", timeout=8)
+
     def test_stale_control_master_recovery(self):
         self.host.ensure_control_dir()
         self.host.control_path.write_text("stale")
@@ -1033,8 +1095,16 @@ class TestAgentSecRemoteIntegration(unittest.TestCase):
         self.assertIn(("send_key", "%88", "C-c"), actions)
 
         # 4. agy.answer_dialog routes via host.send_key
+        trust_dialog = (
+            "Accessing workspace:\n"
+            "/srv/app\n"
+            "Do you trust the contents of this project?\n"
+            "> Yes, I trust this folder\n"
+            "  No, exit\n"
+            "Use ↑/↓ to navigate · Enter to select\n"
+        )
         with mock.patch("time.sleep", return_value=None):
-            answered = self.cs.AGENTS["agy"].answer_dialog("rw", "%88", "Do you trust this folder?", host=fake_host)
+            answered = self.cs.AGENTS["agy"].answer_dialog("rw", "%88", trust_dialog, host=fake_host)
         self.assertTrue(answered)
         self.assertIn(("send_key", "%88", "Enter"), actions)
 
