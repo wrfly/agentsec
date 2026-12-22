@@ -7142,17 +7142,13 @@ def stuck_on_dialog(name, target, agent, wait=8, host=None):
             if w is None or w["status"] in TERMINAL:  # a quick job: done already, archived and closed
                 return False
             sys.exit(f"worker {name}: {target} exited right away")
-        if host is not None:
-            try:
-                answered = agent.answer_dialog(name, pane_target, pane, host=host)
-            except TypeError:
-                answered = agent.answer_dialog(name, pane_target, pane)
-        else:
-            answered = agent.answer_dialog(name, pane_target, pane)
+        answered = _call_answer_dialog(agent, name, pane_target, pane, host=host)
         if answered:
             continue
         hint = agent.dialog_hint(pane)
-        if hint or re.search(r"trust this folder|Do you trust|Enter to confirm|Do you want to", pane):
+        if hint or agy_trust_dialog(pane) or re.search(
+                r"trust this (?:folder|workspace|directory|project)|Do you trust|Enter to confirm|Enter to select|Do you want to",
+                pane, re.I):
             tail = "\n".join(l for l in pane.splitlines() if l.strip())[-1200:]
             print(f"{name} started in {target}, but it is STUCK ON A DIALOG — tell the user to "
                   f"switch to window '{name}' and answer it:\n{tail}" + (f"\n{hint}" if hint else ""))
@@ -9547,6 +9543,10 @@ def cmd_peek(args):
     print("\n".join(lines[-args.n:]))
 
 
+CLOSE_LEFTOVERS_RETRIES = 7
+CLOSE_LEFTOVERS_INTERVAL = 0.1
+
+
 def cmd_close(args):
     """Leftovers (what it started and left running, see leftovers()) stop a close: the worker
     knows what they are, so it should clean them up. --kill-leftovers stops them instead (only
@@ -9581,7 +9581,18 @@ def cmd_close(args):
             break
         time.sleep(0.1)
     settle_rename(args.name)
-    after = [] if is_remote else (worker_leftovers(args.name, w) if w.get("window") else before)
+    if is_remote:
+        after = []
+    elif w.get("window"):
+        before_pids = {f["id"] for f in before if f.get("kind") == "proc"}
+        after = worker_leftovers(args.name, w)
+        for _ in range(CLOSE_LEFTOVERS_RETRIES):
+            if not any(f.get("kind") == "proc" and f["id"] not in before_pids for f in after):
+                break
+            time.sleep(CLOSE_LEFTOVERS_INTERVAL)
+            after = worker_leftovers(args.name, w)
+    else:
+        after = before
     if kill:
         done = kill_leftovers(after)
         if done:
@@ -11888,6 +11899,8 @@ def record_report(name, text):
             w["last_report_at"] = now()
             w["last_summary"] = (r.get("DID") or text).splitlines()[0][:200]
             w["pending_ask"] = r.get("ASK") if typ == "NEED_DECISION" else None
+            w.pop("permission_source", None)
+            w.pop("status_before", None)
         if typ in TERMINAL:
             reg["focus"] = name
         discussion_over = w is not None and w.get("mode") == "discuss" and typ in ("DONE", "FAILED")
@@ -12531,7 +12544,14 @@ def hook_agent_start(protocol):
         return reply({})
     sid = proto.session_id(data)
     with registry() as reg:
-        reg["workers"][name]["session"] = sid
+        rw = reg["workers"][name]
+        rw["session"] = sid
+        if rw.get("status") == "WAITING_PERMISSION" and rw.get("permission_source") == "screen":
+            rw["status"] = settled(rw.pop("status_before", None))
+            rw["pending_ask"] = None
+            rw.pop("permission_source", None)
+            if str(rw.get("alerted_for") or "").startswith("screen|"):
+                rw.pop("alerted_for", None)
     if proto.protocol == "agy":
         cp = agy_latest_checkpoint(sid)
         with contextlib.suppress(OSError):
@@ -12556,6 +12576,7 @@ def hook_agent_prompt(protocol):
         inv = data.get("invocationNum")
         first_turn = inv is None or int(inv) <= 1
     if first_turn:
+        _clear_screen_permission(name)
         back_at_work(name, new_turn=True)  # a prompt after a final report: an answer or new work
     if proto.protocol == "agy":
         parts = []
@@ -13735,10 +13756,16 @@ def hook_secretary_answered():
 # ---------- watchdog: a worker stuck on a dialog ----------
 
 STUCK_SECS = 60
-DIALOG_FOOTER = re.compile(r"Enter to confirm|Esc to cancel|Esc to exit|trust this folder|Do you trust|Do you want to"
-                           r"|Press enter to continue", re.I)  # Codex: "Press enter to confirm or esc to go back"
+DIALOG_FOOTER = re.compile(
+    r"Enter to confirm|Enter to select|Esc to cancel|Esc to exit"
+    r"|trust this (?:folder|workspace|directory|project)|Do you trust|Do you want to"
+    r"|Press enter to continue",
+    re.I,
+)  # Codex: "Press enter to confirm or esc to go back"
 DIALOG_STRONG_FOOTER = re.compile(
-    r"Enter to confirm|Esc to exit|trust this folder|Do you trust|Do you want to|Press enter to continue|Tab to amend",
+    r"Enter to confirm|Enter to select|Esc to exit"
+    r"|trust this (?:folder|workspace|directory|project)|Do you trust|Do you want to"
+    r"|Press enter to continue|Tab to amend",
     re.I,
 )
 CREDITS = re.compile(r"(?:runs on|uses) usage credits")
@@ -13750,7 +13777,13 @@ def screen_dialog(screen):
     messages above may quote one, and below an idle prompt sits Claude Code's input box.
     Excludes agy's normal busy footer (`esc to cancel   auto · Gemini ...`) when an active spinner
     sits above agy's `>` input box and no dialog confirmation hint is present."""
+    if not screen or not screen.strip():
+        return None
     lines = [l.rstrip() for l in screen.splitlines() if l.strip()]
+    if not lines:
+        return None
+    if agy_trust_dialog(screen):
+        return "\n".join(lines[-12:])
     tail = lines[-4:]
     if not any(DIALOG_FOOTER.search(l) for l in tail):
         return None
@@ -13865,59 +13898,178 @@ def user_watching(window):
     return len(out) == 2 and out[0] == "1" and out[1] != "0"
 
 
+def _clear_screen_permission(name):
+    """Restore a worker's status if watchdog previously marked it WAITING_PERMISSION from screen capture."""
+    with registry() as reg:
+        rw = reg["workers"].get(name)
+        if rw is not None and rw["status"] == "WAITING_PERMISSION" and rw.get("permission_source") == "screen":
+            rw["status"] = settled(rw.pop("status_before", None))
+            rw["pending_ask"] = None
+            rw.pop("permission_source", None)
+            if str(rw.get("alerted_for") or "").startswith("screen|"):
+                rw.pop("alerted_for", None)
+
+
+def _call_answer_dialog(agent, name, target, screen, host=None):
+    if host is not None:
+        try:
+            return agent.answer_dialog(name, target, screen, host=host)
+        except TypeError:
+            return False
+    return agent.answer_dialog(name, target, screen)
+
+
+def _screen_dialog_sig(dialog):
+    return "screen|" + hashlib.md5(re.sub(r"\d+", "", dialog).encode()).hexdigest()
+
+
 def check_stuck(now_t=None):
-    """Runs with the reminders. A running worker that has sat on a dialog (a permission or
-    confirmation prompt, a trust question, anything ending in Enter to confirm / Esc to cancel)
-    or on an API error for STUCK_SECS wakes the secretary, once per dialog, unless the user is
-    looking at its window. The hooks alert sooner for what they see; the screen catches the rest.
-    Returns the alerts raised."""
+    """Runs with the reminders. A running worker (local or remote) that has sat on a dialog
+    (a permission or confirmation prompt, a trust question, anything ending in Enter to confirm /
+    Esc to cancel) or on an API error for STUCK_SECS wakes the secretary, once per dialog, unless
+    the user is looking at its window. Auto-answerable startup dialogs (e.g. agy trust prompts)
+    are tried once; if the dialog remains up, the worker is marked WAITING_PERMISSION and alerted
+    immediately instead of retrying forever. Returns the alerts raised."""
     now_t = time.time() if now_t is None else now_t
     path = HOME / "stuck.json"
     try:
         seen = json.loads(path.read_text())
     except (OSError, ValueError):
         seen = {}
-    live, keep, raised = alive_windows(), {}, []
-    for name, w in read_registry()[1].items():
-        if w["status"] == "SHELVED" or w.get("host") or w.get("window") not in live:
+    workers = read_registry()[1]
+    local_live = alive_windows() if any(
+        w.get("status") != "SHELVED" and not w.get("host") for w in workers.values()
+    ) else set()
+    remote_cache, keep, raised = {}, {}, []
+    for name, w in workers.items():
+        if w["status"] == "SHELVED" or not w.get("window"):
             continue
-        target = worker_pane(w)
-        screen = pane_text(target, suggestion="drop")
-        answered = agent_of(w).answer_dialog(name, target, screen)
-        if isinstance(answered, str):  # a note for the secretary
-            raise_alert(answered)
-            raised.append(answered)
-        if answered:
-            continue
-        if w["status"] in ("WAITING_PERMISSION", "API_ERROR"):
+        is_remote = bool(w.get("host"))
+        if is_remote:
+            try:
+                h = host_for(w)
+            except Exception:
+                continue
+            if not _worker_alive(w, remote_cache=remote_cache):
+                continue
+            target = w["window"]
+            try:
+                screen = h.capture_screen(target, lines=0, suggestion="drop")
+            except Exception:
+                continue
+        else:
+            h = None
+            if w["window"] not in local_live:
+                continue
+            target = worker_pane(w)
+            screen = pane_text(target, suggestion="drop")
+
+        pre_dialog = screen_dialog(screen)
+        pre_sig = _screen_dialog_sig(pre_dialog) if pre_dialog else None
+        prev_entry = seen.get(name)
+        already_auto = bool(
+            pre_sig and prev_entry and prev_entry.get("sig") == pre_sig and prev_entry.get("auto_answered")
+        )
+        auto_answered = already_auto
+        auto_failed = False
+
+        if not already_auto:
+            answered = _call_answer_dialog(agent_of(w), name, target, screen, host=h)
+            if isinstance(answered, str):  # a note for the secretary
+                raise_alert(answered)
+                raised.append(answered)
+                continue
+            if answered:
+                try:
+                    screen_after = (h.capture_screen(target, lines=0, suggestion="drop")
+                                    if is_remote else pane_text(target, suggestion="drop"))
+                except Exception:
+                    screen_after = ""
+                if not screen_dialog(screen_after):
+                    if w["status"] == "WAITING_PERMISSION" and w.get("permission_source") == "screen":
+                        _clear_screen_permission(name)
+                    continue
+                screen = screen_after
+                auto_answered = True
+                auto_failed = True
+
+        dialog = screen_dialog(screen)
+        is_screen_dialog = False
+        if w["status"] == "WAITING_PERMISSION" and w.get("permission_source") == "screen":
+            if dialog:
+                sig = _screen_dialog_sig(dialog)
+                what = "\n".join(dialog.splitlines()[-6:])
+                is_screen_dialog = True
+            else:
+                _clear_screen_permission(name)
+                w = {**w, "status": settled(w.get("status_before")), "pending_ask": None, "permission_source": None}
+                sig = what = None
+        elif w["status"] in ("WAITING_PERMISSION", "API_ERROR"):
             sig = f"{w['status']}|{w.get('last_report_at')}"
             what = w.get("pending_ask") or w["status"]
-        elif (dialog := screen_dialog(screen)):
-            sig = "screen|" + hashlib.md5(re.sub(r"\d+", "", dialog).encode()).hexdigest()  # a ticking clock is the same dialog
+        elif dialog:
+            sig = _screen_dialog_sig(dialog)  # a ticking clock is the same dialog
             what = "\n".join(dialog.splitlines()[-6:])
-        elif (agent_of(w).protocol == "agy"
-              and w["status"] in ("STARTING", "PROGRESS", "WAITING")
-              and w.get("mode") != "discuss"
-              and agy_worker_pane_state(name, w, screen=screen, now_t=now_t, clean_stale=True) == "interrupted"
-              and screen_empty_prompt_box(screen)
-              and not owed_events(who=name)):
-            tail_lines = [
-                l.strip() for l in screen.splitlines()
-                if l.strip() and not PEEK_NOISE_RE.match(l.strip()) and not _CHROME_LINE_RE.match(l)
-            ]
-            sig_body = re.sub(r"\d+", "", _QUOTA_COUNTDOWN_RE.sub("", "\n".join(tail_lines[-4:])))
-            sig = "interrupted|" + hashlib.md5(sig_body.encode()).hexdigest()
-            what = "\n".join(tail_lines[-6:])
+            is_screen_dialog = True
         else:
-            continue
+            sig = what = None
+
+        if sig is None:
+            if (agent_of(w).protocol == "agy"
+                    and w["status"] in ("STARTING", "PROGRESS", "WAITING")
+                    and w.get("mode") != "discuss"
+                    and agy_worker_pane_state(name, w, screen=screen, now_t=now_t, clean_stale=True) == "interrupted"
+                    and screen_empty_prompt_box(screen)
+                    and not owed_events(who=name)):
+                tail_lines = [
+                    l.strip() for l in screen.splitlines()
+                    if l.strip() and not PEEK_NOISE_RE.match(l.strip()) and not _CHROME_LINE_RE.match(l)
+                ]
+                sig_body = re.sub(r"\d+", "", _QUOTA_COUNTDOWN_RE.sub("", "\n".join(tail_lines[-4:])))
+                sig = "interrupted|" + hashlib.md5(sig_body.encode()).hexdigest()
+                what = "\n".join(tail_lines[-6:])
+            else:
+                continue
+
         entry = seen.get(name) if (seen.get(name) or {}).get("sig") == sig else None
         entry = keep[name] = entry or {"sig": sig, "since": now_t, "alerted": w.get("alerted_for") == sig}
-        if entry["alerted"] or now_t - entry["since"] < STUCK_SECS or user_watching(w["window"]):
+        if auto_answered:
+            entry["auto_answered"] = True
+
+        watching = user_watching(local_worker_window(w))
+        if is_screen_dialog and not watching and w["status"] != "WAITING_PERMISSION":
+            with registry() as reg:
+                rw = reg["workers"].get(name)
+                if rw is not None and rw["status"] not in ("SHELVED", "WAITING_PERMISSION"):
+                    rw["status_before"] = rw["status"]
+                    rw["status"] = "WAITING_PERMISSION"
+                    rw["pending_ask"] = what
+                    rw["permission_source"] = "screen"
+            append_log(name, "permission", what)
+
+        min_wait = 0 if (is_screen_dialog and auto_failed) else STUCK_SECS
+        if entry["alerted"] or now_t - entry["since"] < min_wait or watching:
             continue
         entry["alerted"] = True
+        if is_screen_dialog:
+            with registry() as reg:
+                rw = reg["workers"].get(name)
+                if rw is not None and rw["status"] != "SHELVED":
+                    if rw["status"] != "WAITING_PERMISSION":
+                        rw["status_before"] = rw["status"]
+                        rw["status"] = "WAITING_PERMISSION"
+                        rw["pending_ask"] = what
+                        rw["permission_source"] = "screen"
+                    rw["alerted_for"] = sig
         mins = int((now_t - entry["since"]) // 60)
-        text = tr(f"worker {name} 卡住 {mins} 分钟以上了，停在这里等人处理（窗口 {name}）：\n{what}",
-                  f"worker {name} has been stuck for over {mins} min, waiting for someone in window {name}:\n{what}")
+        host_label = w.get("host_alias") or w.get("host")
+        win_label = f"{name}@{host_label}" if host_label else name
+        if mins > 0:
+            text = tr(f"worker {name} 卡住 {mins} 分钟以上了，停在这里等人处理（窗口 {win_label}）：\n{what}",
+                      f"worker {name} has been stuck for over {mins} min, waiting for someone in window {win_label}:\n{what}")
+        else:
+            text = tr(f"worker {name} 卡在对话框上，停在这里等人处理（窗口 {win_label}）：\n{what}",
+                      f"worker {name} is stuck on a confirmation dialog, waiting for someone in window {win_label}:\n{what}")
         raise_alert(text)
         raised.append(text)
     tmp = path.with_suffix(".tmp")

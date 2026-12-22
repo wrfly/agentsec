@@ -3,7 +3,24 @@
 # Loaded into bin/agentsec (see agents/README.md).
 
 AGY_UP = re.compile(r"\? for shortcuts|(?:ctrl\+c|esc) to (?:interrupt|cancel)", re.I)
-AGY_TRUST = re.compile(r"Do you trust|Trust this (?:folder|workspace|directory)", re.I)
+AGY_TRUST = re.compile(
+    r"Do you trust|Trust this (?:folder|workspace|directory|project)"
+    r"|Yes,\s*I\s+trust\s+this\s+(?:folder|workspace|directory|project)",
+    re.I,
+)
+AGY_ACCESSING_WORKSPACE = re.compile(r"^\s*Accessing workspace:\s*$", re.I)
+AGY_TRUST_BODY = re.compile(
+    r"requires permission to read, edit, and execute|^\s*[>❯]?\s*No,\s*exit\s*$",
+    re.I,
+)
+AGY_TRUST_NO_SELECTED = re.compile(r"^\s*[>❯]\s*No\b", re.I | re.M)
+
+
+def _agy_trust_lines_match(lines):
+    return any(AGY_TRUST.search(l) for l in lines) or (
+        any(AGY_ACCESSING_WORKSPACE.match(l) for l in lines)
+        and any(AGY_TRUST_BODY.search(l) for l in lines)
+    )
 
 
 def agy_trust_dialog(screen):
@@ -14,11 +31,13 @@ def agy_trust_dialog(screen):
     lines = [l.rstrip() for l in screen.splitlines() if l.strip()]
     if not lines:
         return False
-    if not any(AGY_TRUST.search(l) for l in lines[-12:]):
+    if not _agy_trust_lines_match(lines[-12:]):
         return False
     box = _prompt_box(lines)
     if box is not None:
         top_i, box_lines, footer = box
+        if (len(box_lines) >= 2 and _agy_trust_lines_match(box_lines)) or _agy_trust_lines_match(footer.splitlines()):
+            return True
         if not DIALOG_FOOTER.search(footer):
             return False
         if not DIALOG_STRONG_FOOTER.search(footer) and box_lines[0].startswith(">") and _busy_above(lines, top_i):
@@ -1087,8 +1106,8 @@ class Agy(Agent):
         return super().spawn_command(name, model, d, cfg)
 
     def answer_dialog(self, name, target, screen, host=None):
-        if agy_trust_dialog(screen):
-            with contextlib.suppress(subprocess.CalledProcessError):
+        if agy_trust_dialog(screen) and not AGY_TRUST_NO_SELECTED.search(screen):
+            with contextlib.suppress(subprocess.SubprocessError, OSError):
                 (host or session_host()).send_key(target, "Enter")
             time.sleep(1)
             return True

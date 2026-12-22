@@ -354,6 +354,91 @@ class TestRemoteSessionHost(unittest.TestCase):
         self.assertLess(script.index("tmux has-session"), script.index("set-clipboard on"))
         self.assertLess(script.index("set-clipboard on"), script.index("printf"))
 
+    def test_spawn_concurrent_new_session_race_falls_back_to_new_window(self):
+        """Execute the generated spawn remote_script under real `sh -c` with a fake `tmux` binary
+        to verify concurrent session-creation races fall back cleanly to `new-window` without error,
+        while genuine `new-session` failures still exit non-zero."""
+        captured = []
+
+        def capture_run(argv, **kw):
+            captured.append(argv[-1])
+            return _cp(stdout="@0\n")
+
+        with mock.patch("core.host.subprocess.run", side_effect=capture_run):
+            self.host.spawn("w-race", "/tmp", "agy")
+        script = captured[0]
+
+        root = Path(self.tmp.name)
+        fake_bin = root / "fake-bin"
+        fake_bin.mkdir()
+        fake_tmux = fake_bin / "tmux"
+        fake_tmux.write_text(
+            "#!/bin/sh\n"
+            "cmd=\"$1\"\n"
+            "echo \"$cmd\" >> \"$FAKE_LOG\"\n"
+            "case \"$cmd\" in\n"
+            "  has-session)\n"
+            "    if [ -f \"$FAKE_SESSION\" ]; then exit 0; else exit 1; fi ;;\n"
+            "  new-session)\n"
+            "    if [ \"$FAKE_MODE\" = 'race-create' ]; then\n"
+            "      touch \"$FAKE_SESSION\"\n"
+            "      echo 'duplicate session: agentsec-remote' >&2\n"
+            "      exit 1\n"
+            "    elif [ \"$FAKE_MODE\" = 'fail-create' ]; then\n"
+            "      echo 'bad dir' >&2\n"
+            "      exit 1\n"
+            "    fi\n"
+            "    touch \"$FAKE_SESSION\"\n"
+            "    echo '@0'\n"
+            "    exit 0 ;;\n"
+            "  new-window)\n"
+            "    if [ \"$FAKE_MODE\" = 'race-vanish' ] && [ -f \"$FAKE_SESSION\" ]; then\n"
+            "      rm -f \"$FAKE_SESSION\"\n"
+            "      echo \"can't find session\" >&2\n"
+            "      exit 1\n"
+            "    fi\n"
+            "    echo '@1'\n"
+            "    exit 0 ;;\n"
+            "  show-options) echo 'on'; exit 0 ;;\n"
+            "  *) exit 0 ;;\n"
+            "esac\n"
+        )
+        fake_tmux.chmod(0o755)
+
+        def run_case(mode, initial_session=False):
+            sess_file = root / f"sess-{mode}"
+            log_file = root / f"log-{mode}"
+            sess_file.unlink(missing_ok=True)
+            log_file.unlink(missing_ok=True)
+            if initial_session:
+                sess_file.touch()
+            env = {
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "FAKE_MODE": mode,
+                "FAKE_SESSION": str(sess_file),
+                "FAKE_LOG": str(log_file),
+            }
+            res = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True)
+            calls = log_file.read_text().splitlines() if log_file.exists() else []
+            return res, calls
+
+        # 1. Concurrent creation race: has-session(1) -> new-session fails (duplicate) -> has-session(0) -> new-window(@1)
+        res, calls = run_case("race-create", initial_session=False)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip(), "@1")
+        self.assertEqual(calls[:4], ["has-session", "new-session", "has-session", "new-window"])
+
+        # 2. Genuine failure when session still does not exist -> propagates exit 1
+        res_fail, calls_fail = run_case("fail-create", initial_session=False)
+        self.assertEqual(res_fail.returncode, 1)
+        self.assertEqual(calls_fail, ["has-session", "new-session", "has-session"])
+
+        # 3. Reverse race: has-session(0) -> new-window fails because session vanished -> has-session(1) -> new-session(@0)
+        res_vanish, calls_vanish = run_case("race-vanish", initial_session=True)
+        self.assertEqual(res_vanish.returncode, 0, res_vanish.stderr)
+        self.assertEqual(res_vanish.stdout.strip(), "@0")
+        self.assertEqual(calls_vanish[:4], ["has-session", "new-window", "has-session", "new-session"])
+
 
 class TestRemoteBridgeAndShimE2E(unittest.TestCase):
     """End-to-end test: real local UDS RemoteBridgeServer + real remote Python3 stdlib shim."""
