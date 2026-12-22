@@ -18,9 +18,11 @@ Covers all endpoints wired into `core/daemon.py`:
 from __future__ import annotations
 
 import base64
+import fcntl
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import struct
 import subprocess
@@ -29,6 +31,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -39,7 +42,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from core.attachments import AttachmentService
-from core.daemon import AgentSecDaemon
+from core.daemon import AgentSecDaemon, RegistryCorruptedError, launch_simulated_worker
 from core.queue_store import QueueStore
 from core.tmux_control import TmuxControlError
 from core.transcript_streamer import TranscriptStreamer
@@ -2039,12 +2042,14 @@ class TestDaemonV1SimRunApi(unittest.TestCase):
             self.assertEqual(res["scenario"], "normal_lifecycle")
             self.assertTrue(res["simulated"])
 
-            # Verify registry.json entry has simulated=True
+            # Verify registry.json entry has simulated=True, tmux_socket, and tmux_session
             reg = json.loads((self.home / "registry.json").read_text(encoding="utf-8"))
             w_meta = reg["workers"]["sim-e2e-1"]
             self.assertTrue(w_meta["simulated"])
             self.assertEqual(w_meta["agent"], "claude")
             self.assertEqual(w_meta["sim_scenario"], "normal_lifecycle")
+            self.assertEqual(w_meta["tmux_socket"], self.sim_socket)
+            self.assertEqual(w_meta["tmux_session"], "agentsec-test-sim")
 
             # Verify WS state.updated broadcast includes the new simulated session
             ev = ws.recv_json(timeout=3.0)
@@ -2247,6 +2252,569 @@ class TestCliMemoryInsightsSim(unittest.TestCase):
         self.assertEqual(sim_out["scenario"], "normal_lifecycle")
         reg = json.loads((self.home / "registry.json").read_text(encoding="utf-8"))
         self.assertTrue(reg["workers"]["cli-sim-1"]["simulated"])
+        self.assertEqual(reg["workers"]["cli-sim-1"]["tmux_socket"], self.sim_socket)
+        self.assertEqual(reg["workers"]["cli-sim-1"]["tmux_session"], "agentsec-cli-sim")
+
+
+class TestDaemonV1RegistryLockSocketIsolationAndPtyClose(unittest.TestCase):
+    """Regression tests for the 3 rv-as46 blocking defects:
+    1. Cross-process `registry.lock` mutual exclusion & refusing to clobber corrupted `registry.json`.
+    2. Isolated `tmux_socket` persistence & safe close/interrupt/turns/tui-action without touching
+       the default tmux server's `@0` (secretary) window, plus default-mode `new-window -d -t =<sess>:`.
+    3. PTY fallback `control_session('close')` removing `registry.json` entry, broadcasting
+       `state.updated`, and allowing immediate relaunch with the same name (no 409).
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="agentsec-v1-rv46-")
+        self.root = Path(self.tmp.name)
+        self.home = self.root / "state"
+        self.home.mkdir(parents=True, exist_ok=True)
+        self.tmux_tmpdir = self.root / "tmux-tmp"
+        self.tmux_tmpdir.mkdir(parents=True, exist_ok=True)
+        self._orig_tmux_tmpdir = os.environ.get("TMUX_TMPDIR")
+        self._orig_tmux = os.environ.get("TMUX")
+        self._orig_tmux_pane = os.environ.get("TMUX_PANE")
+        self._sockets_to_clean: list[str] = []
+        self._default_server_started = False
+
+    def tearDown(self) -> None:
+        clean_env = self._clean_env()
+        for sock in self._sockets_to_clean:
+            subprocess.run(
+                ["tmux", "-L", sock, "kill-server"],
+                capture_output=True,
+                text=True,
+                env=clean_env,
+                timeout=5.0,
+                check=False,
+            )
+            sock_file = self.tmux_tmpdir / f"tmux-{os.getuid()}" / sock
+            try:
+                sock_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if self._default_server_started:
+            subprocess.run(
+                ["tmux", "kill-server"],
+                capture_output=True,
+                text=True,
+                env=clean_env,
+                timeout=5.0,
+                check=False,
+            )
+            def_sock = self.tmux_tmpdir / f"tmux-{os.getuid()}" / "default"
+            try:
+                def_sock.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if self._orig_tmux_tmpdir is None:
+            os.environ.pop("TMUX_TMPDIR", None)
+        else:
+            os.environ["TMUX_TMPDIR"] = self._orig_tmux_tmpdir
+        if self._orig_tmux is None:
+            os.environ.pop("TMUX", None)
+        else:
+            os.environ["TMUX"] = self._orig_tmux
+        if self._orig_tmux_pane is None:
+            os.environ.pop("TMUX_PANE", None)
+        else:
+            os.environ["TMUX_PANE"] = self._orig_tmux_pane
+        self.tmp.cleanup()
+
+    def _clean_env(self) -> dict[str, str]:
+        env: dict[str, str] = {}
+        for k, v in os.environ.items():
+            if k.startswith(("ANTIGRAVITY_", "AGENTSEC_")) or k in ("TMUX", "TMUX_PANE"):
+                continue
+            env[k] = v
+        env["AGENTSEC_HOME"] = str(self.home)
+        env["TMUX_TMPDIR"] = str(self.tmux_tmpdir)
+        return env
+
+    def test_cross_process_registry_lock_prevents_lost_updates(self) -> None:
+        reg_path = self.home / "registry.json"
+        reg_path.write_text(
+            json.dumps({"focus": None, "workers": {"existing": {"agent": "claude", "status": "WORKING"}}}),
+            encoding="utf-8",
+        )
+        lock_path = self.home / "registry.lock"
+        ready_flag = self.root / "child-locked.flag"
+        done_flag = self.root / "child-done.flag"
+
+        # Spawn a separate OS process that holds fcntl.flock(LOCK_EX) on registry.lock,
+        # sleeps 0.35s, adds a worker, and releases the lock.
+        child_code = (
+            "import fcntl, json, pathlib, time\n"
+            f"lock_p = pathlib.Path({str(lock_path)!r})\n"
+            f"reg_p = pathlib.Path({str(reg_path)!r})\n"
+            f"ready_p = pathlib.Path({str(ready_flag)!r})\n"
+            f"done_p = pathlib.Path({str(done_flag)!r})\n"
+            "with open(lock_p, 'w') as fh:\n"
+            "    fcntl.flock(fh, fcntl.LOCK_EX)\n"
+            "    ready_p.write_text('locked')\n"
+            "    time.sleep(0.35)\n"
+            "    reg = json.loads(reg_p.read_text())\n"
+            "    reg['workers']['child-worker'] = {'agent': 'claude', 'status': 'WORKING'}\n"
+            "    tmp = reg_p.with_suffix('.child.tmp')\n"
+            "    tmp.write_text(json.dumps(reg, indent=2) + '\\n')\n"
+            "    tmp.replace(reg_p)\n"
+            "    done_p.write_text(str(time.monotonic()))\n"
+        )
+        child = subprocess.Popen([sys.executable, "-c", child_code])
+        try:
+            deadline = time.monotonic() + 5.0
+            while not ready_flag.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(ready_flag.exists(), "child process did not acquire registry.lock in time")
+
+            t0 = time.monotonic()
+            # Force PTY fallback so this test focuses purely on registry.lock cross-process exclusion
+            daemon = AgentSecDaemon(self.home, host="127.0.0.1", port=0, enable_event_poller=False)
+            try:
+                with mock.patch("core.daemon.shutil.which", return_value=None):
+                    res = launch_simulated_worker(
+                        self.home,
+                        engine="claude",
+                        scenario="normal_lifecycle",
+                        name="sim-locked-1",
+                        pty_host=daemon.pty_host,
+                    )
+                elapsed = time.monotonic() - t0
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["via"], "pty")
+                # Must have blocked waiting for the child's flock to release
+                self.assertTrue(done_flag.exists(), "launch_simulated_worker bypassed child's registry.lock")
+                self.assertGreaterEqual(elapsed, 0.25)
+            finally:
+                daemon.stop()
+        finally:
+            child.wait(timeout=5.0)
+        self.assertEqual(child.returncode, 0)
+
+        final_reg = json.loads(reg_path.read_text(encoding="utf-8"))
+        self.assertIn("existing", final_reg["workers"])
+        self.assertIn("child-worker", final_reg["workers"])
+        self.assertIn("sim-locked-1", final_reg["workers"])
+
+    def test_corrupted_registry_json_refuses_overwrite_and_raises(self) -> None:
+        reg_path = self.home / "registry.json"
+        corrupted_payload = '{"focus": null, "workers": {"real-worker": {"status": "WORKING"'  # truncated JSON
+        reg_path.write_text(corrupted_payload, encoding="utf-8")
+
+        sim_sock = f"agentsec-corrupt-{os.getpid()}-{int(time.time() * 1000) % 100000}"
+        self._sockets_to_clean.append(sim_sock)
+        daemon = AgentSecDaemon(
+            self.home,
+            host="127.0.0.1",
+            port=0,
+            sim_tmux_socket=sim_sock,
+            enable_event_poller=False,
+        )
+        info = daemon.start(background=True)
+        try:
+            # 1. Direct helper raises RegistryCorruptedError and leaves corrupted file byte-for-byte intact
+            with self.assertRaises(RegistryCorruptedError):
+                launch_simulated_worker(
+                    self.home,
+                    engine="claude",
+                    scenario="normal_lifecycle",
+                    name="sim-corrupt-1",
+                    tmux_socket=sim_sock,
+                )
+            self.assertEqual(reg_path.read_text(encoding="utf-8"), corrupted_payload)
+
+            # 2. HTTP POST /api/sim/run returns 500 and NEVER degrades to `{}`
+            code, _, body = _http_req(
+                f"{info['url']}/api/sim/run",
+                method="POST",
+                token=daemon.token,
+                body={"engine": "claude", "scenario": "normal_lifecycle", "name": "sim-corrupt-2"},
+            )
+            self.assertEqual(code, 500, f"expected 500 for corrupted registry, got {code}: {body}")
+            self.assertIn("corrupted registry.json", body.get("error", ""))
+            self.assertEqual(reg_path.read_text(encoding="utf-8"), corrupted_payload)
+
+            # 3. Non-object JSON (e.g. list) is also rejected without overwriting
+            list_payload = '["not-a-registry-dict"]'
+            reg_path.write_text(list_payload, encoding="utf-8")
+            with self.assertRaises(RegistryCorruptedError):
+                launch_simulated_worker(
+                    self.home,
+                    engine="claude",
+                    scenario="normal_lifecycle",
+                    name="sim-corrupt-3",
+                    tmux_socket=sim_sock,
+                )
+            self.assertEqual(reg_path.read_text(encoding="utf-8"), list_payload)
+        finally:
+            daemon.stop()
+
+    def test_default_mode_launch_creates_window_in_existing_target_session(self) -> None:
+        if not shutil.which("tmux"):
+            self.skipTest("tmux binary is required")
+        os.environ["TMUX_TMPDIR"] = str(self.tmux_tmpdir)
+        os.environ.pop("TMUX", None)
+        os.environ.pop("TMUX_PANE", None)
+        env = self._clean_env()
+
+        # Start a default-server tmux session `agentsec-main` with secretary at @0
+        r_new = subprocess.run(
+            ["tmux", "new-session", "-d", "-s", "agentsec-main", "-n", "secretary", "sleep 60"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=5.0,
+            check=False,
+        )
+        self.assertEqual(r_new.returncode, 0, r_new.stderr)
+        self._default_server_started = True
+
+        (self.home / "config.json").write_text(
+            json.dumps({"tmux_session": "agentsec-main"}),
+            encoding="utf-8",
+        )
+
+        # Launch simulated worker in default mode (tmux_socket=None)
+        res = launch_simulated_worker(
+            self.home,
+            engine="claude",
+            scenario="claude_permission_gui_approve",
+            name="sim-in-main",
+            tmux_session="agentsec-main",
+            tmux_socket=None,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["tmux_session"], "agentsec-main")
+        self.assertEqual(res["tmux_socket"], "")
+        self.assertNotEqual(res["window"], "@0")
+
+        wins = subprocess.run(
+            ["tmux", "list-windows", "-t", "=agentsec-main", "-F", "#{window_id} #{window_name}"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=5.0,
+            check=False,
+        ).stdout.splitlines()
+        self.assertTrue(any(w == "@0 secretary" for w in wins), f"secretary @0 missing: {wins}")
+        self.assertTrue(any(w == f"{res['window']} sim-in-main" for w in wins), f"sim window missing: {wins}")
+
+        reg = json.loads((self.home / "registry.json").read_text(encoding="utf-8"))
+        self.assertEqual(reg["workers"]["sim-in-main"]["tmux_session"], "agentsec-main")
+        self.assertNotIn("tmux_socket", reg["workers"]["sim-in-main"])
+
+        # Closing sim-in-main kills only its own window and leaves secretary @0 intact
+        r_close = subprocess.run(
+            [sys.executable, str(REPO / "bin" / "agentsec"), "close", "sim-in-main"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15.0,
+            check=False,
+        )
+        self.assertEqual(r_close.returncode, 0, r_close.stderr)
+        wins_after = subprocess.run(
+            ["tmux", "list-windows", "-t", "=agentsec-main", "-F", "#{window_id} #{window_name}"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=5.0,
+            check=False,
+        ).stdout.splitlines()
+        self.assertEqual(wins_after, ["@0 secretary"])
+
+    def test_isolated_tmux_socket_close_and_interrupt_never_kill_default_server_at0(self) -> None:
+        if not shutil.which("tmux"):
+            self.skipTest("tmux binary is required")
+        os.environ["TMUX_TMPDIR"] = str(self.tmux_tmpdir)
+        os.environ.pop("TMUX", None)
+        os.environ.pop("TMUX_PANE", None)
+        env = self._clean_env()
+
+        # 1. Start a live DEFAULT tmux server (no -L) with secretary window @0
+        r_def = subprocess.run(
+            [
+                "tmux", "new-session", "-d",
+                "-s", "agentsec",
+                "-n", "secretary",
+                "-P", "-F", "#{window_id} #{pane_id} #{pane_pid}",
+                "sleep 120",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=5.0,
+            check=False,
+        )
+        self.assertEqual(r_def.returncode, 0, r_def.stderr)
+        self._default_server_started = True
+        def_win, def_pane, def_pid = r_def.stdout.strip().split()
+        self.assertEqual(def_win, "@0", f"expected default server window @0, got {def_win}")
+
+        (self.home / "config.json").write_text(
+            json.dumps({"tmux_session": "agentsec"}),
+            encoding="utf-8",
+        )
+
+        # Attach a fake default-server bridge to verify daemon never routes isolated socket ops to it
+        fake_default_bridge = _FakeTmuxBridge()
+        fake_default_bridge.panes["%0"] = "SECRETARY_DEFAULT_PANE"
+
+        sock1 = f"agentsec-iso1-{os.getpid()}-{int(time.time() * 1000) % 100000}"
+        sock2 = f"agentsec-iso2-{os.getpid()}-{int(time.time() * 1000) % 100000}"
+        self._sockets_to_clean.extend([sock1, sock2])
+
+        daemon = AgentSecDaemon(
+            self.home,
+            host="127.0.0.1",
+            port=0,
+            tmux_bridge=fake_default_bridge,
+            sim_tmux_socket=sock1,
+            enable_event_poller=False,
+        )
+        info = daemon.start(background=True)
+        try:
+            # 2. Launch sim worker #1 via Daemon POST /api/sim/run on isolated socket sock1 -> gets @0
+            code, _, res1 = _http_req(
+                f"{info['url']}/api/sim/run",
+                method="POST",
+                token=daemon.token,
+                body={
+                    "engine": "claude",
+                    "scenario": "claude_permission_gui_approve",
+                    "name": "sim-iso-daemon",
+                },
+            )
+            self.assertEqual(code, 201, f"sim/run failed: {res1}")
+            self.assertEqual(res1["window"], "@0")
+            self.assertEqual(res1["tmux_socket"], sock1)
+
+            reg = json.loads((self.home / "registry.json").read_text(encoding="utf-8"))
+            self.assertEqual(reg["workers"]["sim-iso-daemon"]["tmux_socket"], sock1)
+            self.assertEqual(reg["workers"]["sim-iso-daemon"]["tmux_session"], "agentsec")
+            self.assertEqual(reg["workers"]["sim-iso-daemon"]["window"], "@0")
+
+            # Verify daemon turns/interrupt/tui-action do NOT hit default-server bridge
+            code_t, _, turns_res = _http_req(
+                f"{info['url']}/api/sessions/sim-iso-daemon/turns",
+                token=daemon.token,
+            )
+            self.assertEqual(code_t, 200)
+            self.assertNotIn("SECRETARY_DEFAULT_PANE", json.dumps(turns_res))
+
+            code_int, _, int_res = _http_req(
+                f"{info['url']}/api/sessions/sim-iso-daemon/control",
+                method="POST",
+                token=daemon.token,
+                body={"action": "interrupt"},
+            )
+            self.assertEqual(code_int, 200, int_res)
+            self.assertEqual(fake_default_bridge.send_keys_calls, [])
+
+            # 3. Close sim worker #1 via Daemon control_session('close')
+            code_c1, _, close_res1 = _http_req(
+                f"{info['url']}/api/sessions/sim-iso-daemon/control",
+                method="POST",
+                token=daemon.token,
+                body={"action": "close"},
+            )
+            self.assertEqual(code_c1, 200, close_res1)
+            self.assertTrue(close_res1["ok"], close_res1)
+
+            # Assert sim-iso-daemon removed from registry and its isolated @0 window is gone
+            reg_after1 = json.loads((self.home / "registry.json").read_text(encoding="utf-8"))
+            self.assertNotIn("sim-iso-daemon", reg_after1["workers"])
+            iso1_wins = subprocess.run(
+                ["tmux", "-L", sock1, "list-windows", "-a", "-F", "#{window_id}"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=5.0,
+                check=False,
+            )
+            self.assertNotIn("@0", iso1_wins.stdout.split())
+
+            # Assert default server's @0 (secretary) is 100% ALIVE and UNTOUCHED!
+            def_check1 = subprocess.run(
+                ["tmux", "display-message", "-p", "-t", "=agentsec:@0", "#{window_id} #{window_name} #{pane_pid}"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=5.0,
+                check=False,
+            )
+            self.assertEqual(def_check1.returncode, 0, f"DEFAULT SERVER @0 WAS KILLED! {def_check1.stderr}")
+            self.assertEqual(def_check1.stdout.strip(), f"@0 secretary {def_pid}")
+
+            # 4. Launch sim worker #2 via CLI `agentsec sim --socket sock2` -> gets @0 on sock2
+            r_sim2 = subprocess.run(
+                [
+                    sys.executable, str(REPO / "bin" / "agentsec"),
+                    "sim", "claude", "claude_permission_gui_approve",
+                    "--name", "sim-iso-cli",
+                    "--socket", sock2,
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=15.0,
+                check=False,
+            )
+            self.assertEqual(r_sim2.returncode, 0, r_sim2.stderr)
+            sim2_out = json.loads(r_sim2.stdout)
+            self.assertEqual(sim2_out["window"], "@0")
+            self.assertEqual(sim2_out["tmux_socket"], sock2)
+
+            # Test CLI `agentsec interrupt sim-iso-cli` targets sock2
+            r_int2 = subprocess.run(
+                [sys.executable, str(REPO / "bin" / "agentsec"), "interrupt", "sim-iso-cli"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=15.0,
+                check=False,
+            )
+            self.assertEqual(r_int2.returncode, 0, r_int2.stderr)
+
+            # 5. Close sim worker #2 via CLI `agentsec close sim-iso-cli`
+            r_close2 = subprocess.run(
+                [sys.executable, str(REPO / "bin" / "agentsec"), "close", "sim-iso-cli"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=15.0,
+                check=False,
+            )
+            self.assertEqual(r_close2.returncode, 0, r_close2.stderr)
+
+            reg_after2 = json.loads((self.home / "registry.json").read_text(encoding="utf-8"))
+            self.assertNotIn("sim-iso-cli", reg_after2["workers"])
+            iso2_wins = subprocess.run(
+                ["tmux", "-L", sock2, "list-windows", "-a", "-F", "#{window_id}"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=5.0,
+                check=False,
+            )
+            self.assertNotIn("@0", iso2_wins.stdout.split())
+
+            # Assert default server's @0 (secretary) is STILL 100% ALIVE and UNTOUCHED!
+            def_check2 = subprocess.run(
+                ["tmux", "display-message", "-p", "-t", "=agentsec:@0", "#{window_id} #{window_name} #{pane_pid}"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=5.0,
+                check=False,
+            )
+            self.assertEqual(def_check2.returncode, 0, f"DEFAULT SERVER @0 WAS KILLED BY CLI CLOSE! {def_check2.stderr}")
+            self.assertEqual(def_check2.stdout.strip(), f"@0 secretary {def_pid}")
+        finally:
+            daemon.stop()
+
+    def test_pty_fallback_close_removes_registry_broadcasts_and_allows_relaunch(self) -> None:
+        daemon = AgentSecDaemon(self.home, host="127.0.0.1", port=0, enable_event_poller=False)
+        info = daemon.start(background=True)
+        ws = _MiniWsClient("127.0.0.1", daemon.port, f"/ws/events?token={daemon.token}")
+        try:
+            self.assertEqual(ws.recv_json(timeout=3.0)["type"], "hello")
+
+            # Force PTY fallback by hiding tmux binary
+            with mock.patch("core.daemon.shutil.which", return_value=None):
+                code, _, res = _http_req(
+                    f"{info['url']}/api/sim/run",
+                    method="POST",
+                    token=daemon.token,
+                    body={
+                        "engine": "claude",
+                        "scenario": "claude_permission_gui_approve",
+                        "name": "sim-pty-relaunch",
+                    },
+                )
+                self.assertEqual(code, 201, f"PTY sim/run failed: {res}")
+                self.assertEqual(res["via"], "pty")
+                self.assertEqual(res["window"], "")
+
+                seen_launched = False
+                for _ in range(5):
+                    ev_launch = ws.recv_json(timeout=3.0)
+                    if ev_launch.get("type") == "state.updated":
+                        seen_launched = True
+                        break
+                self.assertTrue(seen_launched, "expected state.updated WS event on PTY launch")
+
+                reg = json.loads((self.home / "registry.json").read_text(encoding="utf-8"))
+                self.assertIn("sim-pty-relaunch", reg["workers"])
+                self.assertEqual(reg["workers"]["sim-pty-relaunch"]["via"], "pty")
+
+                # While running, duplicate name must return 409 Conflict
+                code_dup, _, _ = _http_req(
+                    f"{info['url']}/api/sim/run",
+                    method="POST",
+                    token=daemon.token,
+                    body={
+                        "engine": "claude",
+                        "scenario": "claude_permission_gui_approve",
+                        "name": "sim-pty-relaunch",
+                    },
+                )
+                self.assertEqual(code_dup, 409)
+
+                # Close via control_session('close')
+                code_c, _, close_res = _http_req(
+                    f"{info['url']}/api/sessions/sim-pty-relaunch/control",
+                    method="POST",
+                    token=daemon.token,
+                    body={"action": "close"},
+                )
+                self.assertEqual(code_c, 200, close_res)
+                self.assertTrue(close_res["ok"])
+                self.assertEqual(close_res["via"], "pty")
+
+                # Registry entry must be synchronously deleted (no zombie entry)
+                reg_after = json.loads((self.home / "registry.json").read_text(encoding="utf-8"))
+                self.assertNotIn("sim-pty-relaunch", reg_after["workers"])
+                self.assertIsNone(daemon.pty_host.get_session("sim-pty-relaunch"))
+
+                # WS must receive state.updated with sim-pty-relaunch removed
+                seen_removed = False
+                for _ in range(10):
+                    ev = ws.recv_json(timeout=3.0)
+                    if ev.get("type") == "state.updated":
+                        names = [s["name"] for s in ev["payload"]["state"]["sessions"]]
+                        if "sim-pty-relaunch" not in names:
+                            seen_removed = True
+                            break
+                self.assertTrue(seen_removed, "expected state.updated WS event without closed PTY worker")
+
+                # Immediate relaunch with the exact same name must succeed (201, NOT 409!)
+                code_re, _, res_re = _http_req(
+                    f"{info['url']}/api/sim/run",
+                    method="POST",
+                    token=daemon.token,
+                    body={
+                        "engine": "claude",
+                        "scenario": "claude_permission_gui_approve",
+                        "name": "sim-pty-relaunch",
+                    },
+                )
+                self.assertEqual(code_re, 201, f"relaunch after PTY close failed: {res_re}")
+                self.assertEqual(res_re["via"], "pty")
+
+                # Clean close again
+                code_c2, _, _ = _http_req(
+                    f"{info['url']}/api/sessions/sim-pty-relaunch/control",
+                    method="POST",
+                    token=daemon.token,
+                    body={"action": "close"},
+                )
+                self.assertEqual(code_c2, 200)
+        finally:
+            ws.close()
+            daemon.stop()
 
 
 if __name__ == "__main__":

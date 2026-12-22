@@ -23,6 +23,7 @@ import base64
 from collections import deque
 import contextlib
 from datetime import datetime, timezone
+import fcntl
 import hashlib
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -98,6 +99,10 @@ _INACTIVE_WORKER_STATUSES = frozenset({"shelved", "closed", "archived", "exited"
 
 class SessionConflictError(Exception):
     """Raised when attempting to create or overwrite an already active session."""
+
+
+class RegistryCorruptedError(RuntimeError):
+    """Raised when `registry.json` exists and is non-empty but cannot be parsed as a valid registry."""
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _WORKER_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _PANE_ID_RE = re.compile(r"^%\d+$")
@@ -549,6 +554,65 @@ def _read_json_file(path: Path, default: Any) -> Any:
     with contextlib.suppress(OSError, ValueError):
         return json.loads(path.read_text(encoding="utf-8"))
     return default
+
+
+def _load_registry_strict(reg_path: Path) -> dict[str, Any]:
+    """Strictly parse `registry.json` for read-modify-write paths.
+
+    If the file exists and is non-empty, invalid JSON or an invalid root/`workers`
+    type raises `RegistryCorruptedError` so callers NEVER degrade to `{}` and
+    overwrite a real registry on disk.
+    """
+    if not reg_path.exists():
+        return {"focus": None, "workers": {}}
+    try:
+        raw_text = reg_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise RegistryCorruptedError(f"failed to read registry.json at {reg_path}: {exc}") from exc
+    if not raw_text.strip():
+        return {"focus": None, "workers": {}}
+    try:
+        parsed = json.loads(raw_text)
+    except ValueError as exc:
+        raise RegistryCorruptedError(f"corrupted registry.json at {reg_path}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise RegistryCorruptedError(
+            f"corrupted registry.json at {reg_path}: expected JSON object, got {type(parsed).__name__}"
+        )
+    workers = parsed.get("workers")
+    if workers is not None and not isinstance(workers, dict):
+        raise RegistryCorruptedError(
+            f"corrupted registry.json at {reg_path}: 'workers' must be a JSON object"
+        )
+    parsed.setdefault("focus", None)
+    parsed.setdefault("workers", {})
+    return parsed
+
+
+@contextlib.contextmanager
+def _locked_registry(state_dir: Path, *, write: bool = True):
+    """Exclusive cross-process (`<state_dir>/registry.lock` via `fcntl.flock(LOCK_EX)`)
+    and in-process (`_STATE_FILE_LOCK`) lock for `registry.json` read-modify-write.
+
+    Aligns lock path and semantics with `bin/agentsec:registry()`.
+    """
+    sdir = Path(state_dir)
+    sdir.mkdir(parents=True, exist_ok=True)
+    lock_path = sdir / "registry.lock"
+    reg_path = sdir / "registry.json"
+    with _STATE_FILE_LOCK:
+        with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                reg = _load_registry_strict(reg_path)
+                yield reg
+                if write:
+                    tmp = _unique_tmp_path(reg_path)
+                    tmp.write_text(json.dumps(reg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                    tmp.replace(reg_path)
+            finally:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 
 def _extract_subline_details(path: Path) -> dict[int, tuple[list[str], list[dict[str, Any]]]]:
@@ -1028,6 +1092,79 @@ def _validate_tmux_session_name(session_name: str) -> str:
     return s
 
 
+def _tmux_bridge_socket(bridge: Any) -> Optional[str]:
+    """Return the `-L <socket>` name used by `bridge`, if any."""
+    if bridge is None:
+        return None
+    cmd = getattr(bridge, "command", None)
+    if isinstance(cmd, (list, tuple)):
+        for i, tok in enumerate(cmd):
+            if tok == "-L" and i + 1 < len(cmd):
+                return _validate_sim_socket_name(str(cmd[i + 1]))
+    return _validate_sim_socket_name(getattr(bridge, "socket_name", None))
+
+
+def _tmux_cli_cmd(socket_name: Optional[str], *args: str) -> list[str]:
+    sock = _validate_sim_socket_name(socket_name)
+    if sock:
+        return ["tmux", "-L", sock, *args]
+    return ["tmux", *args]
+
+
+def _tmux_cli_run(
+    socket_name: Optional[str],
+    *args: str,
+    timeout: float = 5.0,
+    input_text: Optional[str] = None,
+) -> subprocess.CompletedProcess[str]:
+    sock = _validate_sim_socket_name(socket_name)
+    env = sanitize_sim_env() if sock else None
+    return subprocess.run(
+        _tmux_cli_cmd(sock, *args),
+        input=input_text,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _kill_tmux_window_verified(
+    *,
+    socket_name: Optional[str],
+    tmux_session: Optional[str],
+    window_id: str,
+) -> bool:
+    """Kill a tmux window only after verifying it belongs to `(socket_name, tmux_session)`."""
+    win = str(window_id or "").strip()
+    if not win or not shutil.which("tmux"):
+        return False
+    sock = _validate_sim_socket_name(socket_name)
+    sess = str(tmux_session or "").strip()
+    target = f"={sess}:{win}" if (sess and ":" not in win and not win.startswith("%")) else win
+    probe = _tmux_cli_run(
+        sock,
+        "display-message",
+        "-p",
+        "-t",
+        target,
+        "#{session_name}\t#{window_id}\t#{window_name}",
+        timeout=5.0,
+    )
+    if probe.returncode != 0 or not probe.stdout.strip():
+        return False
+    parts = probe.stdout.strip().split("\t")
+    if len(parts) < 2:
+        return False
+    if sess and parts[0] != sess:
+        return False
+    if win.startswith("@") and parts[1] != win:
+        return False
+    res = _tmux_cli_run(sock, "kill-window", "-t", target, timeout=5.0)
+    return res.returncode == 0
+
+
 def _expected_sim_transcript_path(
     engine: str,
     session_id: str,
@@ -1087,12 +1224,8 @@ def launch_simulated_worker(
     )
 
     with _SIM_LAUNCH_LOCK:
-        with _STATE_FILE_LOCK:
-            reg_path = state_dir / "registry.json"
-            reg = _read_json_file(reg_path, {})
-            if not isinstance(reg, dict):
-                reg = {}
-            workers = reg.get("workers") if isinstance(reg.get("workers"), dict) else {}
+        with _locked_registry(state_dir, write=False) as reg:
+            workers = reg["workers"]
 
             raw_name = "" if name is None else str(name).strip()
             if raw_name:
@@ -1162,11 +1295,15 @@ def launch_simulated_worker(
         pane_id = ""
         launched_via = ""
 
-        # 1. Prefer an already connected TmuxControlBridge when attached to the daemon
-        if tmux_bridge is not None and tmux_bridge.connected and resolved_socket is None:
+        # 1. Prefer an already connected TmuxControlBridge when it targets the same tmux socket
+        if (
+            tmux_bridge is not None
+            and tmux_bridge.connected
+            and resolved_socket == _tmux_bridge_socket(tmux_bridge)
+        ):
             with contextlib.suppress(TmuxControlError, ValueError):
                 raw_out = tmux_bridge.send_command(
-                    f'new-window -d -t {tmux_quote(resolved_tmux_session)} '
+                    f'new-window -d -t {tmux_quote(f"={resolved_tmux_session}:")} '
                     f'-n {tmux_quote(worker_name)} '
                     '-P -F "#{window_id} #{pane_id}" '
                     f'{tmux_quote(shell_cmd)}',
@@ -1184,7 +1321,7 @@ def launch_simulated_worker(
                 tmux_base += ["-L", resolved_socket]
             clean_env = sanitize_sim_env()
             has_sess = subprocess.run(
-                [*tmux_base, "has-session", "-t", resolved_tmux_session],
+                [*tmux_base, "has-session", "-t", f"={resolved_tmux_session}"],
                 capture_output=True,
                 text=True,
                 env=clean_env,
@@ -1195,7 +1332,7 @@ def launch_simulated_worker(
                 res = subprocess.run(
                     [
                         *tmux_base, "new-window", "-d",
-                        "-t", resolved_tmux_session,
+                        "-t", f"={resolved_tmux_session}:",
                         "-n", worker_name,
                         "-P", "-F", "#{window_id} #{pane_id}",
                         shell_cmd,
@@ -1258,8 +1395,8 @@ def launch_simulated_worker(
             "engine": eng,
             "model": SIM_DEFAULT_MODELS.get(eng, "sim"),
             "dir": str(work_dir),
-            "window": window_id or worker_name,
-            "pane_id": pane_id,
+            "window": window_id if launched_via in ("tmux_cc", "tmux_cli") else "",
+            "pane_id": pane_id if launched_via in ("tmux_cc", "tmux_cli") else "",
             "session": sid,
             "status": "working",
             "simulated": True,
@@ -1267,6 +1404,12 @@ def launch_simulated_worker(
             "started_at": _utc_now_iso(),
             "task": clean_task or f"[sim:{eng}/{scen}] zero-subscription simulation",
         }
+        if launched_via in ("tmux_cc", "tmux_cli"):
+            entry["tmux_session"] = resolved_tmux_session
+            if resolved_socket:
+                entry["tmux_socket"] = resolved_socket
+        else:
+            entry["via"] = launched_via
         if transcript_path:
             entry["transcript_path"] = transcript_path
         if eng == "agy":
@@ -1277,19 +1420,28 @@ def launch_simulated_worker(
             entry["codex_session_id"] = sid
             entry["codex_dir"] = str(codex_dir)
 
-        with _STATE_FILE_LOCK:
-            reg_path = state_dir / "registry.json"
-            reg = _read_json_file(reg_path, {})
-            if not isinstance(reg, dict):
-                reg = {}
-            workers = reg.setdefault("workers", {})
-            if not isinstance(workers, dict):
-                workers = {}
-                reg["workers"] = workers
-            workers[worker_name] = entry
-            tmp = _unique_tmp_path(reg_path)
-            tmp.write_text(json.dumps(reg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-            tmp.replace(reg_path)
+        try:
+            with _locked_registry(state_dir, write=True) as reg:
+                workers = reg["workers"]
+                existing_meta = workers.get(worker_name)
+                if isinstance(existing_meta, dict):
+                    ex_status = str(existing_meta.get("status") or existing_meta.get("state") or "").strip().lower()
+                    if ex_status not in _INACTIVE_WORKER_STATUSES:
+                        raise SessionConflictError(f"active session already exists: {worker_name!r}")
+                workers[worker_name] = entry
+        except Exception:
+            # Clean up the just-launched worker so we never leak an orphan window/PTY on registry error
+            if launched_via in ("tmux_cc", "tmux_cli") and window_id:
+                with contextlib.suppress(Exception):
+                    _kill_tmux_window_verified(
+                        socket_name=resolved_socket,
+                        tmux_session=resolved_tmux_session,
+                        window_id=window_id,
+                    )
+            elif launched_via == "pty" and pty_host is not None:
+                with contextlib.suppress(Exception):
+                    pty_host.kill(worker_name)
+            raise
 
     return {
         "ok": True,
@@ -1299,6 +1451,7 @@ def launch_simulated_worker(
         "simulated": True,
         "via": launched_via,
         "tmux_session": resolved_tmux_session,
+        "tmux_socket": resolved_socket or "",
         "window": window_id,
         "pane_id": pane_id,
         "session_id": sid,
@@ -1666,6 +1819,61 @@ class AgentSecDaemon:
                 roots.append(Path(wdir))
         return roots
 
+    def _bridge_matches_meta(self, meta: Mapping[str, Any]) -> bool:
+        """Return True iff `self.tmux_bridge` is connected and belongs to the same tmux server
+        as `meta` (prevents default-server bridge from ever touching isolated `-L <sock>` panes)."""
+        if self.tmux_bridge is None or not self.tmux_bridge.connected:
+            return False
+        worker_sock = _validate_sim_socket_name(meta.get("tmux_socket"))
+        if worker_sock is None:
+            return True
+        return _tmux_bridge_socket(self.tmux_bridge) == worker_sock
+
+    def _resolve_socket_tmux_target(self, name: str, meta: Mapping[str, Any]) -> tuple[Optional[str], str, Optional[str]]:
+        """Resolve `(pane_id, window_id, socket_name)` for a worker pinned to an isolated `-L <tmux_socket>`."""
+        sock = _validate_sim_socket_name(meta.get("tmux_socket"))
+        if not sock or not shutil.which("tmux"):
+            return None, "", sock
+        cfg = self._read_config()
+        tmux_sess = str(meta.get("tmux_session") or cfg.get("tmux_session") or "agentsec").strip()
+        has_explicit_sess = bool(str(meta.get("tmux_session") or "").strip())
+        pane_id = str(meta.get("pane_id") or meta.get("pane") or "").strip()
+        win_id = str(meta.get("window") or "").strip()
+
+        if pane_id.startswith("%"):
+            probe = _tmux_cli_run(
+                sock,
+                "display-message", "-p", "-t", pane_id,
+                "#{session_name}\t#{pane_id}\t#{window_id}",
+                timeout=2.0,
+            )
+            if probe.returncode == 0 and probe.stdout.strip():
+                parts = probe.stdout.strip().split("\t")
+                if len(parts) >= 3 and parts[1] == pane_id and (not has_explicit_sess or parts[0] == tmux_sess):
+                    return pane_id, parts[2] or win_id, sock
+
+        candidates: list[str] = []
+        if win_id:
+            if has_explicit_sess and ":" not in win_id and not win_id.startswith("%"):
+                candidates.append(f"={tmux_sess}:{win_id}")
+            else:
+                candidates.append(win_id)
+        candidates.append(f"={tmux_sess}:{name}")
+        for cand in candidates:
+            probe = _tmux_cli_run(
+                sock,
+                "list-panes", "-t", cand, "-F", "#{pane_id} #{window_id}",
+                timeout=2.0,
+            )
+            if probe.returncode == 0 and probe.stdout.strip():
+                first = probe.stdout.splitlines()[0].strip()
+                parts = first.split()
+                if parts:
+                    pid = parts[0]
+                    wid = parts[1] if len(parts) > 1 else win_id
+                    return pid, wid, sock
+        return None, "", sock
+
     def _resolve_tmux_target(self, name: str) -> tuple[Optional[str], str]:
         """Resolve `(pane_id, window_id)` for session `<name>` when `tmux_bridge` is connected."""
         if name.startswith("%"):
@@ -1673,6 +1881,10 @@ class AgentSecDaemon:
                 raise ValueError(f"invalid tmux pane id: {name!r}")
             return name, ""
         meta = self._session_meta(name)
+        worker_sock = _validate_sim_socket_name(meta.get("tmux_socket"))
+        if worker_sock is not None and not self._bridge_matches_meta(meta):
+            # Never let the default-server bridge resolve or touch an isolated `-L <sock>` pane/window.
+            return None, ""
         pane_id = str(meta.get("pane_id") or meta.get("pane") or "").strip()
         win_id = str(meta.get("window") or "").strip()
         if pane_id.startswith("%"):
@@ -1682,10 +1894,13 @@ class AgentSecDaemon:
             return (pane_id or win_id or None), win_id
 
         cfg = self._read_config()
-        tmux_sess = str(cfg.get("tmux_session") or "agentsec")
+        tmux_sess = str(meta.get("tmux_session") or cfg.get("tmux_session") or "agentsec")
         candidates: list[str] = []
         if win_id:
-            candidates.append(win_id)
+            if meta.get("tmux_session") and ":" not in win_id and not win_id.startswith("%"):
+                candidates.append(f"={tmux_sess}:{win_id}")
+            else:
+                candidates.append(win_id)
         candidates.append(f"{tmux_sess}:{name}")
         for cand in candidates:
             with contextlib.suppress(TmuxControlError, ValueError):
@@ -1818,10 +2033,13 @@ class AgentSecDaemon:
             discuss = bool(meta.get("discuss")) or str(meta.get("mode") or "").lower() == "discuss"
             delegated_by = str(meta.get("delegated_by") or meta.get("for") or "")
             remote_sess = str(meta.get("remote_session") or tmux_sess)
+            sock_name = _validate_sim_socket_name(meta.get("tmux_socket"))
+            eff_sess = str(meta.get("tmux_session") or tmux_sess)
+            sock_prefix = f"-L {sock_name} " if sock_name else ""
             attach_cmd = (
                 f'ssh -t {host} "tmux attach -t {remote_sess}:{name}"'
                 if host
-                else f"tmux attach -t {tmux_sess}:{name}"
+                else f"tmux {sock_prefix}attach -t {eff_sess}:{name}"
             )
             entry: dict[str, Any] = {
                 "name": name,
@@ -1834,7 +2052,7 @@ class AgentSecDaemon:
                 "discuss": discuss,
                 "delegated_by": delegated_by,
                 "children": children_map.get(name, []),
-                "has_pty": (ps is not None) or (status != "shelved" and bool(self.tmux_bridge and self.tmux_bridge.connected)),
+                "has_pty": (ps is not None) or (status != "shelved" and self._bridge_matches_meta(meta)),
                 "pending_dialog": has_dialog,
                 "last_activity_at": str(meta.get("last_report_at") or meta.get("shelved_at") or meta.get("started_at") or ""),
                 "summary": str(meta.get("last_summary") or meta.get("shelved_note") or meta.get("task") or "")[:200],
@@ -1910,10 +2128,13 @@ class AgentSecDaemon:
             sess.send_input(text, bracketed_paste=True, submit=submit)
             return {"ok": True, "via": "pty", "session": safe_name}
 
-        if self.tmux_bridge is not None and self.tmux_bridge.connected:
+        meta = self._session_meta(safe_name)
+        worker_sock = _validate_sim_socket_name(meta.get("tmux_socket"))
+
+        if self._bridge_matches_meta(meta):
             pane_target, _ = self._resolve_tmux_target(safe_name)
             if pane_target:
-                engine = str(self._session_meta(safe_name).get("engine") or "claude")
+                engine = str(meta.get("engine") or "claude")
 
                 def _check_draft(tgt: str) -> dict[str, Any]:
                     screen = self.tmux_bridge.capture_pane(tgt, join_wrapped=True, keep_ansi=True)
@@ -1934,6 +2155,33 @@ class AgentSecDaemon:
                         "draft": res.get("draft", ""),
                     }
                 return {"ok": True, "via": "tmux_cc", "session": safe_name, "target": pane_target}
+        elif worker_sock and shutil.which("tmux"):
+            pane_target, _, _ = self._resolve_socket_tmux_target(safe_name, meta)
+            if pane_target:
+                engine = str(meta.get("engine") or "claude")
+                if not force:
+                    cap = _tmux_cli_run(worker_sock, "capture-pane", "-p", "-J", "-e", "-t", pane_target, timeout=5.0)
+                    if cap.returncode == 0:
+                        proj = self.tui_projector.project(cap.stdout, engine=engine)
+                        if isinstance(proj, dict) and proj.get("has_user_draft"):
+                            return {
+                                "ok": False,
+                                "via": "tmux_cli",
+                                "session": safe_name,
+                                "reason": "user_draft_present",
+                                "draft": proj.get("user_draft_text", ""),
+                            }
+                buf_name = f"agentsec-send-{secrets.token_hex(4)}"
+                load_r = _tmux_cli_run(worker_sock, "load-buffer", "-b", buf_name, "-", input_text=text, timeout=5.0)
+                if load_r.returncode == 0:
+                    paste_r = _tmux_cli_run(
+                        worker_sock, "paste-buffer", "-p", "-d", "-b", buf_name, "-t", pane_target, timeout=5.0
+                    )
+                    if paste_r.returncode == 0:
+                        if submit:
+                            time.sleep(0.05)
+                            _tmux_cli_run(worker_sock, "send-keys", "-t", pane_target, "Enter", timeout=5.0)
+                        return {"ok": True, "via": "tmux_cli", "session": safe_name, "target": pane_target}
 
         # Fallback: UMB / watch queue (works cleanly without tmux or for offline/watch-driven sessions)
         target_addr = "secretary" if safe_name == "secretary" else f"worker:{safe_name}"
@@ -2113,11 +2361,19 @@ class AgentSecDaemon:
     # ---------- Session Turns, Inspector, Send, TUI Action, Control ----------
 
     def _capture_session_screen(self, name: str) -> str:
-        if self.tmux_bridge is not None and self.tmux_bridge.connected:
+        meta = self._session_meta(name)
+        worker_sock = _validate_sim_socket_name(meta.get("tmux_socket"))
+        if self._bridge_matches_meta(meta):
             pane_target, _ = self._resolve_tmux_target(name)
             if pane_target:
                 with contextlib.suppress(TmuxControlError, ValueError):
                     return self.tmux_bridge.capture_pane(pane_target, join_wrapped=True, keep_ansi=True)
+        elif worker_sock and shutil.which("tmux"):
+            pane_target, _, _ = self._resolve_socket_tmux_target(name, meta)
+            if pane_target:
+                cap = _tmux_cli_run(worker_sock, "capture-pane", "-p", "-J", "-e", "-t", pane_target, timeout=5.0)
+                if cap.returncode == 0:
+                    return cap.stdout
         sess = self.pty_host.get_session(name)
         if sess is not None:
             return sess.snapshot_text()
@@ -2345,10 +2601,13 @@ class AgentSecDaemon:
 
         host = str(meta.get("host") or "")
         remote_sess = str(meta.get("remote_session") or tmux_sess)
+        sock_name = _validate_sim_socket_name(meta.get("tmux_socket"))
+        eff_sess = str(meta.get("tmux_session") or tmux_sess)
+        sock_prefix = f"-L {sock_name} " if sock_name else ""
         attach_cmd = (
             f'ssh -t {host} "tmux attach -t {remote_sess}:{safe_name}"'
             if host
-            else f"tmux attach -t {tmux_sess}:{safe_name}"
+            else f"tmux {sock_prefix}attach -t {eff_sess}:{safe_name}"
         )
         raw_st = str(meta.get("status") or meta.get("state") or "").lower()
         alive = raw_st not in ("shelved", "closed", "archived", "exited")
@@ -2636,8 +2895,10 @@ class AgentSecDaemon:
             if len(k) > 32 or "\n" in k or "\r" in k or "\x00" in k:
                 raise ValueError(f"invalid key name: {k!r}")
 
+        meta = self._session_meta(safe_name)
+        worker_sock = _validate_sim_socket_name(meta.get("tmux_socket"))
         via = ""
-        if self.tmux_bridge is not None and self.tmux_bridge.connected:
+        if self._bridge_matches_meta(meta):
             pane_target, _ = self._resolve_tmux_target(safe_name)
             if pane_target:
                 self.tmux_bridge.send_keys(pane_target, *key_list)
@@ -2654,16 +2915,26 @@ class AgentSecDaemon:
                 via = "pty"
 
         if not via and shutil.which("tmux"):
-            cfg = self._read_config()
-            tmux_sess = str(cfg.get("tmux_session") or "agentsec")
-            meta = self._session_meta(safe_name)
-            target = str(meta.get("pane_id") or meta.get("window") or f"{tmux_sess}:{safe_name}")
-            proc = subprocess.run(
-                ["tmux", "send-keys", "-t", target, "--", *key_list],
-                capture_output=True, text=True, timeout=5.0, check=False,
-            )
-            if proc.returncode == 0:
-                via = "tmux_cli"
+            if worker_sock:
+                pane_target, _, _ = self._resolve_socket_tmux_target(safe_name, meta)
+                if pane_target:
+                    proc = _tmux_cli_run(worker_sock, "send-keys", "-t", pane_target, "--", *key_list, timeout=5.0)
+                    if proc.returncode == 0:
+                        via = "tmux_cli"
+            else:
+                cfg = self._read_config()
+                tmux_sess = str(meta.get("tmux_session") or cfg.get("tmux_session") or "agentsec")
+                win_id = str(meta.get("window") or "").strip()
+                pane_id = str(meta.get("pane_id") or "").strip()
+                if pane_id.startswith("%"):
+                    target = pane_id
+                elif win_id and meta.get("tmux_session") and ":" not in win_id:
+                    target = f"={tmux_sess}:{win_id}"
+                else:
+                    target = win_id or f"{tmux_sess}:{safe_name}"
+                proc = _tmux_cli_run(None, "send-keys", "-t", target, "--", *key_list, timeout=5.0)
+                if proc.returncode == 0:
+                    via = "tmux_cli"
 
         if not via:
             raise KeyError(f"session {safe_name!r} has no active tmux or PTY target")
@@ -2682,9 +2953,12 @@ class AgentSecDaemon:
         if act not in _VALID_CONTROL_ACTIONS:
             raise ValueError(f"unsupported control action: {action!r}")
 
+        meta = self._session_meta(safe_name)
+        worker_sock = _validate_sim_socket_name(meta.get("tmux_socket"))
+
         if act == "interrupt":
             key = str(body.get("key") or "Escape")
-            if self.tmux_bridge is not None and self.tmux_bridge.connected:
+            if self._bridge_matches_meta(meta):
                 pane_target, _ = self._resolve_tmux_target(safe_name)
                 if pane_target:
                     self.tmux_bridge.send_keys(pane_target, key)
@@ -2693,6 +2967,12 @@ class AgentSecDaemon:
             if sess is not None and sess.is_alive():
                 sess.send_key(key)
                 return {"ok": True, "session": safe_name, "action": act, "via": "pty"}
+            if worker_sock and shutil.which("tmux"):
+                pane_target, _, _ = self._resolve_socket_tmux_target(safe_name, meta)
+                if pane_target:
+                    proc = _tmux_cli_run(worker_sock, "send-keys", "-t", pane_target, "--", key, timeout=5.0)
+                    if proc.returncode == 0:
+                        return {"ok": True, "session": safe_name, "action": act, "via": "tmux_cli"}
             res = self._run_cli_action(["interrupt", safe_name])
             self.broadcast_event("state.updated", {"state": self.state_snapshot()})
             return {**res, "session": safe_name, "action": act}
@@ -2731,8 +3011,21 @@ class AgentSecDaemon:
 
         if act == "close":
             sess = self.pty_host.get_session(safe_name)
-            if sess is not None and sess.is_alive():
-                sess.kill()
+            if sess is not None or str(meta.get("via") or "") == "pty":
+                if sess is not None and sess.is_alive():
+                    sess.kill()
+                if sess is not None:
+                    with self.pty_host._lock:
+                        self.pty_host._sessions.pop(sess.id, None)
+                        if self.pty_host._by_name.get(safe_name) == sess.id:
+                            self.pty_host._by_name.pop(safe_name, None)
+                        if self.pty_host._focused_id == sess.id:
+                            self.pty_host._focused_id = None
+                if (self.home / "registry.json").exists():
+                    with _locked_registry(self.home, write=True) as reg:
+                        reg["workers"].pop(safe_name, None)
+                        if reg.get("focus") == safe_name:
+                            reg["focus"] = None
                 self.broadcast_event("state.updated", {"state": self.state_snapshot()})
                 return {"ok": True, "session": safe_name, "action": act, "via": "pty"}
             cli_args = ["close", safe_name]
@@ -3184,7 +3477,7 @@ class AgentSecDaemon:
                         seen_set.add(tid)
                         self.broadcast_event(ev_type, {"session": sname, "turn": nt}, session=sname)
 
-            if self.tmux_bridge is not None and self.tmux_bridge.connected:
+            if self._bridge_matches_meta(meta):
                 screen = self._capture_session_screen(sname)
                 if screen:
                     engine = str(meta.get("engine") or meta.get("agent") or "claude")

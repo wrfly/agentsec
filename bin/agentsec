@@ -192,6 +192,7 @@ from core.memory_engine import MemoryEngine  # noqa: E402
 from core.sim_agents import (  # noqa: E402
     VALID_ENGINES as SIM_VALID_ENGINES,
     VALID_SCENARIOS as SIM_VALID_SCENARIOS,
+    _SOCKET_NAME_RE as SIM_SOCKET_NAME_RE,
 )
 from core.user_insights import UserInsightsAnalyzer  # noqa: E402
 
@@ -288,9 +289,211 @@ def resolve_host_target(host_spec, cfg=None):
     return hcfg["target"], hcfg["tmux_session"]
 
 
+def _clean_tmux_env():
+    """Environment stripped of outer TMUX/TMUX_PANE so `-L <socket>` commands never leak to the default server."""
+    return {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
+
+
+def _worker_tmux_socket(w):
+    """Return validated isolated tmux socket name for worker `w`, or None if on the default server."""
+    if not isinstance(w, dict):
+        return None
+    raw = w.get("tmux_socket")
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    if not SIM_SOCKET_NAME_RE.fullmatch(s) or ".." in s:
+        raise ValueError(f"invalid tmux_socket in registry: {raw!r}")
+    return s
+
+
+def _worker_tmux_session(w):
+    """Return recorded tmux session name for worker `w`, or None."""
+    if not isinstance(w, dict):
+        return None
+    s = str(w.get("tmux_session") or "").strip()
+    if not s or s.startswith("-") or any(c in s for c in ("\n", "\r", "\x00", ":")):
+        return None
+    return s
+
+
+def _tmux_for_socket(sock, *args, check=True, timeout=None):
+    """Run a tmux command against `-L <sock>` (with stripped TMUX env) or the default server when `sock` is None."""
+    if not sock:
+        return tmux(*args, check=check, timeout=timeout)
+    return subprocess.run(
+        ["tmux", "-L", sock, *args],
+        capture_output=True,
+        text=True,
+        check=check,
+        timeout=timeout,
+        env=_clean_tmux_env(),
+    ).stdout
+
+
+class _SocketTmuxHost(TmuxSessionHost):
+    """TmuxSessionHost pinned to an isolated `-L <tmux_socket>` server (and optional tmux session)."""
+
+    def __init__(self, socket_name, *, tmux_session=None):
+        super().__init__(cs=None)
+        if not socket_name or not SIM_SOCKET_NAME_RE.fullmatch(str(socket_name)) or ".." in str(socket_name):
+            raise ValueError(f"invalid tmux socket name: {socket_name!r}")
+        self.socket_name = str(socket_name)
+        self.tmux_session = str(tmux_session or "").strip() or None
+
+    def _tmux(self, *args, check=True, timeout=None):
+        return _tmux_for_socket(self.socket_name, *args, check=check, timeout=timeout)
+
+    def _scoped_target(self, tid):
+        if not tid:
+            return tid
+        if self.tmux_session and not tid.startswith("%") and ":" not in tid:
+            return f"={self.tmux_session}:{tid}"
+        return tid
+
+    def _resolve_target(self, handle):
+        tid = handle.id if isinstance(handle, SessionHandle) else str(handle)
+        if not tid:
+            return tid
+        if tid.startswith("%"):
+            return tid
+        scoped = self._scoped_target(tid)
+        panes = self.window_panes(scoped)
+        if panes:
+            return panes[0][0]
+        return scoped
+
+    def worker_pane(self, w):
+        if isinstance(w, dict):
+            pane = str(w.get("pane_id") or "").strip()
+            if pane.startswith("%"):
+                out = self._tmux("display-message", "-p", "-t", pane, "#{session_name}\t#{pane_id}", check=False).strip()
+                parts = out.split("\t") if out else []
+                if len(parts) >= 2 and parts[1] == pane and (not self.tmux_session or parts[0] == self.tmux_session):
+                    return pane
+            win = w.get("window")
+            return self._resolve_target(win) if win else None
+        return self._resolve_target(w) if w else None
+
+    def alive_windows(self):
+        if self.tmux_session:
+            out = self._tmux("list-windows", "-t", f"={self.tmux_session}", "-F", "#{window_id}", check=False)
+        else:
+            out = self._tmux("list-windows", "-a", "-F", "#{window_id}", check=False)
+        return set(out.split())
+
+    def is_alive(self, handle):
+        tid = handle.id if isinstance(handle, SessionHandle) else str(handle)
+        if not tid:
+            return False
+        if tid.startswith("%"):
+            out = self._tmux("display-message", "-p", "-t", tid, "#{session_name}\t#{pane_dead}", check=False).strip()
+            parts = out.split("\t") if out else []
+            if len(parts) < 2 or parts[1] != "0":
+                return False
+            return not self.tmux_session or parts[0] == self.tmux_session
+        return tid in self.alive_windows()
+
+    def kill(self, handle):
+        tid = handle.id if isinstance(handle, SessionHandle) else str(handle)
+        if not tid:
+            return
+        if tid.startswith("%"):
+            out = self._tmux("display-message", "-p", "-t", tid, "#{session_name}\t#{pane_id}", check=False).strip()
+            parts = out.split("\t") if out else []
+            if len(parts) < 2 or parts[1] != tid:
+                return
+            if self.tmux_session and parts[0] != self.tmux_session:
+                return
+            self._tmux("kill-pane", "-t", tid, check=False)
+            return
+        target = self._scoped_target(tid)
+        out = self._tmux(
+            "display-message", "-p", "-t", target,
+            "#{session_name}\t#{window_id}\t#{window_name}",
+            check=False,
+        ).strip()
+        if not out:
+            return
+        parts = out.split("\t")
+        if len(parts) < 2:
+            return
+        if self.tmux_session and parts[0] != self.tmux_session:
+            return
+        if tid.startswith("@") and parts[1] != tid:
+            return
+        self._tmux("kill-window", "-t", target, check=False)
+
+    def send_key(self, handle, key):
+        target = self._resolve_target(handle)
+        if not target:
+            return
+        self._tmux("send-keys", "-t", target, "--", key, check=False)
+
+    def send_input(self, handle, text, bracketed_paste=True, submit=True, submit_delay=0.5):
+        target = self._resolve_target(handle)
+        if not target:
+            return
+        if bracketed_paste:
+            subprocess.run(
+                ["tmux", "-L", self.socket_name, "load-buffer", "-b", "agentsec-send", "-"],
+                input=text,
+                text=True,
+                check=True,
+                env=_clean_tmux_env(),
+            )
+            self._tmux("paste-buffer", "-p", "-d", "-b", "agentsec-send", "-t", target)
+        else:
+            self._tmux("send-keys", "-t", target, "-l", text)
+        if submit:
+            if submit_delay > 0:
+                time.sleep(submit_delay)
+            self._tmux("send-keys", "-t", target, "Enter")
+
+    def capture_screen(self, handle, lines=80, *, suggestion="mark", timeout=None):
+        target = self._resolve_target(handle)
+        if not target:
+            return ""
+        text = self._tmux("capture-pane", "-p", "-t", target, check=False, timeout=timeout)
+        if lines and lines > 0:
+            split = text.splitlines()
+            if len(split) > lines:
+                return "\n".join(split[-lines:])
+        return text
+
+
+def _kill_local_scoped_window(w, expected_name=None):
+    """Safely kill a default-server tmux window after verifying session and window ownership,
+    guaranteeing a stale or colliding window id (e.g. `@0`) can never kill the secretary window."""
+    win = str(w.get("window") or "").strip()
+    if not win:
+        return False
+    tmux_sess = _worker_tmux_session(w)
+    target = f"={tmux_sess}:{win}" if (tmux_sess and ":" not in win and not win.startswith("%")) else win
+    out = tmux("display-message", "-p", "-t", target, "#{session_name}\t#{window_id}\t#{window_name}", check=False).strip()
+    if not out:
+        return False
+    parts = out.split("\t")
+    if len(parts) < 3:
+        return False
+    actual_sess, actual_win, actual_name = parts[0], parts[1], parts[2]
+    if tmux_sess and actual_sess != tmux_sess:
+        return False
+    if win.startswith("@") and actual_win != win:
+        return False
+    if actual_name == "secretary" and expected_name != "secretary":
+        return False
+    if w.get("simulated") and not tmux_sess and expected_name and actual_name != expected_name:
+        return False
+    tmux("kill-window", "-t", target, check=False)
+    return True
+
+
 def host_for(w, cfg=None):
     """Return the SessionHost managing worker `w`: RemoteSessionHost when `w['host']` is set,
-    otherwise the local `session_host(cfg)` (TmuxSessionHost by default)."""
+    `_SocketTmuxHost` when `w['tmux_socket']` is set, otherwise the local `session_host(cfg)`."""
     if isinstance(w, dict) and w.get("host"):
         lookup = w.get("host_alias") or w["host"]
         hcfg = resolve_host_config(lookup, cfg=cfg)
@@ -308,6 +511,9 @@ def host_for(w, cfg=None):
             port=w.get("ssh_port") if w.get("ssh_port") is not None else hcfg["port"],
             ssh_options=hcfg["ssh_options"],
         )
+    sock = _worker_tmux_socket(w)
+    if sock:
+        return _SocketTmuxHost(sock, tmux_session=_worker_tmux_session(w))
     return session_host(cfg)
 
 
@@ -376,13 +582,28 @@ def close_remote_view_tab(w):
 
 
 def _worker_alive(w, local_alive=None, remote_cache=None):
-    """Return True if worker `w`'s window is alive on its host (local or remote)."""
+    """Return True if worker `w`'s window is alive on its host (local, isolated tmux_socket, or remote)."""
     if not isinstance(w, dict) or not w.get("window"):
         return False
     win = w["window"]
     if w.get("host"):
         h = host_for(w)
         key = (h.ssh_target, h.remote_session)
+        if remote_cache is not None:
+            if key not in remote_cache:
+                try:
+                    remote_cache[key] = h.alive_windows()
+                except Exception:
+                    remote_cache[key] = set()
+            return win in remote_cache[key]
+        try:
+            return h.is_alive(win)
+        except Exception:
+            return False
+    sock = _worker_tmux_socket(w)
+    if sock:
+        h = host_for(w)
+        key = ("tmux_socket", sock, _worker_tmux_session(w) or "")
         if remote_cache is not None:
             if key not in remote_cache:
                 try:
@@ -6848,7 +7069,7 @@ def conversation_exists(w):
 
 def agent_running(w):
     """An external worker's agent is up in its window."""
-    if isinstance(w, dict) and w.get("host"):
+    if isinstance(w, dict) and (w.get("host") or _worker_tmux_socket(w)):
         win = w.get("window")
         if not win:
             return False
@@ -8526,7 +8747,8 @@ def all_leftovers(shared=False):
     headless browser orphaned before any worker now running had started."""
     reg = read_registry()[1]
     windows = alive_windows()
-    live = {n for n, w in reg.items() if w["status"] != "SHELVED" and w.get("window") in windows}
+    remote_cache = {}
+    live = {n for n, w in reg.items() if w["status"] != "SHELVED" and _worker_alive(w, local_alive=windows, remote_cache=remote_cache)}
     names = set(reg) | {d.name for base in ("workers", "work") if (HOME / base).is_dir()
                         for d in (HOME / base).iterdir() if d.is_dir()}
     names -= {old for w in reg.values() for old in former_names(w)} - set(reg)  # checked as the worker's
@@ -8696,8 +8918,10 @@ def cmd_shelve(args):
         if holder:
             stop_foreground(holder)
         if w.get("window"):
-            if is_remote:
+            if is_remote or _worker_tmux_socket(w):
                 host_for(w).kill(w["window"])
+            elif w.get("tmux_session") or w.get("simulated"):
+                _kill_local_scoped_window(w, expected_name=name)
             else:
                 tmux("kill-window", "-t", w["window"], check=False)
         if is_remote:
@@ -9227,12 +9451,21 @@ def cmd_rename(args):
             log_path(old).rename(log_path(new))
     if delegates:
         said.append(tr(f"委托关系：{'、'.join(delegates)} 的委托人改成 {new}", f"delegations: {', '.join(delegates)} now for {new}"))
-    if w.get("window") in alive_windows():
-        tmux("rename-window", "-t", w["window"], new, check=False)
-        # A name of its own: tmux's automatic-rename (the running command) or the program's own
-        # escape sequences would otherwise put another back.
-        tmux("set-option", "-w", "-t", w["window"], "automatic-rename", "off", check=False)
-        tmux("set-option", "-w", "-t", w["window"], "allow-rename", "off", check=False)
+    sock = _worker_tmux_socket(w)
+    if _worker_alive(w):
+        target_win = w["window"]
+        if sock:
+            sess = _worker_tmux_session(w)
+            scoped = f"={sess}:{target_win}" if (sess and ":" not in target_win) else target_win
+            _tmux_for_socket(sock, "rename-window", "-t", scoped, new, check=False)
+            _tmux_for_socket(sock, "set-option", "-w", "-t", scoped, "automatic-rename", "off", check=False)
+            _tmux_for_socket(sock, "set-option", "-w", "-t", scoped, "allow-rename", "off", check=False)
+        else:
+            tmux("rename-window", "-t", target_win, new, check=False)
+            # A name of its own: tmux's automatic-rename (the running command) or the program's own
+            # escape sequences would otherwise put another back.
+            tmux("set-option", "-w", "-t", target_win, "automatic-rename", "off", check=False)
+            tmux("set-option", "-w", "-t", target_win, "allow-rename", "off", check=False)
         said.append(tr(f"tmux 窗口 {w['window']} 改名 {new}（automatic-rename、allow-rename 关）",
                        f"tmux window {w['window']} renamed {new} (automatic-rename, allow-rename off)"))
     moved = []
@@ -9508,6 +9741,9 @@ def cmd_interrupt(args):
     w = workers.get(args.name) or sys.exit(f"no worker {args.name}")
     if not w.get("window"):
         sys.exit(f"{args.name} has no window (status {w['status']})")
+    sock = _worker_tmux_socket(w)
+    if sock and not _worker_alive(w):
+        sys.exit(f"{args.name} has no live window on tmux socket {sock} (status {w['status']})")
     key = agent_of(w).interrupt(args.name, w)
     print(f"sent {key} to {args.name}")
 
@@ -9568,7 +9804,8 @@ def cmd_close(args):
     kill, force = getattr(args, "kill_leftovers", False), getattr(args, "force", False)
     w = read_registry()[1].get(args.name) or sys.exit(f"no worker {args.name}")
     is_remote = bool(w.get("host"))
-    before = [] if is_remote else worker_leftovers(args.name, w)
+    is_sim = bool(w.get("simulated"))
+    before = [] if (is_remote or is_sim) else worker_leftovers(args.name, w)
     if any(f["sure"] for f in before) and not (kill or force):
         sys.exit(tr(f"{args.name} 留下的进程 / 容器还在跑：\n{show_leftovers(before)}\n没有关。叫 {args.name} 自己清掉、"
                     f"汇报里写清了什么（搁置了就先 wake），再 close；用户或你明确要杀，用 --kill-leftovers；要留着它们只关窗口，用 --force。",
@@ -9579,9 +9816,14 @@ def cmd_close(args):
         w = reg["workers"].pop(args.name, None) or sys.exit(f"no worker {args.name}")
         if reg["focus"] == args.name:
             reg["focus"] = None
-    holder = None if (is_external(w) or is_remote) else live_holder(w.get("session"))
+    holder = None if (is_external(w) or is_remote or is_sim) else live_holder(w.get("session"))
     if w.get("window"):
-        host_for(w).kill(w["window"])
+        if is_remote or _worker_tmux_socket(w):
+            host_for(w).kill(w["window"])
+        elif w.get("tmux_session") or is_sim:
+            _kill_local_scoped_window(w, expected_name=args.name)
+        else:
+            host_for(w).kill(w["window"])
     if is_remote:
         close_remote_view_tab(w)
         stop_remote_bridge(HOME, args.name)
@@ -9595,7 +9837,7 @@ def cmd_close(args):
             break
         time.sleep(0.1)
     settle_rename(args.name)
-    if is_remote:
+    if is_remote or is_sim:
         after = []
     elif w.get("window"):
         before_pids = {f["id"] for f in before if f.get("kind") == "proc"}
@@ -14226,19 +14468,20 @@ def check_stuck(now_t=None):
         if w["status"] in skip_statuses or not w.get("window"):
             continue
         is_remote = bool(w.get("host"))
+        sock = _worker_tmux_socket(w)
         agent = agent_of(w)
         host_id = None
-        if is_remote:
+        if is_remote or sock:
             try:
                 h = host_for(w)
             except Exception:
                 _preserve_seen(name)
                 continue
-            host_id = getattr(h, "ssh_target", None) or w.get("host")
+            host_id = getattr(h, "ssh_target", None) or w.get("host") or f"socket:{sock}"
             if host_id in failed_hosts:
                 _preserve_seen(name)
                 continue
-            cache_key = (host_id, getattr(h, "remote_session", ""))
+            cache_key = (host_id, getattr(h, "remote_session", None) or getattr(h, "tmux_session", ""))
             if cache_key not in remote_cache:
                 try:
                     remote_cache[cache_key] = _call_with_timeout(
@@ -15048,7 +15291,7 @@ def _capture_stall_screen(w, local_live):
     win = w.get("window")
     if not win:
         return None, ""
-    if w.get("host"):
+    if w.get("host") or _worker_tmux_socket(w):
         try:
             h = host_for(w)
             if not h.is_alive(win):
