@@ -182,6 +182,68 @@ class TestRemoteSessionHost(unittest.TestCase):
         self.assertTrue(any("kill-window -t @2" in c for c in seen))
         self.assertTrue(any("kill-pane -t %2" in c for c in seen))
 
+    def test_remote_tmux_methods_propagate_timeout_and_raise_on_ssh_255_vs_tmux_rc1(self):
+        """alive_windows, capture_screen, resolve_worker_pane, and send_key must pass timeout
+        to subprocess.run, return normal empty/fallback values on tmux rc=1, and raise
+        CalledProcessError(255) / TimeoutExpired on SSH transport failure instead of spoofing empty."""
+        timeouts = []
+
+        def fake_rc1(argv, **kw):
+            timeouts.append((argv[-1], kw.get("timeout")))
+            return _cp(returncode=1, stdout="", stderr="can't find session")
+
+        with mock.patch("core.host.subprocess.run", side_effect=fake_rc1):
+            self.assertEqual(self.host.alive_windows(timeout=8), set())
+            self.assertEqual(self.host.capture_screen("@2", timeout=8), "")
+            self.assertEqual(self.host.resolve_worker_pane("@2", timeout=8), "@2")
+        self.assertEqual([t for _, t in timeouts], [8, 8, 8])
+
+        # send_key passes timeout to both resolve_worker_pane (list-panes) and send-keys
+        sk_calls = []
+
+        def fake_sk_ok(argv, **kw):
+            sk_calls.append((argv[-1], kw.get("timeout")))
+            if "list-panes" in argv[-1]:
+                return _cp(stdout="%7||0\n")
+            return _cp(stdout="")
+
+        with mock.patch("core.host.subprocess.run", side_effect=fake_sk_ok):
+            self.host.send_key("@2", "Enter", timeout=8)
+        self.assertEqual(len(sk_calls), 2)
+        self.assertTrue(all(t == 8 for _, t in sk_calls))
+
+        # SSH rc=255 must raise CalledProcessError (never spoof empty set / empty string)
+        def fake_rc255(argv, **kw):
+            return _cp(returncode=255, stdout="", stderr="ssh: connect to host timed out")
+
+        with mock.patch("core.host.subprocess.run", side_effect=fake_rc255):
+            with self.assertRaises(subprocess.CalledProcessError) as cm:
+                self.host.alive_windows(timeout=8)
+            self.assertEqual(cm.exception.returncode, 255)
+            with self.assertRaises(subprocess.CalledProcessError) as cm:
+                self.host.capture_screen("@2", timeout=8)
+            self.assertEqual(cm.exception.returncode, 255)
+            with self.assertRaises(subprocess.CalledProcessError) as cm:
+                self.host.resolve_worker_pane("@2", timeout=8)
+            self.assertEqual(cm.exception.returncode, 255)
+            with self.assertRaises(subprocess.CalledProcessError) as cm:
+                self.host.send_key("%7", "Enter", timeout=8)
+            self.assertEqual(cm.exception.returncode, 255)
+
+        # TimeoutExpired propagates cleanly from all 4 methods
+        def fake_timeout(argv, **kw):
+            raise subprocess.TimeoutExpired(argv, kw.get("timeout") or 8)
+
+        with mock.patch("core.host.subprocess.run", side_effect=fake_timeout):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.host.alive_windows(timeout=8)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.host.capture_screen("@2", timeout=8)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.host.resolve_worker_pane("@2", timeout=8)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.host.send_key("%7", "Enter", timeout=8)
+
     def test_stale_control_master_recovery(self):
         self.host.ensure_control_dir()
         self.host.control_path.write_text("stale")
@@ -353,6 +415,91 @@ class TestRemoteSessionHost(unittest.TestCase):
         self.assertNotIn("allow-passthrough", script)
         self.assertLess(script.index("tmux has-session"), script.index("set-clipboard on"))
         self.assertLess(script.index("set-clipboard on"), script.index("printf"))
+
+    def test_spawn_concurrent_new_session_race_falls_back_to_new_window(self):
+        """Execute the generated spawn remote_script under real `sh -c` with a fake `tmux` binary
+        to verify concurrent session-creation races fall back cleanly to `new-window` without error,
+        while genuine `new-session` failures still exit non-zero."""
+        captured = []
+
+        def capture_run(argv, **kw):
+            captured.append(argv[-1])
+            return _cp(stdout="@0\n")
+
+        with mock.patch("core.host.subprocess.run", side_effect=capture_run):
+            self.host.spawn("w-race", "/tmp", "agy")
+        script = captured[0]
+
+        root = Path(self.tmp.name)
+        fake_bin = root / "fake-bin"
+        fake_bin.mkdir()
+        fake_tmux = fake_bin / "tmux"
+        fake_tmux.write_text(
+            "#!/bin/sh\n"
+            "cmd=\"$1\"\n"
+            "echo \"$cmd\" >> \"$FAKE_LOG\"\n"
+            "case \"$cmd\" in\n"
+            "  has-session)\n"
+            "    if [ -f \"$FAKE_SESSION\" ]; then exit 0; else exit 1; fi ;;\n"
+            "  new-session)\n"
+            "    if [ \"$FAKE_MODE\" = 'race-create' ]; then\n"
+            "      touch \"$FAKE_SESSION\"\n"
+            "      echo 'duplicate session: agentsec-remote' >&2\n"
+            "      exit 1\n"
+            "    elif [ \"$FAKE_MODE\" = 'fail-create' ]; then\n"
+            "      echo 'bad dir' >&2\n"
+            "      exit 1\n"
+            "    fi\n"
+            "    touch \"$FAKE_SESSION\"\n"
+            "    echo '@0'\n"
+            "    exit 0 ;;\n"
+            "  new-window)\n"
+            "    if [ \"$FAKE_MODE\" = 'race-vanish' ] && [ -f \"$FAKE_SESSION\" ]; then\n"
+            "      rm -f \"$FAKE_SESSION\"\n"
+            "      echo \"can't find session\" >&2\n"
+            "      exit 1\n"
+            "    fi\n"
+            "    echo '@1'\n"
+            "    exit 0 ;;\n"
+            "  show-options) echo 'on'; exit 0 ;;\n"
+            "  *) exit 0 ;;\n"
+            "esac\n"
+        )
+        fake_tmux.chmod(0o755)
+
+        def run_case(mode, initial_session=False):
+            sess_file = root / f"sess-{mode}"
+            log_file = root / f"log-{mode}"
+            sess_file.unlink(missing_ok=True)
+            log_file.unlink(missing_ok=True)
+            if initial_session:
+                sess_file.touch()
+            env = {
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "FAKE_MODE": mode,
+                "FAKE_SESSION": str(sess_file),
+                "FAKE_LOG": str(log_file),
+            }
+            res = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True)
+            calls = log_file.read_text().splitlines() if log_file.exists() else []
+            return res, calls
+
+        # 1. Concurrent creation race: has-session(1) -> new-session fails (duplicate) -> has-session(0) -> new-window(@1)
+        res, calls = run_case("race-create", initial_session=False)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip(), "@1")
+        self.assertEqual(calls[:4], ["has-session", "new-session", "has-session", "new-window"])
+
+        # 2. Genuine failure when session still does not exist -> propagates exit 1
+        res_fail, calls_fail = run_case("fail-create", initial_session=False)
+        self.assertEqual(res_fail.returncode, 1)
+        self.assertEqual(calls_fail, ["has-session", "new-session", "has-session"])
+
+        # 3. Reverse race: has-session(0) -> new-window fails because session vanished -> has-session(1) -> new-session(@0)
+        res_vanish, calls_vanish = run_case("race-vanish", initial_session=True)
+        self.assertEqual(res_vanish.returncode, 0, res_vanish.stderr)
+        self.assertEqual(res_vanish.stdout.strip(), "@0")
+        self.assertEqual(calls_vanish[:4], ["has-session", "new-window", "has-session", "new-session"])
 
 
 class TestRemoteBridgeAndShimE2E(unittest.TestCase):
@@ -948,8 +1095,16 @@ class TestAgentSecRemoteIntegration(unittest.TestCase):
         self.assertIn(("send_key", "%88", "C-c"), actions)
 
         # 4. agy.answer_dialog routes via host.send_key
+        trust_dialog = (
+            "Accessing workspace:\n"
+            "/srv/app\n"
+            "Do you trust the contents of this project?\n"
+            "> Yes, I trust this folder\n"
+            "  No, exit\n"
+            "Use ↑/↓ to navigate · Enter to select\n"
+        )
         with mock.patch("time.sleep", return_value=None):
-            answered = self.cs.AGENTS["agy"].answer_dialog("rw", "%88", "Do you trust this folder?", host=fake_host)
+            answered = self.cs.AGENTS["agy"].answer_dialog("rw", "%88", trust_dialog, host=fake_host)
         self.assertTrue(answered)
         self.assertIn(("send_key", "%88", "Enter"), actions)
 

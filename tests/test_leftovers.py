@@ -188,6 +188,69 @@ class Commands(Base):
         self.assertNotIn("w", self.workers())
         self.assertIn("not sure", out)
 
+    def test_close_retries_transient_exiting_process_after_window_kill(self):
+        # Local agy worker whose process takes ~200ms to finish exiting after kill-window
+        (self.home / "registry.json").write_text(json.dumps({"focus": None, "workers": {
+            "w": {"status": "DONE", "task": "t", "dir": str(self.home), "session": "conv-1",
+                  "window": "@12", "agent": "agy", "model": "gemini-4-neon-high",
+                  "started_at": "2026-11-09T10:00:00+08:00", "archived": "x.md"}}}))
+        exiting = [{"kind": "proc", "id": 999, "what": "agy --mode auto", "why": "cwd /tmp/agentsec-w",
+                    "sure": True, "n": 2, "rss": 80 * 2**20}]
+        # Call 0 (before kill): []; Call 1, 2 (right after kill): exiting; Call 3: []
+        scans = [[], exiting, exiting, []]
+        self.cs.worker_leftovers = lambda name, w, shared=False: list(scans.pop(0)) if scans else []
+        sleeps = []
+        orig_sleep = self.cs.time.sleep
+        self.cs.time.sleep = lambda s: sleeps.append(s)
+        try:
+            out = self.close()
+        finally:
+            self.cs.time.sleep = orig_sleep
+        self.assertNotIn("w", self.workers())
+        self.assertIn("closed w", out)
+        self.assertNotIn("still running", out)
+        self.assertEqual(len(sleeps), 2)
+
+    def test_close_reports_real_orphan_after_retry_timeout(self):
+        (self.home / "registry.json").write_text(json.dumps({"focus": None, "workers": {
+            "w": {"status": "DONE", "task": "t", "dir": str(self.home), "session": "conv-1",
+                  "window": "@12", "agent": "agy", "model": "gemini-4-neon-high",
+                  "started_at": "2026-11-09T10:00:00+08:00", "archived": "x.md"}}}))
+        orphan = [{"kind": "proc", "id": 888, "what": "python3 server.py", "why": "cwd /tmp/agentsec-w",
+                   "sure": True, "n": 1, "rss": 20 * 2**20}]
+        call_n = [0]
+
+        def scan(name, w, shared=False):
+            call_n[0] += 1
+            return [] if call_n[0] == 1 else list(orphan)
+
+        self.cs.worker_leftovers = scan
+        sleeps = []
+        orig_sleep = self.cs.time.sleep
+        self.cs.time.sleep = lambda s: sleeps.append(s)
+        try:
+            out = self.close()
+        finally:
+            self.cs.time.sleep = orig_sleep
+        self.assertIn("still running", out)
+        self.assertIn("python3 server.py", out)
+        self.assertEqual(len(sleeps), self.cs.CLOSE_LEFTOVERS_RETRIES)
+
+    def test_close_skips_retry_for_preexisting_orphan_with_force(self):
+        (self.home / "registry.json").write_text(json.dumps({"focus": None, "workers": {
+            "w": {"status": "DONE", "task": "t", "dir": str(self.home), "session": "conv-1",
+                  "window": "@12", "agent": "agy", "model": "gemini-4-neon-high",
+                  "started_at": "2026-11-09T10:00:00+08:00", "archived": "x.md"}}}))
+        sleeps = []
+        orig_sleep = self.cs.time.sleep
+        self.cs.time.sleep = lambda s: sleeps.append(s)
+        try:
+            out = self.close(force=True)
+        finally:
+            self.cs.time.sleep = orig_sleep
+        self.assertIn("still running", out)
+        self.assertEqual(sleeps, [])
+
     def test_shelve_refuses(self):
         self.cs.conversation_exists = lambda w: True
         self.cs.live_holder = lambda sid: None

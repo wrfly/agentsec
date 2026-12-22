@@ -3,30 +3,158 @@
 # Loaded into bin/agentsec (see agents/README.md).
 
 AGY_UP = re.compile(r"\? for shortcuts|(?:ctrl\+c|esc) to (?:interrupt|cancel)", re.I)
-AGY_TRUST = re.compile(r"Do you trust|Trust this (?:folder|workspace|directory)", re.I)
+AGY_TRUST = re.compile(
+    r"Do you trust|Trust this (?:folder|workspace|directory|project)"
+    r"|Yes,\s*I\s+trust\s+this\s+(?:folder|workspace|directory|project)",
+    re.I,
+)
+AGY_TRUST_HEADER = re.compile(
+    r"^\s*Accessing workspace:\s*$"
+    r"|Do you trust(?:\s+the\s+contents\s+of\s+this\s+(?:project|folder|workspace|directory)"
+    r"|\s+this\s+(?:folder|workspace|directory|project)"
+    r"|\s+the\s+files\s+in\s+this\s+(?:folder|workspace|directory|project))"
+    r"|Trust this (?:folder|workspace|directory|project)",
+    re.I,
+)
+AGY_TRUST_OPT_YES = re.compile(
+    r"^\s*(?:[>❯›]\s*)?(?:1\.\s*)?Yes(?:,\s*(?:I\s+)?trust\b.*|\s*$)",
+    re.I,
+)
+AGY_TRUST_OPT_NO = re.compile(
+    r"^\s*(?:[>❯›]\s*)?(?:2\.\s*)?No(?:,\s*(?:exit|quit)\b.*|\s*$)",
+    re.I,
+)
+AGY_TRUST_OPT_SELECTED = re.compile(
+    r"^\s*[>❯›]\s*(?:[1-3]\.\s*)?(?:Yes(?:,\s*(?:I\s+)?trust\b.*|\s*$)|No(?:,\s*(?:exit|quit)\b.*|\s*$))",
+    re.I,
+)
+AGY_TRUST_NO_SELECTED = re.compile(r"^\s*[>❯›]\s*(?:[1-3]\.\s*)?No\b", re.I | re.M)
+AGY_TRUST_NAV_FOOTER = re.compile(
+    r"Enter to (?:confirm|select)"
+    r"|Press enter to continue"
+    r"|(?:Use\s+)?(?:↑/↓|↑|↓|arrows?)\s*(?:to\s+)?navigate"
+    r"|\bNavigate\b.*\b(?:Confirm|Select)\b"
+    r"|\b(?:Confirm|Select)\b.*\bNavigate\b",
+    re.I,
+)
+AGY_TRUST_FOOTER_LINE = re.compile(
+    r"Enter to (?:confirm|select)"
+    r"|Press enter to continue"
+    r"|Esc to (?:cancel|exit)"
+    r"|(?:Use\s+)?(?:↑/↓|↑|↓|arrows?)\s*(?:to\s+)?navigate"
+    r"|\bNavigate\b"
+    r"|\bConfirm\b",
+    re.I,
+)
+_AGY_LIVE_TUI_CHROME = re.compile(
+    r"\? for shortcuts|shift\+tab to cycle|│\s*ctx\s+\d+%|\bauto\s*·\s*\S|[57][hd]\s+[▰▱]+",
+    re.I,
+)
+_AGY_QUOTED_LINE_PREFIX = re.compile(r"^\s*[●⏺⎿└├•]")
+_CODEX_LIVE_FOOTER = re.compile(r"^\s+\S.* · [~/]\S*\s*$")
+
+
+def _agy_trust_no_selected(screen):
+    lines = [l.rstrip() for l in (screen or "").splitlines() if l.strip()]
+    return bool(AGY_TRUST_NO_SELECTED.search("\n".join(lines[-12:])))
+
+
+def _agy_has_trust_structure(cand):
+    """True when `cand` (bottom dialog lines) ends with a real agy workspace-trust structure:
+    a trust header (`Accessing workspace:` or `Do you trust ...`) followed closely by interactive
+    option rows (`> Yes, I trust ...` / `No, exit` or `1. Yes` + explicit nav/confirm footer),
+    with only optional dialog footer lines trailing after the options."""
+    if not cand:
+        return False
+    # Reject active conversation/tool output or spinners anywhere in the dialog candidate.
+    if any(_AGY_QUOTED_LINE_PREFIX.match(l) or PROMPT_SPINNER.match(l) for l in cand):
+        return False
+    h_idx = None
+    for i, l in enumerate(cand):
+        if AGY_TRUST_OPT_YES.match(l) or AGY_TRUST_OPT_NO.match(l):
+            continue
+        if AGY_TRUST_HEADER.search(l):
+            h_idx = i
+    if h_idx is None:
+        return False
+    after = cand[h_idx + 1:]
+    if not after or len(after) > 10:
+        return False
+    yes_idxs = [i for i, l in enumerate(after) if AGY_TRUST_OPT_YES.match(l)]
+    no_idxs = [i for i, l in enumerate(after) if AGY_TRUST_OPT_NO.match(l)]
+    opt_idxs = sorted(set(yes_idxs + no_idxs))
+    if not opt_idxs or opt_idxs[0] > 4:
+        return False
+    trailing = after[opt_idxs[-1] + 1:]
+    if len(trailing) > 3:
+        return False
+    if any(not AGY_TRUST_FOOTER_LINE.search(l) for l in trailing):
+        return False
+    has_nav_footer = any(AGY_TRUST_NAV_FOOTER.search(l) for l in trailing)
+    has_selected = any(AGY_TRUST_OPT_SELECTED.match(after[i]) for i in opt_idxs)
+    has_pair = bool(yes_idxs and no_idxs)
+    return (has_pair and has_selected) or (bool(opt_idxs) and has_nav_footer)
 
 
 def agy_trust_dialog(screen):
-    """True when the bottom of `screen` shows agy's workspace-trust modal dialog (not older
-    scrollback or tool output quoting 'Do you trust' above a live TUI prompt)."""
+    """True when the bottom of `screen` shows agy's workspace-trust modal dialog (never scrollback,
+    streaming/busy output quoting trust text, user drafts inside the `>` input box, or another
+    engine's live terminal)."""
     if not screen or not screen.strip():
         return False
     lines = [l.rstrip() for l in screen.splitlines() if l.strip()]
     if not lines:
         return False
-    if not any(AGY_TRUST.search(l) for l in lines[-12:]):
+    tail4 = lines[-4:]
+    # Reject live TUI chrome or busy spinners/footers without explicit dialog confirmation hints.
+    if any(_AGY_LIVE_TUI_CHROME.search(l) for l in tail4):
         return False
+    if _CODEX_LIVE_FOOTER.match(lines[-1]):
+        return False
+    if any(PROMPT_SPINNER.match(l) for l in lines[-8:]):
+        return False
+
     box = _prompt_box(lines)
     if box is not None:
         top_i, box_lines, footer = box
-        if not DIALOG_FOOTER.search(footer):
+        if _busy_above(lines, top_i):
             return False
-        if not DIALOG_STRONG_FOOTER.search(footer) and box_lines[0].startswith(">") and _busy_above(lines, top_i):
+        footer_lines = [l for l in footer.splitlines() if l.strip()]
+        if any(_AGY_LIVE_TUI_CHROME.search(l) for l in footer_lines):
             return False
-        return True
+        if PROMPT_BUSY_FOOTER.search(footer) and not AGY_TRUST_NAV_FOOTER.search(footer):
+            return False
+        first = box_lines[0].lstrip()
+        if first.startswith((">", "❯")):
+            # Multi-line or non-empty `>` / `❯` box is a user input draft, never a trust dialog.
+            if len(box_lines) != 1 or first[1:].strip() != "":
+                return False
+            # Legacy framed empty-`>` trust prompt: requires explicit confirm/select footer and
+            # a clean trust header immediately above the box (not tool/conversation scrollback).
+            if not AGY_TRUST_NAV_FOOTER.search(footer):
+                return False
+            above = lines[max(0, top_i - 6):top_i]
+            if not above or any(_AGY_QUOTED_LINE_PREFIX.match(l) for l in above):
+                return False
+            return any(AGY_TRUST_HEADER.search(l) for l in above)
+        # Rule-framed modal dialog box: header + interactive options inside the box (+ optional nav footer).
+        if footer_lines and any(not AGY_TRUST_FOOTER_LINE.search(l) for l in footer_lines):
+            return False
+        above = lines[max(0, top_i - 6):top_i]
+        if any(_AGY_QUOTED_LINE_PREFIX.match(l) for l in above):
+            return False
+        return _agy_has_trust_structure(box_lines + footer_lines)
+
+    if _busy_above(lines, len(lines)):
+        return False
+    if any(PROMPT_BUSY_FOOTER.search(l) and not AGY_TRUST_NAV_FOOTER.search(l) for l in tail4):
+        return False
+    if lines[-1].lstrip().startswith((">", "❯", "›")) and not AGY_TRUST_OPT_SELECTED.match(lines[-1]):
+        return False
     if lines[-1].startswith(">") and _agy_interrupted_above(lines[:-1]):
         return False
-    return True
+    cand = [l for l in lines[-14:] if not PROMPT_RULE.match(l)]
+    return _agy_has_trust_structure(cand)
 
 
 def agy_screen_up(screen):
@@ -36,7 +164,7 @@ def agy_screen_up(screen):
     replaces the default footer."""
     if not screen or not screen.strip():
         return False
-    if agy_trust_dialog(screen) or screen_dialog(screen):
+    if agy_trust_dialog(screen) or screen_dialog(screen, agent="agy"):
         return False
     if AGY_UP.search(screen.rstrip()):
         return True
@@ -1086,10 +1214,12 @@ class Agy(Agent):
             )
         return super().spawn_command(name, model, d, cfg)
 
-    def answer_dialog(self, name, target, screen, host=None):
-        if agy_trust_dialog(screen):
-            with contextlib.suppress(subprocess.CalledProcessError):
-                (host or session_host()).send_key(target, "Enter")
+    def answer_dialog(self, name, target, screen, host=None, timeout=None):
+        if agy_trust_dialog(screen) and not _agy_trust_no_selected(screen):
+            try:
+                _call_with_timeout((host or session_host()).send_key, target, "Enter", timeout=timeout)
+            except (subprocess.SubprocessError, OSError):
+                return False
             time.sleep(1)
             return True
         return False

@@ -35,6 +35,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from test_external_sessions import load
 
@@ -329,11 +330,185 @@ class AgyScreenStateTests(RescueTestBase):
         self.assertTrue(self.cs.agy_screen_up(idle_with_trust_quote))
         self.assertTrue(self.cs.agy_screen_up(busy_with_trust_quote))
 
-        # Real trust prompts still match
-        self.assertTrue(self.cs.agy_trust_dialog("Do you trust this folder?"))
-        self.assertTrue(self.cs.agy_trust_dialog(DIALOG_SCREEN))
-        self.assertEqual(self.cs.agy_screen_state(DIALOG_SCREEN), "dialog")
-        self.assertFalse(self.cs.agy_screen_up(DIALOG_SCREEN))
+        # Bare "Do you trust this folder?" without interactive options/nav footer MUST NOT match
+        self.assertFalse(self.cs.agy_trust_dialog("Do you trust this folder?"))
+        self.assertIsNone(self.cs.screen_dialog("Do you trust this folder?", agent="agy"))
+        self.assertIsNone(self.cs.screen_dialog("Do you trust this folder?"))
+
+        # Real trust prompts still match (including newer `Accessing workspace:` style and rule-framed boxes)
+        new_agy_trust = (
+            "Accessing workspace:\n"
+            "/home/dev/github/claudesec-wt-electron-app\n"
+            "Do you trust the contents of this project?\n"
+            "Antigravity CLI requires permission to read, edit, and execute files here.\n"
+            "> Yes, I trust this folder\n"
+            "  No, exit\n"
+        )
+        framed_agy_trust = (
+            "────────────────────────────────────────\n"
+            + new_agy_trust
+            + "────────────────────────────────────────\n"
+        )
+        trailing_footer_trust = (
+            new_agy_trust
+            + "  Yes, trust parent folder\n"
+            + "Use ↑/↓ to navigate\n"
+            + "Enter to select\n"
+        )
+        nav_confirm_trust = (
+            new_agy_trust
+            + "↑/↓ Navigate · Enter Confirm\n"
+        )
+        for trust_scr in (DIALOG_SCREEN, new_agy_trust, framed_agy_trust, trailing_footer_trust, nav_confirm_trust):
+            self.assertTrue(self.cs.agy_trust_dialog(trust_scr), trust_scr)
+            self.assertIsNotNone(self.cs.screen_dialog(trust_scr, agent="agy"), trust_scr)
+            self.assertEqual(self.cs.agy_screen_state(trust_scr), "dialog", trust_scr)
+            self.assertFalse(self.cs.agy_screen_up(trust_scr), trust_scr)
+
+        # answer_dialog sends Enter when Yes is selected, refuses when cursor is on No,
+        # and returns False (without sleeping) if send_key raises SubprocessError or OSError.
+        keys = []
+        fake_host = SimpleNamespace(send_key=lambda t, k: keys.append((t, k)))
+        with mock.patch.object(self.cs.time, "sleep", lambda s: None):
+            self.assertTrue(self.cs.AGENTS["agy"].answer_dialog("w", "@1", new_agy_trust, host=fake_host))
+            self.assertEqual(keys, [("@1", "Enter")])
+            keys.clear()
+            no_selected = new_agy_trust.replace("> Yes, I trust this folder", "  Yes, I trust this folder").replace("  No, exit", "> No, exit")
+            self.assertTrue(self.cs.agy_trust_dialog(no_selected))
+            self.assertFalse(self.cs.AGENTS["agy"].answer_dialog("w", "@1", no_selected, host=fake_host))
+            self.assertEqual(keys, [])
+
+        sleeps = []
+        with mock.patch.object(self.cs.time, "sleep", lambda s: sleeps.append(s)):
+            for exc in (
+                self.cs.subprocess.TimeoutExpired(["ssh"], 8),
+                self.cs.subprocess.CalledProcessError(255, ["ssh"]),
+                OSError("broken pipe"),
+            ):
+                bad_host = SimpleNamespace(send_key=mock.Mock(side_effect=exc))
+                self.assertFalse(self.cs.AGENTS["agy"].answer_dialog("w", "@1", new_agy_trust, host=bad_host))
+        self.assertEqual(sleeps, [])
+
+    def test_agy_trust_dialog_rejects_quoted_4line_block_drafts_and_other_engines(self):
+        quoted_block = (
+            "Accessing workspace:\n"
+            "/home/dev/github/claudesec\n"
+            "Do you trust the contents of this project?\n"
+            "Antigravity CLI requires permission to read, edit, and execute files here.\n"
+            "> Yes, I trust this folder\n"
+            "  No, exit\n"
+            "Use ↑/↓ to navigate · Enter to select\n"
+        )
+        # 1a) Busy state streaming/task brief quoting full 4-line trust block above spinner + esc to cancel
+        busy_quoted_framed = (
+            "● Read(initial.md) (ctrl+o to expand)\n"
+            + quoted_block
+            + "⣯  Generating...\n"
+            "────────────────────────────────────────\n"
+            ">\n"
+            "────────────────────────────────────────\n"
+            "esc to cancel            auto · Gemini 4 Neon · medium\n"
+        )
+        # 1b) Busy streaming output without bottom rule box (spinner + esc to cancel directly below)
+        busy_quoted_unframed = (
+            quoted_block
+            + "⣯  Thinking...\n"
+            "esc to cancel            auto · Gemini 4 Neon · medium\n"
+        )
+        busy_streaming_inline_trust = (
+            "⣯  Running...\n"
+            "Do you trust the contents of this project?\n"
+            "esc to cancel            auto · Gemini 4 Neon · medium\n"
+        )
+        # 1c) Idle conversation state quoting full 4-line trust block above normal agy prompt box
+        idle_quoted_conv = (
+            "● Assistant:\n"
+            + quoted_block
+            + "────────────────────────────────────────\n"
+            ">\n"
+            "────────────────────────────────────────\n"
+            "auto · Gemini 4 Neon (High) │ ctx 10%\n"
+        )
+        # 2a) User pasted multi-line draft containing Do you trust / full block inside `>` input box
+        draft_with_footer = (
+            "────────────────────────────────────────\n"
+            "> 请修复这个信任弹窗误判：\n"
+            + quoted_block
+            + "────────────────────────────────────────\n"
+            "auto · Gemini 4 Neon (High) │ ctx 10%\n"
+        )
+        # 2b) User pasted multi-line draft starting with `> Do you trust...` even without footer
+        draft_no_footer = (
+            "────────────────────────────────────────\n"
+            "> Do you trust the contents of this project?\n"
+            "> Yes, I trust this folder\n"
+            "  No, exit\n"
+            "────────────────────────────────────────\n"
+        )
+        for scr in (
+            busy_quoted_framed, busy_quoted_unframed, busy_streaming_inline_trust,
+            idle_quoted_conv, draft_with_footer, draft_no_footer,
+        ):
+            self.assertFalse(self.cs.agy_trust_dialog(scr), scr)
+            self.assertIsNone(self.cs.screen_dialog(scr, agent="agy"), scr)
+            keys = []
+            fake_host = SimpleNamespace(send_key=lambda t, k: keys.append((t, k)))
+            self.assertFalse(self.cs.AGENTS["agy"].answer_dialog("w", "@1", scr, host=fake_host))
+            self.assertEqual(keys, [])
+
+        # 3) Codex and Claude terminal screens containing `Do you trust` (and even full agy trust block):
+        #    screen_dialog must NEVER call agy_trust_dialog for non-agy engines, and must return None.
+        codex_with_trust = (
+            "• Reviewing agy_trust_dialog:\n"
+            + quoted_block
+            + "› \n"
+            "  gpt-5.4 default · ~/github/claudesec\n"
+        )
+        codex_plain_trust = (
+            "• Checking text: Do you trust the contents of this project?\n"
+            "› \n"
+            "  gpt-5.4 default · ~/github/claudesec\n"
+        )
+        claude_with_trust = (
+            "● Read(agents/agy.py)\n"
+            "  ⎿  Do you trust the contents of this project?\n"
+            "     > Yes, I trust this folder\n"
+            "       No, exit\n"
+            "────────────────────────────────────────\n"
+            "❯\n"
+            "────────────────────────────────────────\n"
+            "  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+        )
+        claude_raw_trust = "Output: Do you trust the contents of this project?\n"
+        with mock.patch.object(self.cs, "agy_trust_dialog", side_effect=AssertionError("must not call agy_trust_dialog")):
+            for scr in (codex_with_trust, codex_plain_trust):
+                self.assertIsNone(self.cs.screen_dialog(scr, agent="codex"), scr)
+                self.assertIsNone(self.cs.screen_dialog(scr, agent=self.cs.AGENTS["codex"]), scr)
+            for scr in (claude_with_trust, claude_raw_trust):
+                self.assertIsNone(self.cs.screen_dialog(scr, agent="claude"), scr)
+                self.assertIsNone(self.cs.screen_dialog(scr, agent=self.cs.AGENTS["claude"]), scr)
+
+        # End-to-end check_stuck verification: none of these trigger Enter or WAITING_PERMISSION.
+        now_t = time.time()
+        self.cs.user_watching = lambda win: False
+        alerts, keys = [], []
+        self.cs.raise_alert = lambda text, key=None: alerts.append(text)
+        self.cs.tmux = lambda *a, **k: keys.append(a) or ""
+        for idx, (agent_name, scr) in enumerate((
+            ("agy", busy_quoted_framed),
+            ("agy", idle_quoted_conv),
+            ("agy", draft_with_footer),
+            ("codex", codex_with_trust),
+            ("claude", claude_with_trust),
+        )):
+            wname = f"neg-{idx}"
+            self.register_worker(wname, agent=agent_name, status="PROGRESS", window="@1")
+            self.screen = scr
+            self.assertEqual(self.cs.check_stuck(now_t=now_t), [], (agent_name, scr))
+            self.assertEqual(self.cs.check_stuck(now_t=now_t + self.cs.STUCK_SECS + 10), [], (agent_name, scr))
+            self.assertEqual(self.cs.read_registry()[1][wname]["status"], "PROGRESS", (agent_name, scr))
+        self.assertEqual(alerts, [])
+        self.assertEqual([k for k in keys if k and k[0] == "send-keys"], [])
 
 
 class StaleBusyAndPeekTests(RescueTestBase):
@@ -777,13 +952,24 @@ class SiblingWatchdogTests(RescueTestBase):
         self.assertEqual(self.cs.check_stuck(now_t=now_t + self.cs.STUCK_SECS + 120), [])
         self.assertEqual(len(alerts), 1)
 
-    def test_check_stuck_skips_remote_workers_sharing_local_window_id(self):
+    def test_check_stuck_uses_remote_host_not_local_window_id(self):
         self.register_worker("remote-agy", status="PROGRESS", host="devbox", window="@0")
         now_t = time.time()
         busy_path = self.write_busy("remote-agy", mtime=now_t - 120)
         self.cs.alive_windows = lambda: {"@0"}
-        self.screen = INTERRUPTED_FRAMED
+        self.screen = INTERRUPTED_FRAMED  # local @0 is interrupted, remote @0 is busy
         self.cs.user_watching = lambda win: False
+
+        remote_captures = []
+        fake_remote = SimpleNamespace(
+            ssh_target="dev@box",
+            remote_session="agentsec-remote",
+            alive_windows=lambda: {"@0"},
+            is_alive=lambda win: win == "@0",
+            capture_screen=lambda target, lines=0, suggestion="drop": remote_captures.append(target) or BUSY_SPINNER,
+            send_key=lambda target, key: None,
+        )
+        self.cs.host_for = lambda w: fake_remote
 
         alerts, keys = [], []
         self.cs.raise_alert = lambda text, key=None: alerts.append(text)
@@ -791,9 +977,409 @@ class SiblingWatchdogTests(RescueTestBase):
 
         self.assertEqual(self.cs.check_stuck(now_t=now_t), [])
         self.assertEqual(self.cs.check_stuck(now_t=now_t + self.cs.STUCK_SECS + 10), [])
+        self.assertEqual(remote_captures, ["@0", "@0"])
         self.assertTrue(busy_path.exists())
         self.assertEqual(alerts, [])
-        self.assertEqual(keys, [])
+        self.assertEqual([k for k in keys if k and k[0] == "send-keys"], [])
+
+    def test_check_stuck_remote_no_wait_starting_agy_trust_dialog_auto_answer_and_alert(self):
+        trust_screen = (
+            "Accessing workspace:\n"
+            "/home/dev/github/claudesec-wt-electron-app\n"
+            "Do you trust the contents of this project?\n"
+            "Antigravity CLI requires permission to read, edit, and execute files here.\n"
+            "> Yes, I trust this folder\n"
+            "  No, exit\n"
+        )
+        self.register_worker(
+            "remote-wt", status="STARTING", host="dev@syd", host_alias="syd",
+            window="@0", local_window="@12",
+        )
+        now_t = time.time()
+        self.cs.alive_windows = lambda: {"@0", "@12"}
+        self.screen = IDLE_EMPTY  # local @0 is secretary (must never be read)
+        local_keys = []
+        self.cs.tmux = lambda *a, **k: local_keys.append(a) or ""
+        watching_windows = []
+        self.cs.user_watching = lambda win: watching_windows.append(win) or False
+
+        alerts = []
+        self.cs.raise_alert = lambda text, key=None: alerts.append(text)
+
+        remote_state = {"screen": trust_screen, "dismiss_on_enter": True}
+        remote_keys = []
+
+        def fake_send_key(target, key):
+            remote_keys.append((target, key))
+            if remote_state["dismiss_on_enter"] and key == "Enter":
+                remote_state["screen"] = BUSY_SPINNER
+
+        fake_remote = SimpleNamespace(
+            ssh_target="dev@syd",
+            remote_session="agentsec-remote",
+            alive_windows=lambda: {"@0"},
+            is_alive=lambda win: win == "@0",
+            capture_screen=lambda target, lines=0, suggestion="drop": remote_state["screen"],
+            send_key=fake_send_key,
+        )
+        self.cs.host_for = lambda w: fake_remote
+
+        with mock.patch.object(self.cs.time, "sleep", lambda s: None):
+            # Case 1: Enter successfully dismisses the trust dialog -> unblocks silently via remote host
+            self.assertEqual(self.cs.check_stuck(now_t=now_t), [])
+            self.assertEqual(remote_keys, [("@0", "Enter")])
+            self.assertEqual(local_keys, [])
+            self.assertEqual(alerts, [])
+
+            # Case 2: Enter fails to dismiss -> immediately marks WAITING_PERMISSION and pushes error alert
+            remote_keys.clear()
+            remote_state["screen"] = trust_screen
+            remote_state["dismiss_on_enter"] = False
+            raised = self.cs.check_stuck(now_t=now_t + 30)
+            self.assertEqual(remote_keys, [("@0", "Enter")])
+            self.assertEqual(local_keys, [])
+            self.assertEqual(len(raised), 1)
+            self.assertEqual(self.cs.alert_kind(raised[0]), "error")
+            self.assertIn("remote-wt", raised[0])
+            self.assertIn("Do you trust the contents of this project?", raised[0])
+            self.assertEqual(watching_windows[-1], "@12")  # checked local mirror tab, not remote @0
+            reg = self.cs.read_registry()[1]["remote-wt"]
+            self.assertEqual(reg["status"], "WAITING_PERMISSION")
+            self.assertEqual(reg["permission_source"], "screen")
+            self.assertEqual(reg["status_before"], "STARTING")
+
+            # Subsequent tick does not spam Enter or double-alert
+            self.assertEqual(self.cs.check_stuck(now_t=now_t + 60), [])
+            self.assertEqual(remote_keys, [("@0", "Enter")])
+            self.assertEqual(len(alerts), 1)
+
+            # Once the user approves the dialog in the window, watchdog restores status cleanly
+            remote_state["screen"] = BUSY_SPINNER
+            self.assertEqual(self.cs.check_stuck(now_t=now_t + 90), [])
+            reg = self.cs.read_registry()[1]["remote-wt"]
+            self.assertEqual(reg["status"], "STARTING")
+            self.assertNotIn("permission_source", reg)
+
+    def test_check_stuck_remote_permission_dialog_respects_local_mirror_watching(self):
+        perm_screen = (
+            "Do you want to run rm -rf build?\n"
+            "> Yes\n"
+            "  No\n"
+            "Enter to confirm · Esc to cancel\n"
+        )
+        self.register_worker(
+            "remote-perm", status="STARTING", host="dev@syd", host_alias="syd",
+            window="@0", local_window="@15",
+        )
+        now_t = time.time()
+        fake_remote = SimpleNamespace(
+            ssh_target="dev@syd",
+            remote_session="agentsec-remote",
+            alive_windows=lambda: {"@0"},
+            is_alive=lambda win: win == "@0",
+            capture_screen=lambda target, lines=0, suggestion="drop": perm_screen,
+            send_key=lambda target, key: None,
+        )
+        self.cs.host_for = lambda w: fake_remote
+        alerts = []
+        self.cs.raise_alert = lambda text, key=None: alerts.append(text)
+
+        # User watching local mirror tab @15 -> suppresses alert
+        self.cs.user_watching = lambda win: win == "@15"
+        self.assertEqual(self.cs.check_stuck(now_t=now_t), [])
+        self.assertEqual(self.cs.check_stuck(now_t=now_t + self.cs.STUCK_SECS + 10), [])
+        self.assertEqual(alerts, [])
+
+        # User switches away -> updates status and alerts as error
+        self.cs.user_watching = lambda win: False
+        raised = self.cs.check_stuck(now_t=now_t + self.cs.STUCK_SECS + 20)
+        self.assertEqual(len(raised), 1)
+        self.assertEqual(self.cs.alert_kind(raised[0]), "error")
+        self.assertIn("remote-perm@syd", raised[0])
+        self.assertEqual(self.cs.read_registry()[1]["remote-perm"]["status"], "WAITING_PERMISSION")
+
+    def test_check_stuck_remote_timeout_short_circuits_host_and_preserves_state(self):
+        """SSH timeout / rc=255 in check_stuck passes bounded timeout=8, immediately short-circuits
+        remaining workers on the failed host while still checking other hosts, and never misinterprets
+        SSH failure as dialog dismissal or wipes stuck.json auto_answered state."""
+        trust_screen = (
+            "Accessing workspace:\n"
+            "/home/dev/github/claudesec\n"
+            "Do you trust the contents of this project?\n"
+            "Antigravity CLI requires permission to read, edit, and execute files here.\n"
+            "> Yes, I trust this folder\n"
+            "  No, exit\n"
+            "Use ↑/↓ to navigate · Enter to select\n"
+        )
+        (self.home / "registry.json").write_text(json.dumps({"focus": None, "workers": {
+            "syd-1": {
+                "status": "STARTING", "agent": "agy", "host": "dev@syd", "host_alias": "syd",
+                "window": "@1", "local_window": "@11", "dir": "/srv/a", "task": "t",
+                "session": None, "started_at": "2026-12-22T10:00:00+00:00",
+            },
+            "syd-2": {
+                "status": "STARTING", "agent": "agy", "host": "dev@syd", "host_alias": "syd",
+                "window": "@2", "local_window": "@12", "dir": "/srv/b", "task": "t",
+                "session": None, "started_at": "2026-12-22T10:00:00+00:00",
+            },
+            "tok-1": {
+                "status": "PROGRESS", "agent": "agy", "host": "dev@tok", "host_alias": "tok",
+                "window": "@3", "local_window": "@13", "dir": "/srv/c", "task": "t",
+                "session": "s-tok", "started_at": "2026-12-22T10:00:00+00:00",
+            },
+        }}))
+        for wname in ("syd-1", "syd-2", "tok-1"):
+            d = self.cs.worker_dir(wname)
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "prompt.md").write_text("rules\n")
+
+        self.cs.user_watching = lambda win: False
+        alerts = []
+        self.cs.raise_alert = lambda text, key=None: alerts.append(text)
+        now_t = time.time()
+
+        syd_calls = []
+        tok_calls = []
+        syd_mode = {"alive": "ok", "capture": "trust", "send": "ok"}
+
+        class FakeHost:
+            def __init__(self, target, log, mode):
+                self.ssh_target = target
+                self.remote_session = "agentsec-remote"
+                self._log = log
+                self._mode = mode
+
+            def alive_windows(self, *, timeout=None):
+                self._log.append(("alive_windows", timeout))
+                if self._mode["alive"] == "timeout":
+                    raise self.cs_timeout()
+                if self._mode["alive"] == "rc255":
+                    raise self.cs_rc255()
+                return {"@1", "@2", "@3"}
+
+            def capture_screen(self, target, lines=0, suggestion="drop", *, timeout=None):
+                self._log.append(("capture_screen", target, timeout))
+                m = self._mode["capture"]
+                if m == "timeout":
+                    raise self.cs_timeout()
+                if m == "rc255":
+                    raise self.cs_rc255()
+                if m == "trust":
+                    return trust_screen
+                return BUSY_SPINNER
+
+            def send_key(self, target, key, *, timeout=None):
+                self._log.append(("send_key", target, key, timeout))
+                if self._mode["send"] == "timeout":
+                    raise self.cs_timeout()
+                if self._mode["send"] == "rc255":
+                    raise self.cs_rc255()
+
+            def cs_timeout(self):
+                return self.cs_mod.subprocess.TimeoutExpired(["ssh"], 8)
+
+            def cs_rc255(self):
+                return self.cs_mod.subprocess.CalledProcessError(255, ["ssh"], "", "Connection closed")
+
+        syd_host = FakeHost("dev@syd", syd_calls, syd_mode)
+        syd_host.cs_mod = self.cs
+        tok_host = FakeHost("dev@tok", tok_calls, {"alive": "ok", "capture": "busy", "send": "ok"})
+        tok_host.cs_mod = self.cs
+        self.cs.host_for = lambda w: syd_host if w.get("host") == "dev@syd" else tok_host
+
+        with mock.patch.object(self.cs.time, "sleep", lambda s: None):
+            # 1) Normal tick: syd-1 and syd-2 auto-enter fails to dismiss -> both marked WAITING_PERMISSION
+            #    with auto_answered=True, and timeout=REMOTE_WATCHDOG_TIMEOUT passed everywhere.
+            raised = self.cs.check_stuck(now_t=now_t)
+            self.assertEqual(len(raised), 2)
+            self.assertIn(("alive_windows", self.cs.REMOTE_WATCHDOG_TIMEOUT), syd_calls)
+            self.assertIn(("capture_screen", "@1", self.cs.REMOTE_WATCHDOG_TIMEOUT), syd_calls)
+            self.assertIn(("send_key", "@1", "Enter", self.cs.REMOTE_WATCHDOG_TIMEOUT), syd_calls)
+            self.assertEqual(self.cs.read_registry()[1]["syd-1"]["status"], "WAITING_PERMISSION")
+            self.assertEqual(self.cs.read_registry()[1]["syd-2"]["status"], "WAITING_PERMISSION")
+            stuck = json.loads((self.home / "stuck.json").read_text())
+            self.assertTrue(stuck["syd-1"]["auto_answered"])
+            self.assertTrue(stuck["syd-2"]["auto_answered"])
+
+            # 2) Next tick: syd capture_screen fails with SSH rc=255 on syd-1 ->
+            #    - syd-2 is short-circuited (no capture_screen for @2!)
+            #    - tok-1 on different host is STILL checked
+            #    - WAITING_PERMISSION is NOT cleared, stuck.json auto_answered=True is preserved
+            syd_calls.clear()
+            tok_calls.clear()
+            syd_mode["capture"] = "rc255"
+            self.assertEqual(self.cs.check_stuck(now_t=now_t + 30), [])
+            syd_captures = [c for c in syd_calls if c[0] == "capture_screen"]
+            self.assertEqual(syd_captures, [("capture_screen", "@1", self.cs.REMOTE_WATCHDOG_TIMEOUT)])
+            self.assertEqual([c[0] for c in tok_calls], ["alive_windows", "capture_screen"])
+            self.assertEqual(self.cs.read_registry()[1]["syd-1"]["status"], "WAITING_PERMISSION")
+            self.assertEqual(self.cs.read_registry()[1]["syd-2"]["status"], "WAITING_PERMISSION")
+            stuck = json.loads((self.home / "stuck.json").read_text())
+            self.assertTrue(stuck["syd-1"]["auto_answered"])
+            self.assertTrue(stuck["syd-2"]["auto_answered"])
+
+            # 3) Next tick: syd alive_windows times out -> short-circuits syd-2, preserves state
+            syd_calls.clear()
+            tok_calls.clear()
+            syd_mode["alive"] = "timeout"
+            self.assertEqual(self.cs.check_stuck(now_t=now_t + 60), [])
+            self.assertEqual(syd_calls, [("alive_windows", self.cs.REMOTE_WATCHDOG_TIMEOUT)])
+            self.assertEqual([c[0] for c in tok_calls], ["alive_windows", "capture_screen"])
+            self.assertEqual(self.cs.read_registry()[1]["syd-1"]["status"], "WAITING_PERMISSION")
+            self.assertEqual(self.cs.read_registry()[1]["syd-2"]["status"], "WAITING_PERMISSION")
+            stuck = json.loads((self.home / "stuck.json").read_text())
+            self.assertTrue(stuck["syd-1"]["auto_answered"])
+            self.assertTrue(stuck["syd-2"]["auto_answered"])
+
+            # 4) Network recovers, trust dialog still up -> NO repeat Enter, NO repeat alert
+            syd_calls.clear()
+            syd_mode["alive"] = "ok"
+            syd_mode["capture"] = "trust"
+            self.assertEqual(self.cs.check_stuck(now_t=now_t + 90), [])
+            self.assertEqual([c for c in syd_calls if c[0] == "send_key"], [])
+            self.assertEqual(len(alerts), 2)
+
+            # 5) User genuinely dismisses dialog -> status restores to STARTING
+            syd_mode["capture"] = "busy"
+            self.assertEqual(self.cs.check_stuck(now_t=now_t + 120), [])
+            self.assertEqual(self.cs.read_registry()[1]["syd-1"]["status"], "STARTING")
+            self.assertEqual(self.cs.read_registry()[1]["syd-2"]["status"], "STARTING")
+
+            # 6) send_key timeout on syd-1 -> answer_dialog returns False, syd-2 is short-circuited,
+            #    auto_answered is NOT set, tok-1 is still inspected
+            syd_calls.clear()
+            tok_calls.clear()
+            syd_mode["capture"] = "trust"
+            syd_mode["send"] = "timeout"
+            self.assertEqual(self.cs.check_stuck(now_t=now_t + 150), [])
+            self.assertEqual([c for c in syd_calls if c[0] == "send_key"], [
+                ("send_key", "@1", "Enter", self.cs.REMOTE_WATCHDOG_TIMEOUT),
+            ])
+            self.assertEqual([c for c in syd_calls if c[0] == "capture_screen"], [
+                ("capture_screen", "@1", self.cs.REMOTE_WATCHDOG_TIMEOUT),
+            ])
+            self.assertEqual([c[0] for c in tok_calls], ["alive_windows", "capture_screen"])
+            self.assertEqual(self.cs.read_registry()[1]["syd-1"]["status"], "STARTING")
+            self.assertEqual(self.cs.read_registry()[1]["syd-2"]["status"], "STARTING")
+
+    def test_check_stuck_remote_post_enter_capture_failure_records_auto_answered(self):
+        """If send_key(Enter) succeeds on a remote trust dialog and the immediate post-Enter
+        capture_screen fails with SSH timeout/rc=255, watchdog records auto_answered=True,
+        short-circuits the host, does not clear WAITING_PERMISSION, and won't press Enter again."""
+        trust_screen = (
+            "Accessing workspace:\n"
+            "/home/dev/github/claudesec\n"
+            "Do you trust the contents of this project?\n"
+            "> Yes, I trust this folder\n"
+            "  No, exit\n"
+        )
+        self.register_worker(
+            "r-blip", status="STARTING", host="dev@syd", host_alias="syd",
+            window="@1", local_window="@11",
+        )
+        self.cs.user_watching = lambda win: False
+        self.cs.raise_alert = lambda text, key=None: None
+        calls = []
+        cap_n = {"n": 0}
+
+        def fake_capture(target, lines=0, suggestion="drop", *, timeout=None):
+            cap_n["n"] += 1
+            calls.append(("capture", cap_n["n"], timeout))
+            if cap_n["n"] == 2:
+                raise self.cs.subprocess.CalledProcessError(255, ["ssh"], "", "reset by peer")
+            return trust_screen
+
+        fake_remote = SimpleNamespace(
+            ssh_target="dev@syd",
+            remote_session="agentsec-remote",
+            alive_windows=lambda *, timeout=None: {"@1"},
+            capture_screen=fake_capture,
+            send_key=lambda target, key, *, timeout=None: calls.append(("send_key", target, key, timeout)),
+        )
+        self.cs.host_for = lambda w: fake_remote
+        now_t = time.time()
+
+        with mock.patch.object(self.cs.time, "sleep", lambda s: None):
+            self.assertEqual(self.cs.check_stuck(now_t=now_t), [])
+            stuck = json.loads((self.home / "stuck.json").read_text())
+            self.assertTrue(stuck["r-blip"]["auto_answered"])
+            # Recovery tick: dialog is still up, must NOT press Enter a second time
+            self.assertEqual(self.cs.check_stuck(now_t=now_t + 30), [])
+            send_calls = [c for c in calls if c[0] == "send_key"]
+            self.assertEqual(len(send_calls), 1)
+
+    def test_check_stuck_skips_terminal_done_failed_and_waits_stuck_secs_for_normal_dialog(self):
+        perm_screen = (
+            "Do you want to run pytest?\n"
+            "> Yes\n"
+            "  No\n"
+            "Enter to confirm · Esc to cancel\n"
+        )
+        (self.home / "registry.json").write_text(json.dumps({"focus": None, "workers": {
+            "w-done": {"status": "DONE", "agent": "agy", "window": "@1", "dir": str(self.root), "task": "t", "session": "s1"},
+            "w-fail": {"status": "FAILED", "agent": "agy", "window": "@2", "dir": str(self.root), "task": "t", "session": "s2"},
+            "w-run": {"status": "PROGRESS", "agent": "claude", "window": "@3", "dir": str(self.root), "task": "t", "session": "s3"},
+        }}))
+        for wname in ("w-done", "w-fail", "w-run"):
+            self.cs.worker_dir(wname).mkdir(parents=True, exist_ok=True)
+        self.cs.alive_windows = lambda: {"@1", "@2", "@3"}
+        captured_targets = []
+        self.cs.pane_text = lambda target, suggestion="mark", timeout=None: captured_targets.append(target) or perm_screen
+        self.cs.user_watching = lambda win: False
+        alerts = []
+        self.cs.raise_alert = lambda text, key=None: alerts.append(text)
+        now_t = time.time()
+
+        # Tick 1 (t=0): DONE/FAILED skipped completely; w-run NOT yet WAITING_PERMISSION before STUCK_SECS
+        self.assertEqual(self.cs.check_stuck(now_t=now_t), [])
+        self.assertEqual(captured_targets, ["@3"])
+        self.assertEqual(self.cs.read_registry()[1]["w-done"]["status"], "DONE")
+        self.assertEqual(self.cs.read_registry()[1]["w-fail"]["status"], "FAILED")
+        self.assertEqual(self.cs.read_registry()[1]["w-run"]["status"], "PROGRESS")
+
+        # Tick 2 (t=STUCK_SECS - 1): still PROGRESS
+        self.assertEqual(self.cs.check_stuck(now_t=now_t + self.cs.STUCK_SECS - 1), [])
+        self.assertEqual(self.cs.read_registry()[1]["w-run"]["status"], "PROGRESS")
+
+        # Tick 3 (t=STUCK_SECS + 1): transitions to WAITING_PERMISSION and alerts once
+        raised = self.cs.check_stuck(now_t=now_t + self.cs.STUCK_SECS + 1)
+        self.assertEqual(len(raised), 1)
+        self.assertEqual(self.cs.read_registry()[1]["w-run"]["status"], "WAITING_PERMISSION")
+        self.assertEqual(self.cs.read_registry()[1]["w-run"]["permission_source"], "screen")
+        self.assertEqual(self.cs.read_registry()[1]["w-done"]["status"], "DONE")
+        self.assertEqual(self.cs.read_registry()[1]["w-fail"]["status"], "FAILED")
+
+    def test_check_stuck_does_not_duplicate_permission_request_hook_alert(self):
+        perm_screen = (
+            "Do you want to overwrite app.py?\n"
+            "❯ 1. Yes\n"
+            "  2. No\n"
+            "Esc to cancel · Tab to amend\n"
+        )
+        self.register_worker("claude-perm", agent="claude", status="PROGRESS", window="@1")
+        self.screen = perm_screen
+        self.cs.user_watching = lambda win: False
+        alerts = []
+        self.cs.raise_alert = lambda text, key=None: alerts.append(text)
+        now_t = time.time()
+
+        # t=0: check_stuck sees dialog, records stuck.json, does NOT flip status to WAITING_PERMISSION yet
+        self.assertEqual(self.cs.check_stuck(now_t=now_t), [])
+        self.assertEqual(self.cs.read_registry()[1]["claude-perm"]["status"], "PROGRESS")
+
+        # t=4s: PermissionRequest hook fires and owns WAITING_PERMISSION + raises 1 alert
+        marker = self.cs.worker_dir("claude-perm") / "waiting-permission"
+        marker.write_text(json.dumps({"token": "tok-1", "detail": "Write app.py"}))
+        with mock.patch.dict(os.environ, {"AGENTSEC_TOKEN": "tok-1", "AGENTSEC_DELAY": "0"}):
+            self.cs.hook_worker_permission_alert("claude-perm")
+        self.assertEqual(len(alerts), 1)
+        reg = self.cs.read_registry()[1]["claude-perm"]
+        self.assertEqual(reg["status"], "WAITING_PERMISSION")
+        self.assertNotIn("permission_source", reg)
+
+        # t=STUCK_SECS+10: check_stuck must NOT raise a second alert for the same prompt
+        self.assertEqual(self.cs.check_stuck(now_t=now_t + self.cs.STUCK_SECS + 10), [])
+        self.assertEqual(len(alerts), 1)
 
     def test_check_stuck_skips_interrupted_worker_when_messages_owed_or_user_watching(self):
         self.register_worker("konka-tv", status="PROGRESS")

@@ -466,30 +466,40 @@ class RemoteSessionHost:
             return subprocess.run(argv, **run_kw)
         except subprocess.CalledProcessError:
             # If a stale ControlMaster socket caused an immediate failure, clean it up and retry once.
-            if self.control_path.exists() and not self.check_control():
-                self.close_control()
+            if self.control_path.exists() and not self.check_control(timeout=timeout):
+                self.close_control(timeout=timeout)
                 return subprocess.run(argv, **run_kw)
             raise
 
-    def check_control(self) -> bool:
+    def check_control(self, *, timeout: Optional[float] = None) -> bool:
         """Return True if the SSH ControlMaster connection is alive."""
         if not self.control_path.exists():
             return False
-        res = subprocess.run(
-            [self.ssh_bin, *self._ssh_conn_opts(), "-o", f"ControlPath={self.control_path}",
-             "-O", "check", "--", self.ssh_target],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
-        )
-        return res.returncode == 0
+        ctrl_timeout = min(float(timeout), 5.0) if timeout is not None else 5.0
+        try:
+            res = subprocess.run(
+                [self.ssh_bin, *self._ssh_conn_opts(), "-o", f"ControlPath={self.control_path}",
+                 "-O", "check", "--", self.ssh_target],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
+                timeout=ctrl_timeout,
+            )
+            return res.returncode == 0
+        except (subprocess.TimeoutExpired, OSError):
+            return False
 
-    def close_control(self) -> None:
+    def close_control(self, *, timeout: Optional[float] = None) -> None:
         """Gracefully close the SSH ControlMaster connection and remove any stale socket."""
         if self.control_path.exists():
-            subprocess.run(
-                [self.ssh_bin, *self._ssh_conn_opts(), "-o", f"ControlPath={self.control_path}",
-                 "-O", "exit", "--", self.ssh_target],
-                stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
-            )
+            ctrl_timeout = min(float(timeout), 5.0) if timeout is not None else 5.0
+            try:
+                subprocess.run(
+                    [self.ssh_bin, *self._ssh_conn_opts(), "-o", f"ControlPath={self.control_path}",
+                     "-O", "exit", "--", self.ssh_target],
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
+                    timeout=ctrl_timeout,
+                )
+            except (subprocess.TimeoutExpired, OSError):
+                pass
             try:
                 self.control_path.unlink(missing_ok=True)
             except OSError:
@@ -501,9 +511,19 @@ class RemoteSessionHost:
         stdin_text: Optional[str] = None,
         check: bool = True,
         timeout: Optional[float] = None,
+        raise_on_ssh_error: bool = True,
     ) -> str:
         remote_cmd = "tmux " + " ".join(shlex.quote(str(a)) for a in args)
         res = self.run_remote(remote_cmd, stdin_text=stdin_text, check=check, timeout=timeout)
+        if raise_on_ssh_error and res.returncode == 255:
+            if self.control_path.exists() and not self.check_control(timeout=timeout):
+                self.close_control(timeout=timeout)
+                res = self.run_remote(remote_cmd, stdin_text=stdin_text, check=check, timeout=timeout)
+            if res.returncode == 255:
+                cmd_args = res.args if getattr(res, "args", None) is not None else [self.ssh_bin, self.ssh_target, remote_cmd]
+                raise subprocess.CalledProcessError(
+                    res.returncode, cmd_args, output=res.stdout, stderr=res.stderr,
+                )
         return res.stdout
 
     def remote_home(self) -> str:
@@ -591,11 +611,17 @@ class RemoteSessionHost:
         q_name = shlex.quote(str(name))
         q_cwd = shlex.quote(str(cwd))
         q_cmd = shlex.quote(wrapped_cmd)
+        new_win_cmd = (
+            f"tmux new-window -d -t {q_sess_target} -P -F '#{{window_id}}' -n {q_name} -c {q_cwd} {q_cmd}"
+        )
+        new_sess_cmd = (
+            f"tmux new-session -d -s {q_sess} -P -F '#{{window_id}}' -n {q_name} -c {q_cwd} {q_cmd}"
+        )
         remote_script = (
             f"if tmux has-session -t {q_sess_eq} 2>/dev/null; then "
-            f"win=$(tmux new-window -d -t {q_sess_target} -P -F '#{{window_id}}' -n {q_name} -c {q_cwd} {q_cmd}); "
+            f"win=$({new_win_cmd}) || {{ rc=$?; if ! tmux has-session -t {q_sess_eq} 2>/dev/null; then win=$({new_sess_cmd}); else exit \"$rc\"; fi; }}; "
             f"else "
-            f"win=$(tmux new-session -d -s {q_sess} -P -F '#{{window_id}}' -n {q_name} -c {q_cwd} {q_cmd}); "
+            f"win=$({new_sess_cmd}) || {{ rc=$?; if tmux has-session -t {q_sess_eq} 2>/dev/null; then win=$({new_win_cmd}); else exit \"$rc\"; fi; }}; "
             f"fi || exit $?; "
             # Only now is there a server to hold the option; a no-op when it is already on.
             + self._clipboard_forwarding_script()
@@ -635,9 +661,9 @@ class RemoteSessionHost:
                 time.sleep(submit_delay)
             self.send_key(target, "Enter")
 
-    def send_key(self, handle: TargetLike, key: str) -> None:
-        target = self.resolve_worker_pane(_target_id(handle))
-        self._remote_tmux("send-keys", "-t", target, key, check=False)
+    def send_key(self, handle: TargetLike, key: str, *, timeout: Optional[float] = None) -> None:
+        target = self.resolve_worker_pane(_target_id(handle), timeout=timeout)
+        self._remote_tmux("send-keys", "-t", target, key, check=True, timeout=timeout)
 
     def capture_screen(
         self,
@@ -658,7 +684,7 @@ class RemoteSessionHost:
     def focus(self, handle: TargetLike) -> None:
         tid = _target_id(handle)
         if tid:
-            self._remote_tmux("select-window", "-t", tid, check=False)
+            self._remote_tmux("select-window", "-t", tid, check=False, raise_on_ssh_error=False)
 
     def attach_command(self, handle: TargetLike) -> list[str]:
         """Build an interactive `ssh -t` argv that attaches to `handle` via an ephemeral grouped
@@ -683,38 +709,46 @@ class RemoteSessionHost:
             remote_cmd,
         ]
 
-    def is_alive(self, handle: TargetLike) -> bool:
+    def is_alive(self, handle: TargetLike, *, timeout: Optional[float] = None) -> bool:
         tid = _target_id(handle)
         if not tid:
             return False
-        if tid.startswith("%"):
-            out = self._remote_tmux("display-message", "-p", "-t", tid, "#{pane_dead}", check=False).strip()
-            return out == "0"
-        return tid in self.alive_windows()
+        try:
+            if tid.startswith("%"):
+                out = self._remote_tmux(
+                    "display-message", "-p", "-t", tid, "#{pane_dead}",
+                    check=False, timeout=timeout,
+                ).strip()
+                return out == "0"
+            return tid in self.alive_windows(timeout=timeout)
+        except (subprocess.SubprocessError, OSError):
+            return False
 
     def kill(self, handle: TargetLike) -> None:
         tid = _target_id(handle)
         if not tid:
             return
         if tid.startswith("%"):
-            self._remote_tmux("kill-pane", "-t", tid, check=False)
+            self._remote_tmux("kill-pane", "-t", tid, check=False, raise_on_ssh_error=False)
         else:
-            self._remote_tmux("kill-window", "-t", tid, check=False)
+            self._remote_tmux("kill-window", "-t", tid, check=False, raise_on_ssh_error=False)
 
     # ---------- Remote tmux helpers ----------
 
-    def alive_windows(self) -> set[str]:
+    def alive_windows(self, *, timeout: Optional[float] = None) -> set[str]:
         out = self._remote_tmux(
-            "list-windows", "-t", f"={self.remote_session}", "-F", "#{window_id}", check=False
+            "list-windows", "-t", f"={self.remote_session}", "-F", "#{window_id}",
+            check=False, timeout=timeout,
         )
         return set(out.split())
 
-    def resolve_worker_pane(self, target: str) -> str:
+    def resolve_worker_pane(self, target: str, *, timeout: Optional[float] = None) -> str:
         tid = str(target or "")
         if not tid or tid.startswith("%"):
             return tid
         out = self._remote_tmux(
-            "list-panes", "-t", tid, "-F", "#{pane_id}|#{@agentsec-role}|#{pane_index}", check=False
+            "list-panes", "-t", tid, "-F", "#{pane_id}|#{@agentsec-role}|#{pane_index}",
+            check=False, timeout=timeout,
         )
         for line in out.splitlines():
             parts = line.split("|", 2)
