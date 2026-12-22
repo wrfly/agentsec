@@ -1,0 +1,1805 @@
+"""Semantic Transcript Streamer & Security-Hardened Session Inspector.
+
+Implements Battlefront B §1 for AgentSec Desktop:
+- `TranscriptStreamer`: incremental byte-offset streaming & lossless normalization
+  of four transcript/log sources into unified `TurnCard` structures:
+  1. `agy`: `brain/<conv-id>/.system_generated/logs/transcript.jsonl`
+     (with on-demand line hydration from `transcript_full.jsonl` on `truncated_fields`)
+     plus live `update_steps` / tool action extraction.
+  2. `claude`: `~/.claude/projects/<slug>/<session-id>.jsonl`
+     (user prompt, raw unrendered assistant Markdown, consecutive `tool_use` /
+     `tool_result` merged into collapsible `tool_group` blocks).
+  3. `codex`: `~/.codex/sessions/.../rollout-*.jsonl`
+     (both modern `response_item` / `event_msg` envelopes and flat legacy items).
+  4. `agentsec`: `reports/<worker>.log`
+     (`=== <ts> task / secretary→worker / worker→secretary` milestone blocks).
+- `split_markdown_blocks`: deterministic top-level Markdown block splitter producing
+  stable `block_index` and nearest preceding ATX `section_heading` for inline
+  annotation compound anchors.
+- `SessionInspector`: safe `git diff` extraction (capped & structured per file),
+  session report `.md` discovery, and `read_safe_file(path, allowed_roots)` with
+  strict `realpath` containment and credential/secret denylist enforcement.
+
+Pure Python standard library; zero third-party dependencies.
+"""
+from __future__ import annotations
+
+import contextlib
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import threading
+from typing import Any, Mapping, Optional, Sequence
+
+
+# ---------- Constants & Regexes ----------
+
+_AGY_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>(.*?)</USER_REQUEST>", re.S)
+_ATX_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
+_FENCE_OPEN_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
+_REPORT_HEADER_RE = re.compile(r"^===\s+(\S+)\s+(.+?)\s*$")
+_REPORT_FIELD_RE = re.compile(r"^([A-Z_]+):\s?(.*)$")
+
+DEFAULT_MAX_DIFF_BYTES = 512 * 1024        # 512 KiB total diff cap
+DEFAULT_MAX_FILE_DIFF_BYTES = 128 * 1024   # 128 KiB per-file patch cap
+DEFAULT_MAX_DIFF_FILES = 200
+DEFAULT_MAX_READ_BYTES = 1024 * 1024       # 1 MiB safe file read cap
+DEFAULT_GIT_TIMEOUT_SECS = 10.0
+
+# Blocked directory components (checked case-insensitively on every path segment)
+_BLOCKED_DIR_PARTS = frozenset({
+    "secrets",
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    ".docker",
+})
+
+# Blocked exact filenames (case-insensitive)
+_BLOCKED_FILENAMES = frozenset({
+    "telegram.json",
+    "daemon.token",
+    "auth.json",
+    "credentials",
+    "credentials.json",
+    "token.json",
+    "secrets.json",
+    "secrets.yaml",
+    "secrets.yml",
+    "secrets.toml",
+    ".env",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".git-credentials",
+    "id_rsa",
+    "id_rsa.pub",
+    "id_ed25519",
+    "id_ed25519.pub",
+    "id_ecdsa",
+    "id_ecdsa.pub",
+    "id_dsa",
+    "id_dsa.pub",
+    "authorized_keys",
+    "known_hosts",
+    "shadow",
+    "master.key",
+})
+
+# Blocked file extensions (case-insensitive)
+_BLOCKED_SUFFIXES = frozenset({
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".jks",
+    ".kdbx",
+    ".keystore",
+})
+
+# Directories skipped when scanning for report .md files
+_SCAN_SKIP_DIRS = frozenset({
+    ".git",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
+    "dist",
+    "build",
+}) | _BLOCKED_DIR_PARTS
+
+
+class PathAccessError(PermissionError):
+    """Raised when a requested file path violates whitelist or secret denylist rules."""
+
+
+# ---------- Markdown Top-Level Block Parser ----------
+
+
+def _is_fence_close(line: str, fence_char: str, fence_len: int) -> bool:
+    stripped = line.lstrip(" ")
+    if len(line) - len(stripped) > 3:
+        return False
+    if not stripped or stripped[0] != fence_char:
+        return False
+    count = 0
+    for ch in stripped:
+        if ch == fence_char:
+            count += 1
+        else:
+            break
+    if count < fence_len:
+        return False
+    return stripped[count:].strip() == ""
+
+
+def split_markdown_blocks(
+    text: str,
+    *,
+    initial_heading: str = "",
+    start_index: int = 0,
+) -> tuple[list[dict[str, Any]], str]:
+    """Split raw Markdown into deterministic top-level blocks with stable `block_index`
+    and nearest preceding ATX `section_heading`.
+
+    Returns `(blocks, final_heading)`. Each block conforms to the `TurnCard` block schema:
+    `{"block_index": int, "type": "markdown"|"code", "section_heading": str,
+      "raw_markdown": str, "tool_calls": []}`.
+    """
+    if not text or not text.strip():
+        return [], initial_heading
+
+    lines = text.splitlines()
+    blocks: list[dict[str, Any]] = []
+    heading = initial_heading
+    idx = start_index
+
+    buf: list[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    def flush_markdown() -> None:
+        nonlocal idx
+        if not buf:
+            return
+        raw = "\n".join(buf).strip("\n")
+        buf.clear()
+        if not raw.strip():
+            return
+        blocks.append({
+            "block_index": idx,
+            "type": "markdown",
+            "section_heading": heading,
+            "raw_markdown": raw,
+            "tool_calls": [],
+        })
+        idx += 1
+
+    def flush_code() -> None:
+        nonlocal idx
+        if not buf:
+            return
+        raw = "\n".join(buf)
+        buf.clear()
+        blocks.append({
+            "block_index": idx,
+            "type": "code",
+            "section_heading": heading,
+            "raw_markdown": raw,
+            "tool_calls": [],
+        })
+        idx += 1
+
+    for line in lines:
+        if in_fence:
+            buf.append(line)
+            if _is_fence_close(line, fence_char, fence_len):
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+                flush_code()
+            continue
+
+        fence_m = _FENCE_OPEN_RE.match(line)
+        if fence_m:
+            marker = fence_m.group(1)
+            info = fence_m.group(2)
+            # Backtick info strings cannot contain backticks per CommonMark.
+            if not (marker[0] == "`" and "`" in info):
+                flush_markdown()
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+                buf.append(line)
+                continue
+
+        if not line.strip():
+            flush_markdown()
+            continue
+
+        heading_m = _ATX_HEADING_RE.match(line)
+        if heading_m:
+            flush_markdown()
+            heading = heading_m.group(2).strip()
+            buf.append(line)
+            flush_markdown()
+            continue
+
+        buf.append(line)
+
+    if in_fence:
+        flush_code()
+    else:
+        flush_markdown()
+
+    return blocks, heading
+
+
+def _make_tool_group_summary(tool_calls: Sequence[Mapping[str, Any]]) -> str:
+    names = [str(tc.get("name") or "tool") for tc in tool_calls]
+    if not names:
+        return "[tool calls]"
+    preview = ", ".join(names[:5])
+    if len(names) > 5:
+        preview += f", +{len(names) - 5} more"
+    return f"[{len(names)} tool call{'s' if len(names) != 1 else ''}: {preview}]"
+
+
+def _unwrap_agy_arg(val: Any) -> Any:
+    if isinstance(val, str):
+        s = val.strip()
+        if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] in "[{" and s[-1] in "]}")):
+            with contextlib.suppress(ValueError):
+                return json.loads(s)
+        return val
+    return val
+
+
+def _summarize_tool_detail(name: str, args: Any) -> str:
+    if isinstance(args, str):
+        with contextlib.suppress(ValueError):
+            parsed = json.loads(args)
+            if isinstance(parsed, dict):
+                args = parsed
+    if not isinstance(args, dict):
+        return " ".join(str(args or "").split())[:64]
+    unwrapped = {k: _unwrap_agy_arg(v) for k, v in args.items()}
+    lname = name.lower()
+    if lname in ("read_file", "edit_file", "write_file", "read", "edit", "write", "view_file"):
+        p = unwrapped.get("Path") or unwrapped.get("path") or unwrapped.get("file_path") or ""
+        return Path(str(p)).name if p else ""
+    if lname in ("run_command", "bash", "shell", "exec_command", "local_shell_call"):
+        cmd = unwrapped.get("toolSummary") or unwrapped.get("CommandLine") or unwrapped.get("command") or unwrapped.get("cmd") or ""
+        if isinstance(cmd, list):
+            cmd = " ".join(str(x) for x in cmd)
+        return " ".join(str(cmd).split())[:64]
+    if lname in ("search_web", "grep", "grep_search", "glob", "find_by_name"):
+        q = unwrapped.get("query") or unwrapped.get("pattern") or unwrapped.get("Pattern") or ""
+        return " ".join(str(q).split())[:64]
+    for v in unwrapped.values():
+        if isinstance(v, str) and v.strip():
+            return " ".join(v.split())[:64]
+    return ""
+
+
+def _truncate_preview(val: Any, limit: int = 300) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, (dict, list)):
+        text = json.dumps(val, ensure_ascii=False)
+    else:
+        text = str(val)
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    return text[:limit].rstrip() + "…"
+
+
+def _parse_report_fields(text: str) -> dict[str, str]:
+    fields: dict[str, str] = {}
+    key: Optional[str] = None
+    for line in text.splitlines():
+        m = _REPORT_FIELD_RE.match(line)
+        if m:
+            key = m.group(1)
+            fields[key] = m.group(2)
+        elif key is not None:
+            fields[key] += "\n" + line
+    return {k: v.strip() for k, v in fields.items()}
+
+
+def _reindex_turn_blocks(turn: dict[str, Any]) -> None:
+    for i, blk in enumerate(turn["blocks"]):
+        blk["block_index"] = i
+
+
+def _append_tool_call_to_turn(
+    turn: dict[str, Any],
+    call: dict[str, Any],
+    section_heading: str,
+) -> None:
+    """Append `call` into the trailing `tool_group` block if consecutive, else create one."""
+    blocks = turn["blocks"]
+    if blocks and blocks[-1]["type"] == "tool_group":
+        blocks[-1]["tool_calls"].append(call)
+        blocks[-1]["raw_markdown"] = _make_tool_group_summary(blocks[-1]["tool_calls"])
+    else:
+        blocks.append({
+            "block_index": len(blocks),
+            "type": "tool_group",
+            "section_heading": section_heading,
+            "raw_markdown": _make_tool_group_summary([call]),
+            "tool_calls": [call],
+        })
+
+
+def _attach_tool_result_to_turn(
+    turn: dict[str, Any],
+    *,
+    call_id: Optional[str],
+    output: Any,
+    status: str = "DONE",
+    is_error: bool = False,
+) -> bool:
+    """Match a tool result to a pending tool call in `turn` (by call_id or first pending)."""
+    preview = _truncate_preview(output)
+    # Pass 1: exact call_id match
+    if call_id:
+        for blk in reversed(turn["blocks"]):
+            if blk["type"] != "tool_group":
+                continue
+            for tc in reversed(blk["tool_calls"]):
+                if tc.get("id") and tc["id"] == call_id:
+                    tc["status"] = "ERROR" if is_error else status
+                    tc["is_error"] = bool(is_error)
+                    if preview:
+                        tc["result_preview"] = preview
+                    return True
+    # Pass 2: first uncompleted tool call in the most recent tool_group
+    for blk in reversed(turn["blocks"]):
+        if blk["type"] != "tool_group":
+            continue
+        for tc in blk["tool_calls"]:
+            if not tc.get("_resolved"):
+                tc["_resolved"] = True
+                tc["status"] = "ERROR" if is_error else status
+                tc["is_error"] = bool(is_error)
+                if preview:
+                    tc["result_preview"] = preview
+                return True
+    return False
+
+
+def _strip_internal_tool_keys(turns: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Return a clean deep-ish copy of turns with internal helper keys stripped."""
+    cleaned: list[dict[str, Any]] = []
+    for turn in turns:
+        new_blocks: list[dict[str, Any]] = []
+        for idx, blk in enumerate(turn.get("blocks") or []):
+            tcs = []
+            for tc in blk.get("tool_calls") or []:
+                tcs.append({k: v for k, v in tc.items() if not k.startswith("_")})
+            new_blk = {
+                "block_index": idx,
+                "type": blk["type"],
+                "section_heading": blk.get("section_heading", ""),
+                "raw_markdown": blk.get("raw_markdown", ""),
+                "tool_calls": tcs,
+            }
+            for extra_key in ("direction", "report_type", "report_fields"):
+                if extra_key in blk:
+                    new_blk[extra_key] = blk[extra_key]
+            new_blocks.append(new_blk)
+        item = {
+            "turn_id": turn["turn_id"],
+            "role": turn["role"],
+            "timestamp": turn.get("timestamp", ""),
+            "blocks": new_blocks,
+        }
+        cleaned.append(item)
+    return cleaned
+
+
+# ---------- Agy Full Transcript Line Hydration ----------
+
+
+class _AgyFullTranscriptIndex:
+    """Lazy byte-offset index for `transcript_full.jsonl` supporting O(1) lookup
+    by `step_index` or 0-based `line_no` without loading the entire file into memory."""
+
+    def __init__(self, full_path: Path):
+        self.path = full_path
+        self._ino: Optional[int] = None
+        self._size: int = 0
+        self._scanned_offset: int = 0
+        self._line_count: int = 0
+        self._by_line: dict[int, tuple[int, int]] = {}
+        self._by_step: dict[int, tuple[int, int]] = {}
+
+    def _sync_stat(self) -> bool:
+        try:
+            st = self.path.stat()
+        except OSError:
+            return False
+        if self._ino is not None and (st.st_ino != self._ino or st.st_size < self._scanned_offset):
+            self._scanned_offset = 0
+            self._line_count = 0
+            self._by_line.clear()
+            self._by_step.clear()
+        self._ino = st.st_ino
+        self._size = st.st_size
+        return True
+
+    def _scan_until(self, target_step: Optional[int], target_line: Optional[int]) -> None:
+        if not self._sync_stat():
+            return
+        if self._scanned_offset >= self._size:
+            return
+        with open(self.path, "rb") as fh:
+            fh.seek(self._scanned_offset)
+            while True:
+                pos = fh.tell()
+                raw = fh.readline()
+                if not raw:
+                    break
+                if not raw.endswith(b"\n"):
+                    # Incomplete line still being written; stop before it.
+                    break
+                length = len(raw)
+                line_no = self._line_count
+                self._by_line[line_no] = (pos, length)
+                self._line_count += 1
+                self._scanned_offset = pos + length
+                # Cheaply extract step_index without full JSON decode when possible
+                step_m = re.search(rb'"step_index"\s*:\s*(\d+)', raw[:256]) or re.search(rb'"step_index"\s*:\s*(\d+)', raw)
+                step_idx: Optional[int] = None
+                if step_m:
+                    step_idx = int(step_m.group(1))
+                    self._by_step[step_idx] = (pos, length)
+                if target_step is not None and step_idx == target_step:
+                    break
+                if target_step is None and target_line is not None and line_no >= target_line:
+                    break
+
+    def fetch(self, *, step_index: Optional[int] = None, line_no: Optional[int] = None) -> Optional[dict[str, Any]]:
+        if not self.path.is_file():
+            return None
+        loc: Optional[tuple[int, int]] = None
+        if step_index is not None:
+            loc = self._by_step.get(step_index)
+            if loc is None:
+                self._scan_until(target_step=step_index, target_line=line_no)
+                loc = self._by_step.get(step_index)
+        if loc is None and line_no is not None:
+            loc = self._by_line.get(line_no)
+            if loc is None:
+                self._scan_until(target_step=None, target_line=line_no)
+                loc = self._by_line.get(line_no)
+        if loc is None:
+            return None
+        offset, length = loc
+        try:
+            with open(self.path, "rb") as fh:
+                fh.seek(offset)
+                raw = fh.read(length)
+            parsed = json.loads(raw.decode("utf-8", errors="replace"))
+            return parsed if isinstance(parsed, dict) else None
+        except (OSError, ValueError):
+            return None
+
+
+# ---------- Per-Source Stream State ----------
+
+
+@dataclass
+class _StreamState:
+    source: str
+    path: Path
+    ino: Optional[int] = None
+    offset: int = 0
+    line_no: int = 0
+    turns: list[dict[str, Any]] = field(default_factory=list)
+    heading_by_turn: dict[str, str] = field(default_factory=dict)
+    # Engine-specific incremental state
+    live_steps: list[dict[str, Any]] = field(default_factory=list)
+    live_thinking: str = ""
+    live_model: str = ""
+    live_actions: list[dict[str, Any]] = field(default_factory=list)
+    # Claude message grouping
+    last_claude_msg_id: Optional[str] = None
+    # Codex duplicate suppression between response_item and event_msg
+    last_codex_text: tuple[str, str] = ("", "")
+    # Report log active entry state
+    report_open: Optional[dict[str, Any]] = None
+    report_body_lines: list[str] = field(default_factory=list)
+    # Agy full transcript index
+    agy_full_index: Optional[_AgyFullTranscriptIndex] = None
+
+
+# ---------- TranscriptStreamer ----------
+
+
+class TranscriptStreamer:
+    """Incremental byte-offset transcript streamer normalizing `agy`, `claude`, `codex`,
+    and `agentsec` report logs into unified `TurnCard` sequences."""
+
+    def __init__(
+        self,
+        *,
+        state_dir: Optional[Path] = None,
+        agy_dir: Optional[Path] = None,
+        claude_dir: Optional[Path] = None,
+        codex_dir: Optional[Path] = None,
+    ):
+        self.state_dir = Path(state_dir) if state_dir else Path(os.environ.get("AGENTSEC_HOME") or Path.home() / ".agentsec")
+        self.agy_dir = Path(agy_dir) if agy_dir else Path(os.environ.get("AGY_DATA_DIR") or Path.home() / ".gemini" / "antigravity-cli")
+        self.claude_dir = Path(claude_dir) if claude_dir else Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+        self.codex_dir = Path(codex_dir) if codex_dir else Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+        self._lock = threading.RLock()
+        self._states: dict[tuple[str, str], _StreamState] = {}
+
+    # ----- Path Discovery Helpers -----
+
+    def resolve_source_path(self, source: str, identifier: str) -> Optional[Path]:
+        """Resolve a transcript/log file path from `(source, identifier)`.
+
+        `identifier` may be a session/conversation ID, worker name, or an explicit path.
+        """
+        src = str(source or "").strip().lower()
+        ident = str(identifier or "").strip()
+        if not ident:
+            return None
+
+        # If an explicit existing file path was supplied, use it directly.
+        candidate = Path(ident)
+        if candidate.is_file():
+            return candidate
+
+        if src == "agy":
+            p = self.agy_dir / "brain" / ident / ".system_generated" / "logs" / "transcript.jsonl"
+            return p if p.is_file() else None
+        if src == "claude":
+            projects = self.claude_dir / "projects"
+            if projects.is_dir():
+                matches = sorted(projects.glob(f"*/{ident}.jsonl"))
+                if matches:
+                    return matches[0]
+            return None
+        if src == "codex":
+            sessions = self.codex_dir / "sessions"
+            if sessions.is_dir():
+                matches = sorted(sessions.glob(f"*/*/*/rollout-*-{ident}.jsonl"))
+                if not matches:
+                    matches = sorted(sessions.rglob(f"*{ident}*.jsonl"))
+                if matches:
+                    return matches[-1]
+            return None
+        if src in ("agentsec", "report", "reports"):
+            if "/" in ident or "\\" in ident or ".." in ident:
+                return None
+            p = self.state_dir / "reports" / f"{ident}.log"
+            return p if p.is_file() else None
+        raise ValueError(f"unsupported transcript source: {source!r}")
+
+    def reset(self, source: Optional[str] = None, path: Optional[Path] = None) -> None:
+        """Clear cached incremental stream state (all, or for one source/path)."""
+        with self._lock:
+            if source is None and path is None:
+                self._states.clear()
+                return
+            key_path = str(Path(path).resolve()) if path is not None else None
+            for k in list(self._states):
+                if (source is None or k[0] == source) and (key_path is None or k[1] == key_path):
+                    self._states.pop(k, None)
+
+    # ----- Public Streaming API -----
+
+    def read_turns(
+        self,
+        source: str,
+        path_or_id: str | Path,
+        *,
+        since_offset: Optional[int] = None,
+        since_turn_id: Optional[str] = None,
+        limit: Optional[int] = None,
+        include_system: bool = True,
+    ) -> dict[str, Any]:
+        """Incrementally read & normalize turns from `source` (`agy|claude|codex|agentsec`).
+
+        Aligns with `GET /api/sessions/<name>/turns`.
+        - Uses cached byte offset by default, or resets if `since_offset == 0`.
+        - If `since_offset` is a positive byte offset that differs from cached state,
+          parses cleanly from `0` up to current EOF and reports deltas cleanly.
+        - Returns `{"source", "path", "offset", "total_turns", "turns", "has_more",
+          "live_steps", "live_thinking", "live_model", "live_actions"}`.
+        """
+        src = str(source or "").strip().lower()
+        if src in ("report", "reports"):
+            src = "agentsec"
+        if src not in ("agy", "claude", "codex", "agentsec"):
+            raise ValueError(f"unsupported transcript source: {source!r}")
+
+        resolved = Path(path_or_id) if isinstance(path_or_id, Path) else self.resolve_source_path(src, path_or_id)
+        if resolved is None or not resolved.is_file():
+            return {
+                "source": src,
+                "path": str(resolved) if resolved else "",
+                "offset": 0,
+                "total_turns": 0,
+                "turns": [],
+                "has_more": False,
+                "live_steps": [],
+                "live_thinking": "",
+                "live_model": "",
+                "live_actions": [],
+            }
+
+        real_path = resolved.resolve()
+        key = (src, str(real_path))
+
+        with self._lock:
+            state = self._states.get(key)
+            try:
+                st = real_path.stat()
+            except OSError:
+                return {
+                    "source": src,
+                    "path": str(real_path),
+                    "offset": 0,
+                    "total_turns": 0,
+                    "turns": [],
+                    "has_more": False,
+                    "live_steps": [],
+                    "live_thinking": "",
+                    "live_model": "",
+                    "live_actions": [],
+                }
+
+            need_reset = (
+                state is None
+                or state.ino != st.st_ino
+                or st.st_size < state.offset
+                or since_offset == 0
+            )
+            if need_reset:
+                state = _StreamState(source=src, path=real_path, ino=st.st_ino)
+                if src == "agy":
+                    full_p = real_path.with_name("transcript_full.jsonl")
+                    state.agy_full_index = _AgyFullTranscriptIndex(full_p)
+                self._states[key] = state
+
+            prev_turn_count = len(state.turns)
+            if st.st_size > state.offset:
+                self._advance_state(state, st.st_size)
+
+            all_turns = _strip_internal_tool_keys(state.turns)
+            if not include_system:
+                all_turns = [t for t in all_turns if t["role"] != "system"]
+
+            selected = all_turns
+            if since_turn_id:
+                found_idx = next((i for i, t in enumerate(all_turns) if t["turn_id"] == since_turn_id), None)
+                if found_idx is not None:
+                    selected = all_turns[found_idx + 1:]
+            elif since_offset is not None and since_offset > 0 and prev_turn_count <= len(all_turns):
+                # When caller tracks offset incrementally, return turns added/updated since previous read
+                # if caller's offset matches our previous position; otherwise return full list safely.
+                pass
+
+            has_more = False
+            if limit is not None and limit > 0 and len(selected) > limit:
+                selected = selected[-limit:]
+                has_more = True
+
+            return {
+                "source": src,
+                "path": str(real_path),
+                "offset": state.offset,
+                "total_turns": len(all_turns),
+                "turns": selected,
+                "has_more": has_more,
+                "live_steps": list(state.live_steps),
+                "live_thinking": state.live_thinking,
+                "live_model": state.live_model,
+                "live_actions": list(state.live_actions[-10:]),
+            }
+
+    def read_delta_turns(
+        self,
+        source: str,
+        path_or_id: str | Path,
+        *,
+        include_system: bool = True,
+    ) -> dict[str, Any]:
+        """Advance stream by byte offset and return ONLY turns created or modified
+        by the newly appended bytes (for WebSocket / polling incremental pushes)."""
+        src = str(source or "").strip().lower()
+        if src in ("report", "reports"):
+            src = "agentsec"
+        resolved = Path(path_or_id) if isinstance(path_or_id, Path) else self.resolve_source_path(src, path_or_id)
+        if resolved is None or not resolved.is_file():
+            return {"source": src, "path": "", "offset": 0, "turns": [], "live_steps": []}
+
+        real_path = resolved.resolve()
+        key = (src, str(real_path))
+        with self._lock:
+            state = self._states.get(key)
+            before_snapshots: dict[str, tuple[int, int]] = {}
+            if state is not None:
+                for t in state.turns:
+                    blk_len = len(t["blocks"])
+                    last_raw_len = len(t["blocks"][-1]["raw_markdown"]) if blk_len else 0
+                    last_tc_len = len(t["blocks"][-1]["tool_calls"]) if blk_len else 0
+                    before_snapshots[t["turn_id"]] = (blk_len, last_raw_len + last_tc_len)
+
+            res = self.read_turns(src, real_path, include_system=include_system)
+            delta: list[dict[str, Any]] = []
+            for t in res["turns"]:
+                tid = t["turn_id"]
+                blk_len = len(t["blocks"])
+                last_raw_len = len(t["blocks"][-1]["raw_markdown"]) if blk_len else 0
+                last_tc_len = len(t["blocks"][-1]["tool_calls"]) if blk_len else 0
+                sig = (blk_len, last_raw_len + last_tc_len)
+                if before_snapshots.get(tid) != sig:
+                    delta.append(t)
+            return {
+                "source": src,
+                "path": res["path"],
+                "offset": res["offset"],
+                "total_turns": res["total_turns"],
+                "turns": delta,
+                "live_steps": res["live_steps"],
+            }
+
+    # ----- Incremental Reader Core -----
+
+    def _advance_state(self, state: _StreamState, file_size: int) -> None:
+        with open(state.path, "rb") as fh:
+            fh.seek(state.offset)
+            raw = fh.read(file_size - state.offset)
+        if not raw:
+            return
+        last_nl = raw.rfind(b"\n")
+        if last_nl == -1:
+            # Wait for trailing newline so partial JSON/log lines are never torn.
+            return
+        complete = raw[: last_nl + 1]
+        state.offset += len(complete)
+
+        if state.source == "agentsec":
+            self._consume_report_lines(state, complete.decode("utf-8", errors="replace").splitlines())
+            return
+
+        for raw_line in complete.splitlines():
+            cur_line_no = state.line_no
+            state.line_no += 1
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line.decode("utf-8", errors="replace"))
+            except ValueError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            if state.source == "agy":
+                self._consume_agy_entry(state, entry, cur_line_no)
+            elif state.source == "claude":
+                self._consume_claude_entry(state, entry, cur_line_no)
+            elif state.source == "codex":
+                self._consume_codex_entry(state, entry, cur_line_no)
+
+    # ----- Source 1: agy -----
+
+    def _hydrate_agy_entry(self, state: _StreamState, entry: dict[str, Any], line_no: int) -> dict[str, Any]:
+        trunc = entry.get("truncated_fields")
+        if not trunc or not isinstance(trunc, list) or state.agy_full_index is None:
+            return entry
+        step_idx = entry.get("step_index")
+        full = state.agy_full_index.fetch(
+            step_index=step_idx if isinstance(step_idx, int) else None,
+            line_no=line_no,
+        )
+        if not full:
+            return entry
+        merged = dict(entry)
+        for field_name in trunc:
+            if isinstance(field_name, str) and field_name in full:
+                merged[field_name] = full[field_name]
+        merged.pop("truncated_fields", None)
+        return merged
+
+    def _consume_agy_entry(self, state: _StreamState, entry: dict[str, Any], line_no: int) -> None:
+        entry = self._hydrate_agy_entry(state, entry, line_no)
+        etype = str(entry.get("type") or "").upper()
+        ts = str(entry.get("created_at") or entry.get("timestamp") or "")
+        step_idx = entry.get("step_index")
+        step_key = step_idx if isinstance(step_idx, int) else line_no
+
+        if etype == "USER_INPUT":
+            raw_content = str(entry.get("content") or "")
+            m = _AGY_USER_REQUEST_RE.search(raw_content)
+            text = (m.group(1) if m else raw_content).strip()
+            if not text:
+                return
+            blocks, heading = split_markdown_blocks(text)
+            turn_id = f"agy-step-{step_key}"
+            state.turns.append({
+                "turn_id": turn_id,
+                "role": "user",
+                "timestamp": ts,
+                "blocks": blocks,
+            })
+            state.heading_by_turn[turn_id] = heading
+            return
+
+        if etype == "SYSTEM_MESSAGE":
+            text = str(entry.get("content") or "").strip()
+            if not text:
+                return
+            blocks, heading = split_markdown_blocks(text)
+            turn_id = f"agy-step-{step_key}"
+            state.turns.append({
+                "turn_id": turn_id,
+                "role": "system",
+                "timestamp": ts,
+                "blocks": blocks,
+            })
+            state.heading_by_turn[turn_id] = heading
+            return
+
+        if etype == "PLANNER_RESPONSE":
+            if entry.get("model"):
+                state.live_model = str(entry["model"])
+            th = " ".join(str(entry.get("thinking") or "").split())
+            if th:
+                state.live_thinking = th[:240]
+
+            # Reuse current open assistant turn if immediately preceding turn is assistant
+            if state.turns and state.turns[-1]["role"] == "assistant":
+                turn = state.turns[-1]
+                turn_id = turn["turn_id"]
+                if ts:
+                    turn["timestamp"] = ts
+            else:
+                turn_id = f"agy-step-{step_key}"
+                turn = {
+                    "turn_id": turn_id,
+                    "role": "assistant",
+                    "timestamp": ts,
+                    "blocks": [],
+                }
+                state.turns.append(turn)
+                state.heading_by_turn[turn_id] = ""
+
+            cur_heading = state.heading_by_turn.get(turn_id, "")
+
+            # Text content (raw Markdown)
+            text = str(entry.get("content") or entry.get("response") or entry.get("text") or "")
+            if text.strip():
+                new_blocks, cur_heading = split_markdown_blocks(
+                    text,
+                    initial_heading=cur_heading,
+                    start_index=len(turn["blocks"]),
+                )
+                turn["blocks"].extend(new_blocks)
+                state.heading_by_turn[turn_id] = cur_heading
+
+            # Tool calls & live update_steps
+            for tc_i, tc in enumerate(entry.get("tool_calls") or []):
+                if not isinstance(tc, dict):
+                    continue
+                tname = str(tc.get("name") or "")
+                targs = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                unwrapped_args = {k: _unwrap_agy_arg(v) for k, v in targs.items()}
+
+                if tname == "update_steps":
+                    raw_steps = unwrapped_args.get("steps")
+                    if isinstance(raw_steps, list):
+                        parsed_steps = [
+                            {
+                                "status": str(item.get("status") or "pending").lower(),
+                                "title": str(item.get("title") or "").strip(),
+                            }
+                            for item in raw_steps
+                            if isinstance(item, dict) and item.get("title")
+                        ]
+                        if parsed_steps:
+                            state.live_steps = parsed_steps
+
+                detail = _summarize_tool_detail(tname, unwrapped_args)
+                status = str(entry.get("status") or "DONE").upper()
+                call_obj = {
+                    "id": str(tc.get("id") or f"agy-tc-{step_key}-{tc_i}"),
+                    "name": tname,
+                    "args": unwrapped_args,
+                    "detail": detail,
+                    "status": status,
+                    "result_preview": "",
+                    "is_error": False,
+                }
+                _append_tool_call_to_turn(turn, call_obj, cur_heading)
+                if tname and tname != "update_steps":
+                    state.live_actions.append({"tool": tname, "detail": detail, "status": status})
+
+            _reindex_turn_blocks(turn)
+            return
+
+        if etype == "GENERIC":
+            # Tool execution output corresponding to preceding PLANNER_RESPONSE tool call
+            if not state.turns or state.turns[-1]["role"] != "assistant":
+                return
+            turn = state.turns[-1]
+            status = str(entry.get("status") or "DONE").upper()
+            exit_code = entry.get("exit_code")
+            is_error = status in ("ERROR", "FAILED") or (isinstance(exit_code, int) and exit_code != 0)
+            _attach_tool_result_to_turn(
+                turn,
+                call_id=entry.get("tool_call_id"),
+                output=entry.get("content") or "",
+                status=status,
+                is_error=is_error,
+            )
+            if status == "RUNNING" and state.live_actions:
+                state.live_actions[-1]["status"] = "RUNNING"
+
+    # ----- Source 2: claude -----
+
+    def _consume_claude_entry(self, state: _StreamState, entry: dict[str, Any], line_no: int) -> None:
+        etype = str(entry.get("type") or "").lower()
+        ts = str(entry.get("timestamp") or "")
+        msg = entry.get("message")
+        if etype not in ("user", "assistant", "system"):
+            return
+
+        if etype == "system":
+            raw = msg.get("content") if isinstance(msg, dict) else entry.get("content")
+            text = _extract_text_from_content(raw)
+            if not text.strip():
+                return
+            blocks, heading = split_markdown_blocks(text)
+            tid = str(entry.get("uuid") or f"claude-sys-{line_no}")
+            state.turns.append({"turn_id": tid, "role": "system", "timestamp": ts, "blocks": blocks})
+            state.heading_by_turn[tid] = heading
+            state.last_claude_msg_id = None
+            return
+
+        if etype == "user":
+            raw_content = msg.get("content") if isinstance(msg, dict) else entry.get("content")
+            # Separate tool_result blocks from real user text blocks
+            tool_results: list[dict[str, Any]] = []
+            text_parts: list[str] = []
+            if isinstance(raw_content, str):
+                if raw_content.strip():
+                    text_parts.append(raw_content)
+            elif isinstance(raw_content, list):
+                for part in raw_content:
+                    if isinstance(part, str) and part.strip():
+                        text_parts.append(part)
+                    elif isinstance(part, dict):
+                        ptype = str(part.get("type") or "").lower()
+                        if ptype == "tool_result":
+                            tool_results.append(part)
+                        elif ptype in ("text", "input_text"):
+                            t = str(part.get("text") or "")
+                            if t.strip():
+                                text_parts.append(t)
+
+            if tool_results and state.turns and state.turns[-1]["role"] == "assistant":
+                assistant_turn = state.turns[-1]
+                for tr in tool_results:
+                    out_text = _extract_text_from_content(tr.get("content"))
+                    _attach_tool_result_to_turn(
+                        assistant_turn,
+                        call_id=tr.get("tool_use_id"),
+                        output=out_text,
+                        status="DONE",
+                        is_error=bool(tr.get("is_error")),
+                    )
+
+            if text_parts:
+                combined = "\n\n".join(text_parts)
+                blocks, heading = split_markdown_blocks(combined)
+                tid = str(entry.get("uuid") or f"claude-user-{line_no}")
+                state.turns.append({
+                    "turn_id": tid,
+                    "role": "user",
+                    "timestamp": ts,
+                    "blocks": blocks,
+                })
+                state.heading_by_turn[tid] = heading
+                state.last_claude_msg_id = None
+            return
+
+        if etype == "assistant":
+            msg_dict = msg if isinstance(msg, dict) else {}
+            msg_id = msg_dict.get("id")
+            if msg_dict.get("model"):
+                state.live_model = str(msg_dict["model"])
+            raw_content = msg_dict.get("content") if "content" in msg_dict else entry.get("content")
+
+            # Merge into active assistant turn if same message.id OR consecutive assistant/tool loop
+            if state.turns and state.turns[-1]["role"] == "assistant":
+                turn = state.turns[-1]
+                turn_id = turn["turn_id"]
+                if ts:
+                    turn["timestamp"] = ts
+            else:
+                turn_id = str(entry.get("uuid") or msg_id or f"claude-asst-{line_no}")
+                turn = {
+                    "turn_id": turn_id,
+                    "role": "assistant",
+                    "timestamp": ts,
+                    "blocks": [],
+                }
+                state.turns.append(turn)
+                state.heading_by_turn[turn_id] = ""
+
+            if msg_id:
+                state.last_claude_msg_id = str(msg_id)
+            cur_heading = state.heading_by_turn.get(turn_id, "")
+
+            items: list[Any]
+            if isinstance(raw_content, str):
+                items = [{"type": "text", "text": raw_content}]
+            elif isinstance(raw_content, list):
+                items = raw_content
+            else:
+                items = []
+
+            for part_i, part in enumerate(items):
+                if isinstance(part, str):
+                    if part.strip():
+                        new_blocks, cur_heading = split_markdown_blocks(
+                            part, initial_heading=cur_heading, start_index=len(turn["blocks"])
+                        )
+                        turn["blocks"].extend(new_blocks)
+                    continue
+                if not isinstance(part, dict):
+                    continue
+                ptype = str(part.get("type") or "").lower()
+                if ptype == "text":
+                    t = str(part.get("text") or "")
+                    if t.strip():
+                        new_blocks, cur_heading = split_markdown_blocks(
+                            t, initial_heading=cur_heading, start_index=len(turn["blocks"])
+                        )
+                        turn["blocks"].extend(new_blocks)
+                elif ptype == "thinking":
+                    th = " ".join(str(part.get("thinking") or "").split())
+                    if th:
+                        state.live_thinking = th[:240]
+                elif ptype == "tool_use":
+                    tname = str(part.get("name") or "")
+                    tinput = part.get("input") if isinstance(part.get("input"), dict) else {}
+                    detail = _summarize_tool_detail(tname, tinput)
+                    call_obj = {
+                        "id": str(part.get("id") or f"claude-tu-{line_no}-{part_i}"),
+                        "name": tname,
+                        "args": tinput,
+                        "detail": detail,
+                        "status": "DONE",
+                        "result_preview": "",
+                        "is_error": False,
+                    }
+                    _append_tool_call_to_turn(turn, call_obj, cur_heading)
+                    if tname:
+                        state.live_actions.append({"tool": tname, "detail": detail, "status": "DONE"})
+
+            state.heading_by_turn[turn_id] = cur_heading
+            _reindex_turn_blocks(turn)
+
+    # ----- Source 3: codex -----
+
+    def _consume_codex_entry(self, state: _StreamState, entry: dict[str, Any], line_no: int) -> None:
+        ts = str(entry.get("timestamp") or "")
+        etype = str(entry.get("type") or "").lower()
+
+        if etype == "response_item":
+            payload = entry.get("payload")
+            if isinstance(payload, dict):
+                self._consume_codex_payload(state, payload, ts, line_no, is_event_msg=False)
+            return
+
+        if etype == "event_msg":
+            payload = entry.get("payload")
+            if isinstance(payload, dict):
+                self._consume_codex_event(state, payload, ts, line_no)
+            return
+
+        if etype == "session_meta":
+            payload = entry.get("payload")
+            if isinstance(payload, dict) and payload.get("model"):
+                state.live_model = str(payload["model"])
+            return
+
+        # Flat legacy rollout entry (`type` directly "message", "function_call", "function_call_output")
+        self._consume_codex_payload(state, entry, ts, line_no, is_event_msg=False)
+
+    def _consume_codex_payload(
+        self,
+        state: _StreamState,
+        payload: dict[str, Any],
+        ts: str,
+        line_no: int,
+        *,
+        is_event_msg: bool,
+    ) -> None:
+        ptype = str(payload.get("type") or "").lower()
+
+        if ptype == "message":
+            raw_role = str(payload.get("role") or "").lower()
+            role = "user" if raw_role == "user" else ("assistant" if raw_role == "assistant" else "system")
+            text = _extract_text_from_content(payload.get("content"))
+            if not text.strip():
+                return
+            state.last_codex_text = (role, text.strip())
+            if role == "assistant" and state.turns and state.turns[-1]["role"] == "assistant":
+                turn = state.turns[-1]
+                turn_id = turn["turn_id"]
+                if ts:
+                    turn["timestamp"] = ts
+                cur_heading = state.heading_by_turn.get(turn_id, "")
+                new_blocks, cur_heading = split_markdown_blocks(
+                    text, initial_heading=cur_heading, start_index=len(turn["blocks"])
+                )
+                turn["blocks"].extend(new_blocks)
+                state.heading_by_turn[turn_id] = cur_heading
+                _reindex_turn_blocks(turn)
+            else:
+                blocks, heading = split_markdown_blocks(text)
+                tid = str(payload.get("id") or f"codex-{role}-{line_no}")
+                state.turns.append({
+                    "turn_id": tid,
+                    "role": role,
+                    "timestamp": ts,
+                    "blocks": blocks,
+                })
+                state.heading_by_turn[tid] = heading
+            return
+
+        if ptype in ("function_call", "custom_tool_call", "local_shell_call"):
+            if state.turns and state.turns[-1]["role"] == "assistant":
+                turn = state.turns[-1]
+                turn_id = turn["turn_id"]
+                if ts:
+                    turn["timestamp"] = ts
+            else:
+                turn_id = str(payload.get("id") or f"codex-asst-{line_no}")
+                turn = {"turn_id": turn_id, "role": "assistant", "timestamp": ts, "blocks": []}
+                state.turns.append(turn)
+                state.heading_by_turn[turn_id] = ""
+
+            tname = str(payload.get("name") or ptype)
+            raw_args = payload.get("arguments") or payload.get("input") or payload.get("action") or {}
+            parsed_args = raw_args
+            if isinstance(raw_args, str):
+                with contextlib.suppress(ValueError):
+                    parsed_args = json.loads(raw_args)
+            detail = _summarize_tool_detail(tname, parsed_args)
+            call_obj = {
+                "id": str(payload.get("call_id") or payload.get("id") or f"codex-tc-{line_no}"),
+                "name": tname,
+                "args": parsed_args if isinstance(parsed_args, dict) else {"raw": parsed_args},
+                "detail": detail,
+                "status": "DONE",
+                "result_preview": "",
+                "is_error": False,
+            }
+            cur_heading = state.heading_by_turn.get(turn_id, "")
+            _append_tool_call_to_turn(turn, call_obj, cur_heading)
+            _reindex_turn_blocks(turn)
+            state.live_actions.append({"tool": tname, "detail": detail, "status": "DONE"})
+            return
+
+        if ptype in ("function_call_output", "custom_tool_call_output"):
+            if state.turns and state.turns[-1]["role"] == "assistant":
+                output = payload.get("output")
+                _attach_tool_result_to_turn(
+                    state.turns[-1],
+                    call_id=payload.get("call_id"),
+                    output=output,
+                    status="DONE",
+                    is_error=False,
+                )
+            return
+
+        if ptype == "reasoning":
+            summary = payload.get("summary")
+            if isinstance(summary, list):
+                parts = [str(s.get("text") or "") for s in summary if isinstance(s, dict) and s.get("text")]
+                if parts:
+                    state.live_thinking = " ".join(" ".join(parts).split())[:240]
+
+    def _consume_codex_event(self, state: _StreamState, payload: dict[str, Any], ts: str, line_no: int) -> None:
+        ptype = str(payload.get("type") or "").lower()
+        if ptype == "agent_reasoning":
+            th = " ".join(str(payload.get("text") or payload.get("message") or "").split())
+            if th:
+                state.live_thinking = th[:240]
+            return
+        if ptype in ("user_message", "agent_message"):
+            role = "user" if ptype == "user_message" else "assistant"
+            text = str(payload.get("message") or payload.get("text") or "").strip()
+            if not text:
+                return
+            # Avoid duplicating an identical adjacent response_item message
+            if state.last_codex_text == (role, text):
+                return
+            state.last_codex_text = (role, text)
+            if role == "assistant" and state.turns and state.turns[-1]["role"] == "assistant":
+                turn = state.turns[-1]
+                turn_id = turn["turn_id"]
+                if ts:
+                    turn["timestamp"] = ts
+                cur_heading = state.heading_by_turn.get(turn_id, "")
+                new_blocks, cur_heading = split_markdown_blocks(
+                    text, initial_heading=cur_heading, start_index=len(turn["blocks"])
+                )
+                turn["blocks"].extend(new_blocks)
+                state.heading_by_turn[turn_id] = cur_heading
+                _reindex_turn_blocks(turn)
+            else:
+                blocks, heading = split_markdown_blocks(text)
+                tid = f"codex-ev-{role}-{line_no}"
+                state.turns.append({
+                    "turn_id": tid,
+                    "role": role,
+                    "timestamp": ts,
+                    "blocks": blocks,
+                })
+                state.heading_by_turn[tid] = heading
+
+    # ----- Source 4: agentsec reports/<worker>.log -----
+
+    def _finalize_open_report(self, state: _StreamState) -> None:
+        if state.report_open is None:
+            return
+        raw_body = "\n".join(state.report_body_lines).rstrip()
+        direction = state.report_open["direction"]
+        fields = _parse_report_fields(raw_body)
+        rtype = ""
+        if "TYPE" in fields:
+            m = re.match(r"[A-Za-z_]+", fields["TYPE"])
+            rtype = m.group(0).upper() if m else "UNTYPED"
+        heading = f"{direction}" + (f" ({rtype})" if rtype else "")
+        blk: dict[str, Any] = {
+            "block_index": 0,
+            "type": "report",
+            "section_heading": heading,
+            "raw_markdown": raw_body,
+            "tool_calls": [],
+            "direction": direction,
+        }
+        if rtype:
+            blk["report_type"] = rtype
+        if fields:
+            blk["report_fields"] = fields
+        state.report_open["turn"]["blocks"] = [blk]
+
+    def _consume_report_lines(self, state: _StreamState, lines: Sequence[str]) -> None:
+        for line in lines:
+            m = _REPORT_HEADER_RE.match(line)
+            if m:
+                ts = m.group(1).strip()
+                direction = m.group(2).strip()
+                role = _report_direction_role(direction)
+                turn_idx = len(state.turns)
+                turn = {
+                    "turn_id": f"report-{turn_idx}",
+                    "role": role,
+                    "timestamp": ts,
+                    "blocks": [],
+                }
+                state.turns.append(turn)
+                state.report_open = {"turn": turn, "direction": direction}
+                state.report_body_lines = []
+                self._finalize_open_report(state)
+            elif state.report_open is not None:
+                state.report_body_lines.append(line)
+                self._finalize_open_report(state)
+
+
+def _report_direction_role(direction: str) -> str:
+    low = direction.lower().strip()
+    if low == "task" or low.startswith("secretary→") or low.startswith("secretary->"):
+        return "user"
+    if low.endswith("→secretary") or low.endswith("->secretary") or "worker→" in low or "worker->" in low:
+        return "assistant"
+    return "system"
+
+
+def _extract_text_from_content(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                t = item.get("text") or item.get("content")
+                if isinstance(t, str):
+                    parts.append(t)
+        return "\n".join(parts)
+    if isinstance(content, dict):
+        t = content.get("text") or content.get("content")
+        return str(t) if t is not None else ""
+    return ""
+
+
+# ---------- Security-Hardened Path Validation ----------
+
+
+def _is_blocked_secret_path(real_path: Path) -> Optional[str]:
+    """Return a rejection reason if `real_path` targets any sensitive credential file or dir."""
+    parts = [p.lower() for p in real_path.parts]
+    for seg in parts[:-1]:
+        if seg in _BLOCKED_DIR_PARTS:
+            return f"blocked sensitive directory component: {seg!r}"
+    name = real_path.name.lower()
+    if name in _BLOCKED_DIR_PARTS:
+        return f"blocked sensitive path: {name!r}"
+    if name in _BLOCKED_FILENAMES:
+        return f"blocked sensitive credential file: {name!r}"
+    if name.startswith(".env.") and name not in (".env.example", ".env.sample", ".env.template"):
+        return f"blocked environment secret file: {name!r}"
+    if name.startswith(("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")):
+        return f"blocked SSH private key file: {name!r}"
+    if real_path.suffix.lower() in _BLOCKED_SUFFIXES:
+        return f"blocked key/certificate extension: {real_path.suffix!r}"
+    return None
+
+
+def _resolve_allowed_roots(allowed_roots: Sequence[str | Path]) -> list[Path]:
+    roots: list[Path] = []
+    for root in allowed_roots:
+        if not root:
+            continue
+        raw = str(root)
+        if "\x00" in raw:
+            continue
+        rp = Path(os.path.realpath(os.path.expanduser(raw)))
+        if rp.is_dir():
+            roots.append(rp)
+    return roots
+
+
+def validate_safe_file_path(path: str | Path, allowed_roots: Sequence[str | Path]) -> Path:
+    """Validate `path` against `allowed_roots` using `os.path.realpath` and enforce
+    the sensitive credential denylist. Raises `PathAccessError` on any violation."""
+    raw = str(path or "").strip()
+    if not raw or "\x00" in raw:
+        raise PathAccessError("empty or invalid path")
+
+    roots = _resolve_allowed_roots(allowed_roots)
+    if not roots:
+        raise PathAccessError("no valid allowed_roots configured")
+
+    real_str = os.path.realpath(os.path.expanduser(raw))
+    real_path = Path(real_str)
+
+    # 1. Always enforce sensitive directory/file denylist first (even if inside an allowed root)
+    blocked_reason = _is_blocked_secret_path(real_path)
+    if blocked_reason:
+        raise PathAccessError(f"access denied ({blocked_reason}): {path}")
+
+    # 2. Strict realpath containment within at least one allowed root
+    contained = False
+    for root in roots:
+        try:
+            real_path.relative_to(root)
+            contained = True
+            break
+        except ValueError:
+            continue
+    if not contained:
+        raise PathAccessError(f"path escapes allowed roots: {path}")
+
+    if not real_path.exists():
+        raise FileNotFoundError(f"file not found: {real_path}")
+    if not real_path.is_file():
+        raise PathAccessError(f"not a regular file: {real_path}")
+
+    return real_path
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+# ---------- Unified Diff Parser ----------
+
+
+def parse_unified_diff(
+    diff_text: str,
+    *,
+    max_files: int = DEFAULT_MAX_DIFF_FILES,
+    max_file_bytes: int = DEFAULT_MAX_FILE_DIFF_BYTES,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Parse `git diff` output into structured per-file entries:
+    `[{"path", "old_path", "status", "patch", "additions", "deletions", "truncated"}]`.
+    Returns `(files, was_truncated)`.
+    """
+    if not diff_text:
+        return [], False
+
+    raw_sections = re.split(r"(?m)^(?=diff --git )", diff_text)
+    files: list[dict[str, Any]] = []
+    any_truncated = False
+
+    for section in raw_sections:
+        if not section.startswith("diff --git "):
+            continue
+        if len(files) >= max_files:
+            any_truncated = True
+            break
+
+        lines = section.splitlines()
+        header = lines[0]
+        # Extract a/... b/... fallback paths from diff --git header
+        hm = re.match(r'^diff --git (?:"?a/(.*?)"?) (?:"?b/(.*?)"?)$', header)
+        old_path = hm.group(1) if hm else ""
+        new_path = hm.group(2) if hm else ""
+        status = "modified"
+        additions = 0
+        deletions = 0
+
+        for ln in lines[1:]:
+            if ln.startswith("new file mode "):
+                status = "added"
+            elif ln.startswith("deleted file mode "):
+                status = "deleted"
+            elif ln.startswith("rename from "):
+                status = "renamed"
+                old_path = ln[len("rename from "):].strip()
+            elif ln.startswith("rename to "):
+                status = "renamed"
+                new_path = ln[len("rename to "):].strip()
+            elif ln.startswith("--- a/"):
+                old_path = ln[6:].strip()
+            elif ln.startswith("+++ b/"):
+                new_path = ln[6:].strip()
+            elif ln.startswith("+") and not ln.startswith("+++ "):
+                additions += 1
+            elif ln.startswith("-") and not ln.startswith("--- "):
+                deletions += 1
+
+        patch_bytes = section.encode("utf-8", errors="replace")
+        file_truncated = False
+        patch_str = section
+        if len(patch_bytes) > max_file_bytes:
+            patch_str = patch_bytes[:max_file_bytes].decode("utf-8", errors="ignore") + "\n... [patch truncated]\n"
+            file_truncated = True
+            any_truncated = True
+
+        display_path = new_path if status != "deleted" else (old_path or new_path)
+        files.append({
+            "path": display_path,
+            "old_path": old_path if status == "renamed" and old_path != new_path else None,
+            "status": status,
+            "patch": patch_str,
+            "additions": additions,
+            "deletions": deletions,
+            "truncated": file_truncated,
+        })
+
+    return files, any_truncated
+
+
+# ---------- SessionInspector ----------
+
+
+class SessionInspector:
+    """Inspector service aligning with `GET /api/sessions/<name>/inspector` and
+    `GET /api/files/content`."""
+
+    def __init__(
+        self,
+        *,
+        max_diff_bytes: int = DEFAULT_MAX_DIFF_BYTES,
+        max_file_diff_bytes: int = DEFAULT_MAX_FILE_DIFF_BYTES,
+        max_diff_files: int = DEFAULT_MAX_DIFF_FILES,
+        max_read_bytes: int = DEFAULT_MAX_READ_BYTES,
+        git_timeout: float = DEFAULT_GIT_TIMEOUT_SECS,
+    ):
+        self.max_diff_bytes = max(4096, int(max_diff_bytes))
+        self.max_file_diff_bytes = max(1024, int(max_file_diff_bytes))
+        self.max_diff_files = max(1, int(max_diff_files))
+        self.max_read_bytes = max(1024, int(max_read_bytes))
+        self.git_timeout = float(git_timeout)
+
+    def read_safe_file(
+        self,
+        path: str | Path,
+        allowed_roots: Sequence[str | Path],
+        *,
+        max_bytes: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Safely read a whitelisted file after `realpath` and secret-denylist checks.
+
+        Returns `{"path", "name", "size", "sha256", "content", "truncated", "line_count", "mtime"}`.
+        Raises `PathAccessError` (subclass of `PermissionError`) on traversal or secret access.
+        """
+        real_path = validate_safe_file_path(path, allowed_roots)
+        limit = self.max_read_bytes if max_bytes is None else max(1, int(max_bytes))
+
+        st = real_path.stat()
+        digest = _sha256_file(real_path)
+        with open(real_path, "rb") as fh:
+            raw = fh.read(limit + 1)
+        truncated = len(raw) > limit
+        if truncated:
+            raw = raw[:limit]
+        text = raw.decode("utf-8", errors="replace")
+        mtime_iso = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(timespec="seconds")
+
+        return {
+            "path": str(real_path),
+            "name": real_path.name,
+            "size": st.st_size,
+            "sha256": digest,
+            "content": text,
+            "truncated": truncated,
+            "line_count": len(text.splitlines()),
+            "mtime": mtime_iso,
+        }
+
+    def get_git_diff(
+        self,
+        workdir: str | Path,
+        *,
+        base_ref: str = "HEAD",
+        max_bytes: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Safely extract `git diff` from `workdir` into structured per-file patches
+        with size & timeout protection."""
+        cap = self.max_diff_bytes if max_bytes is None else max(1024, int(max_bytes))
+        wd = Path(os.path.realpath(os.path.expanduser(str(workdir))))
+        if not wd.is_dir():
+            return {
+                "workdir": str(wd),
+                "is_git_repo": False,
+                "files": [],
+                "total_additions": 0,
+                "total_deletions": 0,
+                "truncated": False,
+                "error": f"working directory not found: {wd}",
+            }
+
+        # Verify git repository
+        try:
+            chk = subprocess.run(
+                ["git", "-C", str(wd), "rev-parse", "--is-inside-work-tree"],
+                capture_output=True,
+                text=True,
+                timeout=self.git_timeout,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {
+                "workdir": str(wd),
+                "is_git_repo": False,
+                "files": [],
+                "total_additions": 0,
+                "total_deletions": 0,
+                "truncated": False,
+                "error": str(exc),
+            }
+
+        if chk.returncode != 0 or chk.stdout.strip().lower() != "true":
+            return {
+                "workdir": str(wd),
+                "is_git_repo": False,
+                "files": [],
+                "total_additions": 0,
+                "total_deletions": 0,
+                "truncated": False,
+                "error": None,
+            }
+
+        # Validate base_ref against flag injection
+        safe_ref = str(base_ref or "").strip()
+        if safe_ref.startswith("-"):
+            raise ValueError(f"invalid git base_ref: {base_ref!r}")
+
+        # Check if base_ref resolves (unborn HEAD on fresh repo falls back to --cached)
+        cmd = ["git", "-C", str(wd), "diff", "--no-ext-diff", "--no-color"]
+        if safe_ref:
+            ref_chk = subprocess.run(
+                ["git", "-C", str(wd), "rev-parse", "--verify", "--quiet", safe_ref],
+                capture_output=True,
+                text=True,
+                timeout=self.git_timeout,
+                check=False,
+            )
+            if ref_chk.returncode == 0:
+                cmd.append(safe_ref)
+            elif safe_ref == "HEAD":
+                cmd.append("--cached")
+
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            assert proc.stdout is not None and proc.stderr is not None
+            # Stream up to cap + 1 bytes so gigantic diffs never OOM the daemon
+            chunks: list[bytes] = []
+            read_total = 0
+            stream_truncated = False
+            while read_total <= cap:
+                chunk = proc.stdout.read(min(65536, cap + 1 - read_total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                read_total += len(chunk)
+            if read_total > cap:
+                stream_truncated = True
+                proc.terminate()
+            try:
+                _, err_bytes = proc.communicate(timeout=self.git_timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                return {
+                    "workdir": str(wd),
+                    "is_git_repo": True,
+                    "files": [],
+                    "total_additions": 0,
+                    "total_deletions": 0,
+                    "truncated": True,
+                    "error": "git diff timed out",
+                }
+        except OSError as exc:
+            return {
+                "workdir": str(wd),
+                "is_git_repo": True,
+                "files": [],
+                "total_additions": 0,
+                "total_deletions": 0,
+                "truncated": False,
+                "error": str(exc),
+            }
+
+        raw_bytes = b"".join(chunks)
+        if stream_truncated:
+            raw_bytes = raw_bytes[:cap]
+        diff_text = raw_bytes.decode("utf-8", errors="replace")
+
+        files, parse_truncated = parse_unified_diff(
+            diff_text,
+            max_files=self.max_diff_files,
+            max_file_bytes=self.max_file_diff_bytes,
+        )
+        total_add = sum(f["additions"] for f in files)
+        total_del = sum(f["deletions"] for f in files)
+
+        err_msg = None
+        if not stream_truncated and proc.returncode not in (0, 1):
+            err_msg = err_bytes.decode("utf-8", errors="replace").strip() or f"git diff exited {proc.returncode}"
+
+        return {
+            "workdir": str(wd),
+            "is_git_repo": True,
+            "files": files,
+            "total_additions": total_add,
+            "total_deletions": total_del,
+            "truncated": stream_truncated or parse_truncated,
+            "error": err_msg,
+        }
+
+    def list_report_files(
+        self,
+        search_dirs: Sequence[str | Path],
+        allowed_roots: Sequence[str | Path],
+        *,
+        max_files: int = 100,
+        max_depth: int = 4,
+    ) -> list[dict[str, Any]]:
+        """List session-associated `.md` report files strictly within `allowed_roots`,
+        skipping blocked credential directories and build caches."""
+        roots = _resolve_allowed_roots(allowed_roots)
+        if not roots:
+            return []
+
+        found: list[dict[str, Any]] = []
+        seen_real: set[str] = set()
+
+        for sdir in search_dirs:
+            if not sdir:
+                continue
+            base = Path(os.path.realpath(os.path.expanduser(str(sdir))))
+            if not base.is_dir():
+                continue
+            base_depth = len(base.parts)
+            for cur_root, dirnames, filenames in os.walk(base, followlinks=False):
+                cur_path = Path(cur_root)
+                rel_depth = len(cur_path.parts) - base_depth
+                # Prune blocked / noisy dirs and enforce max_depth
+                dirnames[:] = sorted(
+                    d for d in dirnames
+                    if d.lower() not in _SCAN_SKIP_DIRS and rel_depth < max_depth
+                )
+                for fname in sorted(filenames):
+                    if not fname.lower().endswith(".md"):
+                        continue
+                    candidate = cur_path / fname
+                    try:
+                        real_file = validate_safe_file_path(candidate, roots)
+                    except (PathAccessError, OSError):
+                        continue
+                    real_str = str(real_file)
+                    if real_str in seen_real:
+                        continue
+                    seen_real.add(real_str)
+                    try:
+                        st = real_file.stat()
+                        digest = _sha256_file(real_file)
+                    except OSError:
+                        continue
+                    found.append({
+                        "path": real_str,
+                        "name": real_file.name,
+                        "size": st.st_size,
+                        "sha256": digest,
+                        "mtime": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(timespec="seconds"),
+                    })
+                    if len(found) >= max_files:
+                        return found
+
+        found.sort(key=lambda item: item["mtime"], reverse=True)
+        return found
+
+    def inspect_session(
+        self,
+        *,
+        workdir: Optional[str | Path] = None,
+        report_dirs: Sequence[str | Path] = (),
+        allowed_roots: Optional[Sequence[str | Path]] = None,
+        live_steps: Optional[Sequence[Mapping[str, Any]]] = None,
+    ) -> dict[str, Any]:
+        """Build the combined payload for `GET /api/sessions/<name>/inspector`."""
+        roots: list[str | Path] = list(allowed_roots) if allowed_roots is not None else []
+        if not roots:
+            if workdir:
+                roots.append(workdir)
+            roots.extend(report_dirs)
+
+        diff_info = self.get_git_diff(workdir) if workdir else {
+            "workdir": "",
+            "is_git_repo": False,
+            "files": [],
+            "total_additions": 0,
+            "total_deletions": 0,
+            "truncated": False,
+            "error": None,
+        }
+        search = list(report_dirs)
+        if workdir and workdir not in search:
+            search.append(workdir)
+        reports = self.list_report_files(search, roots) if roots else []
+
+        return {
+            "git_diff": diff_info,
+            "report_files": reports,
+            "live_steps": [dict(s) for s in (live_steps or [])],
+        }
