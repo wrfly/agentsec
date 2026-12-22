@@ -1775,6 +1775,9 @@ class TestAgentSecRemoteIntegration(unittest.TestCase):
         hooks = json.loads((cfg_dir / "hooks.json").read_text())
         self.assertIn("user-hook", hooks)
         self.assertIn("agentsec-worker", hooks)
+        # Lock file name unified with _REMOTE_HOOKS_INSTALLER (.hooks.json.agentsec.lock)
+        self.assertTrue((cfg_dir / ".hooks.json.agentsec.lock").exists())
+        self.assertFalse((cfg_dir / ".hooks.agentsec.lock").exists())
         self.assertIn(paths["bridge_sock"], getattr(host, "_cleaned_socks", set()))
 
         # 3) start_remote_bridge skips the redundant `rm -f bridge.sock` SSH hop
@@ -1800,6 +1803,44 @@ class TestAgentSecRemoteIntegration(unittest.TestCase):
                 mock.patch("core.remote_bridge.time.sleep"):
             start_remote_bridge(self.home, REPO / "bin" / "agentsec", host, "rw-fast", paths["bridge_sock"], "secret-tok")
         self.assertEqual(len(ssh_calls), ssh_before_bridge)  # 0 extra ControlMaster SSH calls
+
+    def test_deploy_remote_worker_files_respects_instance_monkeypatched_upload_and_unified_lock(self):
+        from core.remote_bridge import (
+            _REMOTE_DEPLOY_BUNDLE_SCRIPT,
+            _REMOTE_HOOKS_INSTALLER,
+            _host_uses_default_upload,
+        )
+        self.assertIn(".hooks.json.agentsec.lock", _REMOTE_HOOKS_INSTALLER)
+        self.assertIn(".hooks.json.agentsec.lock", _REMOTE_DEPLOY_BUNDLE_SCRIPT)
+        self.assertNotIn("'.hooks.agentsec.lock'", _REMOTE_DEPLOY_BUNDLE_SCRIPT)
+
+        host = RemoteSessionHost("dev@51.161.160.169", control_dir=self.home / "ssh")
+        host._remote_home_cache = "/home/dev"
+        self.assertTrue(_host_uses_default_upload(host))
+
+        uploaded = []
+        ensured = []
+        run_cmds = []
+        host.upload_text = lambda path, content, mode="0600", dir_mode=None: uploaded.append((path, mode))
+        host.ensure_remote_dir = lambda path, mode=None: ensured.append((path, mode))
+        host.run_remote = lambda cmd, **kw: (run_cmds.append(cmd) or _cp())
+
+        self.assertFalse(_host_uses_default_upload(host))
+        deploy_remote_worker_files(host, "rw-patch", "hello\n", "tok", install_agy_hooks=True)
+        # Must use the monkeypatched instance methods rather than bypassing them via the bundle
+        self.assertEqual(len(ensured), 3)
+        self.assertGreaterEqual(len(uploaded), 3)
+        self.assertEqual(len(run_cmds), 1)  # only the hooks installer call
+
+        # Also verify patching only upload_text (without ensure_remote_dir) returns False
+        host2 = RemoteSessionHost("dev@51.161.160.169", control_dir=self.home / "ssh")
+        host2.upload_text = lambda *a, **kw: None
+        self.assertFalse(_host_uses_default_upload(host2))
+
+        # And patching only ensure_remote_dir returns False
+        host3 = RemoteSessionHost("dev@51.161.160.169", control_dir=self.home / "ssh")
+        host3.ensure_remote_dir = lambda *a, **kw: None
+        self.assertFalse(_host_uses_default_upload(host3))
 
 
 if __name__ == "__main__":

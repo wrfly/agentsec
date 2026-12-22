@@ -746,7 +746,7 @@ _REMOTE_DEPLOY_BUNDLE_SCRIPT = (
     "    cfg_dir = Path(os.environ.get('AGY_CONFIG_DIR') or (Path.home() / '.gemini' / 'config'))\n"
     "    cfg_dir.mkdir(parents=True, exist_ok=True)\n"
     "    path = cfg_dir / 'hooks.json'\n"
-    "    lock_path = cfg_dir / '.hooks.agentsec.lock'\n"
+    "    lock_path = cfg_dir / '.hooks.json.agentsec.lock'\n"
     "    with open(lock_path, 'a+', encoding='utf-8') as lock_f:\n"
     "        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)\n"
     "        try:\n"
@@ -780,13 +780,16 @@ _REMOTE_DEPLOY_BUNDLE_SCRIPT = (
 
 def _host_uses_default_upload(host: Any) -> bool:
     """True when `host` uses the stock RemoteSessionHost upload/dir methods (not a test stub
-    overriding `upload_text` / `ensure_remote_dir`), so all deploy writes can be batched into
-    one SSH round-trip."""
+    or instance monkeypatch overriding `upload_text` / `ensure_remote_dir`), so all deploy
+    writes can be batched into one SSH round-trip."""
     from core.host import RemoteSessionHost
+    inst_vars = vars(host) if hasattr(host, "__dict__") else {}
     return (
         isinstance(host, RemoteSessionHost)
         and type(host).upload_text is RemoteSessionHost.upload_text
         and type(host).ensure_remote_dir is RemoteSessionHost.ensure_remote_dir
+        and "upload_text" not in inst_vars
+        and "ensure_remote_dir" not in inst_vars
     )
 
 
