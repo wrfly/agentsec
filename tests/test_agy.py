@@ -136,7 +136,8 @@ class AgyWorker(AgyBase):
         self.assertIn("agentsec-worker", conf)
         self.assertIn("agentsec-secretary", conf)
         self.assertEqual(sorted(conf["agentsec-worker"]), ["PreInvocation", "SessionStart", "Stop"])
-        self.assertEqual(sorted(conf["agentsec-secretary"]), ["PreInvocation", "PreToolUse", "SessionStart", "Stop"])
+        self.assertEqual(sorted(conf["agentsec-secretary"]),
+                         ["PostInvocation", "PreInvocation", "PreToolUse", "SessionStart", "Stop"])
         # Idempotent second install does not create an extra backup
         backups_before = list(path.parent.glob(path.name + ".bak-agentsec-*"))
         agy.install()
