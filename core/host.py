@@ -514,7 +514,19 @@ class RemoteSessionHost:
         return self._remote_home_cache
 
     def remote_dir_exists(self, path: str) -> bool:
-        res = self.run_remote(f"test -d {shlex.quote(str(path))}", check=False, timeout=self.connect_timeout + 5)
+        """Check that `path` exists as a directory on the remote host, caching `$HOME` on the same
+        SSH round-trip when not yet resolved to avoid a separate `remote_home()` hop during spawn."""
+        q = shlex.quote(str(path))
+        if self._remote_home_cache is None:
+            res = self.run_remote(
+                f"test -d {q} && printf '%s' \"$HOME\"",
+                check=False,
+                timeout=self.connect_timeout + 5,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                self._remote_home_cache = res.stdout.strip()
+            return res.returncode == 0
+        res = self.run_remote(f"test -d {q}", check=False, timeout=self.connect_timeout + 5)
         return res.returncode == 0
 
     def ensure_remote_dir(self, path: str, mode: Optional[str] = None) -> None:

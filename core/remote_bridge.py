@@ -713,6 +713,86 @@ def cleanup_remote_worker_files(host: Any, worker: str) -> None:
         pass
 
 
+_REMOTE_DEPLOY_BUNDLE_SCRIPT = (
+    "import contextlib, fcntl, json, os, shlex, sys, tempfile, time\n"
+    "from pathlib import Path\n"
+    "os.umask(0o077)\n"
+    "payload = json.load(sys.stdin)\n"
+    "for item in payload.get('dirs') or []:\n"
+    "    p = Path(item['path'])\n"
+    "    p.mkdir(parents=True, exist_ok=True)\n"
+    "    if item.get('mode'):\n"
+    "        os.chmod(p, int(str(item['mode']), 8))\n"
+    "for item in payload.get('files') or []:\n"
+    "    p = Path(item['path'])\n"
+    "    p.parent.mkdir(parents=True, exist_ok=True)\n"
+    "    if item.get('dir_mode'):\n"
+    "        os.chmod(p.parent, int(str(item['dir_mode']), 8))\n"
+    "    fd, tmp_name = tempfile.mkstemp(dir=str(p.parent), prefix='.agentsec-', suffix='.tmp')\n"
+    "    try:\n"
+    "        with os.fdopen(fd, 'w', encoding='utf-8') as f:\n"
+    "            f.write(item['content'])\n"
+    "        os.chmod(tmp_name, int(str(item.get('mode') or '0600'), 8))\n"
+    "        os.replace(tmp_name, p)\n"
+    "    except Exception:\n"
+    "        with contextlib.suppress(OSError):\n"
+    "            os.unlink(tmp_name)\n"
+    "        raise\n"
+    "for up in payload.get('unlink') or []:\n"
+    "    with contextlib.suppress(OSError):\n"
+    "        os.unlink(up)\n"
+    "if payload.get('install_agy_hooks'):\n"
+    "    shim = shlex.quote(payload['agentsec_bin'])\n"
+    "    cfg_dir = Path(os.environ.get('AGY_CONFIG_DIR') or (Path.home() / '.gemini' / 'config'))\n"
+    "    cfg_dir.mkdir(parents=True, exist_ok=True)\n"
+    "    path = cfg_dir / 'hooks.json'\n"
+    "    lock_path = cfg_dir / '.hooks.json.agentsec.lock'\n"
+    "    with open(lock_path, 'a+', encoding='utf-8') as lock_f:\n"
+    "        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)\n"
+    "        try:\n"
+    "            old = path.read_text(encoding='utf-8') if path.exists() else ''\n"
+    "            conf = json.loads(old) if old.strip() else {}\n"
+    "            if not isinstance(conf, dict):\n"
+    "                conf = {}\n"
+    "            spec = {}\n"
+    "            for event, kind in (('SessionStart', 'start'), ('PreInvocation', 'prompt'), ('Stop', 'stop')):\n"
+    "                cmd = f'[ -z \"${{AGENTSEC_WORKER:-}}\" ] || {shim} hook agent-{kind} agy'\n"
+    "                spec[event] = [{'type': 'command', 'command': cmd}]\n"
+    "            conf['agentsec-worker'] = spec\n"
+    "            new = json.dumps(conf, indent=2, ensure_ascii=False) + '\\n'\n"
+    "            if new != old:\n"
+    "                if old:\n"
+    "                    bak = path.parent / f'{path.name}.bak-agentsec-{int(time.time())}-{os.getpid()}'\n"
+    "                    bak.write_text(old, encoding='utf-8')\n"
+    "                fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix='.hooks.agentsec-', suffix='.tmp')\n"
+    "                try:\n"
+    "                    with os.fdopen(fd, 'w', encoding='utf-8') as tmp_f:\n"
+    "                        tmp_f.write(new)\n"
+    "                    os.replace(tmp_name, path)\n"
+    "                except Exception:\n"
+    "                    with contextlib.suppress(OSError):\n"
+    "                        os.unlink(tmp_name)\n"
+    "                    raise\n"
+    "        finally:\n"
+    "            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)\n"
+)
+
+
+def _host_uses_default_upload(host: Any) -> bool:
+    """True when `host` uses the stock RemoteSessionHost upload/dir methods (not a test stub
+    or instance monkeypatch overriding `upload_text` / `ensure_remote_dir`), so all deploy
+    writes can be batched into one SSH round-trip."""
+    from core.host import RemoteSessionHost
+    inst_vars = vars(host) if hasattr(host, "__dict__") else {}
+    return (
+        isinstance(host, RemoteSessionHost)
+        and type(host).upload_text is RemoteSessionHost.upload_text
+        and type(host).ensure_remote_dir is RemoteSessionHost.ensure_remote_dir
+        and "upload_text" not in inst_vars
+        and "ensure_remote_dir" not in inst_vars
+    )
+
+
 def deploy_remote_worker_files(
     host: Any,
     worker: str,
@@ -724,20 +804,55 @@ def deploy_remote_worker_files(
     agy_settings: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, str]:
     """Deploy the Python3 stdlib shim, optional agy statusline + session settings, private worker
-    dir, token, initial.md, and remote agy hooks."""
+    dir, token, initial.md, and remote agy hooks. Batches all writes + hooks + stale socket
+    cleanup into a single SSH round-trip on stock RemoteSessionHost."""
     rhome = host.remote_home()
     paths = remote_worker_paths(rhome, worker)
+    files_spec = [
+        {"path": paths["agentsec_bin"], "content": REMOTE_SHIM_SCRIPT, "mode": "0755", "dir_mode": "0700"},
+    ]
+    if statusline_script:
+        files_spec.append(
+            {"path": paths["statusline_bin"], "content": statusline_script, "mode": "0755", "dir_mode": "0700"}
+        )
+    if agy_settings:
+        settings_text = json.dumps(dict(agy_settings), indent=2, ensure_ascii=False) + "\n"
+        files_spec.append(
+            {"path": paths["agy_settings"], "content": settings_text, "mode": "0600", "dir_mode": "0700"}
+        )
+    files_spec.append({"path": paths["token_file"], "content": token + "\n", "mode": "0600", "dir_mode": "0700"})
+    files_spec.append({"path": paths["initial_md"], "content": initial_text, "mode": "0600", "dir_mode": "0700"})
+
+    if _host_uses_default_upload(host):
+        bundle = {
+            "dirs": [
+                {"path": paths["base_dir"], "mode": "0700"},
+                {"path": paths["bin_dir"], "mode": "0700"},
+                {"path": paths["worker_dir"], "mode": "0700"},
+            ],
+            "files": files_spec,
+            "unlink": [paths["bridge_sock"]],
+            "install_agy_hooks": bool(install_agy_hooks),
+            "agentsec_bin": paths["agentsec_bin"],
+        }
+        host.run_remote(
+            f"python3 -c {shlex.quote(_REMOTE_DEPLOY_BUNDLE_SCRIPT)}",
+            stdin_text=json.dumps(bundle, ensure_ascii=False),
+            check=True,
+            timeout=host.connect_timeout + 15,
+        )
+        cleaned = getattr(host, "_cleaned_socks", None)
+        if not isinstance(cleaned, set):
+            cleaned = set()
+            setattr(host, "_cleaned_socks", cleaned)
+        cleaned.add(paths["bridge_sock"])
+        return paths
+
     host.ensure_remote_dir(paths["base_dir"], mode="0700")
     host.ensure_remote_dir(paths["bin_dir"], mode="0700")
     host.ensure_remote_dir(paths["worker_dir"], mode="0700")
-    host.upload_text(paths["agentsec_bin"], REMOTE_SHIM_SCRIPT, mode="0755", dir_mode="0700")
-    if statusline_script:
-        host.upload_text(paths["statusline_bin"], statusline_script, mode="0755", dir_mode="0700")
-    if agy_settings:
-        settings_text = json.dumps(dict(agy_settings), indent=2, ensure_ascii=False) + "\n"
-        host.upload_text(paths["agy_settings"], settings_text, mode="0600", dir_mode="0700")
-    host.upload_text(paths["token_file"], token + "\n", mode="0600", dir_mode="0700")
-    host.upload_text(paths["initial_md"], initial_text, mode="0600", dir_mode="0700")
+    for item in files_spec:
+        host.upload_text(item["path"], item["content"], mode=item["mode"], dir_mode=item["dir_mode"])
     if install_agy_hooks:
         q_shim = shlex.quote(paths["agentsec_bin"])
         host.run_remote(
@@ -823,9 +938,14 @@ def start_remote_bridge(
         stop_remote_bridge(home, worker)
         raise RuntimeError(f"local remote-bridge socket {local_sock} did not appear in time")
 
-    # Remove any stale remote socket and launch a dedicated SSH -R reverse UDS tunnel.
+    # Remove any stale remote socket (unless deploy_remote_worker_files just unlinked it in the
+    # same spawn batch) and launch a dedicated SSH -R reverse UDS tunnel.
     # Explicitly disable ControlMaster/ControlPath so killing tunnel_proc immediately tears down the forward.
-    host.run_remote(f"rm -f {shlex.quote(remote_sock)}", check=False, timeout=host.connect_timeout + 5)
+    cleaned_socks = getattr(host, "_cleaned_socks", None)
+    if isinstance(cleaned_socks, set) and remote_sock in cleaned_socks:
+        cleaned_socks.discard(remote_sock)
+    else:
+        host.run_remote(f"rm -f {shlex.quote(remote_sock)}", check=False, timeout=host.connect_timeout + 5)
     tunnel_argv = [
         *host.ssh_base_args(
             control_master=False,

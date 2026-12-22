@@ -1716,6 +1716,132 @@ class TestAgentSecRemoteIntegration(unittest.TestCase):
         self.assertNotIn("window closed", head_text)
         self.assertIn("click to open its window", more_text)
 
+    def test_deploy_remote_worker_files_batches_into_single_ssh_round_trip(self):
+        import shutil
+        fake_home = Path(tempfile.mkdtemp(prefix="agentsec-rhome-"))
+        self.addCleanup(shutil.rmtree, fake_home, True)
+        # Seed a stale bridge socket and an existing user hook to confirm cleanup + preservation
+        stale_sock = fake_home / ".agentsec-remote" / "rw-fast" / "bridge.sock"
+        stale_sock.parent.mkdir(parents=True, exist_ok=True)
+        stale_sock.write_text("stale")
+        cfg_dir = fake_home / ".gemini" / "config"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        (cfg_dir / "hooks.json").write_text(json.dumps({"user-hook": {"Stop": [{"type": "command", "command": "true"}]}}))
+
+        ssh_calls = []
+
+        class BatchRecordingHost(RemoteSessionHost):
+            def run_remote(self, remote_cmd, *, stdin_text=None, check=True, timeout=None, extra_opts=()):
+                ssh_calls.append((remote_cmd, stdin_text))
+                if remote_cmd.startswith("test -d "):
+                    return _cp(stdout=str(fake_home))
+                # Actually execute the batched python3 -c bundle locally against fake_home!
+                env = {**os.environ, "HOME": str(fake_home), "AGY_CONFIG_DIR": str(cfg_dir)}
+                r = subprocess.run(
+                    ["sh", "-c", remote_cmd],
+                    input=stdin_text,
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    check=check,
+                )
+                return r
+
+        host = BatchRecordingHost("dev@51.161.160.169", control_dir=self.home / "ssh")
+        # 1) remote_dir_exists caches $HOME in the same SSH hop -> remote_home() takes 0 extra SSH calls
+        self.assertTrue(host.remote_dir_exists(str(fake_home)))
+        self.assertEqual(len(ssh_calls), 1)
+        self.assertEqual(host.remote_home(), str(fake_home))
+        self.assertEqual(len(ssh_calls), 1)
+
+        # 2) deploy_remote_worker_files writes all files, installs hooks, and unlinks stale sock in 1 SSH call
+        paths = deploy_remote_worker_files(
+            host,
+            "rw-fast",
+            "task body\n",
+            "secret-tok",
+            install_agy_hooks=True,
+            statusline_script="#!/usr/bin/env python3\nprint('sl')\n",
+            agy_settings={"copyOnSelect": True},
+        )
+        self.assertEqual(len(ssh_calls), 2)  # only 1 additional SSH call for the whole deploy!
+        self.assertFalse(stale_sock.exists())
+        self.assertEqual(Path(paths["initial_md"]).read_text(), "task body\n")
+        self.assertEqual(Path(paths["token_file"]).read_text(), "secret-tok\n")
+        self.assertEqual(os.stat(paths["token_file"]).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(paths["agentsec_bin"]).st_mode & 0o777, 0o755)
+        self.assertEqual(os.stat(paths["statusline_bin"]).st_mode & 0o777, 0o755)
+        self.assertEqual(json.loads(Path(paths["agy_settings"]).read_text()), {"copyOnSelect": True})
+        hooks = json.loads((cfg_dir / "hooks.json").read_text())
+        self.assertIn("user-hook", hooks)
+        self.assertIn("agentsec-worker", hooks)
+        # Lock file name unified with _REMOTE_HOOKS_INSTALLER (.hooks.json.agentsec.lock)
+        self.assertTrue((cfg_dir / ".hooks.json.agentsec.lock").exists())
+        self.assertFalse((cfg_dir / ".hooks.agentsec.lock").exists())
+        self.assertIn(paths["bridge_sock"], getattr(host, "_cleaned_socks", set()))
+
+        # 3) start_remote_bridge skips the redundant `rm -f bridge.sock` SSH hop
+        local_sock = self.home / "remote-bridge" / "rw-fast.sock"
+        ssh_before_bridge = len(ssh_calls)
+
+        class _FakeProc:
+            def __init__(self, pid):
+                self.pid = pid
+
+            def poll(self):
+                return None
+
+        def _fake_popen(argv, **kw):
+            if "remote-bridge" in argv:
+                local_sock.parent.mkdir(parents=True, exist_ok=True)
+                local_sock.write_text("")
+                return _FakeProc(99991)
+            return _FakeProc(99992)
+
+        with mock.patch("core.remote_bridge.subprocess.Popen", side_effect=_fake_popen), \
+                mock.patch("core.remote_bridge.stop_remote_bridge"), \
+                mock.patch("core.remote_bridge.time.sleep"):
+            start_remote_bridge(self.home, REPO / "bin" / "agentsec", host, "rw-fast", paths["bridge_sock"], "secret-tok")
+        self.assertEqual(len(ssh_calls), ssh_before_bridge)  # 0 extra ControlMaster SSH calls
+
+    def test_deploy_remote_worker_files_respects_instance_monkeypatched_upload_and_unified_lock(self):
+        from core.remote_bridge import (
+            _REMOTE_DEPLOY_BUNDLE_SCRIPT,
+            _REMOTE_HOOKS_INSTALLER,
+            _host_uses_default_upload,
+        )
+        self.assertIn(".hooks.json.agentsec.lock", _REMOTE_HOOKS_INSTALLER)
+        self.assertIn(".hooks.json.agentsec.lock", _REMOTE_DEPLOY_BUNDLE_SCRIPT)
+        self.assertNotIn("'.hooks.agentsec.lock'", _REMOTE_DEPLOY_BUNDLE_SCRIPT)
+
+        host = RemoteSessionHost("dev@51.161.160.169", control_dir=self.home / "ssh")
+        host._remote_home_cache = "/home/dev"
+        self.assertTrue(_host_uses_default_upload(host))
+
+        uploaded = []
+        ensured = []
+        run_cmds = []
+        host.upload_text = lambda path, content, mode="0600", dir_mode=None: uploaded.append((path, mode))
+        host.ensure_remote_dir = lambda path, mode=None: ensured.append((path, mode))
+        host.run_remote = lambda cmd, **kw: (run_cmds.append(cmd) or _cp())
+
+        self.assertFalse(_host_uses_default_upload(host))
+        deploy_remote_worker_files(host, "rw-patch", "hello\n", "tok", install_agy_hooks=True)
+        # Must use the monkeypatched instance methods rather than bypassing them via the bundle
+        self.assertEqual(len(ensured), 3)
+        self.assertGreaterEqual(len(uploaded), 3)
+        self.assertEqual(len(run_cmds), 1)  # only the hooks installer call
+
+        # Also verify patching only upload_text (without ensure_remote_dir) returns False
+        host2 = RemoteSessionHost("dev@51.161.160.169", control_dir=self.home / "ssh")
+        host2.upload_text = lambda *a, **kw: None
+        self.assertFalse(_host_uses_default_upload(host2))
+
+        # And patching only ensure_remote_dir returns False
+        host3 = RemoteSessionHost("dev@51.161.160.169", control_dir=self.home / "ssh")
+        host3.ensure_remote_dir = lambda *a, **kw: None
+        self.assertFalse(_host_uses_default_upload(host3))
+
 
 if __name__ == "__main__":
     unittest.main()

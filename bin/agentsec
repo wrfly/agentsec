@@ -3157,6 +3157,12 @@ def agy_secretary_addendum():
         "  发完照常等它下一轮处理即可。\n"
         "- 处理完这一轮的回复后**再挂一次** `agentsec watch`（后台），否则下一条事件没人送。已读的不会重复给你：\n"
         "  你这一轮正常结束后它们自动记成已读；那一轮因 API 错误中断的，会重新算未读，稍后再给一次。\n"
+        "- **静默结束本轮（严禁输出孤立 `·` 等占位标点）**：\n"
+        "  - 原生 `agy` 后端强制校验模型不能以空文本结束本轮（空输出会触发重试错误）。**严禁为了「不说话」输出孤立的 `·`、`.`、`—` 或其他无意义标点**。\n"
+        "  - 当规则要求静默收起（自检无异常、DND 静默记录、收尾归档完成、后台命令唤醒后无需对用户发言）时：\n"
+        "    - **首选**：确保 `agentsec watch` 已挂起后，执行 `agentsec silent`（可与收尾命令链式执行，如 `agentsec archive <名字> --summary \"...\" && agentsec silent`，或与后台 `agentsec watch` 同批并行调用）；`PostInvocation` hook 会以零文本输出直接结束本轮，不会多走一次模型调用、也不会吐任何字符。\n"
+        "    - **兜底**：若因故未走 `agentsec silent` 而必须用文本结束，只输出极简一行可读状态（如「已归档 `foo`。」），绝不输出孤立标点。\n"
+        "  - 批量连开多个 worker 或避免长命令超过 10s 进后台触发多余唤醒时，可用 `agentsec spawn --no-wait ...` 快速返回。\n"
         "- 你的长期记忆与 `GEMINI.md`（**严禁会话中途改 `GEMINI.md`**）：\n"
         f"  - `{HOME.resolve() / 'GEMINI.md'}`：**只读静态指针**（只放极简指针引导去读记忆目录）。"
         "agy 每轮都会把 `GEMINI.md` 重载进 System Prompt 头部，运行中修改会 100% 打穿整段前缀缓存，**不要在会话中途编辑它**。\n"
@@ -3791,9 +3797,80 @@ def install_agy_secretary_hooks():
             "matcher": "ask_question",
             "hooks": [{"type": "command", "command": f"{guard}{cmd} hook agy-secretary-ask"}],
         }],
+        "PostInvocation": [{"type": "command", "command": f"{guard}{cmd} hook agy-secretary-post-invocation"}],
         "Stop": [{"type": "command", "command": f"{guard}{cmd} hook agy-secretary-stop"}],
     }
     install_agy_hook_group("agentsec-secretary", spec)
+
+
+AGY_SILENT_FILE = "agy-silent-turn.json"
+AGY_SILENT_TTL = 120.0
+
+
+def _turn_claimed_ids(conv="", who=None):
+    return sorted(set(_read_turn_events(who).get(str(conv or ""), [])))
+
+
+def mark_agy_silent(mode="explicit", conv=None, *, from_stop=False, claimed_ids=None):
+    """Arm a one-shot silent turn termination marker consumed by `hook_agy_secretary_post_invocation`."""
+    path = HOME / AGY_SILENT_FILE
+    conv_str = str(conv if conv is not None else (os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or ""))
+    if claimed_ids is None:
+        claimed_ids = _turn_claimed_ids(conv_str)
+    else:
+        claimed_ids = sorted(set(int(i) for i in claimed_ids))
+    payload = {
+        "mode": str(mode or "explicit"),
+        "conv": conv_str,
+        "at": time.time(),
+        "from_stop": bool(from_stop),
+        "claimed_ids": claimed_ids,
+    }
+    tmp = path.with_name(f".{AGY_SILENT_FILE}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False))
+    os.replace(tmp, path)
+
+
+def clear_agy_silent():
+    with contextlib.suppress(OSError):
+        (HOME / AGY_SILENT_FILE).unlink(missing_ok=True)
+
+
+def read_agy_silent(conv="", now_t=None):
+    """Return the active silent-turn marker dict if valid and matching `conv`, else None."""
+    path = HOME / AGY_SILENT_FILE
+    try:
+        raw = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        clear_agy_silent()
+        return None
+    now_t = time.time() if now_t is None else float(now_t)
+    try:
+        at = float(raw.get("at") or 0)
+    except (TypeError, ValueError):
+        clear_agy_silent()
+        return None
+    if now_t - at > AGY_SILENT_TTL or at > now_t + 30.0:
+        clear_agy_silent()
+        return None
+    rec_conv = str(raw.get("conv") or "")
+    cur_conv = str(conv or "")
+    if cur_conv and rec_conv != cur_conv:
+        return None
+    return raw
+
+
+def cmd_silent(args):
+    """Signal the agy secretary PostInvocation hook to terminate the current turn with zero text."""
+    if not os.environ.get("AGENTSEC_SECRETARY") or os.environ.get("AGENTSEC_WORKER"):
+        return
+    conv = os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or ""
+    root_conv = os.environ.get("ANTIGRAVITY_ROOT_CONVERSATION_ID") or ""
+    if conv and root_conv and conv != root_conv:
+        return
+    mark_agy_silent(mode="explicit", conv=conv)
 
 
 # ---------- an agy session's events: a blocking `agentsec watch` instead of tmux injection ----------
@@ -6146,7 +6223,8 @@ def cmd_spawn(args):
             tmux("select-pane", "-t", resolve_worker_pane(window), check=False)
     else:
         open_remote_view_tab(name, read_registry()[1].get(name) or {}, cfg, select=bool(args.discuss))
-    if not stuck_on_dialog(name, window, agent, wait=agent.start_wait, host=remote_host):
+    no_wait = bool(getattr(args, "no_wait", False))
+    if no_wait or not stuck_on_dialog(name, window, agent, wait=agent.start_wait, host=remote_host):
         verb = "discussion window opened and switched to" if args.discuss else "spawned"
         host_tag = f" on [{remote_target}]" if remote_target else ""
         print(f"{verb} {name} ({model}){host_tag} in window {window}, dir {project}")
@@ -7033,11 +7111,26 @@ def worker_busy(name, w):
 
 
 def stuck_on_dialog(name, target, agent, wait=8, host=None):
-    """Catch dialogs that would stall a window nobody is looking at."""
-    for _ in range(wait):
-        time.sleep(1)
+    """Catch dialogs that would stall a window nobody is looking at.
+    Returns early once the worker has confirmed startup (SessionStart recorded or agent TUI
+    ready with no dialog), and caps total wall-clock wait at `wait` seconds."""
+    if wait <= 0:
+        return False
+    init_w = read_registry()[1].get(name) or {}
+    init_session = init_w.get("session")
+    init_status = init_w.get("status")
+    started = time.monotonic()
+    deadline = started + wait
+    up_after = getattr(agent, "up_after", 2)
+    for i in range(wait):
+        rem = deadline - time.monotonic()
+        if i > 0 and rem <= 0:
+            break
+        time.sleep(min(1.0, max(0.0, rem)) if i > 0 else 1.0)
         if host is not None:
-            pane_target = host.resolve_worker_pane(target)
+            # Remote tmux windows have no remote sidebar; capture the window directly to save an
+            # extra SSH `list-panes` round-trip on every poll.
+            pane_target = target if getattr(host, "backend", "") == "ssh-tmux" else host.resolve_worker_pane(target)
             pane = host.capture_screen(pane_target, lines=0, suggestion="drop")
             alive = bool(pane) or host.is_alive(target)
         else:
@@ -7064,6 +7157,20 @@ def stuck_on_dialog(name, target, agent, wait=8, host=None):
             print(f"{name} started in {target}, but it is STUCK ON A DIALOG — tell the user to "
                   f"switch to window '{name}' and answer it:\n{tail}" + (f"\n{hint}" if hint else ""))
             return True
+        if not screen_dialog(pane):
+            w = read_registry()[1].get(name)
+            if w is not None:
+                cur_session = w.get("session")
+                cur_status = w.get("status")
+                session_confirmed = bool(cur_session) and (not init_session or cur_session != init_session)
+                status_transitioned = (init_status == "STARTING" and cur_status not in (None, "STARTING"))
+                if session_confirmed or status_transitioned:
+                    return False
+            elapsed = time.monotonic() - started
+            if (i + 1 >= up_after or elapsed >= up_after) and agent.screen_up(pane):
+                return False
+        if time.monotonic() >= deadline:
+            break
     return False
 
 
@@ -13130,6 +13237,7 @@ def hook_agy_secretary_prompt():
     updates.update(user_state)
     updates.update(state_updates)
     update_agy_secretary_state(session_id=sid, status="busy", updated_at=time.time(), **updates)
+    conv = conv_of(data)
     if first_in_turn:
         watchdog_note = ensure_reminder_checker()
         if watchdog_note:
@@ -13156,7 +13264,15 @@ def hook_agy_secretary_prompt():
                 soft_tip = agy_ctx_soft_reminder(sid, rec=rec, fallback_seen_date=prev_user_seen_date)
                 if soft_tip:
                     context.append(soft_tip)
-        leaked, armed = prepare_turn_events(who=None, conv=conv_of(data), first_in_turn=True, take_new=True)
+        leaked, armed = prepare_turn_events(who=None, conv=conv, first_in_turn=True, take_new=True)
+        claimed_after = _turn_claimed_ids(conv)
+        marker = read_agy_silent(conv=conv)
+        if (not by_user and not leaked and not claimed_after
+                and marker and marker.get("mode") == "watch_heal" and marker.get("from_stop")):
+            # Consume the one-shot Stop-continuation flag so a later turn can never stay sticky.
+            mark_agy_silent(mode="watch_heal", conv=conv, from_stop=False, claimed_ids=claimed_after)
+        else:
+            clear_agy_silent()
         if not armed:  # the watch exits with the event that woke this turn
             # nothing was armed to bring these: into this turn instead
             if leaked:
@@ -13171,7 +13287,15 @@ def hook_agy_secretary_prompt():
     else:
         # Subsequent invocation in the same turn: claim any mid-turn watch output that woke it, and
         # pick up the transcript's step for the words this turn opened with if it has landed since.
-        prepare_turn_events(who=None, conv=conv_of(data), first_in_turn=False, take_new=False)
+        prev_claimed = set(_turn_claimed_ids(conv))
+        leaked, _ = prepare_turn_events(who=None, conv=conv, first_in_turn=False, take_new=False)
+        claimed_after = _turn_claimed_ids(conv)
+        if leaked or (set(claimed_after) - prev_claimed):
+            clear_agy_silent()
+        else:
+            marker = read_agy_silent(conv=conv)
+            if marker and marker.get("mode") == "watch_heal" and marker.get("from_stop"):
+                mark_agy_silent(mode="watch_heal", conv=conv, from_stop=False, claimed_ids=claimed_after)
         with contextlib.suppress(Exception):
             agy_settle_user_step()
     if context:
@@ -13210,6 +13334,69 @@ def hook_agy_secretary_ask():
     reply({"decision": "allow"})
 
 
+def _wait_watcher_armed(conv, timeout=0.3):
+    """Check whether the secretary's `agentsec watch` is armed, tolerating a brief race when
+    `agentsec watch` was launched in parallel with `agentsec silent`."""
+    if _watcher_armed_for(None, conv=conv):
+        return True
+    deadline = time.monotonic() + max(0.0, float(timeout or 0.0))
+    while time.monotonic() < deadline:
+        time.sleep(0.05)
+        if _watcher_armed_for(None, conv=conv):
+            return True
+    return False
+
+
+def _silent_claimed_grew(conv, marker):
+    marked = marker.get("claimed_ids")
+    if not isinstance(marked, list):
+        return False
+    marked_set = {int(i) for i in marked if isinstance(i, int)}
+    cur_set = set(_turn_claimed_ids(conv))
+    return bool(cur_set - marked_set)
+
+
+def hook_agy_secretary_post_invocation():
+    """agy PostInvocation hook for the secretary: terminates the turn with zero output when the
+    secretary invoked `agentsec silent` (or just finished a `watch_stop_heal` re-arm), avoiding
+    agy's empty-model-output validation error and stray `·` replies."""
+    data = hook_input()
+    if not agy_secretary_guard() or agy_is_subagent(data):
+        return reply({})
+    conv = conv_of(data)
+    marker = read_agy_silent(conv=conv)
+    if not marker:
+        return reply({})
+    mode = marker.get("mode") or "explicit"
+    if _silent_claimed_grew(conv, marker):
+        clear_agy_silent()
+        return reply({})
+    if mode == "watch_heal":
+        # One-shot: always consume on the immediately following invocation so a watch that
+        # exited immediately with a new unread event can never leave watch_heal sticky.
+        clear_agy_silent()
+        if _wait_watcher_armed(conv) and not _silent_claimed_grew(conv, marker):
+            return reply({"terminationBehavior": "terminate"})
+        return reply({})
+    clear_agy_silent()
+    if config().get("watch_stop_heal", True) and not _wait_watcher_armed(conv):
+        if _silent_claimed_grew(conv, marker):
+            return reply({})
+        mark_agy_silent(mode="watch_heal", conv=conv, from_stop=False,
+                        claimed_ids=_turn_claimed_ids(conv))
+        return reply({
+            "injectSteps": [{"systemMessage": {"systemMessage": tr(
+                f"静默结束前请先用后台命令挂起 `{SELF} watch`（不要等它退出），挂起后会自动零输出结束本轮。",
+                f"Before ending silently, arm `{SELF} watch` as a background command (do not wait for it); "
+                "the turn will terminate silently right after.",
+            )}}],
+            "terminationBehavior": "force_continue",
+        })
+    if _silent_claimed_grew(conv, marker):
+        return reply({})
+    return reply({"terminationBehavior": "terminate"})
+
+
 def hook_agy_secretary_stop():
     """agy Stop hook for the secretary: clears USER_TURN, marks idle, and settles the events the
     turn was handed. A turn that ended normally read them, so they are acked and never shown
@@ -13220,12 +13407,13 @@ def hook_agy_secretary_stop():
         return reply({})
     (HOME / USER_TURN).unlink(missing_ok=True)
     reason = str(data.get("terminationReason") or "")
+    conv = conv_of(data)
     if reason == "ERROR":
-        requeue_delivered_events(conv=conv_of(data))
+        requeue_delivered_events(conv=conv)
     elif reason == "USER_CANCELED":
-        requeue_delivered_events(hold=0, conv=conv_of(data))
+        requeue_delivered_events(hold=0, conv=conv)
     else:
-        ack_events(conv=conv_of(data))
+        ack_events(conv=conv)
     update_agy_secretary_state(status="idle", updated_at=time.time())
     with contextlib.suppress(Exception):
         agy_settle_user_step()  # the transcript may have caught up during this turn (rvp16)
@@ -13234,15 +13422,17 @@ def hook_agy_secretary_stop():
     # arm immediately (max once per turn) instead of waiting 2 min for paste rescue.
     nagged = bool(data.get("continuationActive")) or int(data.get("executionNum") or 0) > 0
     if (reason not in ("ERROR", "USER_CANCELED") and not nagged
-            and config().get("watch_stop_heal", True) and not _watcher_armed_for(None, conv=conv_of(data))):
+            and config().get("watch_stop_heal", True) and not _watcher_armed_for(None, conv=conv)):
+        mark_agy_silent(mode="watch_heal", conv=conv, from_stop=True, claimed_ids=[])
         return reply({
             "decision": "continue",
             "reason": tr(
-                f"结束前请先用后台命令挂起 `{SELF} watch`（不要等它退出），不用输出多余文字。",
+                f"结束前请先用后台命令挂起 `{SELF} watch`（不要等它退出）；挂起后会自动零输出结束本轮，不用输出文字或标点。",
                 f"Before ending this turn, arm `{SELF} watch` as a background command (do not wait for it); "
-                "no extra text needed.",
+                "the turn will terminate silently right after, no extra text needed.",
             ),
         })
+    clear_agy_silent()
     reply({})
 
 
@@ -15778,6 +15968,7 @@ HOOKS = {
     "agy-secretary-session-start": hook_agy_secretary_session_start,
     "agy-secretary-prompt": hook_agy_secretary_prompt,
     "agy-secretary-ask": hook_agy_secretary_ask,
+    "agy-secretary-post-invocation": hook_agy_secretary_post_invocation,
     "agy-secretary-stop": hook_agy_secretary_stop,
     "worker-budget": hook_worker_budget,
     "agent-start": hook_agent_start,
@@ -15999,7 +16190,10 @@ def main():
     s.add_argument("--profile", choices=list(ROUTING_PROFILES),
                    help="semantic routing tier (interactive|autonomous|deep_reason|fast_cheap)")
     s.add_argument("--for", dest="for_worker", metavar="WORKER"); s.add_argument("--budget", type=float, metavar="USD")
-    s.add_argument("--effort", choices=EFFORTS); s.set_defaults(fn=cmd_spawn)
+    s.add_argument("--effort", choices=EFFORTS)
+    s.add_argument("--no-wait", action="store_true",
+                   help="return right after launching the worker without waiting for startup dialog checks")
+    s.set_defaults(fn=cmd_spawn)
     s = sub.add_parser("host-check", help="check remote SSH host readiness (tmux, python3, git, agy, dir)")
     s.add_argument("host", help="SSH target or alias from config.json `hosts`")
     s.add_argument("--dir", help="optional remote working directory to verify")
@@ -16073,6 +16267,8 @@ def main():
     s.add_argument("--coalesce-ms", type=int, default=None, metavar="MS",
                    help="custom coalescing micro-window in milliseconds (0 disables batching)")
     s.set_defaults(fn=cmd_watch)
+    s = sub.add_parser("silent", help="end the current agy secretary turn silently with zero text output")
+    s.set_defaults(fn=cmd_silent)
     s = sub.add_parser("show"); s.add_argument("number"); s.set_defaults(fn=cmd_show)
     sub.add_parser("stale").set_defaults(fn=cmd_stale)
     s = sub.add_parser("dnd"); s.add_argument("state", nargs="?", choices=["on", "off"]); s.set_defaults(fn=cmd_dnd)
