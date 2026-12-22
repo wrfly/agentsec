@@ -4,6 +4,7 @@ import { Check, Copy } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { getDesktopBridge } from '../api/bridge';
+import { isSafeExternalHttpUrl } from '../utils/url';
 
 interface CodeBlockProps {
   language?: string;
@@ -145,12 +146,12 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ markdown }) 
                     return;
                   }
                   e.preventDefault();
-                  if (trimmedHref && /^https?:\/\//i.test(trimmedHref)) {
+                  if (isSafeExternalHttpUrl(trimmedHref)) {
                     try {
                       const parsed = new URL(trimmedHref);
-                      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-                        void getDesktopBridge().openExternal(parsed.toString());
-                      }
+                      void getDesktopBridge()
+                        .openExternal(parsed.toString())
+                        .catch(() => {});
                     } catch {
                       // ignore invalid URL
                     }

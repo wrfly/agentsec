@@ -8,11 +8,18 @@ import type {
   CreateReminderRequest,
   DaemonState,
   FileContentResponse,
+  InsightsResponse,
+  MemoryBriefRequest,
+  MemoryBriefResponse,
+  MemoryListResponse,
+  MemoryQueryParams,
   ServerProfile,
   ServerRuntimeEntry,
   SessionInspector,
   SessionSummary,
   SessionTurnsResponse,
+  SimRunRequest,
+  SimRunResponse,
   SpawnSessionRequest,
   TuiPromptDialog,
   TuiState,
@@ -26,6 +33,7 @@ export type GroupByMode = 'project' | 'server' | 'status';
 export type ViewTab = 'stream' | 'report' | 'diff';
 export type TerminalMode = 'closed' | 'bottom' | 'split';
 export type ThemeMode = 'dark' | 'light';
+export type MemoryInsightsTab = 'memory' | 'insights';
 
 export interface BreadcrumbItem {
   serverId: string;
@@ -80,6 +88,10 @@ interface WorkbenchState {
   terminalMode: TerminalMode;
   theme: ThemeMode;
   outlineOpen: boolean;
+  focusOnly: boolean;
+  memoryInsightsOpen: boolean;
+  memoryInsightsTab: MemoryInsightsTab;
+  simModalOpen: boolean;
   commandPaletteOpen: boolean;
   addServerModalOpen: boolean;
   spawnModalOpen: boolean;
@@ -109,6 +121,12 @@ interface WorkbenchState {
   toggleTerminalDrawer: () => void;
   toggleTheme: () => void;
   toggleOutline: () => void;
+  toggleFocusOnly: () => void;
+  setFocusOnly: (focusOnly: boolean) => void;
+  openMemoryInsights: (tab?: MemoryInsightsTab) => void;
+  setMemoryInsightsOpen: (open: boolean) => void;
+  setMemoryInsightsTab: (tab: MemoryInsightsTab) => void;
+  setSimModalOpen: (open: boolean) => void;
   setCommandPaletteOpen: (open: boolean) => void;
   setAddServerModalOpen: (open: boolean) => void;
   setSpawnModalOpen: (open: boolean) => void;
@@ -118,13 +136,26 @@ interface WorkbenchState {
   // Domain actions
   sendMessage: (text: string, attachments?: UploadedAttachment[]) => Promise<void>;
   sendTuiAction: (keys: string[]) => Promise<void>;
+  sendTuiActionForSession: (
+    serverId: string,
+    sessionName: string,
+    keys: string[],
+  ) => Promise<void>;
   controlSession: (action: WorkerControlAction) => Promise<void>;
+  closeDoneWorkers: () => Promise<number>;
   spawnSession: (req: SpawnSessionRequest) => Promise<void>;
   decideQueueItem: (serverId: string, num: number, answer: string) => Promise<void>;
   completeNotice: (serverId: string, num: number) => Promise<void>;
   createReminder: (serverId: string, req: CreateReminderRequest) => Promise<void>;
   cancelReminder: (serverId: string, rid: string) => Promise<void>;
   uploadAttachment: (req: AttachmentUploadRequest) => Promise<UploadedAttachment>;
+  fetchMemory: (serverId: string, params?: MemoryQueryParams) => Promise<MemoryListResponse>;
+  fetchMemoryBrief: (
+    serverId: string,
+    req: MemoryBriefRequest,
+  ) => Promise<MemoryBriefResponse>;
+  fetchInsights: (serverId: string) => Promise<InsightsResponse>;
+  runSimulation: (serverId: string, req: SimRunRequest) => Promise<SimRunResponse>;
   handleWsEvent: (serverId: string, event: WsEventMessage) => void;
   refreshActiveSession: () => Promise<void>;
 }
@@ -155,6 +186,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   terminalMode: 'closed',
   theme: getInitialTheme(),
   outlineOpen: true,
+  focusOnly: false,
+  memoryInsightsOpen: false,
+  memoryInsightsTab: 'memory',
+  simModalOpen: false,
   commandPaletteOpen: false,
   addServerModalOpen: false,
   spawnModalOpen: false,
@@ -545,6 +580,30 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     set((state) => ({ outlineOpen: !state.outlineOpen }));
   },
 
+  toggleFocusOnly() {
+    set((state) => ({ focusOnly: !state.focusOnly }));
+  },
+
+  setFocusOnly(focusOnly) {
+    set({ focusOnly });
+  },
+
+  openMemoryInsights(tab = 'memory') {
+    set({ memoryInsightsOpen: true, memoryInsightsTab: tab });
+  },
+
+  setMemoryInsightsOpen(open) {
+    set({ memoryInsightsOpen: open });
+  },
+
+  setMemoryInsightsTab(tab) {
+    set({ memoryInsightsTab: tab });
+  },
+
+  setSimModalOpen(open) {
+    set({ simModalOpen: open });
+  },
+
   setCommandPaletteOpen(open) {
     set({ commandPaletteOpen: open });
   },
@@ -566,10 +625,34 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   async sendTuiAction(keys) {
     const { selectedServerId, activeSessionName } = get();
-    const client = clientsRegistry.get(selectedServerId);
+    await get().sendTuiActionForSession(selectedServerId, activeSessionName, keys);
+  },
+
+  async sendTuiActionForSession(serverId, sessionName, keys) {
+    const client = clientsRegistry.get(serverId);
     if (!client) return;
-    await client.sendTuiAction(activeSessionName, keys);
-    get().showToast(`已发送交互按键: ${keys.join(' ')}`, 'success');
+    try {
+      await client.sendTuiAction(sessionName, keys);
+      // Optimistically clear dialog on session summary and refresh state
+      const fresh = await client.getState().catch(() => null);
+      if (fresh) {
+        set((s) => {
+          const entry = s.servers[serverId];
+          if (!entry) return s;
+          return {
+            servers: {
+              ...s.servers,
+              [serverId]: { ...entry, state: fresh },
+            },
+          };
+        });
+      }
+      get().showToast(`已向 ${sessionName} 发送交互按键: ${keys.join(' ')}`, 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      get().showToast(`发送交互按键失败：${msg}`, 'error');
+      throw err;
+    }
   },
 
   async controlSession(action) {
@@ -578,6 +661,89 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     if (!client) return;
     await client.controlSession(activeSessionName, action);
     get().showToast(`已执行控制指令: ${action}`, 'info');
+  },
+
+  async closeDoneWorkers() {
+    const {
+      servers,
+      serverOrder,
+      activeServerId,
+      selectedServerId,
+      activeSessionName,
+      turnsCache,
+    } = get();
+    const visibleIds = activeServerId === 'all' ? serverOrder : [activeServerId];
+    const targets: Array<{ serverId: string; sessionName: string }> = [];
+
+    for (const sid of visibleIds) {
+      const state = servers[sid]?.state;
+      const sessions = state?.sessions ?? [];
+      const decisions = state?.decisions ?? [];
+      for (const sess of sessions) {
+        if (
+          isClosableDoneWorker(sess, sessions, {
+            serverId: sid,
+            turnsCache,
+            decisions,
+          })
+        ) {
+          targets.push({ serverId: sid, sessionName: sess.name });
+        }
+      }
+    }
+
+    if (targets.length === 0) {
+      get().showToast('当前没有可收起的已完结 (DONE) Worker', 'info');
+      return 0;
+    }
+
+    let closedCount = 0;
+    const touchedServers = new Set<string>();
+    await Promise.all(
+      targets.map(async ({ serverId, sessionName }) => {
+        const client = clientsRegistry.get(serverId);
+        if (!client) return;
+        try {
+          await client.controlSession(sessionName, 'close');
+          closedCount += 1;
+          touchedServers.add(serverId);
+        } catch {
+          // continue closing remaining done workers
+        }
+      }),
+    );
+
+    for (const sid of touchedServers) {
+      const client = clientsRegistry.get(sid);
+      if (!client) continue;
+      const fresh = await client.getState().catch(() => null);
+      if (fresh) {
+        set((s) => {
+          const entry = s.servers[sid];
+          if (!entry) return s;
+          return {
+            servers: {
+              ...s.servers,
+              [sid]: { ...entry, state: fresh },
+            },
+          };
+        });
+      }
+    }
+
+    const activeWasClosed = targets.some(
+      (t) => t.serverId === selectedServerId && t.sessionName === activeSessionName,
+    );
+    if (activeWasClosed && selectedServerId) {
+      await get().selectSession(selectedServerId, 'secretary', { resetBreadcrumbs: true });
+    }
+
+    if (closedCount > 0) {
+      get().showToast(`已收起清理 ${closedCount} 个已完结 Worker`, 'success');
+    } else {
+      get().showToast('收起已完结 Worker 失败，请检查后端连接', 'error');
+    }
+    return closedCount;
   },
 
   async spawnSession(req) {
@@ -596,15 +762,27 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   async decideQueueItem(serverId, num, answer) {
     const client = clientsRegistry.get(serverId);
     if (!client) return;
-    await client.decideQueueItem(num, answer);
-    get().showToast(`已拍板决策 #${num}`, 'success');
+    try {
+      await client.decideQueueItem(num, answer);
+      get().showToast(`已拍板决策 #${num}`, 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      get().showToast(`拍板决策 #${num} 失败：${msg}`, 'error');
+      throw err;
+    }
   },
 
   async completeNotice(serverId, num) {
     const client = clientsRegistry.get(serverId);
     if (!client) return;
-    await client.completeNotice(num);
-    get().showToast(`已完成待办 #${num}`, 'success');
+    try {
+      await client.completeNotice(num);
+      get().showToast(`已完成待办 #${num}`, 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      get().showToast(`完成待办 #${num} 失败：${msg}`, 'error');
+      throw err;
+    }
   },
 
   async createReminder(serverId, req) {
@@ -665,6 +843,65 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       throw new Error('No active server client');
     }
     return client.uploadAttachment(req);
+  },
+
+  async fetchMemory(serverId, params) {
+    const client = clientsRegistry.get(serverId);
+    if (!client) {
+      throw new Error('当前未连接到可用服务器');
+    }
+    return client.getMemory(params);
+  },
+
+  async fetchMemoryBrief(serverId, req) {
+    const client = clientsRegistry.get(serverId);
+    if (!client) {
+      throw new Error('当前未连接到可用服务器');
+    }
+    return client.getMemoryBrief(req);
+  },
+
+  async fetchInsights(serverId) {
+    const client = clientsRegistry.get(serverId);
+    if (!client) {
+      throw new Error('当前未连接到可用服务器');
+    }
+    return client.getInsights();
+  },
+
+  async runSimulation(serverId, req) {
+    const client = clientsRegistry.get(serverId);
+    if (!client) {
+      throw new Error('当前未连接到可用服务器');
+    }
+    try {
+      const res = await client.runSimulation(req);
+      const fresh = await client.getState().catch(() => null);
+      if (fresh) {
+        set((s) => {
+          const entry = s.servers[serverId];
+          if (!entry) return s;
+          return {
+            servers: {
+              ...s.servers,
+              [serverId]: { ...entry, state: fresh },
+            },
+          };
+        });
+      }
+      get().showToast(
+        `已启动零订阅模拟会话：${res.session} (${res.engine} · ${res.scenario})`,
+        'success',
+      );
+      if (res.session) {
+        await get().diveIntoWorker(serverId, res.session);
+      }
+      return res;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      get().showToast(`启动模拟演练失败：${msg}`, 'error');
+      throw err;
+    }
   },
 
   async refreshActiveSession() {
@@ -745,21 +982,52 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const dialog = payload.dialog as TuiPromptDialog | undefined;
       set((s) => {
         const existing = s.turnsCache[key];
-        if (!existing) return s;
-        return {
-          turnsCache: {
-            ...s.turnsCache,
-            [key]: {
-              ...existing,
-              tui_state: nextTui
-                ? nextTui
-                : {
-                    ...existing.tui_state,
-                    status: dialog ? 'waiting_permission' : existing.tui_state.status,
-                    prompt_dialog: dialog ?? null,
-                  },
+        const nextTurnsCache = existing
+          ? {
+              ...s.turnsCache,
+              [key]: {
+                ...existing,
+                tui_state: nextTui
+                  ? nextTui
+                  : {
+                      ...existing.tui_state,
+                      status: dialog ? 'waiting_permission' : existing.tui_state.status,
+                      prompt_dialog: dialog ?? null,
+                    },
+              },
+            }
+          : s.turnsCache;
+
+        const entry = s.servers[serverId];
+        let nextServers = s.servers;
+        if (entry?.state) {
+          const effectiveDialog =
+            nextTui !== undefined ? nextTui.prompt_dialog ?? null : dialog ?? null;
+          const updatedSessions = entry.state.sessions.map((sess) => {
+            if (sess.name !== sessionName) return sess;
+            return {
+              ...sess,
+              pending_dialog: Boolean(effectiveDialog),
+              prompt_dialog: effectiveDialog,
+              status: effectiveDialog
+                ? ('waiting_permission' as const)
+                : sess.status === 'waiting_permission'
+                  ? ('running' as const)
+                  : sess.status,
+            };
+          });
+          nextServers = {
+            ...s.servers,
+            [serverId]: {
+              ...entry,
+              state: { ...entry.state, sessions: updatedSessions },
             },
-          },
+          };
+        }
+
+        return {
+          turnsCache: nextTurnsCache,
+          servers: nextServers,
         };
       });
       if (event.type === 'tui.dialog' && dialog) {
@@ -800,4 +1068,136 @@ export function getAllVisibleSessions(
     }
   }
   return result;
+}
+
+export function getSessionPromptDialog(
+  session: SessionSummary,
+  turnsResp?: SessionTurnsResponse,
+): TuiPromptDialog | null {
+  return turnsResp?.tui_state?.prompt_dialog ?? session.prompt_dialog ?? null;
+}
+
+export function isSessionBlockedOrPermission(
+  session: SessionSummary,
+  turnsResp?: SessionTurnsResponse,
+): boolean {
+  if (getSessionPromptDialog(session, turnsResp)) return true;
+  if (session.pending_dialog) return true;
+  const status = String(session.status || '').toLowerCase();
+  const raw = String(session.raw_state || '').toUpperCase();
+  if (
+    status === 'waiting_permission' ||
+    status === 'blocked' ||
+    raw === 'WAITING_PERMISSION' ||
+    raw === 'BLOCKED'
+  ) {
+    return true;
+  }
+  return turnsResp?.tui_state?.status === 'waiting_permission';
+}
+
+const UNRESOLVED_DECISION_STATUSES = new Set(['pending', 'todo', 'doing']);
+
+function hasUnresolvedDecisionForWorker(
+  workerName: string,
+  decisions?: DaemonState['decisions'],
+): boolean {
+  return Boolean(
+    decisions?.some(
+      (d) =>
+        d.worker === workerName &&
+        UNRESOLVED_DECISION_STATUSES.has(String(d.status || '').toLowerCase()),
+    ),
+  );
+}
+
+export function isSessionNeedsFocus(
+  session: SessionSummary,
+  turnsResp?: SessionTurnsResponse,
+  serverState?: DaemonState,
+): boolean {
+  if (isSessionBlockedOrPermission(session, turnsResp)) return true;
+  if (session.status === 'needs_attention') return true;
+  if (hasUnresolvedDecisionForWorker(session.name, serverState?.decisions)) {
+    return true;
+  }
+  return false;
+}
+
+export interface ClosableDoneContext {
+  serverId?: string;
+  turnsCache?: Record<string, SessionTurnsResponse>;
+  sessionTurns?: SessionTurnsResponse;
+  decisions?: DaemonState['decisions'];
+}
+
+export function isClosableDoneWorker(
+  session: SessionSummary,
+  allServerSessions: SessionSummary[],
+  context?: ClosableDoneContext,
+): boolean {
+  if (session.role !== 'worker' || session.name === 'secretary') return false;
+  const status = String(session.status || '').toLowerCase();
+  if (status !== 'done') return false;
+  if (session.discuss) return false;
+  if (session.pending_dialog || session.prompt_dialog) return false;
+
+  const resolveTurns = (sName: string): SessionTurnsResponse | undefined => {
+    if (sName === session.name && context?.sessionTurns) {
+      return context.sessionTurns;
+    }
+    if (context?.turnsCache && context.serverId) {
+      return context.turnsCache[sessionCacheKey(context.serverId, sName)];
+    }
+    return undefined;
+  };
+
+  const selfTurns = resolveTurns(session.name);
+  if (
+    selfTurns?.tui_state?.prompt_dialog ||
+    selfTurns?.tui_state?.status === 'waiting_permission'
+  ) {
+    return false;
+  }
+
+  if (hasUnresolvedDecisionForWorker(session.name, context?.decisions)) {
+    return false;
+  }
+
+  const activeStatuses = new Set([
+    'running',
+    'discussing',
+    'needs_attention',
+    'waiting_permission',
+    'blocked',
+  ]);
+  const visited = new Set<string>([session.name]);
+  const queue: SessionSummary[] = [session];
+
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    const childNames = new Set(current.children ?? []);
+    for (const other of allServerSessions) {
+      if (visited.has(other.name)) continue;
+      const isChild =
+        childNames.has(other.name) || other.delegated_by === current.name;
+      if (!isChild) continue;
+      visited.add(other.name);
+
+      const childStatus = String(other.status || '').toLowerCase();
+      const childTurns = resolveTurns(other.name);
+      if (
+        activeStatuses.has(childStatus) ||
+        other.discuss ||
+        other.pending_dialog ||
+        Boolean(other.prompt_dialog) ||
+        Boolean(childTurns?.tui_state?.prompt_dialog) ||
+        childTurns?.tui_state?.status === 'waiting_permission'
+      ) {
+        return false;
+      }
+      queue.push(other);
+    }
+  }
+  return true;
 }

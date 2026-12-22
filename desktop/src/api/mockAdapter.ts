@@ -3,6 +3,13 @@ import type {
   CreateReminderRequest,
   DaemonState,
   FileContentResponse,
+  InsightsResponse,
+  MemoryBriefRequest,
+  MemoryBriefResponse,
+  MemoryItem,
+  MemoryItemContentResponse,
+  MemoryListResponse,
+  MemoryQueryParams,
   ReminderItem,
   ReviewDraft,
   ReviewSubmitPayload,
@@ -10,13 +17,16 @@ import type {
   ServerProfile,
   SessionInspector,
   SessionTurnsResponse,
+  SimRunRequest,
+  SimRunResponse,
   SpawnSessionRequest,
+  TuiPromptDialog,
   Turn,
   UploadedAttachment,
   WorkerControlAction,
   WsEventMessage,
 } from '../types/protocol';
-import type { DaemonClient, PtyStreamHandle } from './client';
+import { DaemonHttpError, type DaemonClient, type PtyStreamHandle } from './client';
 
 export const DEMO_SERVER_PROFILES: ServerProfile[] = [
   {
@@ -40,6 +50,180 @@ interface MockDataset {
   turnsBySession: Record<string, SessionTurnsResponse>;
   inspectorsBySession: Record<string, SessionInspector>;
   filesByPath: Record<string, string>;
+  memories: MemoryItem[];
+  insights: InsightsResponse;
+}
+
+function buildDefaultMemories(): {
+  memories: MemoryItem[];
+  files: Record<string, string>;
+} {
+  const memItems: MemoryItem[] = [
+    {
+      name: 'feedback-attention-first',
+      file: '/home/dev/.agentsec/memory/feedback-attention-first.md',
+      title: '注意力优先：只升级真正阻塞的决策',
+      description: '常规实现细节自主决策并记入 DECISIONS，仅架构分叉与权限审批才中断用户。',
+      type: 'feedback',
+      tags: ['attention', 'autonomy', 'communication'],
+      related: ['preference-concise-zh-en', 'architecture-desktop-triage'],
+      updated_at: '2026-12-21T10:20:00Z',
+      excerpt: '用户明确反感频繁追问「要不要做」「请确认」；能自己判断的小事直接拍板写入 DECISIONS。',
+    },
+    {
+      name: 'preference-concise-zh-en',
+      file: '/home/dev/.agentsec/memory/preference-concise-zh-en.md',
+      title: '极简结论先行 + 中英混排专业术语',
+      description: '汇报与回复先给结论再给最少理由，保留 git worktree / PR / API / tmux 等英文术语。',
+      type: 'preference',
+      tags: ['style', 'brevity', 'code-switching'],
+      related: ['feedback-attention-first'],
+      updated_at: '2026-12-20T16:40:00Z',
+      excerpt: '平均指令仅 38 字，偏好高信息密度结构化卡片与直接可执行选项，不铺排查流水账。',
+    },
+    {
+      name: 'architecture-desktop-triage',
+      file: '/home/dev/.agentsec/memory/architecture-desktop-triage.md',
+      title: 'Desktop 工作台高信噪比三栏与注意力焦点栏',
+      description: 'Electron 工作台顶部聚合阻塞审批、待拍板决策、待办三类信号，零阻塞时进入静默巡航胶囊。',
+      type: 'architecture',
+      tags: ['desktop', 'electron', 'ux', 'agentsec'],
+      related: ['feedback-attention-first', 'project-agentsec-worktrees'],
+      updated_at: '2026-12-22T09:15:00Z',
+      excerpt: '跨服务器聚合三类需要用户介入的信号；Focus 过滤与一键 Close DONE 保持侧栏清爽。',
+    },
+    {
+      name: 'project-agentsec-worktrees',
+      file: '/home/dev/.agentsec/memory/project-agentsec-worktrees.md',
+      title: 'AgentSec 并行战线 Worktree 与文件边界约定',
+      description: '多条并行战线严禁使用 git stash，每条战线独占独立 worktree 与严格目录边界。',
+      type: 'project',
+      tags: ['agentsec', 'git', 'worktree', 'parallel'],
+      related: ['architecture-desktop-triage', 'reference-sim-scenarios'],
+      updated_at: '2026-12-22T08:00:00Z',
+      excerpt: '桌面端战线仅改 desktop/，后端战线仅改 core/；完结 Worker 合并后及时 close 清理。',
+    },
+    {
+      name: 'reference-sim-scenarios',
+      file: '/home/dev/.agentsec/memory/reference-sim-scenarios.md',
+      title: '零订阅全保真模拟沙箱 5 大标准剧本速查',
+      description: '涵盖 normal_lifecycle、agy_trust_dialog、claude_permission_gui_approve、inline_batch_review_roundtrip、api_retry_recovery。',
+      type: 'reference',
+      tags: ['simulation', 'testing', 'zero-sub', 'agentsec'],
+      related: ['project-agentsec-worktrees'],
+      updated_at: '2026-12-22T11:30:00Z',
+      excerpt: 'POST /api/sim/run 可零成本在本地复现权限弹窗、信任框与多处划词批注闭环。',
+    },
+  ];
+
+  const files: Record<string, string> = {
+    '/home/dev/.agentsec/memory/feedback-attention-first.md': `# 注意力优先：只升级真正阻塞的决策
+
+- **核心原则**：保护用户的深度工作流，减少上下文切换。
+- 小范围实现取舍由 Worker 自行拍板并写入 \`DECISIONS\`；
+- 只有真正阻塞的权限弹窗（\`WAITING_PERMISSION\`）、架构分叉决策（\`NEED_DECISION\`）才进入注意力焦点栏。
+
+关联记忆：[[preference-concise-zh-en]] · [[architecture-desktop-triage]]
+`,
+    '/home/dev/.agentsec/memory/preference-concise-zh-en.md': `# 极简结论先行 + 中英混排专业术语
+
+- 回复先给**结论与关键数字**，排查过程和冗长日志全部重定向到 \`/tmp/\`。
+- 保留技术原词：\`worktree\`、\`PR\`、\`tmux -CC\`、\`Vitest\`、\`API\`。
+- 给出决策选项时务必标注推荐项与取舍代价，不估工时。
+
+关联记忆：[[feedback-attention-first]]
+`,
+    '/home/dev/.agentsec/memory/architecture-desktop-triage.md': `# Desktop 工作台高信噪比三栏与注意力焦点栏
+
+1. 顶部 **Attention Triage Bar** 聚合所有已连接节点的三类介入信号；
+2. 零介入时自动切换为 \`✓ 零打扰巡航中 · N 个任务后台推进\`；
+3. 左栏提供 \`仅看需我介入 (Focus)\` 与 \`一键收起已完结 (Close DONE)\`。
+
+关联记忆：[[feedback-attention-first]] · [[project-agentsec-worktrees]]
+`,
+    '/home/dev/.agentsec/memory/project-agentsec-worktrees.md': `# AgentSec 并行战线 Worktree 与文件边界约定
+
+- 仓库目录：\`/home/dev/github/claudesec\`
+- 每条并行战线通过 \`git worktree add\` 隔离分支；
+- **严禁 \`git stash\`**（所有 worktree 共享 stash 容易误删他人改动）；
+- 前端 UI 战线只改 \`desktop/\`，后端战线只改 \`core/\` 与 \`bin/\`。
+
+关联记忆：[[architecture-desktop-triage]] · [[reference-sim-scenarios]]
+`,
+    '/home/dev/.agentsec/memory/reference-sim-scenarios.md': `# 零订阅全保真模拟沙箱 5 大标准剧本速查
+
+| 剧本 ID | 演练目标 |
+| --- | --- |
+| \`normal_lifecycle\` | 标准派单 → 执行 → DONE 全闭环 |
+| \`agy_trust_dialog\` | AGY 工作区信任确认弹窗一键放行 |
+| \`claude_permission_gui_approve\` | Claude Bash 权限弹窗一键批准 |
+| \`inline_batch_review_roundtrip\` | 多处划词批注 + 打包回传闭环 |
+| \`api_retry_recovery\` | 429 限流退避重试与自愈 |
+
+关联记忆：[[project-agentsec-worktrees]]
+`,
+  };
+
+  return { memories: memItems, files };
+}
+
+function buildDefaultInsights(): InsightsResponse {
+  return {
+    generated_at: new Date().toISOString(),
+    profile: {
+      avg_prompt_chars: 42,
+      brevity_level: '极简高密 (Concise)',
+      code_switching_terms: ['worktree', 'PR', 'tmux -CC', 'daemon', 'Vitest', 'TypeScript'],
+      preferred_style: [
+        '结论先行，先说改了什么与验证结果，再给最少理由',
+        '涉及取舍时附 ≤4 个带推荐项的明确选项，写清做法与代价',
+        '大日志与全量测试输出落盘到 /tmp/，汇报仅保留通过数与摘要',
+        '并行拆分任务时保持严格目录边界，完成后主动收起 DONE 窗口',
+      ],
+      anti_patterns: [
+        '不要在回复末尾追问「要不要我继续做？」或反复征求琐碎确认',
+        '严禁使用 git stash 搬运改动，避免污染共享 worktree 栈',
+        '不要在报告中铺陈冗长的排查过程或内部实现细节',
+        '禁止为绕过 hook 发送虚假的 BLOCKED 状态打扰用户',
+      ],
+      auto_decide_rate: 0.74,
+      recommend_adopt_rate: 0.86,
+      top_correction_categories: [
+        { category: '汇报过长 / 缺结论先行', count: 7, pct: 35 },
+        { category: '琐碎确认打断注意力', count: 5, pct: 25 },
+        { category: '文件边界 / worktree 规范', count: 4, pct: 20 },
+        { category: '异步错误与边界兜底', count: 4, pct: 20 },
+      ],
+    },
+    activity: {
+      total_tasks: 64,
+      autonomous_ratio: 0.78,
+      discuss_ratio: 0.16,
+      attention_leverage: 4.8,
+      top_projects: [
+        { project: 'agentsec', count: 38, pct: 59 },
+        { project: 'inference-engine', count: 16, pct: 25 },
+        { project: 'web-portal', count: 10, pct: 16 },
+      ],
+      peak_hours: [
+        { hour: 9, count: 5 },
+        { hour: 10, count: 11 },
+        { hour: 11, count: 9 },
+        { hour: 14, count: 14 },
+        { hour: 15, count: 13 },
+        { hour: 16, count: 8 },
+        { hour: 21, count: 7 },
+        { hour: 22, count: 6 },
+      ],
+    },
+    recommendations: [
+      '开启左栏「仅看需我介入 (Focus)」模式，可在 10+ 并行 Worker 场景下将注意力焦点缩减 75%。',
+      '权限弹窗类阻塞平均耗时 18s，建议直接在顶部注意力焦点栏点「批准」零切换放行。',
+      '定期使用「一键收起已完结 (Close DONE)」清理完结窗口，保持项目树高信噪比。',
+    ],
+    communication_guide_markdown: `## 最适沟通规范\n\n- 每次派单约 **42 字**，偏好多战线并行与高自治执行。\n- 推荐方案采纳率 **86%**，常规小事请自主拍板并记录 \`DECISIONS\`。`,
+    report_path: '/home/dev/.agentsec/insights/latest.md',
+  };
 }
 
 function buildSydDataset(): MockDataset {
@@ -108,6 +292,17 @@ function buildSydDataset(): MockDataset {
         children: ['as-tmux-cc-parser'],
         has_pty: true,
         pending_dialog: true,
+        prompt_dialog: {
+          kind: 'permission',
+          title: '允许执行测试命令？',
+          command_or_detail:
+            'pytest tests/test_tmux_cc_bridge.py -k "reconnect or output_toggle" -v',
+          options: [
+            { label: '批准 (1)', keys: ['1'], style: 'primary' },
+            { label: '始终允许 pytest (2)', keys: ['2'], style: 'secondary' },
+            { label: '拒绝 (Esc)', keys: ['Escape'], style: 'danger' },
+          ],
+        },
         last_activity_at: now,
         summary: '等待授权执行 pytest 验证 tmux -CC 控制模式重连测试',
         ssh_attach_cmd: 'ssh -t syd "tmux attach -t agentsec:as-tmux-core"',
@@ -178,6 +373,24 @@ function buildSydDataset(): MockDataset {
         has_pty: false,
         last_activity_at: now,
         summary: '已搁置：等桌面端 PR 合并后统一更新 README 截图',
+      },
+      {
+        name: 'as-lint-sweep',
+        role: 'worker',
+        engine: 'codex',
+        model: 'o3-mini',
+        status: 'done',
+        raw_state: 'DONE',
+        dir: '/home/dev/github/claudesec-wt-lint',
+        repo_root: '/home/dev/github/claudesec',
+        repo_name: 'agentsec',
+        branch: 'chore/lint-cleanup',
+        worktree_name: 'wt-lint',
+        delegated_by: 'secretary',
+        children: [],
+        has_pty: false,
+        last_activity_at: now,
+        summary: '已完成：修复全部 TypeScript 告警，PR #41 已合入，可直接收起',
       },
     ],
     decisions: [
@@ -693,7 +906,15 @@ const payload: ReviewSubmitPayload = {
 `,
   };
 
-  return { state, turnsBySession, inspectorsBySession, filesByPath };
+  const { memories, files: memFiles } = buildDefaultMemories();
+  return {
+    state,
+    turnsBySession,
+    inspectorsBySession,
+    filesByPath: { ...filesByPath, ...memFiles },
+    memories,
+    insights: buildDefaultInsights(),
+  };
 }
 
 function buildLocalDataset(): MockDataset {
@@ -829,7 +1050,15 @@ function buildLocalDataset(): MockDataset {
     },
   };
 
-  return { state, turnsBySession, inspectorsBySession, filesByPath: {} };
+  const { memories, files: memFiles } = buildDefaultMemories();
+  return {
+    state,
+    turnsBySession,
+    inspectorsBySession,
+    filesByPath: { ...memFiles },
+    memories,
+    insights: buildDefaultInsights(),
+  };
 }
 
 export class MockServerAdapter implements DaemonClient {
@@ -970,6 +1199,7 @@ export class MockServerAdapter implements DaemonClient {
       const sess = this.data.state.sessions.find((s) => s.name === sessionName);
       if (sess) {
         sess.pending_dialog = false;
+        sess.prompt_dialog = null;
         sess.status = 'running';
       }
       const ackTurn: Turn = {
@@ -1000,6 +1230,15 @@ export class MockServerAdapter implements DaemonClient {
     sessionName: string,
     action: WorkerControlAction,
   ): Promise<{ ok: boolean }> {
+    if (action === 'close') {
+      this.data.state.sessions = this.data.state.sessions.filter(
+        (s) => s.name !== sessionName,
+      );
+      delete this.data.turnsBySession[sessionName];
+      delete this.data.inspectorsBySession[sessionName];
+      this.emit({ type: 'state.updated', payload: { state: structuredClone(this.data.state) } });
+      return { ok: true };
+    }
     const sess = this.data.state.sessions.find((s) => s.name === sessionName);
     if (sess) {
       if (action === 'discuss_on') {
@@ -1015,7 +1254,7 @@ export class MockServerAdapter implements DaemonClient {
       } else if (action === 'interrupt') {
         sess.status = 'idle';
       }
-      this.emit({ type: 'state.updated', payload: { state: this.data.state } });
+      this.emit({ type: 'state.updated', payload: { state: structuredClone(this.data.state) } });
     }
     return { ok: true };
   }
@@ -1221,6 +1460,288 @@ export class MockServerAdapter implements DaemonClient {
       preview_data_url: req.mime_type.startsWith('image/')
         ? `data:${req.mime_type};base64,${req.data_base64}`
         : undefined,
+    };
+  }
+
+  async getMemory(params?: MemoryQueryParams): Promise<MemoryListResponse> {
+    const q = (params?.q || '').trim().toLowerCase();
+    const typeFilter = (params?.type || '').trim().toLowerCase();
+    const projectFilter = (params?.project || '').trim().toLowerCase();
+
+    const categories: Record<string, number> = {};
+    for (const m of this.data.memories) {
+      categories[m.type] = (categories[m.type] || 0) + 1;
+    }
+
+    const filtered = this.data.memories
+      .filter((m) => {
+        if (typeFilter && typeFilter !== 'all' && m.type.toLowerCase() !== typeFilter) {
+          return false;
+        }
+        if (projectFilter) {
+          const hay = `${m.name} ${m.title} ${m.description} ${m.tags.join(' ')}`.toLowerCase();
+          if (!hay.includes(projectFilter)) return false;
+        }
+        if (q) {
+          const hay = `${m.name} ${m.title} ${m.description} ${m.excerpt || ''} ${m.tags.join(' ')}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      })
+      .map((m) => ({
+        ...structuredClone(m),
+        score: q ? 0.94 : undefined,
+      }));
+
+    return {
+      items: filtered,
+      health: {
+        total: this.data.memories.length,
+        indexed: this.data.memories.length,
+        orphans: 1,
+        broken_links: 0,
+        duplicates: 1,
+      },
+      categories,
+    };
+  }
+
+  async getMemoryItem(file: string): Promise<MemoryItemContentResponse> {
+    const direct = this.data.filesByPath[file];
+    if (direct !== undefined) {
+      return { file, content: direct };
+    }
+    const base = file.split('/').pop() || file;
+    const stem = base.replace(/\.md$/i, '').toLowerCase();
+    const matched = this.data.memories.find((m) => {
+      const mBase = m.file.split('/').pop() || m.file;
+      const mStem = mBase.replace(/\.md$/i, '').toLowerCase();
+      return m.file === file || mBase === base || mStem === stem || m.name.toLowerCase() === stem;
+    });
+    if (matched) {
+      const content =
+        matched.content ??
+        matched.body ??
+        this.data.filesByPath[matched.file] ??
+        matched.excerpt ??
+        matched.description;
+      return { file: matched.file, content };
+    }
+    throw new DaemonHttpError(404, `/api/memory/item?file=${encodeURIComponent(file)}`, 'Not Found');
+  }
+
+  async getMemoryBrief(req: MemoryBriefRequest): Promise<MemoryBriefResponse> {
+    const dir = (req.project_dir || '').trim();
+    const prompt = (req.prompt || '').trim().toLowerCase();
+    const topK = req.top_k ?? 3;
+    const leaf = dir.replace(/\/+$/, '').split('/').pop()?.toLowerCase() || '';
+
+    const scored = this.data.memories.map((m) => {
+      let score = 0.55;
+      const hay = `${m.name} ${m.title} ${m.description} ${m.tags.join(' ')}`.toLowerCase();
+      if (leaf && (hay.includes(leaf) || (leaf.includes('claudesec') && hay.includes('agentsec')))) {
+        score += 0.3;
+      }
+      if (prompt) {
+        const words = prompt.split(/\s+/).filter(Boolean);
+        for (const w of words) {
+          if (hay.includes(w)) score += 0.1;
+        }
+      }
+      if (m.type === 'feedback' || m.type === 'preference') score += 0.08;
+      return { item: { ...structuredClone(m), score: Number(Math.min(0.99, score).toFixed(2)) }, score };
+    });
+
+    scored.sort((a, b) => b.score - a.score);
+    const items = scored.slice(0, topK).map((x) => x.item);
+
+    const briefLines = [
+      `## ProjectMemoryBrief · \`${dir || 'workspace'}\``,
+      '',
+      `自动召回 **${items.length}** 条高相关记忆（派单时自动注入 Worker 上下文）：`,
+      '',
+      ...items.map(
+        (m, i) =>
+          `${i + 1}. **[${m.type}] ${m.title}** (\`score ${m.score}\`) — ${m.description}`,
+      ),
+    ];
+
+    return {
+      project_dir: dir,
+      items,
+      markdown_brief: briefLines.join('\n'),
+    };
+  }
+
+  async getInsights(): Promise<InsightsResponse> {
+    return structuredClone(this.data.insights);
+  }
+
+  async runSimulation(req: SimRunRequest): Promise<SimRunResponse> {
+    const baseName =
+      req.name?.trim() ||
+      `sim-${req.engine}-${req.scenario.replace(/_/g, '-').slice(0, 14)}-${String(Date.now()).slice(-3)}`;
+
+    let dialog: TuiPromptDialog | null = null;
+    let status: DaemonState['sessions'][number]['status'] = 'running';
+    let summary = `[零订阅模拟] ${req.engine} · ${req.scenario}`;
+    let markdownBody = `## 零订阅模拟沙箱已启动\n\n- 引擎：\`${req.engine}\`\n- 剧本：\`${req.scenario}\`\n- 成本：**$0.00（零真实 API 消耗）**`;
+    let diffFiles: SessionInspector['git_diff']['files'] = [];
+
+    if (req.scenario === 'agy_trust_dialog') {
+      status = 'waiting_permission';
+      dialog = {
+        kind: 'confirm',
+        title: 'AGY 工作区信任确认（模拟演练）',
+        command_or_detail: 'Trust workspace /tmp/sim-workspace and enable tool hooks?',
+        options: [
+          { label: '信任并继续 (Enter)', keys: ['Enter'], style: 'primary' },
+          { label: '仅只读打开 (2)', keys: ['2'], style: 'secondary' },
+          { label: '拒绝 (Esc)', keys: ['Escape'], style: 'danger' },
+        ],
+      };
+      summary = '等待确认 AGY 工作区信任弹窗（模拟）';
+      markdownBody += '\n\n请在顶部 **注意力焦点栏** 或下方 **权限横幅** 点击一键批准体验放行闭环。';
+    } else if (req.scenario === 'claude_permission_gui_approve') {
+      status = 'waiting_permission';
+      dialog = {
+        kind: 'permission',
+        title: '允许执行模拟 Bash 权限命令？',
+        command_or_detail: 'npm run test -- --run tests/attentionUx.test.tsx',
+        options: [
+          { label: '批准 (1)', keys: ['1'], style: 'primary' },
+          { label: '始终允许 npm test (2)', keys: ['2'], style: 'secondary' },
+          { label: '拒绝 (Esc)', keys: ['Escape'], style: 'danger' },
+        ],
+      };
+      summary = '等待授权模拟 Bash 测试命令（零订阅演练）';
+      markdownBody += '\n\n支持在注意力焦点栏或当前会话横幅一键点击批准。';
+    } else if (req.scenario === 'inline_batch_review_roundtrip') {
+      status = 'discussing';
+      summary = '多处划词批注演练：请切换到 Git Diff 或直接划词批注回传';
+      markdownBody +=
+        '\n\n### 演练指引\n\n1. 在此段文字或 **实时 Git Diff** 中划选 2 处片段并加入草稿箱。\n2. 点击「打包发送」即可零成本验证批量批注回传闭环。';
+      diffFiles = [
+        {
+          path: 'src/sim/triage_demo.ts',
+          status: 'modified',
+          additions: 6,
+          deletions: 2,
+          patch: `@@ -1,5 +1,9 @@
+-export function triageCount(items: unknown[]) {
+-  return items.length;
++export function triageCount(items: Array<{ urgent?: boolean }>) {
++  // Zero-subscription simulation demo diff for inline batch review
++  const urgent = items.filter((i) => i.urgent);
++  return { total: items.length, urgent: urgent.length };
+ }`,
+        },
+      ];
+    } else if (req.scenario === 'api_retry_recovery') {
+      status = 'running';
+      summary = '模拟 429 限流退避重试并自动恢复完成';
+      markdownBody +=
+        '\n\n- `00:01` 模拟上游返回 `HTTP 429 Too Many Requests`（指数退避 2s）\n- `00:03` 自动重试成功，会话无缝恢复，未打扰用户。';
+    } else {
+      status = 'done';
+      summary = '模拟全生命周期演练完成（DONE），可体验一键收起已完结';
+      markdownBody += '\n\n任务已自动走完 `PROGRESS → DONE` 闭环，可在左栏点击「收起已完结」清理。';
+    }
+
+    const newSess: DaemonState['sessions'][number] = {
+      name: baseName,
+      role: 'worker',
+      engine: req.engine,
+      model: `${req.engine}-sim-v1`,
+      status,
+      raw_state: status === 'done' ? 'DONE' : status === 'waiting_permission' ? 'WAITING_PERMISSION' : 'RUNNING',
+      dir: '/tmp/agentsec-sim-sandbox',
+      repo_root: '/tmp/agentsec-sim-sandbox',
+      repo_name: 'sim-sandbox',
+      branch: `sim/${req.scenario}`,
+      delegated_by: 'secretary',
+      has_pty: true,
+      pending_dialog: Boolean(dialog),
+      prompt_dialog: dialog,
+      last_activity_at: new Date().toISOString(),
+      summary,
+    };
+
+    this.data.state.sessions = [
+      ...this.data.state.sessions.filter((s) => s.name !== baseName),
+      newSess,
+    ];
+
+    this.data.turnsBySession[baseName] = {
+      session: baseName,
+      engine: req.engine,
+      tui_state: dialog
+        ? {
+            status: 'waiting_permission',
+            spinner_text: '等待模拟弹窗操作',
+            active_tool: 'SimHarness',
+            stream_tokens: 320,
+            prompt_dialog: dialog,
+          }
+        : {
+            status: 'idle',
+            stream_tokens: 480,
+            prompt_dialog: null,
+          },
+      turns: [
+        {
+          turn_id: `sim-t-${Date.now()}`,
+          role: 'assistant',
+          timestamp: new Date().toTimeString().slice(0, 8),
+          author: baseName,
+          blocks: [
+            {
+              block_index: 0,
+              type: 'markdown',
+              section_heading: `零订阅模拟：${req.scenario}`,
+              raw_markdown: markdownBody,
+            },
+          ],
+        },
+      ],
+    };
+
+    this.data.inspectorsBySession[baseName] = {
+      session: baseName,
+      worker_meta: {
+        name: baseName,
+        role: 'worker',
+        engine: req.engine,
+        model: `${req.engine}-sim-v1`,
+        dir: '/tmp/agentsec-sim-sandbox',
+        branch: `sim/${req.scenario}`,
+        delegated_by: 'secretary',
+        status,
+      },
+      steps: [
+        { index: 1, title: `初始化模拟引擎 (${req.engine})`, status: 'done' },
+        {
+          index: 2,
+          title: `执行剧本 ${req.scenario}`,
+          status: status === 'done' ? 'done' : 'in_progress',
+        },
+      ],
+      children: [],
+      git_diff: {
+        repo_dir: '/tmp/agentsec-sim-sandbox',
+        branch: `sim/${req.scenario}`,
+        files: diffFiles,
+      },
+      reports: [],
+      leftovers: [],
+    };
+
+    this.emit({ type: 'state.updated', payload: { state: structuredClone(this.data.state) } });
+    return {
+      ok: true,
+      session: baseName,
+      engine: req.engine,
+      scenario: req.scenario,
     };
   }
 

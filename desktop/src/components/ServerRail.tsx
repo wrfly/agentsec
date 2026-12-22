@@ -1,5 +1,7 @@
 import React from 'react';
 import {
+  Brain,
+  FlaskConical,
   Globe,
   Moon,
   Plus,
@@ -16,8 +18,12 @@ export const ServerRail: React.FC = () => {
     serverOrder,
     activeServerId,
     theme,
+    memoryInsightsOpen,
+    simModalOpen,
     selectServer,
     setAddServerModalOpen,
+    openMemoryInsights,
+    setSimModalOpen,
     enterDemoMode,
     toggleTheme,
   } = useWorkbenchStore();
@@ -88,6 +94,26 @@ export const ServerRail: React.FC = () => {
       </button>
 
       <div className="rail-spacer" />
+
+      <button
+        type="button"
+        className={`rail-btn ${memoryInsightsOpen ? 'active' : ''}`}
+        title="记忆与洞察中心 (Memory v2 & Insights)"
+        aria-label="记忆与洞察中心"
+        onClick={() => openMemoryInsights('memory')}
+      >
+        <Brain size={17} />
+      </button>
+
+      <button
+        type="button"
+        className={`rail-btn ${simModalOpen ? 'active' : ''}`}
+        title="零订阅模拟演练 (Sim Sandbox)"
+        aria-label="零订阅模拟演练"
+        onClick={() => setSimModalOpen(true)}
+      >
+        <FlaskConical size={17} />
+      </button>
 
       <button
         type="button"

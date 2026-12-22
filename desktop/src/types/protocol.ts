@@ -25,8 +25,11 @@ declare global {
 
 export type SessionStatus =
   | 'needs_attention'
+  | 'waiting_permission'
+  | 'blocked'
   | 'running'
   | 'discussing'
+  | 'done'
   | 'idle'
   | 'shelved'
   | 'exited';
@@ -70,6 +73,8 @@ export interface SessionSummary {
   children?: string[];
   has_pty?: boolean;
   pending_dialog?: boolean;
+  prompt_dialog?: TuiPromptDialog | null;
+  raw_state?: string;
   unread_count?: number;
   last_activity_at?: string;
   summary?: string;
@@ -85,7 +90,7 @@ export interface DecisionOption {
 export interface DecisionItem {
   id: string;
   number: number;
-  status: 'pending' | 'answered';
+  status: 'pending' | 'todo' | 'doing' | 'answered';
   section?: string;
   question: string;
   details: string[];
@@ -408,4 +413,156 @@ export interface ServerRuntimeEntry {
   token?: string;
   error?: string;
   state?: DaemonState;
+}
+
+// ---------- Memory v2 API Types ----------
+
+export type MemoryType =
+  | 'feedback'
+  | 'reference'
+  | 'architecture'
+  | 'preference'
+  | 'project'
+  | string;
+
+export interface MemoryItem {
+  name: string;
+  file: string;
+  path?: string;
+  title: string;
+  description: string;
+  type: MemoryType;
+  tags: string[];
+  related: string[];
+  updated_at: string;
+  score?: number;
+  excerpt?: string;
+  content?: string;
+  body?: string;
+}
+
+export interface MemoryItemContentResponse {
+  file?: string;
+  path?: string;
+  content?: string;
+  body?: string;
+  item?: MemoryItem;
+}
+
+export interface MemoryDuplicatePair {
+  a?: string;
+  b?: string;
+  files?: string[];
+  score?: number;
+  reason?: string;
+}
+
+export interface MemoryBrokenLink {
+  source: string;
+  target: string;
+  kind?: string;
+}
+
+export interface MemoryHealth {
+  total: number;
+  indexed: number;
+  orphans: number | string[];
+  broken_links: number | Array<string | MemoryBrokenLink>;
+  duplicates: number | string[] | MemoryDuplicatePair[];
+}
+
+export interface MemoryQueryParams {
+  q?: string;
+  project?: string;
+  type?: string;
+}
+
+export interface MemoryListResponse {
+  items: MemoryItem[];
+  health: MemoryHealth;
+  categories: Record<string, number> | string[];
+}
+
+export interface MemoryBriefRequest {
+  project_dir: string;
+  prompt?: string;
+  top_k?: number;
+}
+
+export interface MemoryBriefResponse {
+  project_dir: string;
+  items: MemoryItem[];
+  markdown_brief: string;
+}
+
+// ---------- Insights API Types ----------
+
+export interface InsightsCategoryStat {
+  category: string;
+  count: number;
+  pct?: number;
+}
+
+export interface InsightsProjectStat {
+  project: string;
+  count: number;
+  pct?: number;
+}
+
+export interface InsightsHourStat {
+  hour: number | string;
+  count: number;
+}
+
+export interface InsightsProfile {
+  avg_prompt_chars: number;
+  brevity_level: string;
+  code_switching_terms: string[];
+  preferred_style: string[];
+  anti_patterns: string[];
+  auto_decide_rate: number;
+  recommend_adopt_rate: number;
+  top_correction_categories: InsightsCategoryStat[] | Record<string, number>;
+}
+
+export interface InsightsActivity {
+  total_tasks: number;
+  autonomous_ratio: number;
+  discuss_ratio: number;
+  attention_leverage: number;
+  top_projects: InsightsProjectStat[] | Record<string, number>;
+  peak_hours: Array<InsightsHourStat | number> | Record<string, number>;
+}
+
+export interface InsightsResponse {
+  generated_at: string;
+  profile: InsightsProfile;
+  activity: InsightsActivity;
+  recommendations: string[];
+  communication_guide_markdown: string;
+  report_path?: string;
+}
+
+// ---------- Zero-Subscription Simulation API Types ----------
+
+export type SimEngine = 'agy' | 'claude' | 'codex' | 'cursor';
+
+export type SimScenario =
+  | 'normal_lifecycle'
+  | 'agy_trust_dialog'
+  | 'claude_permission_gui_approve'
+  | 'inline_batch_review_roundtrip'
+  | 'api_retry_recovery';
+
+export interface SimRunRequest {
+  engine: SimEngine;
+  scenario: SimScenario;
+  name?: string;
+}
+
+export interface SimRunResponse {
+  ok: boolean;
+  session: string;
+  engine: string;
+  scenario: string;
 }
