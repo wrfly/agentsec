@@ -154,12 +154,16 @@ export const RightInspector: React.FC = () => {
   const handleCustomDecide = async (serverId: string, num: number, key: string) => {
     const val = (customAnswers[key] || '').trim();
     if (!val) return;
-    await decideQueueItem(serverId, num, val);
-    setCustomAnswers((prev) => {
-      const next = { ...prev };
-      delete next[key];
-      return next;
-    });
+    try {
+      await decideQueueItem(serverId, num, val);
+      setCustomAnswers((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    } catch {
+      // toast already handled by store; swallow to avoid unhandled rejection
+    }
   };
 
   return (
@@ -209,7 +213,7 @@ export const RightInspector: React.FC = () => {
                             serverId,
                             item.number,
                             `${opt.label}. ${opt.description}`,
-                          )
+                          ).catch(() => {})
                         }
                       >
                         <strong>{opt.label}.</strong> {opt.description}
@@ -229,14 +233,16 @@ export const RightInspector: React.FC = () => {
                     }
                     onKeyDown={(e) => {
                       if (e.key === 'Enter') {
-                        void handleCustomDecide(serverId, item.number, key);
+                        void handleCustomDecide(serverId, item.number, key).catch(() => {});
                       }
                     }}
                   />
                   <button
                     type="button"
                     className="btn btn-sm btn-primary"
-                    onClick={() => void handleCustomDecide(serverId, item.number, key)}
+                    onClick={() =>
+                      void handleCustomDecide(serverId, item.number, key).catch(() => {})
+                    }
                   >
                     拍板
                   </button>
@@ -407,7 +413,7 @@ export const RightInspector: React.FC = () => {
                 type="button"
                 className="btn btn-sm"
                 aria-label={`完成待办 #${item.number}`}
-                onClick={() => void completeNotice(serverId, item.number)}
+                onClick={() => void completeNotice(serverId, item.number).catch(() => {})}
               >
                 <Check size={12} />
               </button>
@@ -540,7 +546,7 @@ export const RightInspector: React.FC = () => {
                     style={{ padding: '2px 4px', flexShrink: 0 }}
                     aria-label={`取消定时任务 ${item.id}`}
                     title={`取消定时任务 ${item.id}`}
-                    onClick={() => void cancelReminder(serverId, item.id)}
+                    onClick={() => void cancelReminder(serverId, item.id).catch(() => {})}
                   >
                     <X size={12} />
                   </button>

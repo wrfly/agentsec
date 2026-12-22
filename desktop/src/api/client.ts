@@ -4,6 +4,11 @@ import type {
   DaemonState,
   DecisionItem,
   FileContentResponse,
+  InsightsResponse,
+  MemoryBriefRequest,
+  MemoryBriefResponse,
+  MemoryListResponse,
+  MemoryQueryParams,
   ReminderItem,
   ReviewDraft,
   ReviewSubmitPayload,
@@ -11,12 +16,26 @@ import type {
   SessionInspector,
   SessionSummary,
   SessionTurnsResponse,
+  SimRunRequest,
+  SimRunResponse,
   SpawnSessionRequest,
   TodoItem,
   UploadedAttachment,
   WorkerControlAction,
   WsEventMessage,
 } from '../types/protocol';
+
+export class DaemonHttpError extends Error {
+  readonly status: number;
+  readonly path: string;
+
+  constructor(status: number, path: string, body: string) {
+    super(`HTTP ${status} ${path}: ${body}`);
+    this.name = 'DaemonHttpError';
+    this.status = status;
+    this.path = path;
+  }
+}
 
 export interface PtyStreamHandle {
   sendInput(data: string): void;
@@ -56,6 +75,10 @@ export interface DaemonClient {
   saveReviewDraft(target: string, draft: ReviewDraft): Promise<{ ok: boolean }>;
   submitReview(payload: ReviewSubmitPayload): Promise<{ ok: boolean; routed_to?: string }>;
   uploadAttachment(req: AttachmentUploadRequest): Promise<UploadedAttachment>;
+  getMemory(params?: MemoryQueryParams): Promise<MemoryListResponse>;
+  getMemoryBrief(req: MemoryBriefRequest): Promise<MemoryBriefResponse>;
+  getInsights(): Promise<InsightsResponse>;
+  runSimulation(req: SimRunRequest): Promise<SimRunResponse>;
   subscribeEvents(
     onEvent: (event: WsEventMessage) => void,
     onStatusChange?: (connected: boolean) => void,
@@ -102,9 +125,13 @@ export function normalizeDaemonState(
     },
     ...legacyWorkers.map((w): SessionSummary => {
       const dir = String(w.dir || '');
-      const stateStr = String(w.state || 'running').toLowerCase();
+      const rawState = String(w.state || 'running');
+      const stateStr = rawState.toLowerCase();
       let status: SessionSummary['status'] = 'running';
       if (w.discuss) status = 'discussing';
+      else if (stateStr === 'waiting_permission') status = 'waiting_permission';
+      else if (stateStr === 'blocked') status = 'blocked';
+      else if (stateStr === 'done') status = 'done';
       else if (stateStr === 'shelved' || stateStr === 'closed') status = 'shelved';
       else if (stateStr === 'exited') status = 'exited';
       else if (!w.alive) status = 'idle';
@@ -114,6 +141,7 @@ export function normalizeDaemonState(
         engine: String(w.agent || 'claude'),
         model: String(w.model || ''),
         status,
+        raw_state: rawState,
         dir,
         repo_name: inferRepoName(dir),
         discuss: Boolean(w.discuss),
@@ -183,7 +211,7 @@ export class HttpDaemonClient implements DaemonClient {
     });
     if (!resp.ok) {
       const text = await resp.text().catch(() => resp.statusText);
-      throw new Error(`HTTP ${resp.status} ${path}: ${text}`);
+      throw new DaemonHttpError(resp.status, path, text);
     }
     return (await resp.json()) as T;
   }
@@ -317,6 +345,27 @@ export class HttpDaemonClient implements DaemonClient {
 
   async uploadAttachment(req: AttachmentUploadRequest): Promise<UploadedAttachment> {
     return this.request<UploadedAttachment>('POST', '/api/attachments', req);
+  }
+
+  async getMemory(params?: MemoryQueryParams): Promise<MemoryListResponse> {
+    const qs = new URLSearchParams();
+    if (params?.q) qs.set('q', params.q);
+    if (params?.project) qs.set('project', params.project);
+    if (params?.type) qs.set('type', params.type);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.request<MemoryListResponse>('GET', `/api/memory${suffix}`);
+  }
+
+  async getMemoryBrief(req: MemoryBriefRequest): Promise<MemoryBriefResponse> {
+    return this.request<MemoryBriefResponse>('POST', '/api/memory/brief', req);
+  }
+
+  async getInsights(): Promise<InsightsResponse> {
+    return this.request<InsightsResponse>('GET', '/api/insights');
+  }
+
+  async runSimulation(req: SimRunRequest): Promise<SimRunResponse> {
+    return this.request<SimRunResponse>('POST', '/api/sim/run', req);
   }
 
   subscribeEvents(

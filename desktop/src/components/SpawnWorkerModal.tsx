@@ -1,10 +1,15 @@
 import React, { useState } from 'react';
-import { PlusCircle, X } from 'lucide-react';
+import { FlaskConical, PlusCircle, X } from 'lucide-react';
 import { useWorkbenchStore } from '../store/workbenchStore';
 
 export const SpawnWorkerModal: React.FC = () => {
-  const { spawnModalOpen, setSpawnModalOpen, spawnSession, activeSessionName } =
-    useWorkbenchStore();
+  const {
+    spawnModalOpen,
+    setSpawnModalOpen,
+    setSimModalOpen,
+    spawnSession,
+    activeSessionName,
+  } = useWorkbenchStore();
 
   const [name, setName] = useState('');
   const [dir, setDir] = useState('');
@@ -130,13 +135,26 @@ export const SpawnWorkerModal: React.FC = () => {
             <span>以讨论模式（--discuss）启动</span>
           </label>
 
-          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-            <button type="button" className="btn" onClick={() => setSpawnModalOpen(false)}>
-              取消
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => {
+                setSpawnModalOpen(false);
+                setSimModalOpen(true);
+              }}
+            >
+              <FlaskConical size={13} style={{ color: 'var(--green)' }} />
+              <span>🧪 零订阅模拟演练</span>
             </button>
-            <button type="submit" className="btn btn-primary" disabled={submitting}>
-              {submitting ? '派发中...' : '创建并下钻'}
-            </button>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button type="button" className="btn" onClick={() => setSpawnModalOpen(false)}>
+                取消
+              </button>
+              <button type="submit" className="btn btn-primary" disabled={submitting}>
+                {submitting ? '派发中...' : '创建并下钻'}
+              </button>
+            </div>
           </div>
         </form>
       </div>

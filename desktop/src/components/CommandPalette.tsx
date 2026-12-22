@@ -30,6 +30,10 @@ export const CommandPalette: React.FC = () => {
     serverOrder,
     selectSession,
     toggleTerminalDrawer,
+    toggleFocusOnly,
+    closeDoneWorkers,
+    openMemoryInsights,
+    setSimModalOpen,
     setViewTab,
     setAddServerModalOpen,
     toggleTheme,
@@ -62,6 +66,56 @@ export const CommandPalette: React.FC = () => {
     );
 
     const commands: PaletteAction[] = [
+      {
+        id: 'cmd-focus',
+        label: '切换「仅看需我介入 (Focus)」过滤模式',
+        sublabel: '屏蔽后台静默推进任务，仅显示阻塞审批与待拍板会话',
+        kind: 'command',
+        run: () => {
+          toggleFocusOnly();
+          setCommandPaletteOpen(false);
+        },
+      },
+      {
+        id: 'cmd-close-done',
+        label: '一键收起所有已完结 (Close DONE) Worker',
+        sublabel: '批量清理无子任务的 DONE 会话',
+        kind: 'command',
+        run: () => {
+          void closeDoneWorkers().catch(() => {});
+          setCommandPaletteOpen(false);
+        },
+      },
+      {
+        id: 'cmd-memory',
+        label: '打开记忆库 v2 (Memory & ProjectMemoryBrief)',
+        sublabel: '检索记忆条目、检查健康度并预览派单自动注入简报',
+        kind: 'command',
+        run: () => {
+          openMemoryInsights('memory');
+          setCommandPaletteOpen(false);
+        },
+      },
+      {
+        id: 'cmd-insights',
+        label: '打开注意力与沟通洞察 (Insights)',
+        sublabel: '查看注意力杠杆比、自主闭环率与最适沟通规范',
+        kind: 'command',
+        run: () => {
+          openMemoryInsights('insights');
+          setCommandPaletteOpen(false);
+        },
+      },
+      {
+        id: 'cmd-sim',
+        label: '启动 🧪 零订阅全保真模拟演练',
+        sublabel: '零 API 额度消耗测试权限弹窗与多处划词批注闭环',
+        kind: 'command',
+        run: () => {
+          setCommandPaletteOpen(false);
+          setSimModalOpen(true);
+        },
+      },
       {
         id: 'cmd-terminal',
         label: '切换原生 WebGL2 终端抽屉 (Cmd/Ctrl+J)',
@@ -124,6 +178,10 @@ export const CommandPalette: React.FC = () => {
     selectSession,
     setCommandPaletteOpen,
     toggleTerminalDrawer,
+    toggleFocusOnly,
+    closeDoneWorkers,
+    openMemoryInsights,
+    setSimModalOpen,
     setViewTab,
     setAddServerModalOpen,
     toggleTheme,

@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  CheckCheck,
+  Filter,
   FolderGit2,
   GitBranch,
   Plus,
@@ -9,6 +11,9 @@ import {
 } from 'lucide-react';
 import {
   getAllVisibleSessions,
+  isClosableDoneWorker,
+  isSessionNeedsFocus,
+  sessionCacheKey,
   useWorkbenchStore,
   type GroupByMode,
 } from '../store/workbenchStore';
@@ -16,17 +21,23 @@ import type { SessionStatus, SessionSummary } from '../types/protocol';
 
 const STATUS_LABELS: Record<SessionStatus, string> = {
   needs_attention: '等你处理',
+  waiting_permission: '等待审批',
+  blocked: '阻塞中',
   running: '运行中',
   discussing: '讨论中',
+  done: '已完结',
   idle: '待命',
   shelved: '已搁置',
   exited: '已退出',
 };
 
 const STATUS_ORDER: SessionStatus[] = [
+  'waiting_permission',
+  'blocked',
   'needs_attention',
   'running',
   'discussing',
+  'done',
   'idle',
   'shelved',
   'exited',
@@ -47,18 +58,59 @@ export const SessionSidebar: React.FC = () => {
     selectedServerId,
     activeSessionName,
     groupBy,
+    focusOnly,
+    turnsCache,
     setGroupBy,
+    toggleFocusOnly,
+    closeDoneWorkers,
     selectSession,
     setCommandPaletteOpen,
     setSpawnModalOpen,
   } = useWorkbenchStore();
 
   const [focusedIdx, setFocusedIdx] = useState<number>(-1);
+  const [closingDone, setClosingDone] = useState(false);
 
-  const flatSessions = useMemo(
+  const allFlatSessions = useMemo(
     () => getAllVisibleSessions(servers, serverOrder, activeServerId),
     [servers, serverOrder, activeServerId],
   );
+
+  const closableDoneCount = useMemo(() => {
+    let count = 0;
+    const ids = activeServerId === 'all' ? serverOrder : [activeServerId];
+    for (const sid of ids) {
+      const serverSessions = servers[sid]?.state?.sessions ?? [];
+      for (const s of serverSessions) {
+        if (isClosableDoneWorker(s, serverSessions)) count += 1;
+      }
+    }
+    return count;
+  }, [servers, serverOrder, activeServerId]);
+
+  const flatSessions = useMemo(() => {
+    if (!focusOnly) return allFlatSessions;
+    return allFlatSessions.filter((item) => {
+      const key = sessionCacheKey(item.serverId, item.session.name);
+      return isSessionNeedsFocus(
+        item.session,
+        turnsCache[key],
+        servers[item.serverId]?.state,
+      );
+    });
+  }, [allFlatSessions, focusOnly, turnsCache, servers]);
+
+  const handleCloseDone = async () => {
+    if (closingDone || closableDoneCount === 0) return;
+    setClosingDone(true);
+    try {
+      await closeDoneWorkers();
+    } catch {
+      // toast handled in store
+    } finally {
+      setClosingDone(false);
+    }
+  };
 
   const groups = useMemo(() => {
     const map = new Map<string, GroupedItem[]>();
@@ -176,9 +228,47 @@ export const SessionSidebar: React.FC = () => {
             </button>
           ))}
         </div>
+
+        <div className="sidebar-attention-controls">
+          <button
+            type="button"
+            className={`btn btn-sm focus-toggle-btn ${focusOnly ? 'active' : ''}`}
+            aria-pressed={focusOnly}
+            onClick={toggleFocusOnly}
+            title="仅显示等待审批、阻塞或有待拍板决策的会话"
+          >
+            <Filter size={12} />
+            <span>仅看需我介入 (Focus)</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-sm close-done-btn"
+            disabled={closableDoneCount === 0 || closingDone}
+            onClick={() => void handleCloseDone()}
+            title="一键批量关闭所有已完成无子任务的 DONE Worker"
+          >
+            <CheckCheck size={12} />
+            <span>
+              收起已完结{closableDoneCount > 0 ? ` (${closableDoneCount})` : ''}
+            </span>
+          </button>
+        </div>
       </div>
 
       <div className="sidebar-list">
+        {groups.length === 0 && focusOnly && (
+          <div className="sidebar-empty-focus">
+            <div>✓ 当前无需要你介入的会话</div>
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              onClick={toggleFocusOnly}
+            >
+              显示全部会话
+            </button>
+          </div>
+        )}
         {groups.map(([groupName, items]) => (
           <div key={groupName}>
             <div className="group-heading">
@@ -224,11 +314,16 @@ export const SessionSidebar: React.FC = () => {
                         <span className="tag">秘书</span>
                       )}
                     </span>
-                    {item.session.pending_dialog && (
+                    {item.session.pending_dialog ? (
                       <span className="tag warn" title="等待权限审批">
                         <ShieldAlert size={11} style={{ verticalAlign: -1 }} /> 审批
                       </span>
-                    )}
+                    ) : item.session.status === 'done' ||
+                      item.session.raw_state?.toUpperCase() === 'DONE' ? (
+                      <span className="tag ok" title="已完结，可一键收起">
+                        DONE
+                      </span>
+                    ) : null}
                   </div>
 
                   <div className="session-meta-row">

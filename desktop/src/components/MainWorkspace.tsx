@@ -2,11 +2,13 @@ import React from 'react';
 import {
   Activity,
   ArrowLeft,
+  Brain,
   ChevronRight,
   Columns2,
   Copy,
   FileCode2,
   FileText,
+  FlaskConical,
   ListTree,
   MessageSquare,
   PauseCircle,
@@ -21,6 +23,7 @@ import {
   useWorkbenchStore,
   type ViewTab,
 } from '../store/workbenchStore';
+import { AttentionTriageBar } from './AttentionTriageBar';
 import { ComposerBar } from './ComposerBar';
 import { GitDiffView } from './GitDiffView';
 import { PermissionBanner } from './PermissionBanner';
@@ -46,6 +49,8 @@ export const MainWorkspace: React.FC = () => {
     setTerminalMode,
     toggleTerminalDrawer,
     toggleOutline,
+    openMemoryInsights,
+    setSimModalOpen,
     sendTuiAction,
     controlSession,
     showToast,
@@ -189,6 +194,26 @@ export const MainWorkspace: React.FC = () => {
 
           <button
             type="button"
+            className="btn btn-sm"
+            onClick={() => openMemoryInsights('memory')}
+            title="打开记忆库 v2 与注意力沟通洞察中心"
+          >
+            <Brain size={13} />
+            <span>记忆与洞察</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => setSimModalOpen(true)}
+            title="零订阅全保真模拟沙箱演练 (POST /api/sim/run)"
+          >
+            <FlaskConical size={13} />
+            <span>模拟演练</span>
+          </button>
+
+          <button
+            type="button"
             className={`btn btn-sm ${terminalMode === 'bottom' ? 'btn-primary' : ''}`}
             onClick={toggleTerminalDrawer}
             title="打开/关闭原生 WebGL2 终端抽屉 (Cmd/Ctrl+J)"
@@ -211,6 +236,9 @@ export const MainWorkspace: React.FC = () => {
           </button>
         </div>
       </header>
+
+      {/* Attention Triage Bar (High Signal-to-Noise Focus Center) */}
+      <AttentionTriageBar />
 
       {/* Worker Control Strip */}
       <div className="control-strip">
@@ -301,7 +329,7 @@ export const MainWorkspace: React.FC = () => {
           {tui?.prompt_dialog && (
             <PermissionBanner
               dialog={tui.prompt_dialog}
-              onAction={(keys) => void sendTuiAction(keys)}
+              onAction={(keys) => void sendTuiAction(keys).catch(() => {})}
             />
           )}
 

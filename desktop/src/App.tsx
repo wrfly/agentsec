@@ -2,9 +2,11 @@ import React, { useEffect } from 'react';
 import { AddServerModal } from './components/AddServerModal';
 import { CommandPalette } from './components/CommandPalette';
 import { MainWorkspace } from './components/MainWorkspace';
+import { MemoryInsightsDrawer } from './components/MemoryInsightsDrawer';
 import { RightInspector } from './components/RightInspector';
 import { ServerRail } from './components/ServerRail';
 import { SessionSidebar } from './components/SessionSidebar';
+import { SimSandboxModal } from './components/SimSandboxModal';
 import { SpawnWorkerModal } from './components/SpawnWorkerModal';
 import { useWorkbenchStore } from './store/workbenchStore';
 
@@ -15,6 +17,8 @@ export const App: React.FC = () => {
     commandPaletteOpen,
     addServerModalOpen,
     spawnModalOpen,
+    memoryInsightsOpen,
+    simModalOpen,
     bootstrap,
     setCommandPaletteOpen,
     toggleTerminalDrawer,
@@ -42,7 +46,13 @@ export const App: React.FC = () => {
         return;
       }
       if (e.key === 'Escape') {
-        if (commandPaletteOpen || addServerModalOpen || spawnModalOpen) {
+        if (
+          commandPaletteOpen ||
+          addServerModalOpen ||
+          spawnModalOpen ||
+          memoryInsightsOpen ||
+          simModalOpen
+        ) {
           return;
         }
         const target = e.target as HTMLElement | null;
@@ -64,6 +74,8 @@ export const App: React.FC = () => {
     commandPaletteOpen,
     addServerModalOpen,
     spawnModalOpen,
+    memoryInsightsOpen,
+    simModalOpen,
     setCommandPaletteOpen,
     toggleTerminalDrawer,
     popBreadcrumb,
@@ -79,6 +91,8 @@ export const App: React.FC = () => {
       <CommandPalette />
       <AddServerModal />
       <SpawnWorkerModal />
+      <MemoryInsightsDrawer />
+      <SimSandboxModal />
 
       {toast && (
         <div className={`toast ${toast.kind}`} role="status">
