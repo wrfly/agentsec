@@ -1,2 +1,6 @@
 __pycache__/
 *.pyc
+desktop/node_modules/
+desktop/dist/
+desktop/out/
+desktop/release/
