@@ -1094,9 +1094,29 @@ export class MockServerAdapter implements DaemonClient {
     return structuredClone(this.data.state);
   }
 
-  async getSessionTurns(sessionName: string): Promise<SessionTurnsResponse> {
+  async getSessionTurns(
+    sessionName: string,
+    opts?: { after?: string; limit?: number },
+  ): Promise<SessionTurnsResponse> {
     const found = this.data.turnsBySession[sessionName];
-    if (found) return structuredClone(found);
+    if (found) {
+      const cloned = structuredClone(found);
+      let selected = cloned.turns;
+      let isIncremental = false;
+      if (opts?.after) {
+        const idx = selected.findIndex((t) => t.turn_id === opts.after);
+        if (idx >= 0) {
+          selected = selected.slice(idx + 1);
+          isIncremental = true;
+        }
+      }
+      if (opts?.limit && opts.limit > 0 && selected.length > opts.limit) {
+        selected = isIncremental
+          ? selected.slice(0, opts.limit)
+          : selected.slice(-opts.limit);
+      }
+      return { ...cloned, turns: selected };
+    }
     return {
       session: sessionName,
       engine: 'claude',

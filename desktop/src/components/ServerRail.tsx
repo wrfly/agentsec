@@ -5,7 +5,7 @@ import {
   Globe,
   Moon,
   Plus,
-  Server,
+  Settings,
   Sparkles,
   Sun,
 } from 'lucide-react';
@@ -20,10 +20,12 @@ export const ServerRail: React.FC = () => {
     theme,
     memoryInsightsOpen,
     simModalOpen,
+    settingsModalOpen,
     selectServer,
     setAddServerModalOpen,
     openMemoryInsights,
     setSimModalOpen,
+    openSettingsModal,
     enterDemoMode,
     toggleTheme,
   } = useWorkbenchStore();
@@ -99,7 +101,7 @@ export const ServerRail: React.FC = () => {
         type="button"
         className={`rail-btn ${memoryInsightsOpen ? 'active' : ''}`}
         title="记忆与洞察中心 (Memory v2 & Insights)"
-        aria-label="记忆与洞察中心"
+        aria-label="记忆与洞察"
         onClick={() => openMemoryInsights('memory')}
       >
         <Brain size={17} />
@@ -109,7 +111,7 @@ export const ServerRail: React.FC = () => {
         type="button"
         className={`rail-btn ${simModalOpen ? 'active' : ''}`}
         title="零订阅模拟演练 (Sim Sandbox)"
-        aria-label="零订阅模拟演练"
+        aria-label="模拟演练"
         onClick={() => setSimModalOpen(true)}
       >
         <FlaskConical size={17} />
@@ -135,13 +137,15 @@ export const ServerRail: React.FC = () => {
         {theme === 'dark' ? <Sun size={17} /> : <Moon size={17} />}
       </button>
 
-      <div
-        className="rail-btn"
-        title="AgentSec Electron Workbench"
-        style={{ pointerEvents: 'none', opacity: 0.55 }}
+      <button
+        type="button"
+        className={`rail-btn ${settingsModalOpen ? 'active' : ''}`}
+        title="设置中心 (Ctrl/⌘ + ,)"
+        aria-label="设置"
+        onClick={() => openSettingsModal('appearance')}
       >
-        <Server size={15} />
-      </div>
+        <Settings size={16} />
+      </button>
     </aside>
   );
 };

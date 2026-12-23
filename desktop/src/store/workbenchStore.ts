@@ -33,7 +33,10 @@ export type GroupByMode = 'project' | 'server' | 'status';
 export type ViewTab = 'stream' | 'report' | 'diff';
 export type TerminalMode = 'closed' | 'bottom' | 'split';
 export type ThemeMode = 'dark' | 'light';
+export type ThemePreference = 'dark' | 'light' | 'system';
 export type MemoryInsightsTab = 'memory' | 'insights';
+export type HelpModalTab = 'shortcuts' | 'guide' | 'about';
+export type SettingsTab = 'appearance' | 'servers' | 'tools' | 'help';
 
 export interface BreadcrumbItem {
   serverId: string;
@@ -57,10 +60,8 @@ export function sessionCacheKey(serverId: string, sessionName: string): string {
   return `${serverId}::${sessionName}`;
 }
 
-function getInitialTheme(): ThemeMode {
+function detectSystemTheme(): ThemeMode {
   try {
-    const saved = localStorage.getItem('agentsec.desktop.theme');
-    if (saved === 'light' || saved === 'dark') return saved;
     if (
       typeof window !== 'undefined' &&
       typeof window.matchMedia === 'function' &&
@@ -72,6 +73,49 @@ function getInitialTheme(): ThemeMode {
     // ignore
   }
   return 'dark';
+}
+
+function getInitialThemePreference(): ThemePreference {
+  try {
+    const saved = localStorage.getItem('agentsec.desktop.theme');
+    if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
+  } catch {
+    // ignore
+  }
+  return 'system';
+}
+
+function resolveTheme(pref: ThemePreference): ThemeMode {
+  return pref === 'system' ? detectSystemTheme() : pref;
+}
+
+function readBoolPref(key: string, fallback: boolean): boolean {
+  try {
+    const v = localStorage.getItem(key);
+    if (v === 'true') return true;
+    if (v === 'false') return false;
+  } catch {
+    // ignore
+  }
+  return fallback;
+}
+
+function writePref(key: string, val: string): void {
+  try {
+    localStorage.setItem(key, val);
+  } catch {
+    // ignore
+  }
+}
+
+function getInitialPreferredTerminalMode(): 'bottom' | 'split' {
+  try {
+    const saved = localStorage.getItem('agentsec.desktop.terminal_pref');
+    if (saved === 'split' || saved === 'bottom') return saved;
+  } catch {
+    // ignore
+  }
+  return 'bottom';
 }
 
 interface WorkbenchState {
@@ -86,8 +130,13 @@ interface WorkbenchState {
   viewTab: ViewTab;
   selectedReportPath: string | null;
   terminalMode: TerminalMode;
+  preferredTerminalMode: 'bottom' | 'split';
   theme: ThemeMode;
+  themePreference: ThemePreference;
   outlineOpen: boolean;
+  serverRailOpen: boolean;
+  leftSidebarOpen: boolean;
+  rightInspectorOpen: boolean;
   focusOnly: boolean;
   memoryInsightsOpen: boolean;
   memoryInsightsTab: MemoryInsightsTab;
@@ -95,6 +144,10 @@ interface WorkbenchState {
   commandPaletteOpen: boolean;
   addServerModalOpen: boolean;
   spawnModalOpen: boolean;
+  settingsModalOpen: boolean;
+  settingsTab: SettingsTab;
+  helpModalOpen: boolean;
+  helpModalTab: HelpModalTab;
   turnsCache: Record<string, SessionTurnsResponse>;
   inspectorCache: Record<string, SessionInspector>;
   fileCache: Record<string, FileContentResponse>;
@@ -118,9 +171,18 @@ interface WorkbenchState {
   setViewTab: (tab: ViewTab) => void;
   selectReport: (filePath: string) => Promise<void>;
   setTerminalMode: (mode: TerminalMode) => void;
+  setPreferredTerminalMode: (mode: 'bottom' | 'split') => void;
   toggleTerminalDrawer: () => void;
   toggleTheme: () => void;
+  setThemePreference: (pref: ThemePreference) => void;
   toggleOutline: () => void;
+  setOutlineOpen: (open: boolean) => void;
+  toggleServerRail: () => void;
+  setServerRailOpen: (open: boolean) => void;
+  toggleLeftSidebar: () => void;
+  setLeftSidebarOpen: (open: boolean) => void;
+  toggleRightInspector: () => void;
+  setRightInspectorOpen: (open: boolean) => void;
   toggleFocusOnly: () => void;
   setFocusOnly: (focusOnly: boolean) => void;
   openMemoryInsights: (tab?: MemoryInsightsTab) => void;
@@ -130,6 +192,13 @@ interface WorkbenchState {
   setCommandPaletteOpen: (open: boolean) => void;
   setAddServerModalOpen: (open: boolean) => void;
   setSpawnModalOpen: (open: boolean) => void;
+  openSettingsModal: (tab?: SettingsTab) => void;
+  setSettingsModalOpen: (open: boolean) => void;
+  setSettingsTab: (tab: SettingsTab) => void;
+  openHelpModal: (tab?: HelpModalTab) => void;
+  setHelpModalOpen: (open: boolean) => void;
+  setHelpModalTab: (tab: HelpModalTab) => void;
+  refreshAllServers: () => Promise<void>;
   showToast: (message: string, kind?: ToastMessage['kind']) => void;
   clearToast: () => void;
 
@@ -184,8 +253,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   viewTab: 'stream',
   selectedReportPath: null,
   terminalMode: 'closed',
-  theme: getInitialTheme(),
-  outlineOpen: true,
+  preferredTerminalMode: getInitialPreferredTerminalMode(),
+  themePreference: getInitialThemePreference(),
+  theme: resolveTheme(getInitialThemePreference()),
+  outlineOpen: readBoolPref('agentsec.desktop.outline', true),
+  serverRailOpen: readBoolPref('agentsec.desktop.server_rail', true),
+  leftSidebarOpen: readBoolPref('agentsec.desktop.left_sidebar', true),
+  rightInspectorOpen: readBoolPref('agentsec.desktop.right_inspector', true),
   focusOnly: false,
   memoryInsightsOpen: false,
   memoryInsightsTab: 'memory',
@@ -193,6 +267,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   commandPaletteOpen: false,
   addServerModalOpen: false,
   spawnModalOpen: false,
+  settingsModalOpen: false,
+  settingsTab: 'appearance',
+  helpModalOpen: false,
+  helpModalTab: 'shortcuts',
   turnsCache: {},
   inspectorCache: {},
   fileCache: {},
@@ -558,26 +636,87 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     set({ terminalMode: mode });
   },
 
+  setPreferredTerminalMode(mode) {
+    writePref('agentsec.desktop.terminal_pref', mode);
+    set((state) => ({
+      preferredTerminalMode: mode,
+      terminalMode: state.terminalMode === 'closed' ? 'closed' : mode,
+    }));
+  },
+
   toggleTerminalDrawer() {
     set((state) => ({
-      terminalMode: state.terminalMode === 'closed' ? 'bottom' : 'closed',
+      terminalMode:
+        state.terminalMode === 'closed' ? state.preferredTerminalMode : 'closed',
     }));
   },
 
   toggleTheme() {
     set((state) => {
       const next: ThemeMode = state.theme === 'dark' ? 'light' : 'dark';
-      try {
-        localStorage.setItem('agentsec.desktop.theme', next);
-      } catch {
-        // ignore
-      }
-      return { theme: next };
+      writePref('agentsec.desktop.theme', next);
+      return { theme: next, themePreference: next };
+    });
+  },
+
+  setThemePreference(pref) {
+    writePref('agentsec.desktop.theme', pref);
+    set({
+      themePreference: pref,
+      theme: resolveTheme(pref),
     });
   },
 
   toggleOutline() {
-    set((state) => ({ outlineOpen: !state.outlineOpen }));
+    set((state) => {
+      const next = !state.outlineOpen;
+      writePref('agentsec.desktop.outline', String(next));
+      return { outlineOpen: next };
+    });
+  },
+
+  setOutlineOpen(open) {
+    writePref('agentsec.desktop.outline', String(open));
+    set({ outlineOpen: open });
+  },
+
+  toggleServerRail() {
+    set((state) => {
+      const next = !state.serverRailOpen;
+      writePref('agentsec.desktop.server_rail', String(next));
+      return { serverRailOpen: next };
+    });
+  },
+
+  setServerRailOpen(open) {
+    writePref('agentsec.desktop.server_rail', String(open));
+    set({ serverRailOpen: open });
+  },
+
+  toggleLeftSidebar() {
+    set((state) => {
+      const next = !state.leftSidebarOpen;
+      writePref('agentsec.desktop.left_sidebar', String(next));
+      return { leftSidebarOpen: next };
+    });
+  },
+
+  setLeftSidebarOpen(open) {
+    writePref('agentsec.desktop.left_sidebar', String(open));
+    set({ leftSidebarOpen: open });
+  },
+
+  toggleRightInspector() {
+    set((state) => {
+      const next = !state.rightInspectorOpen;
+      writePref('agentsec.desktop.right_inspector', String(next));
+      return { rightInspectorOpen: next };
+    });
+  },
+
+  setRightInspectorOpen(open) {
+    writePref('agentsec.desktop.right_inspector', String(open));
+    set({ rightInspectorOpen: open });
   },
 
   toggleFocusOnly() {
@@ -614,6 +753,60 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   setSpawnModalOpen(open) {
     set({ spawnModalOpen: open });
+  },
+
+  openSettingsModal(tab = 'appearance') {
+    set({ settingsModalOpen: true, settingsTab: tab });
+  },
+
+  setSettingsModalOpen(open) {
+    set({ settingsModalOpen: open });
+  },
+
+  setSettingsTab(tab) {
+    set({ settingsTab: tab });
+  },
+
+  openHelpModal(tab = 'shortcuts') {
+    set({
+      settingsModalOpen: true,
+      settingsTab: 'help',
+      helpModalOpen: false,
+      helpModalTab: tab,
+    });
+  },
+
+  setHelpModalOpen(open) {
+    set({ helpModalOpen: open });
+  },
+
+  setHelpModalTab(tab) {
+    set({ helpModalTab: tab });
+  },
+
+  async refreshAllServers() {
+    const { serverOrder } = get();
+    await Promise.all(
+      serverOrder.map(async (sid) => {
+        const client = clientsRegistry.get(sid);
+        if (!client) return;
+        const fresh = await client.getState().catch(() => null);
+        if (fresh) {
+          set((s) => {
+            const entry = s.servers[sid];
+            if (!entry) return s;
+            return {
+              servers: {
+                ...s.servers,
+                [sid]: { ...entry, state: fresh },
+              },
+            };
+          });
+        }
+      }),
+    );
+    await get().refreshActiveSession();
+    get().showToast('已刷新服务器与当前会话状态', 'info');
   },
 
   async sendMessage(text, attachments) {
