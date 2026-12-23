@@ -28,6 +28,8 @@ import type {
   Turn,
   UploadedAttachment,
   WorkerControlAction,
+  WorkerStep,
+  WorkerSubtask,
   WsEventMessage,
 } from '../types/protocol';
 
@@ -36,6 +38,7 @@ export type ViewTab = 'stream' | 'report' | 'diff';
 export type TerminalMode = 'closed' | 'bottom' | 'split';
 export type ThemeMode = 'dark' | 'light';
 export type ThemePreference = 'dark' | 'light' | 'system';
+export type SendShortcutMode = 'enter' | 'mod_enter';
 export type MemoryInsightsTab = 'memory' | 'insights';
 export type HelpModalTab = 'shortcuts' | 'guide' | 'about';
 export type SettingsTab = 'appearance' | 'servers' | 'shortcuts' | 'about';
@@ -160,6 +163,7 @@ export function modelCatalogCacheKey(serverId: string, engine?: string): string 
 }
 
 export const SERVER_ALIASES_STORAGE_KEY = 'agentsec.desktop.server_aliases';
+export const SEND_SHORTCUT_STORAGE_KEY = 'agentsec.desktop.send_shortcut';
 
 export function loadServerAliases(): Record<string, string> {
   try {
@@ -283,6 +287,16 @@ function getInitialPreferredTerminalMode(): 'bottom' | 'split' {
   return 'bottom';
 }
 
+export function getInitialSendShortcut(): SendShortcutMode {
+  try {
+    const saved = localStorage.getItem(SEND_SHORTCUT_STORAGE_KEY);
+    if (saved === 'mod_enter' || saved === 'enter') return saved;
+  } catch {
+    // ignore
+  }
+  return 'enter';
+}
+
 interface WorkbenchState {
   mode: 'demo' | 'live';
   servers: Record<string, ServerRuntimeEntry>;
@@ -296,6 +310,7 @@ interface WorkbenchState {
   selectedReportPath: string | null;
   terminalMode: TerminalMode;
   preferredTerminalMode: 'bottom' | 'split';
+  sendShortcut: SendShortcutMode;
   theme: ThemeMode;
   themePreference: ThemePreference;
   outlineOpen: boolean;
@@ -343,6 +358,7 @@ interface WorkbenchState {
   selectReport: (filePath: string) => Promise<void>;
   setTerminalMode: (mode: TerminalMode) => void;
   setPreferredTerminalMode: (mode: 'bottom' | 'split') => void;
+  setSendShortcut: (mode: SendShortcutMode) => void;
   toggleTerminalDrawer: () => void;
   toggleTheme: () => void;
   setThemePreference: (pref: ThemePreference) => void;
@@ -439,6 +455,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   selectedReportPath: null,
   terminalMode: 'closed',
   preferredTerminalMode: getInitialPreferredTerminalMode(),
+  sendShortcut: getInitialSendShortcut(),
   themePreference: getInitialThemePreference(),
   theme: resolveTheme(getInitialThemePreference()),
   outlineOpen: readBoolPref('agentsec.desktop.outline', true),
@@ -998,6 +1015,17 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         client.getSessionInspector(sessionName),
       ]);
       const key = sessionCacheKey(serverId, sessionName);
+      const mergedInspector: SessionInspector = {
+        ...inspector,
+        steps:
+          inspector.steps && inspector.steps.length > 0
+            ? inspector.steps
+            : turns.live_steps ?? [],
+        subtasks:
+          inspector.subtasks && inspector.subtasks.length > 0
+            ? inspector.subtasks
+            : turns.live_subtasks ?? [],
+      };
       set((state) => {
         const prevTurns = state.turnsCache[key]?.turns ?? [];
         const mergedTurns = reconcileOptimisticTurns(turns.turns, prevTurns);
@@ -1006,7 +1034,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             ...state.turnsCache,
             [key]: mergedTurns === turns.turns ? turns : { ...turns, turns: mergedTurns },
           },
-          inspectorCache: { ...state.inspectorCache, [key]: inspector },
+          inspectorCache: { ...state.inspectorCache, [key]: mergedInspector },
           loadingSession: false,
         };
       });
@@ -1098,6 +1126,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       preferredTerminalMode: mode,
       terminalMode: state.terminalMode === 'closed' ? 'closed' : mode,
     }));
+  },
+
+  setSendShortcut(mode) {
+    writePref(SEND_SHORTCUT_STORAGE_KEY, mode);
+    set({ sendShortcut: mode });
   },
 
   toggleTerminalDrawer() {
@@ -1814,11 +1847,106 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       set((s) => {
         const entry = s.servers[serverId];
         if (!entry) return s;
+        // Keep cached inspector children in sync when new delegated sub-workers appear/update
+        let nextInspectorCache = s.inspectorCache;
+        const sessions = nextState.sessions ?? [];
+        for (const sess of sessions) {
+          if (sess.role === 'secretary' || sess.name === 'secretary') continue;
+          const ikey = sessionCacheKey(serverId, sess.name);
+          const existingInsp = s.inspectorCache[ikey];
+          if (!existingInsp) continue;
+          const derivedChildren = sessions
+            .filter((cand) => cand.delegated_by === sess.name)
+            .map((cand) => ({
+              name: cand.name,
+              status: cand.status,
+              engine: cand.engine,
+              summary: cand.summary,
+              ...(cand.host ? { host: cand.host } : {}),
+              ...(cand.children && cand.children.length > 0
+                ? { children_count: cand.children.length }
+                : {}),
+            }));
+          if (derivedChildren.length > 0 || existingInsp.children.length > 0) {
+            if (nextInspectorCache === s.inspectorCache) {
+              nextInspectorCache = { ...s.inspectorCache };
+            }
+            nextInspectorCache[ikey] = {
+              ...existingInsp,
+              children: derivedChildren,
+            };
+          }
+        }
         return {
           servers: {
             ...s.servers,
             [serverId]: { ...entry, state: nextState },
           },
+          inspectorCache: nextInspectorCache,
+        };
+      });
+      return;
+    }
+
+    if (event.type === 'inspector.updated' && sessionName) {
+      const key = sessionCacheKey(serverId, sessionName);
+      const nextSteps = Array.isArray(payload.steps)
+        ? (payload.steps as WorkerStep[])
+        : undefined;
+      const nextSubtasks = Array.isArray(payload.subtasks)
+        ? (payload.subtasks as WorkerSubtask[])
+        : undefined;
+      const nextChildren = Array.isArray(payload.children)
+        ? (payload.children as SessionInspector['children'])
+        : undefined;
+      set((s) => {
+        const sessMeta = s.servers[serverId]?.state?.sessions.find(
+          (sess) => sess.name === sessionName,
+        );
+        const existing: SessionInspector = s.inspectorCache[key] ?? {
+          session: sessionName,
+          worker_meta: {
+            name: sessionName,
+            role: sessMeta?.role ?? (sessionName === 'secretary' ? 'secretary' : 'worker'),
+            engine: sessMeta?.engine,
+            model: sessMeta?.model,
+            dir: sessMeta?.dir,
+            branch: sessMeta?.branch,
+            host: sessMeta?.host,
+            delegated_by: sessMeta?.delegated_by,
+            discuss: sessMeta?.discuss,
+            status: sessMeta?.status,
+          },
+          steps: [],
+          subtasks: [],
+          children: [],
+          git_diff: { repo_dir: sessMeta?.dir ?? '', files: [] },
+          reports: [],
+          leftovers: [],
+        };
+        const updatedInspector: SessionInspector = {
+          ...existing,
+          steps: nextSteps !== undefined ? nextSteps : existing.steps,
+          subtasks: nextSubtasks !== undefined ? nextSubtasks : existing.subtasks,
+          children: nextChildren !== undefined ? nextChildren : existing.children,
+        };
+        const existingTurns = s.turnsCache[key];
+        const nextTurnsCache = existingTurns
+          ? {
+              ...s.turnsCache,
+              [key]: {
+                ...existingTurns,
+                ...(nextSteps !== undefined ? { live_steps: nextSteps } : {}),
+                ...(nextSubtasks !== undefined ? { live_subtasks: nextSubtasks } : {}),
+              },
+            }
+          : s.turnsCache;
+        return {
+          inspectorCache: {
+            ...s.inspectorCache,
+            [key]: updatedInspector,
+          },
+          turnsCache: nextTurnsCache,
         };
       });
       return;

@@ -81,6 +81,24 @@ _AGY_DESKTOP_USER_MSG_RE = re.compile(
     r"\[agentsec\]\s*用户从桌面端发来的消息[：:]\s*(.*)",
     re.S,
 )
+_AGY_BG_TASK_ID_RE = re.compile(
+    r"background task with task id:\s*([^\s\"'<>]+)",
+    re.I,
+)
+_AGY_TASK_FINISHED_RE = re.compile(
+    r'Task id "([^"]+)" finished with result:',
+    re.I,
+)
+_AGY_SENDER_RE = re.compile(r"\bsender=([^\s\]]+)")
+_AGY_CONV_ID_RE = re.compile(
+    r'["\']?(?:conversationId|conversation_id)["\']?\s*[:=]\s*["\']?([A-Za-z0-9_.:/-]+)["\']?'
+)
+_AGY_INTERNAL_WATCH_RE = re.compile(
+    r"(?:^|[\s/\"'&;|(])agentsec['\"]?\s+watch(?:\s|$|['\"&;|)])"
+)
+_CLAUDE_TASK_NOTIF_ID_RE = re.compile(r"<task-id>([^<]+)</task-id>")
+_CLAUDE_TASK_NOTIF_STATUS_RE = re.compile(r"<status>([^<]+)</status>")
+_CLAUDE_TASK_NOTIF_SUMMARY_RE = re.compile(r"<summary>(.*?)</summary>", re.S)
 _ATX_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 _FENCE_OPEN_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
 _REPORT_HEADER_RE = re.compile(r"^===\s+(\S+)\s+(.+?)\s*$")
@@ -337,10 +355,167 @@ def _summarize_tool_detail(name: str, args: Any) -> str:
     if lname in ("search_web", "grep", "grep_search", "glob", "find_by_name"):
         q = unwrapped.get("query") or unwrapped.get("pattern") or unwrapped.get("Pattern") or ""
         return " ".join(str(q).split())[:64]
+    if lname == "invoke_subagent":
+        role = str(unwrapped.get("Role") or "").strip()
+        tname = str(unwrapped.get("TypeName") or "").strip()
+        label = f"{role} ({tname})" if role and tname and role.lower() != tname.lower() else (role or tname)
+        return " ".join(label.split())[:64]
+    if lname in ("agent", "task", "spawn_agent", "subagent"):
+        desc = str(unwrapped.get("description") or unwrapped.get("role") or "").strip()
+        stype = str(unwrapped.get("subagent_type") or unwrapped.get("type") or "").strip()
+        label = desc or stype or str(unwrapped.get("prompt") or "")
+        return " ".join(label.split())[:64]
+    if lname == "swarm":
+        act = str(unwrapped.get("action") or "").strip()
+        nm = str(unwrapped.get("name") or "").strip()
+        return " ".join(f"{act} {nm}".split())[:64]
+    if lname in ("todowrite", "update_steps", "update_plan"):
+        items = unwrapped.get("todos") or unwrapped.get("steps") or unwrapped.get("plan")
+        if isinstance(items, list):
+            return f"{len(items)} steps"
+    if lname in ("taskcreate", "taskupdate"):
+        subj = str(unwrapped.get("subject") or unwrapped.get("description") or unwrapped.get("status") or "")
+        return " ".join(subj.split())[:64]
     for v in unwrapped.values():
         if isinstance(v, str) and v.strip():
             return " ".join(v.split())[:64]
     return ""
+
+
+def _normalize_step_status(raw_status: Any) -> str:
+    st = str(raw_status or "pending").strip().lower()
+    if st in ("done", "completed", "complete"):
+        return "done"
+    if st in ("in_progress", "running", "active"):
+        return "in_progress"
+    if st in ("failed", "error"):
+        return "failed"
+    if st in ("skipped", "cancelled", "canceled"):
+        return "skipped"
+    return "pending"
+
+
+def _clean_subtasks(subtasks: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for item in subtasks:
+        entry: dict[str, Any] = {
+            "id": str(item.get("id") or ""),
+            "title": str(item.get("title") or ""),
+            "kind": str(item.get("kind") or "subagent"),
+            "status": str(item.get("status") or "running"),
+            "engine": str(item.get("engine") or ""),
+        }
+        if item.get("agent_type"):
+            entry["agent_type"] = str(item["agent_type"])
+        if item.get("detail"):
+            entry["detail"] = str(item["detail"])
+        if item.get("timestamp"):
+            entry["timestamp"] = str(item["timestamp"])
+        out.append(entry)
+    return out
+
+
+def _upsert_subtask(
+    state: "_StreamState",
+    *,
+    subtask_id: str,
+    title: str,
+    kind: str,
+    status: str,
+    engine: str,
+    agent_type: str = "",
+    detail: str = "",
+    timestamp: str = "",
+    call_id: str = "",
+) -> None:
+    sid = str(subtask_id or call_id or "").strip()
+    if not sid:
+        return
+    existing_idx: Optional[int] = None
+    if sid in state.subtask_index_by_id:
+        existing_idx = state.subtask_index_by_id[sid]
+    elif call_id and call_id in state.subtask_id_by_call_id:
+        mapped = state.subtask_id_by_call_id[call_id]
+        existing_idx = state.subtask_index_by_id.get(mapped)
+
+    clean_title = " ".join(str(title or "").split())[:100] or sid
+    clean_detail = " ".join(str(detail or "").split())[:180]
+    if existing_idx is not None and 0 <= existing_idx < len(state.live_subtasks):
+        cur = state.live_subtasks[existing_idx]
+        if clean_title and (not cur.get("title") or cur["title"] == cur["id"]):
+            cur["title"] = clean_title
+        if status:
+            cur["status"] = status
+        if agent_type and not cur.get("agent_type"):
+            cur["agent_type"] = agent_type
+        if clean_detail:
+            cur["detail"] = clean_detail
+        if timestamp:
+            cur["timestamp"] = timestamp
+        state.subtask_index_by_id[sid] = existing_idx
+        if call_id:
+            state.subtask_id_by_call_id[call_id] = cur["id"]
+        return
+
+    entry: dict[str, Any] = {
+        "id": sid,
+        "title": clean_title,
+        "kind": kind or "subagent",
+        "status": status or "running",
+        "engine": engine,
+        "agent_type": agent_type,
+        "detail": clean_detail,
+        "timestamp": timestamp,
+    }
+    state.live_subtasks.append(entry)
+    # Keep bounded history while preserving indices
+    if len(state.live_subtasks) > 60:
+        state.live_subtasks = state.live_subtasks[-50:]
+        state.subtask_index_by_id = {
+            item["id"]: i for i, item in enumerate(state.live_subtasks)
+        }
+    else:
+        state.subtask_index_by_id[sid] = len(state.live_subtasks) - 1
+    if call_id:
+        state.subtask_id_by_call_id[call_id] = sid
+
+
+def _alias_subtask_id(state: "_StreamState", old_key: str, new_id: str) -> bool:
+    nk = str(new_id or "").strip()
+    ok = str(old_key or "").strip()
+    if not nk or not ok:
+        return False
+    canonical = state.subtask_id_by_call_id.get(ok, ok)
+    idx = state.subtask_index_by_id.get(canonical)
+    if idx is None or not (0 <= idx < len(state.live_subtasks)):
+        return False
+    state.subtask_index_by_id[nk] = idx
+    return True
+
+
+def _update_subtask_status(
+    state: "_StreamState",
+    key: str,
+    status: str,
+    *,
+    detail: str = "",
+    timestamp: str = "",
+) -> bool:
+    k = str(key or "").strip()
+    if not k:
+        return False
+    canonical = state.subtask_id_by_call_id.get(k, k)
+    idx = state.subtask_index_by_id.get(canonical)
+    if idx is None or not (0 <= idx < len(state.live_subtasks)):
+        return False
+    cur = state.live_subtasks[idx]
+    cur["status"] = status
+    clean_detail = " ".join(str(detail or "").split())[:180]
+    if clean_detail:
+        cur["detail"] = clean_detail
+    if timestamp:
+        cur["timestamp"] = timestamp
+    return True
 
 
 def _truncate_preview(val: Any, limit: int = 300) -> str:
@@ -736,12 +911,20 @@ class _StreamState:
     heading_by_turn: dict[str, str] = field(default_factory=dict)
     # Engine-specific incremental state
     live_steps: list[dict[str, Any]] = field(default_factory=list)
+    live_subtasks: list[dict[str, Any]] = field(default_factory=list)
+    subtask_index_by_id: dict[str, int] = field(default_factory=dict)
+    subtask_id_by_call_id: dict[str, str] = field(default_factory=dict)
+    agy_pending_cmds: dict[str, tuple[str, str]] = field(default_factory=dict)
     live_thinking: str = ""
     live_model: str = ""
     live_model_display: str = ""
     live_actions: list[dict[str, Any]] = field(default_factory=list)
-    # Claude message grouping
+    # Claude message grouping & TaskCreate/TaskUpdate step state
     last_claude_msg_id: Optional[str] = None
+    claude_tasks: dict[str, dict[str, str]] = field(default_factory=dict)
+    claude_task_order: list[str] = field(default_factory=list)
+    claude_next_task_id: int = 1
+    claude_has_todowrite: bool = False
     # Codex duplicate suppression between response_item and event_msg
     last_codex_text: tuple[str, str] = ("", "")
     # Report log active entry state
@@ -918,6 +1101,7 @@ class TranscriptStreamer:
                 "turns": [],
                 "has_more": False,
                 "live_steps": [],
+                "live_subtasks": [],
                 "live_thinking": "",
                 "live_model": "",
                 "live_actions": [],
@@ -939,6 +1123,7 @@ class TranscriptStreamer:
                     "turns": [],
                     "has_more": False,
                     "live_steps": [],
+                    "live_subtasks": [],
                     "live_thinking": "",
                     "live_model": "",
                     "live_actions": [],
@@ -1018,6 +1203,7 @@ class TranscriptStreamer:
                 "turns": selected,
                 "has_more": has_more,
                 "live_steps": list(state.live_steps),
+                "live_subtasks": _clean_subtasks(state.live_subtasks),
                 "live_thinking": state.live_thinking,
                 "live_model": state.live_model,
                 "live_model_display": state.live_model_display or format_agy_model_display(state.live_model),
@@ -1038,7 +1224,7 @@ class TranscriptStreamer:
             src = "agentsec"
         resolved = Path(path_or_id) if isinstance(path_or_id, Path) else self.resolve_source_path(src, path_or_id)
         if resolved is None or not resolved.is_file():
-            return {"source": src, "path": "", "offset": 0, "turns": [], "live_steps": []}
+            return {"source": src, "path": "", "offset": 0, "turns": [], "live_steps": [], "live_subtasks": []}
 
         real_path = resolved.resolve()
         key = (src, str(real_path))
@@ -1063,6 +1249,7 @@ class TranscriptStreamer:
                 "total_turns": res["total_turns"],
                 "turns": delta,
                 "live_steps": res["live_steps"],
+                "live_subtasks": res["live_subtasks"],
             }
 
     # ----- Incremental Reader Core -----
@@ -1179,6 +1366,32 @@ class TranscriptStreamer:
             if not raw_content:
                 return
 
+            # Always track background task & subagent completion notifications regardless of round state
+            inner_sys = _extract_agy_system_inner(raw_content)
+            tm_fin = _AGY_TASK_FINISHED_RE.search(inner_sys)
+            if tm_fin:
+                fin_tid = tm_fin.group(1).strip()
+                is_err = bool(
+                    re.search(r"Command exited with code [1-9]\d*", inner_sys)
+                    or re.search(r"\bFAILED\b", inner_sys)
+                )
+                _update_subtask_status(
+                    state,
+                    fin_tid,
+                    "error" if is_err else "done",
+                    timestamp=ts,
+                )
+            sm_sender = _AGY_SENDER_RE.search(inner_sys)
+            if sm_sender:
+                sender_id = sm_sender.group(1).strip()
+                is_err = bool(re.search(r"Command exited with code [1-9]\d*", inner_sys))
+                _update_subtask_status(
+                    state,
+                    sender_id,
+                    "error" if is_err else "done",
+                    timestamp=ts,
+                )
+
             sm_kind, sm_label = _classify_agy_system_message(raw_content)
             if sm_kind == "desktop_user" and sm_label:
                 state.agy_bg_pending_turn = None
@@ -1264,7 +1477,7 @@ class TranscriptStreamer:
                     if isinstance(raw_steps, list):
                         parsed_steps = [
                             {
-                                "status": str(item.get("status") or "pending").lower(),
+                                "status": _normalize_step_status(item.get("status")),
                                 "title": str(item.get("title") or "").strip(),
                             }
                             for item in raw_steps
@@ -1273,10 +1486,104 @@ class TranscriptStreamer:
                         if parsed_steps:
                             state.live_steps = parsed_steps
 
+                tc_id = str(tc.get("id") or f"agy-tc-{step_key}-{tc_i}")
                 detail = _summarize_tool_detail(tname, unwrapped_args)
                 status = str(entry.get("status") or "DONE").upper()
+
+                if tname == "invoke_subagent":
+                    role = str(unwrapped_args.get("Role") or "").strip()
+                    agent_type = str(unwrapped_args.get("TypeName") or "").strip()
+                    prompt_prev = " ".join(str(unwrapped_args.get("Prompt") or "").split())[:140]
+                    _upsert_subtask(
+                        state,
+                        subtask_id=tc_id,
+                        call_id=tc_id,
+                        title=role or agent_type or "Subagent",
+                        kind="subagent",
+                        status="running",
+                        engine="agy",
+                        agent_type=agent_type,
+                        detail=prompt_prev,
+                        timestamp=ts,
+                    )
+                elif tname == "swarm":
+                    sw_action = str(unwrapped_args.get("action") or "").strip().lower()
+                    sw_name = str(unwrapped_args.get("name") or "").strip()
+                    sw_brief = " ".join(str(unwrapped_args.get("brief") or "").split())[:140]
+                    if sw_action == "add" and sw_name:
+                        sw_tasks = unwrapped_args.get("tasks")
+                        sw_n = unwrapped_args.get("n")
+                        if isinstance(sw_tasks, list) and sw_tasks:
+                            for idx_sw, task_slice in enumerate(sw_tasks, start=1):
+                                w_label = f"{sw_name}-{idx_sw}"
+                                _upsert_subtask(
+                                    state,
+                                    subtask_id=f"swarm:{w_label}",
+                                    call_id=tc_id if idx_sw == 1 else "",
+                                    title=w_label,
+                                    kind="swarm",
+                                    status="running",
+                                    engine="agy",
+                                    agent_type="swarm",
+                                    detail=f"{task_slice} — {sw_brief}"[:140] if sw_brief else str(task_slice)[:140],
+                                    timestamp=ts,
+                                )
+                        elif isinstance(sw_n, int) and sw_n > 1:
+                            for idx_sw in range(1, min(sw_n, 20) + 1):
+                                w_label = f"{sw_name}-{idx_sw}"
+                                _upsert_subtask(
+                                    state,
+                                    subtask_id=f"swarm:{w_label}",
+                                    call_id=tc_id if idx_sw == 1 else "",
+                                    title=w_label,
+                                    kind="swarm",
+                                    status="running",
+                                    engine="agy",
+                                    agent_type="swarm",
+                                    detail=sw_brief,
+                                    timestamp=ts,
+                                )
+                        else:
+                            _upsert_subtask(
+                                state,
+                                subtask_id=f"swarm:{sw_name}",
+                                call_id=tc_id,
+                                title=sw_name,
+                                kind="swarm",
+                                status="running",
+                                engine="agy",
+                                agent_type="swarm",
+                                detail=sw_brief,
+                                timestamp=ts,
+                            )
+                    elif sw_action == "kill" and sw_name:
+                        _update_subtask_status(state, f"swarm:{sw_name}", "done", timestamp=ts)
+                elif tname == "manage_subagents":
+                    ms_act = str(unwrapped_args.get("Action") or "").strip().lower()
+                    if ms_act == "kill":
+                        cids = unwrapped_args.get("ConversationIds")
+                        if isinstance(cids, list):
+                            for cid in cids:
+                                _update_subtask_status(state, str(cid), "done", timestamp=ts)
+                    elif ms_act == "kill_all":
+                        for item in state.live_subtasks:
+                            if item.get("kind") == "subagent" and item.get("status") == "running":
+                                item["status"] = "done"
+                elif tname == "manage_task":
+                    mt_act = str(unwrapped_args.get("Action") or "").strip().lower()
+                    mt_id = str(unwrapped_args.get("TaskId") or "").strip()
+                    if mt_act == "kill" and mt_id:
+                        _update_subtask_status(state, mt_id, "done", timestamp=ts)
+                elif tname == "run_command":
+                    cmd_line = str(unwrapped_args.get("CommandLine") or "").strip()
+                    cmd_summary = str(unwrapped_args.get("toolSummary") or "").strip()
+                    state.agy_pending_cmds[tc_id] = (cmd_summary or detail, cmd_line)
+                    if len(state.agy_pending_cmds) > 100:
+                        oldest = next(iter(state.agy_pending_cmds))
+                        state.agy_pending_cmds.pop(oldest, None)
+
                 parsed_calls.append({
-                    "id": str(tc.get("id") or f"agy-tc-{step_key}-{tc_i}"),
+                    "id": tc_id,
                     "name": tname,
                     "args": unwrapped_args,
                     "detail": detail,
@@ -1387,6 +1694,43 @@ class TranscriptStreamer:
             return
 
         if etype == "GENERIC":
+            status = str(entry.get("status") or "DONE").upper()
+            exit_code = entry.get("exit_code")
+            is_error = status in ("ERROR", "FAILED") or (isinstance(exit_code, int) and exit_code != 0)
+            call_id = str(entry.get("tool_call_id") or "").strip()
+            out_raw = entry.get("content") or ""
+            out_text = _extract_text_from_content(out_raw)
+
+            # Reconcile invoke_subagent conversationId / sync completion & background run_command tasks
+            if call_id and call_id in state.subtask_id_by_call_id:
+                conv_m = _AGY_CONV_ID_RE.search(out_text)
+                if conv_m:
+                    _alias_subtask_id(state, call_id, conv_m.group(1).strip())
+                    if is_error:
+                        _update_subtask_status(state, call_id, "error", detail=_truncate_preview(out_text, 160), timestamp=ts)
+                elif is_error:
+                    _update_subtask_status(state, call_id, "error", detail=_truncate_preview(out_text, 160), timestamp=ts)
+                elif status in ("DONE", "COMPLETED") and "background" not in out_text.lower():
+                    _update_subtask_status(state, call_id, "done", detail=_truncate_preview(out_text, 160), timestamp=ts)
+
+            bg_m = _AGY_BG_TASK_ID_RE.search(out_text)
+            if bg_m:
+                bg_tid = bg_m.group(1).strip()
+                cmd_title, cmd_line = state.agy_pending_cmds.get(call_id, ("", ""))
+                # Exclude internal agentsec watch plumbing listeners from user-facing sub-tasks
+                if not _AGY_INTERNAL_WATCH_RE.search(cmd_line):
+                    _upsert_subtask(
+                        state,
+                        subtask_id=bg_tid,
+                        call_id=call_id,
+                        title=cmd_title or "Background command",
+                        kind="background_task",
+                        status="running",
+                        engine="agy",
+                        detail=cmd_line[:140],
+                        timestamp=ts,
+                    )
+
             # Tool execution output corresponding to preceding PLANNER_RESPONSE tool call
             if (
                 state.agy_round_kind == "background"
@@ -1398,13 +1742,10 @@ class TranscriptStreamer:
                 target_turn = state.turns[-1]
             else:
                 return
-            status = str(entry.get("status") or "DONE").upper()
-            exit_code = entry.get("exit_code")
-            is_error = status in ("ERROR", "FAILED") or (isinstance(exit_code, int) and exit_code != 0)
             _attach_tool_result_to_turn(
                 target_turn,
                 call_id=entry.get("tool_call_id"),
-                output=entry.get("content") or "",
+                output=out_raw,
                 status=status,
                 is_error=is_error,
             )
@@ -1413,10 +1754,31 @@ class TranscriptStreamer:
 
     # ----- Source 2: claude -----
 
+    def _consume_claude_task_notification(self, state: _StreamState, text: str, ts: str) -> None:
+        if "<task-notification>" not in text:
+            return
+        tm = _CLAUDE_TASK_NOTIF_ID_RE.search(text)
+        if not tm:
+            return
+        tid = tm.group(1).strip()
+        sm = _CLAUDE_TASK_NOTIF_STATUS_RE.search(text)
+        raw_st = sm.group(1).strip().lower() if sm else "completed"
+        if raw_st == "running":
+            return
+        sum_m = _CLAUDE_TASK_NOTIF_SUMMARY_RE.search(text)
+        summary = sum_m.group(1).strip() if sum_m else ""
+        norm_st = "error" if raw_st in ("failed", "error") else "done"
+        _update_subtask_status(state, tid, norm_st, detail=summary[:160], timestamp=ts)
+
     def _consume_claude_entry(self, state: _StreamState, entry: dict[str, Any], line_no: int) -> None:
         etype = str(entry.get("type") or "").lower()
         ts = str(entry.get("timestamp") or "")
         msg = entry.get("message")
+        if etype == "queue-operation":
+            raw_q = entry.get("content")
+            if isinstance(raw_q, str) and "<task-notification>" in raw_q:
+                self._consume_claude_task_notification(state, raw_q, ts)
+            return
         if etype not in ("user", "assistant", "system"):
             return
 
@@ -1453,17 +1815,108 @@ class TranscriptStreamer:
                             if t.strip():
                                 text_parts.append(t)
 
-            if tool_results and state.turns and state.turns[-1]["role"] == "assistant":
-                assistant_turn = state.turns[-1]
+            # Handle async subagent / background task / monitor results & sync tool_result resolution
+            tu_result = entry.get("toolUseResult")
+            async_resolved_calls: set[str] = set()
+            first_tu_id = str(tool_results[0].get("tool_use_id") or "") if tool_results else ""
+            if isinstance(tu_result, dict):
+                if tu_result.get("isAsync") and tu_result.get("agentId"):
+                    aid = str(tu_result["agentId"]).strip()
+                    if first_tu_id and _alias_subtask_id(state, first_tu_id, aid):
+                        async_resolved_calls.add(first_tu_id)
+                        _update_subtask_status(
+                            state,
+                            aid,
+                            "running",
+                            detail=str(tu_result.get("description") or "")[:160],
+                            timestamp=ts,
+                        )
+                    else:
+                        _upsert_subtask(
+                            state,
+                            subtask_id=aid,
+                            call_id=first_tu_id,
+                            title=str(tu_result.get("description") or "Subagent"),
+                            kind="subagent",
+                            status="running",
+                            engine="claude",
+                            timestamp=ts,
+                        )
+                        if first_tu_id:
+                            async_resolved_calls.add(first_tu_id)
+                elif tu_result.get("resumedAgentId"):
+                    rid = str(tu_result["resumedAgentId"]).strip()
+                    if not _update_subtask_status(state, rid, "running", timestamp=ts):
+                        _upsert_subtask(
+                            state,
+                            subtask_id=rid,
+                            call_id=first_tu_id,
+                            title=str(tu_result.get("description") or "Subagent"),
+                            kind="subagent",
+                            status="running",
+                            engine="claude",
+                            timestamp=ts,
+                        )
+                    if first_tu_id:
+                        async_resolved_calls.add(first_tu_id)
+                elif tu_result.get("backgroundTaskId"):
+                    btid = str(tu_result["backgroundTaskId"]).strip()
+                    if first_tu_id and _alias_subtask_id(state, first_tu_id, btid):
+                        async_resolved_calls.add(first_tu_id)
+                    else:
+                        _upsert_subtask(
+                            state,
+                            subtask_id=btid,
+                            call_id=first_tu_id,
+                            title=str(tu_result.get("description") or "Background command"),
+                            kind="background_task",
+                            status="running",
+                            engine="claude",
+                            timestamp=ts,
+                        )
+                        if first_tu_id:
+                            async_resolved_calls.add(first_tu_id)
+                elif tu_result.get("taskId") and tu_result.get("timeoutMs"):
+                    mtid = str(tu_result["taskId"]).strip()
+                    _upsert_subtask(
+                        state,
+                        subtask_id=mtid,
+                        call_id=first_tu_id,
+                        title=str(tu_result.get("description") or "Monitor"),
+                        kind="monitor",
+                        status="running",
+                        engine="claude",
+                        timestamp=ts,
+                    )
+                    if first_tu_id:
+                        async_resolved_calls.add(first_tu_id)
+
+            if tool_results:
+                assistant_turn = state.turns[-1] if (state.turns and state.turns[-1]["role"] == "assistant") else None
                 for tr in tool_results:
                     out_text = _extract_text_from_content(tr.get("content"))
-                    _attach_tool_result_to_turn(
-                        assistant_turn,
-                        call_id=tr.get("tool_use_id"),
-                        output=out_text,
-                        status="DONE",
-                        is_error=bool(tr.get("is_error")),
-                    )
+                    tu_id = str(tr.get("tool_use_id") or "")
+                    is_err = bool(tr.get("is_error"))
+                    if assistant_turn is not None:
+                        _attach_tool_result_to_turn(
+                            assistant_turn,
+                            call_id=tu_id or None,
+                            output=out_text,
+                            status="DONE",
+                            is_error=is_err,
+                        )
+                    if tu_id and tu_id not in async_resolved_calls and tu_id in state.subtask_id_by_call_id:
+                        _update_subtask_status(
+                            state,
+                            tu_id,
+                            "error" if is_err else "done",
+                            detail=_truncate_preview(out_text, 160),
+                            timestamp=ts,
+                        )
+
+            for tp in text_parts:
+                if "<task-notification>" in tp:
+                    self._consume_claude_task_notification(state, tp, ts)
 
             if text_parts:
                 combined = "\n\n".join(text_parts)
@@ -1540,9 +1993,90 @@ class TranscriptStreamer:
                 elif ptype == "tool_use":
                     tname = str(part.get("name") or "")
                     tinput = part.get("input") if isinstance(part.get("input"), dict) else {}
+                    tu_id = str(part.get("id") or f"claude-tu-{line_no}-{part_i}")
                     detail = _summarize_tool_detail(tname, tinput)
+
+                    # Extract live steps from Claude Code TodoWrite / TaskCreate / TaskUpdate
+                    if tname == "TodoWrite" and isinstance(tinput.get("todos"), list):
+                        parsed_todos = []
+                        for item in tinput["todos"]:
+                            if isinstance(item, dict) and (item.get("content") or item.get("activeForm")):
+                                parsed_todos.append({
+                                    "status": _normalize_step_status(item.get("status")),
+                                    "title": str(item.get("content") or item.get("activeForm")).strip(),
+                                })
+                        if parsed_todos:
+                            state.live_steps = parsed_todos
+                            state.claude_has_todowrite = True
+                    elif tname == "TaskCreate":
+                        tid = str(tinput.get("id") or state.claude_next_task_id)
+                        state.claude_next_task_id += 1
+                        title = str(tinput.get("subject") or tinput.get("description") or "").strip()
+                        if title:
+                            state.claude_tasks[tid] = {"status": "pending", "title": title}
+                            if tid not in state.claude_task_order:
+                                state.claude_task_order.append(tid)
+                            if not state.claude_has_todowrite:
+                                state.live_steps = [
+                                    dict(state.claude_tasks[k])
+                                    for k in state.claude_task_order
+                                    if k in state.claude_tasks
+                                ]
+                    elif tname == "TaskUpdate":
+                        tid = str(tinput.get("taskId") or tinput.get("id") or "")
+                        if tid in state.claude_tasks:
+                            raw_st = str(tinput.get("status") or "").strip().lower()
+                            if raw_st == "deleted":
+                                state.claude_tasks.pop(tid, None)
+                            else:
+                                if raw_st:
+                                    state.claude_tasks[tid]["status"] = _normalize_step_status(raw_st)
+                                if tinput.get("subject"):
+                                    state.claude_tasks[tid]["title"] = str(tinput["subject"]).strip()
+                            if not state.claude_has_todowrite:
+                                state.live_steps = [
+                                    dict(state.claude_tasks[k])
+                                    for k in state.claude_task_order
+                                    if k in state.claude_tasks
+                                ]
+                    elif tname in ("Agent", "Task"):
+                        desc = str(tinput.get("description") or "").strip()
+                        stype = str(tinput.get("subagent_type") or "").strip()
+                        prompt_prev = " ".join(str(tinput.get("prompt") or "").split())[:140]
+                        _upsert_subtask(
+                            state,
+                            subtask_id=tu_id,
+                            call_id=tu_id,
+                            title=desc or stype or "Subagent",
+                            kind="subagent",
+                            status="running",
+                            engine="claude",
+                            agent_type=stype,
+                            detail=prompt_prev,
+                            timestamp=ts,
+                        )
+                    elif tname == "Bash" and bool(tinput.get("run_in_background")):
+                        cmd_str = str(tinput.get("command") or "").strip()
+                        if not _AGY_INTERNAL_WATCH_RE.search(cmd_str):
+                            desc = str(tinput.get("description") or cmd_str).strip()[:80]
+                            _upsert_subtask(
+                                state,
+                                subtask_id=tu_id,
+                                call_id=tu_id,
+                                title=desc or "Background command",
+                                kind="background_task",
+                                status="running",
+                                engine="claude",
+                                detail=" ".join(cmd_str.split())[:140],
+                                timestamp=ts,
+                            )
+                    elif tname in ("TaskStop", "KillShell"):
+                        stop_id = str(tinput.get("task_id") or tinput.get("shell_id") or "").strip()
+                        if stop_id:
+                            _update_subtask_status(state, stop_id, "done", timestamp=ts)
+
                     call_obj = {
-                        "id": str(part.get("id") or f"claude-tu-{line_no}-{part_i}"),
+                        "id": tu_id,
                         "name": tname,
                         "args": tinput,
                         "detail": detail,
@@ -1644,9 +2178,43 @@ class TranscriptStreamer:
             if isinstance(raw_args, str):
                 with contextlib.suppress(ValueError):
                     parsed_args = json.loads(raw_args)
+            call_id = str(payload.get("call_id") or payload.get("id") or f"codex-tc-{line_no}")
+            if isinstance(parsed_args, dict):
+                if tname == "update_plan" and isinstance(parsed_args.get("plan"), list):
+                    parsed_plan = [
+                        {
+                            "status": _normalize_step_status(item.get("status")),
+                            "title": str(item.get("step") or item.get("title") or "").strip(),
+                        }
+                        for item in parsed_args["plan"]
+                        if isinstance(item, dict) and (item.get("step") or item.get("title"))
+                    ]
+                    if parsed_plan:
+                        state.live_steps = parsed_plan
+                elif tname.lower() in ("spawn_agent", "subagent", "invoke_subagent", "agent", "task"):
+                    title = str(
+                        parsed_args.get("role")
+                        or parsed_args.get("description")
+                        or parsed_args.get("name")
+                        or parsed_args.get("agent_type")
+                        or "Subagent"
+                    ).strip()
+                    detail_txt = " ".join(str(parsed_args.get("prompt") or parsed_args.get("message") or "").split())[:140]
+                    _upsert_subtask(
+                        state,
+                        subtask_id=call_id,
+                        call_id=call_id,
+                        title=title,
+                        kind="subagent",
+                        status="running",
+                        engine="codex",
+                        agent_type=str(parsed_args.get("agent_type") or ""),
+                        detail=detail_txt,
+                        timestamp=ts,
+                    )
             detail = _summarize_tool_detail(tname, parsed_args)
             call_obj = {
-                "id": str(payload.get("call_id") or payload.get("id") or f"codex-tc-{line_no}"),
+                "id": call_id,
                 "name": tname,
                 "args": parsed_args if isinstance(parsed_args, dict) else {"raw": parsed_args},
                 "detail": detail,
@@ -1694,6 +2262,15 @@ class TranscriptStreamer:
                     status=raw_status or "DONE",
                     is_error=is_error,
                 )
+                codex_cid = str(payload.get("call_id") or "")
+                if codex_cid and codex_cid in state.subtask_id_by_call_id:
+                    _update_subtask_status(
+                        state,
+                        codex_cid,
+                        "error" if is_error else "done",
+                        detail=_truncate_preview(output, 160),
+                        timestamp=ts,
+                    )
             return
 
         if ptype == "reasoning":
@@ -2420,6 +2997,7 @@ class SessionInspector:
         report_dirs: Sequence[str | Path] = (),
         allowed_roots: Optional[Sequence[str | Path]] = None,
         live_steps: Optional[Sequence[Mapping[str, Any]]] = None,
+        live_subtasks: Optional[Sequence[Mapping[str, Any]]] = None,
     ) -> dict[str, Any]:
         """Build the combined payload for `GET /api/sessions/<name>/inspector`."""
         roots: list[str | Path] = list(allowed_roots) if allowed_roots is not None else []
@@ -2446,4 +3024,5 @@ class SessionInspector:
             "git_diff": diff_info,
             "report_files": reports,
             "live_steps": [dict(s) for s in (live_steps or [])],
+            "live_subtasks": [dict(s) for s in (live_subtasks or [])],
         }

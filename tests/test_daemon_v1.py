@@ -3336,5 +3336,230 @@ class TestDaemonModelsEndpointAndValidation(unittest.TestCase):
         self.assertIn("claude-sonnet-5-5-high", {m["id"] for m in refreshed_agy["models"]})
 
 
+class TestWorkerSubtasksInspectorAndPolling(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.home = self.root / "agentsec"
+        self.home.mkdir(parents=True, exist_ok=True)
+        self.agy_dir = self.root / "agy"
+        self.claude_dir = self.root / "claude"
+        self.codex_dir = self.root / "codex"
+        self.work_dir = self.root / "repo"
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+
+        # 1. Claude worker transcript with TodoWrite + Agent + disk subagent
+        self.claude_sid = "claude-w-sub-1"
+        c_proj = self.claude_dir / "projects" / "repo"
+        c_proj.mkdir(parents=True, exist_ok=True)
+        self.claude_tpath = c_proj / f"{self.claude_sid}.jsonl"
+        self.claude_tpath.write_text(
+            "\n".join([
+                json.dumps({
+                    "type": "assistant",
+                    "uuid": "ca1",
+                    "timestamp": "2026-12-23T12:00:00Z",
+                    "message": {
+                        "content": [
+                            {
+                                "type": "tool_use",
+                                "id": "tu-todo",
+                                "name": "TodoWrite",
+                                "input": {
+                                    "todos": [
+                                        {"content": "Audit inspector API", "status": "completed"},
+                                        {"content": "Render subtasks panel", "status": "in_progress"},
+                                    ]
+                                },
+                            },
+                            {
+                                "type": "tool_use",
+                                "id": "tu-sub",
+                                "name": "Agent",
+                                "input": {
+                                    "description": "Verify UI hierarchy",
+                                    "subagent_type": "Explore",
+                                    "prompt": "Check SessionSidebar",
+                                },
+                            },
+                        ]
+                    },
+                }),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        disk_sub_dir = c_proj / self.claude_sid / "subagents"
+        disk_sub_dir.mkdir(parents=True, exist_ok=True)
+        (disk_sub_dir / "agent-disk99.jsonl").write_text('{"type":"assistant"}\n', encoding="utf-8")
+
+        # 2. Agy worker transcript with update_steps + invoke_subagent
+        self.agy_sid = "agy-w-sub-2"
+        a_log = self.agy_dir / "brain" / self.agy_sid / ".system_generated" / "logs"
+        a_log.mkdir(parents=True, exist_ok=True)
+        self.agy_tpath = a_log / "transcript.jsonl"
+        self.agy_tpath.write_text(
+            "\n".join([
+                json.dumps({
+                    "step_index": 0,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-23T12:05:00Z",
+                    "content": "Dispatching researcher.",
+                    "tool_calls": [
+                        {
+                            "id": "ag-st",
+                            "name": "update_steps",
+                            "args": {
+                                "steps": [
+                                    {"title": "Trace daemon", "status": "done"},
+                                    {"title": "Patch React UI", "status": "in_progress"},
+                                ]
+                            },
+                        },
+                        {
+                            "id": "ag-sub",
+                            "name": "invoke_subagent",
+                            "args": {
+                                "TypeName": "research",
+                                "Role": "Frontend Auditor",
+                                "Prompt": "Audit ComposerBar",
+                            },
+                        },
+                    ],
+                }),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+
+        # 3. Registry with parent -> child -> grandchild delegation chain
+        (self.home / "registry.json").write_text(
+            json.dumps({
+                "workers": {
+                    "w-claude": {
+                        "agent": "claude",
+                        "dir": str(self.work_dir),
+                        "status": "PROGRESS",
+                        "session": self.claude_sid,
+                    },
+                    "w-child": {
+                        "agent": "codex",
+                        "dir": str(self.work_dir),
+                        "status": "PROGRESS",
+                        "delegated_by": "w-claude",
+                        "task": "Parse sub-frames",
+                    },
+                    "w-grandchild": {
+                        "agent": "claude",
+                        "dir": str(self.work_dir),
+                        "status": "PROGRESS",
+                        "delegated_by": "w-child",
+                        "task": "Check leaf edge case",
+                    },
+                    "w-agy": {
+                        "agent": "agy",
+                        "dir": str(self.work_dir),
+                        "status": "PROGRESS",
+                        "session": self.agy_sid,
+                    },
+                }
+            }),
+            encoding="utf-8",
+        )
+
+        self.daemon = AgentSecDaemon(
+            self.home,
+            host="127.0.0.1",
+            port=0,
+            transcript_streamer=TranscriptStreamer(
+                state_dir=self.home,
+                agy_dir=self.agy_dir,
+                claude_dir=self.claude_dir,
+                codex_dir=self.codex_dir,
+            ),
+            enable_event_poller=False,
+        )
+        self.daemon.start()
+        self.base = self.daemon.url
+        self.token = self.daemon.token
+
+    def tearDown(self) -> None:
+        self.daemon.stop()
+        self.tmp.cleanup()
+
+    def test_claude_and_agy_worker_inspectors_expose_steps_subtasks_and_children_and_poll_broadcasts(self) -> None:
+        # 1. Claude worker inspector exposes TodoWrite steps, Agent + disk subagents, AND delegated child with grandchild count
+        code, _, c_insp = _http_req(f"{self.base}/api/sessions/w-claude/inspector", token=self.token)
+        self.assertEqual(code, 200)
+        self.assertEqual(
+            [(s["title"], s["status"]) for s in c_insp["steps"]],
+            [("Audit inspector API", "done"), ("Render subtasks panel", "in_progress")],
+        )
+        sub_titles = {s["title"] for s in c_insp["subtasks"]}
+        self.assertIn("Verify UI hierarchy", sub_titles)
+        self.assertTrue(any("disk99" in s["id"] for s in c_insp["subtasks"]))
+        self.assertEqual(len(c_insp["children"]), 1)
+        self.assertEqual(c_insp["children"][0]["name"], "w-child")
+        self.assertEqual(c_insp["children"][0]["children_count"], 1)
+
+        # 2. Agy worker inspector exposes update_steps + invoke_subagent subtasks
+        code, _, a_insp = _http_req(f"{self.base}/api/sessions/w-agy/inspector", token=self.token)
+        self.assertEqual(code, 200)
+        self.assertEqual(
+            [(s["title"], s["status"]) for s in a_insp["steps"]],
+            [("Trace daemon", "done"), ("Patch React UI", "in_progress")],
+        )
+        self.assertEqual(len(a_insp["subtasks"]), 1)
+        self.assertEqual(a_insp["subtasks"][0]["title"], "Frontend Auditor")
+        self.assertEqual(a_insp["subtasks"][0]["status"], "running")
+
+        # 3. /api/state exposes cached subtask_count / active_subtask_count for sidebar badges
+        code, _, state = _http_req(f"{self.base}/api/state", token=self.token)
+        self.assertEqual(code, 200)
+        by_name = {s["name"]: s for s in state["sessions"]}
+        self.assertGreaterEqual(by_name["w-claude"]["subtask_count"], 2)
+        self.assertEqual(by_name["w-agy"]["subtask_count"], 1)
+        self.assertEqual(by_name["w-agy"]["active_subtask_count"], 1)
+
+        # 4. Poller broadcasts `inspector.updated` when a worker appends new steps/subtasks
+        captured: list[dict[str, Any]] = []
+        orig_broadcast = self.daemon.broadcast_event
+        def _capture(ev_type: str, payload: Mapping[str, Any], *, session: Optional[str] = None) -> dict[str, Any]:
+            ev = {"type": ev_type, "session": session, "payload": dict(payload)}
+            captured.append(ev)
+            return ev
+
+        with self.daemon._ws_lock:
+            self.daemon._event_clients.append(object())  # type: ignore[arg-type]
+        try:
+            self.daemon.broadcast_event = _capture  # type: ignore[method-assign]
+            with open(self.agy_tpath, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-23T12:06:00Z",
+                    "content": "Completed UI patch.",
+                    "tool_calls": [
+                        {
+                            "id": "ag-st2",
+                            "name": "update_steps",
+                            "args": {
+                                "steps": [
+                                    {"title": "Trace daemon", "status": "done"},
+                                    {"title": "Patch React UI", "status": "done"},
+                                ]
+                            },
+                        }
+                    ],
+                }) + "\n")
+            self.daemon._poll_once({})
+        finally:
+            self.daemon.broadcast_event = orig_broadcast  # type: ignore[method-assign]
+            with self.daemon._ws_lock:
+                self.daemon._event_clients.clear()
+
+        insp_events = [e for e in captured if e["type"] == "inspector.updated" and e.get("session") == "w-agy"]
+        self.assertTrue(insp_events)
+        self.assertEqual(insp_events[-1]["payload"]["steps"][1]["status"], "done")
+
+
 if __name__ == "__main__":
     unittest.main()

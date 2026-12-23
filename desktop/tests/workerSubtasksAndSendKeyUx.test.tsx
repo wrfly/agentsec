@@ -1,0 +1,318 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { App } from '../src/App';
+import { ComposerBar } from '../src/components/ComposerBar';
+import { StreamView } from '../src/components/StreamView';
+import { useI18nStore } from '../src/i18n';
+import { useReviewStore } from '../src/review/reviewStore';
+import {
+  SEND_SHORTCUT_STORAGE_KEY,
+  useWorkbenchStore,
+} from '../src/store/workbenchStore';
+import type { Turn } from '../src/types/protocol';
+
+describe('Configurable Send Shortcut (Default Enter + IME Guard) & Worker Sub-Task Visibility', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    useI18nStore.getState().resetI18nState();
+    useReviewStore.getState().resetAll();
+    delete window.desktopBridge;
+    useWorkbenchStore.setState({
+      sendShortcut: 'enter',
+      groupBy: 'project',
+      focusOnly: false,
+      settingsModalOpen: false,
+      settingsTab: 'appearance',
+      serverRailOpen: true,
+      leftSidebarOpen: true,
+      rightInspectorOpen: true,
+      memoryInsightsOpen: false,
+      simModalOpen: false,
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    delete window.desktopBridge;
+  });
+
+  it('defaults to Enter to send (Shift+Enter newline), strictly blocks IME composition, and switches to Ctrl/Cmd+Enter with persistence and dynamic hints', async () => {
+    const sendSpy = vi.fn().mockResolvedValue(undefined);
+    useWorkbenchStore.setState({
+      sendShortcut: 'enter',
+      sendMessage: sendSpy,
+    });
+
+    const { unmount } = render(<ComposerBar sessionName="worker-alpha" />);
+
+    const textarea = screen.getByPlaceholderText(
+      /发消息给 worker-alpha（Enter 发送 · Shift\+Enter 换行/,
+    ) as HTMLTextAreaElement;
+    const sendBtn = screen.getByRole('button', { name: '发送' });
+    const hint = screen.getByTestId('composer-shortcut-hint');
+
+    expect(sendBtn).toHaveAttribute('title', '发送消息（Enter 发送，Shift+Enter 换行）');
+    expect(hint).toHaveTextContent('Enter 发送 · Shift+Enter 换行');
+
+    // 1. IME composition via native isComposing -> Enter must NOT send
+    fireEvent.change(textarea, { target: { value: 'zhongwen' } });
+    fireEvent.keyDown(textarea, { key: 'Enter', isComposing: true });
+    expect(sendSpy).not.toHaveBeenCalled();
+
+    // 2. IME composition via keyCode === 229 -> Enter must NOT send
+    fireEvent.keyDown(textarea, { key: 'Enter', keyCode: 229 });
+    expect(sendSpy).not.toHaveBeenCalled();
+
+    // 3. IME composition via compositionStart / compositionEnd -> Enter must NOT send during composition
+    fireEvent.compositionStart(textarea);
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    expect(sendSpy).not.toHaveBeenCalled();
+    fireEvent.compositionEnd(textarea);
+
+    // 4. Shift+Enter inserts newline and must NOT send
+    fireEvent.keyDown(textarea, { key: 'Enter', shiftKey: true });
+    expect(sendSpy).not.toHaveBeenCalled();
+
+    // 5. Plain Enter (non-composing) sends immediately!
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    await waitFor(() => {
+      expect(sendSpy).toHaveBeenCalledTimes(1);
+      expect(sendSpy).toHaveBeenCalledWith('zhongwen', [], undefined);
+    });
+
+    // 6. Switch to mod_enter -> persists to localStorage and updates placeholder, tooltip, and hint
+    act(() => {
+      useWorkbenchStore.getState().setSendShortcut('mod_enter');
+    });
+    expect(localStorage.getItem(SEND_SHORTCUT_STORAGE_KEY)).toBe('mod_enter');
+    expect(
+      screen.getByPlaceholderText(/发消息给 worker-alpha（Ctrl\/⌘\+Enter 发送 · Enter 换行/),
+    ).toBeInTheDocument();
+    expect(sendBtn).toHaveAttribute(
+      'title',
+      '发送消息（Ctrl/⌘+Enter 发送，Enter 换行）',
+    );
+    expect(hint).toHaveTextContent('Ctrl/⌘+Enter 发送 · Enter 换行');
+
+    // Plain Enter must NOT send in mod_enter mode
+    sendSpy.mockClear();
+    fireEvent.change(textarea, { target: { value: 'multiline draft' } });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    expect(sendSpy).not.toHaveBeenCalled();
+
+    // IME composing with Ctrl+Enter also blocked
+    fireEvent.keyDown(textarea, { key: 'Enter', ctrlKey: true, keyCode: 229 });
+    expect(sendSpy).not.toHaveBeenCalled();
+
+    // Ctrl+Enter sends in mod_enter mode
+    fireEvent.keyDown(textarea, { key: 'Enter', ctrlKey: true });
+    await waitFor(() => {
+      expect(sendSpy).toHaveBeenCalledTimes(1);
+      expect(sendSpy).toHaveBeenCalledWith('multiline draft', [], undefined);
+    });
+
+    // Meta+Enter also sends in mod_enter mode
+    sendSpy.mockClear();
+    fireEvent.change(textarea, { target: { value: 'cmd enter msg' } });
+    fireEvent.keyDown(textarea, { key: 'Enter', metaKey: true });
+    await waitFor(() => {
+      expect(sendSpy).toHaveBeenCalledTimes(1);
+      expect(sendSpy).toHaveBeenCalledWith('cmd enter msg', [], undefined);
+    });
+
+    unmount();
+  });
+
+  it('configures send shortcut inside Settings (both Appearance & Shortcuts tabs) and syncs shortcut cheatsheet & ComposerBar live', async () => {
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: '并行战线总览' })).toBeInTheDocument();
+    });
+
+    // Default ComposerBar hint is Enter
+    expect(screen.getByTestId('composer-shortcut-hint')).toHaveTextContent(
+      'Enter 发送 · Shift+Enter 换行',
+    );
+
+    // Click shortcut hint -> opens Settings directly on Shortcuts tab
+    fireEvent.click(screen.getByTestId('composer-shortcut-hint'));
+    const dialog = await screen.findByRole('dialog', { name: '设置中心' });
+    expect(within(dialog).getByRole('tab', { name: '快捷键' })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+
+    const group = within(dialog).getByRole('radiogroup', { name: '消息发送快捷键选择' });
+    const enterRadio = within(group).getByRole('radio', {
+      name: 'Enter 发送 / Shift+Enter 换行',
+    });
+    const modEnterRadio = within(group).getByRole('radio', {
+      name: 'Ctrl/⌘+Enter 发送 / Enter 换行',
+    });
+    expect(enterRadio).toHaveAttribute('aria-checked', 'true');
+    expect(modEnterRadio).toHaveAttribute('aria-checked', 'false');
+
+    // Switch to Ctrl/⌘+Enter inside Settings
+    fireEvent.click(modEnterRadio);
+    expect(modEnterRadio).toHaveAttribute('aria-checked', 'true');
+    expect(localStorage.getItem(SEND_SHORTCUT_STORAGE_KEY)).toBe('mod_enter');
+    expect(screen.getByTestId('composer-shortcut-hint')).toHaveTextContent(
+      'Ctrl/⌘+Enter 发送 · Enter 换行',
+    );
+
+    // Also reflected inside Appearance tab
+    fireEvent.click(within(dialog).getByRole('tab', { name: '外观与显示' }));
+    const appGroup = within(dialog).getByRole('radiogroup', { name: '消息发送快捷键选择' });
+    expect(
+      within(appGroup).getByRole('radio', { name: 'Ctrl/⌘+Enter 发送 / Enter 换行' }),
+    ).toHaveAttribute('aria-checked', 'true');
+
+    // Switch back to Enter
+    fireEvent.click(
+      within(appGroup).getByRole('radio', { name: 'Enter 发送 / Shift+Enter 换行' }),
+    );
+    expect(localStorage.getItem(SEND_SHORTCUT_STORAGE_KEY)).toBe('enter');
+    expect(screen.getByTestId('composer-shortcut-hint')).toHaveTextContent(
+      'Enter 发送 · Shift+Enter 换行',
+    );
+  });
+
+  it('shows delegated sub-workers in sidebar hierarchy, internal subagents/steps/children in RightInspector, and live-updates via WS inspector.updated', async () => {
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: '并行战线总览' })).toBeInTheDocument();
+    });
+
+    const sidebar = screen.getByLabelText('项目与会话列表');
+    // 1. In default Project grouping, delegated child worker is nested under its parent with parent badge
+    const parentCard = within(sidebar).getByRole('button', { name: /^as-tmux-core\b/ });
+    const childCard = within(sidebar).getByRole('button', { name: /^as-tmux-cc-parser\b/ });
+    expect(parentCard).toHaveTextContent('3 子任务');
+    expect(childCard).toHaveClass('is-subtask');
+    expect(childCard).toHaveAttribute('data-delegated-by', 'as-tmux-core');
+    expect(childCard).toHaveTextContent('为 as-tmux-core');
+
+    // 2. Click parent worker -> RightInspector displays Steps, Internal Sub-Tasks (Subagents + Bg Task), AND Delegated Sub-Workers
+    fireEvent.click(parentCard);
+    await waitFor(() => {
+      expect(useWorkbenchStore.getState().activeSessionName).toBe('as-tmux-core');
+    });
+
+    const inspector = screen.getByLabelText('Worker 检查器');
+    expect(within(inspector).getByTestId('inspector-steps-list')).toHaveTextContent(
+      '执行步骤 (2/4)',
+    );
+    const subtasksList = within(inspector).getByTestId('inspector-subtasks-list');
+    expect(subtasksList).toHaveTextContent('内部子任务 / Subagents (2)');
+    expect(subtasksList).toHaveTextContent('1 进行中');
+    expect(subtasksList).toHaveTextContent('审计 tmux -CC 重连状态机边界');
+    expect(subtasksList).toHaveTextContent('压测 %output:off 带宽占用');
+
+    const childrenList = within(inspector).getByTestId('inspector-children-list');
+    expect(childrenList).toHaveTextContent('as-tmux-cc-parser');
+
+    // 3. Dive into delegated child worker -> shows parent navigation pill
+    fireEvent.click(within(childrenList).getByRole('button', { name: /as-tmux-cc-parser/ }));
+    await waitFor(() => {
+      expect(useWorkbenchStore.getState().activeSessionName).toBe('as-tmux-cc-parser');
+    });
+
+    // 4. Switch to an empty worker (docs-cleanup) where RightInspector starts hidden,
+    //    then receive live WS `inspector.updated` with Claude subagent + steps -> RightInspector opens immediately!
+    fireEvent.click(within(sidebar).getByRole('button', { name: /docs-cleanup/ }));
+    await waitFor(() => {
+      expect(useWorkbenchStore.getState().activeSessionName).toBe('docs-cleanup');
+    });
+    act(() => {
+      useWorkbenchStore.setState((s) => ({
+        inspectorCache: {
+          ...s.inspectorCache,
+          'demo-syd::docs-cleanup': {
+            session: 'docs-cleanup',
+            worker_meta: { name: 'docs-cleanup', role: 'worker', engine: 'claude' },
+            steps: [],
+            subtasks: [],
+            children: [],
+            leftovers: [],
+            reports: [],
+            git_diff: { repo_dir: '/home/dev/github/claudesec', branch: 'main', files: [] },
+          },
+        },
+      }));
+    });
+    await waitFor(() => {
+      expect(screen.queryByLabelText('Worker 检查器')).not.toBeInTheDocument();
+    });
+
+    // Simulate live WS `inspector.updated` pushed from daemon poller
+    act(() => {
+      useWorkbenchStore.getState().handleWsEvent('demo-syd', {
+        type: 'inspector.updated',
+        session: 'docs-cleanup',
+        payload: {
+          session: 'docs-cleanup',
+          steps: [
+            { index: 1, title: '扫描 README 过期截图', status: 'done' },
+            { index: 2, title: '更新多语言文档链接', status: 'in_progress' },
+          ],
+          subtasks: [
+            {
+              id: 'agent-doc-1',
+              title: 'Check broken markdown anchors',
+              kind: 'subagent',
+              status: 'running',
+              engine: 'claude',
+              agent_type: 'Explore',
+              detail: 'Scanning docs/*.md for dead anchors',
+            },
+          ],
+        },
+      });
+    });
+
+    await waitFor(() => {
+      const liveInspector = screen.getByLabelText('Worker 检查器');
+      expect(liveInspector).toHaveTextContent('执行步骤 (1/2)');
+      expect(liveInspector).toHaveTextContent('扫描 README 过期截图');
+      expect(liveInspector).toHaveTextContent('Check broken markdown anchors');
+      expect(liveInspector).toHaveTextContent('1 进行中');
+    });
+  });
+
+  it('highlights subagent and delegation calls directly on StreamView ToolGroupBlock summary', () => {
+    const turns: Turn[] = [
+      {
+        turn_id: 'w-t1',
+        role: 'assistant',
+        timestamp: '15:20:00',
+        author: 'worker-sub',
+        blocks: [
+          {
+            block_index: 0,
+            type: 'tool_group',
+            raw_markdown: '',
+            tool_calls: [
+              {
+                id: 'tc-1',
+                name: 'read_file',
+                summary: 'core/daemon.py',
+                status: 'done',
+              },
+              {
+                id: 'tc-2',
+                name: 'invoke_subagent',
+                summary: 'Codebase Researcher (research)',
+                status: 'running',
+              },
+            ],
+          },
+        ],
+      },
+    ];
+
+    render(<StreamView serverId="srv-1" sessionName="worker-sub" turns={turns} />);
+    const groupBlock = screen.getByTestId('tool-group-block');
+    expect(groupBlock).toHaveTextContent('含 1 个子任务');
+    expect(groupBlock).toHaveTextContent('invoke_subagent: Codebase Researcher (research)');
+  });
+});

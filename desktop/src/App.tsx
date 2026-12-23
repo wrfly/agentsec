@@ -28,6 +28,7 @@ export const App: React.FC = () => {
     servers,
     selectedServerId,
     activeSessionName,
+    turnsCache,
     inspectorCache,
     commandPaletteOpen,
     addServerModalOpen,
@@ -157,15 +158,21 @@ export const App: React.FC = () => {
     popBreadcrumb,
   ]);
 
-  const activeSessionMeta = servers[selectedServerId]?.state?.sessions.find(
+  const serverSessions = servers[selectedServerId]?.state?.sessions ?? [];
+  const activeSessionMeta = serverSessions.find(
     (s) => s.name === activeSessionName,
   );
-  const activeInspector =
-    inspectorCache[sessionCacheKey(selectedServerId, activeSessionName)];
+  const activeCacheKey = sessionCacheKey(selectedServerId, activeSessionName);
+  const activeInspector = inspectorCache[activeCacheKey];
+  const activeTurns = turnsCache[activeCacheKey];
   const showRightInspector =
     rightInspectorOpen &&
     (isSecretaryActiveSession(activeSessionName, activeSessionMeta) ||
-      hasWorkerInspectorDetails(activeInspector));
+      hasWorkerInspectorDetails(activeInspector, {
+        activeSessionName,
+        turnsResp: activeTurns,
+        serverSessions,
+      }));
 
   const gridCols = [
     serverRailOpen ? '56px' : '',

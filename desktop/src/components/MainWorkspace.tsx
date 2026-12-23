@@ -216,10 +216,15 @@ export const MainWorkspace: React.FC = () => {
   );
   const tui = turnsResp?.tui_state;
 
+  const serverSessions = serverEntry?.state?.sessions ?? [];
   const isDrilledIn = navStack.length > 1;
   const canShowRightInspector =
     isSecretaryActiveSession(activeSessionName, sessionMeta) ||
-    hasWorkerInspectorDetails(inspector);
+    hasWorkerInspectorDetails(inspector, {
+      activeSessionName,
+      turnsResp,
+      serverSessions,
+    });
   const serverLabel =
     formatShortServerName(serverEntry?.profile.name) ||
     serverEntry?.state?.server.ssh_host_label ||

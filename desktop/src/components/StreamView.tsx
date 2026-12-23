@@ -1,10 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
+  Bot,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Clock,
+  GitFork,
   Image as ImageIcon,
   ListTree,
   Loader2,
@@ -285,10 +287,26 @@ const ChatImageThumb: React.FC<{
   );
 };
 
+const SUBTASK_TOOL_NAMES = new Set([
+  'invoke_subagent',
+  'agent',
+  'task',
+  'delegate',
+  'spawn_agent',
+  'subagent',
+  'swarm',
+]);
+
+function isSubtaskToolName(name: string): boolean {
+  return SUBTASK_TOOL_NAMES.has(String(name || '').trim().toLowerCase());
+}
+
 const ToolGroupBlock: React.FC<{ block: TurnBlock }> = ({ block }) => {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const calls = block.tool_calls ?? [];
+  const subtaskCalls = calls.filter((c) => isSubtaskToolName(c.name));
+  const hasSubtasks = subtaskCalls.length > 0;
 
   return (
     <div className="tool-group" data-testid="tool-group-block">
@@ -300,11 +318,28 @@ const ToolGroupBlock: React.FC<{ block: TurnBlock }> = ({ block }) => {
       >
         <span className="tool-group-title">
           {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-          <Wrench size={13} />
+          {hasSubtasks ? (
+            <GitFork size={13} style={{ color: 'var(--purple)' }} />
+          ) : (
+            <Wrench size={13} />
+          )}
           <span>{t('stream.toolGroupTitle', { count: calls.length })}</span>
+          {hasSubtasks && (
+            <span className="tag tool-group-subtask-pill">
+              {t('stream.toolSubtaskBadge', { count: subtaskCalls.length })}
+            </span>
+          )}
         </span>
         <span className="mono tool-group-names">
-          {calls.map((c) => c.name).slice(0, 3).join(' · ')}
+          {hasSubtasks
+            ? subtaskCalls
+                .map((c) => (c.summary ? `${c.name}: ${c.summary}` : c.name))
+                .slice(0, 2)
+                .join(' · ')
+            : calls
+                .map((c) => c.name)
+                .slice(0, 3)
+                .join(' · ')}
         </span>
       </button>
 
@@ -312,8 +347,12 @@ const ToolGroupBlock: React.FC<{ block: TurnBlock }> = ({ block }) => {
         <div className="tool-group-list">
           {calls.map((c, idx) => {
             const preview = c.output_preview || '';
+            const isSub = isSubtaskToolName(c.name);
             return (
-              <div key={c.id || idx} className="tool-call-item">
+              <div
+                key={c.id || idx}
+                className={`tool-call-item ${isSub ? 'is-subtask-call' : ''}`}
+              >
                 <div className="tool-call-row">
                   <span className="tool-call-main">
                     {c.status === 'done' ? (
@@ -322,6 +361,9 @@ const ToolGroupBlock: React.FC<{ block: TurnBlock }> = ({ block }) => {
                       <XCircle size={13} style={{ color: 'var(--red)', flexShrink: 0 }} />
                     ) : (
                       <Loader2 size={13} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                    )}
+                    {isSub && (
+                      <Bot size={12} style={{ color: 'var(--purple)', flexShrink: 0 }} />
                     )}
                     <code className="mono">{c.name}</code>
                     {c.summary && (

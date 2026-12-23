@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, ImagePlus, Paperclip, Send, X } from 'lucide-react';
 import { getDesktopBridge } from '../api/bridge';
 import { DaemonHttpError } from '../api/client';
@@ -17,11 +17,18 @@ interface ComposerBarProps {
 
 export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
   const { t } = useI18n();
-  const { sendMessage, uploadAttachment, showToast } = useWorkbenchStore();
+  const {
+    sendShortcut,
+    sendMessage,
+    uploadAttachment,
+    openSettingsModal,
+    showToast,
+  } = useWorkbenchStore();
   const [text, setText] = useState('');
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
   const [sending, setSending] = useState(false);
   const [draftConflict, setDraftConflict] = useState(false);
+  const isComposingRef = useRef(false);
 
   useEffect(() => {
     setDraftConflict(false);
@@ -179,27 +186,73 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
         <textarea
           className="composer-textarea"
           rows={1}
-          placeholder={t('composer.placeholder', { session: sessionName })}
+          placeholder={
+            sendShortcut === 'enter'
+              ? t('composer.placeholderEnter', { session: sessionName })
+              : t('composer.placeholderModEnter', { session: sessionName })
+          }
           value={text}
           onChange={(e) => setText(e.target.value)}
           onPaste={(e) => void handlePaste(e)}
+          onCompositionStart={() => {
+            isComposingRef.current = true;
+          }}
+          onCompositionEnd={() => {
+            isComposingRef.current = false;
+          }}
           onKeyDown={(e) => {
-            if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+            const nativeEvent = e.nativeEvent as KeyboardEvent & { keyCode?: number };
+            const isImeComposing =
+              isComposingRef.current ||
+              Boolean(nativeEvent?.isComposing) ||
+              e.keyCode === 229 ||
+              nativeEvent?.keyCode === 229 ||
+              e.key === 'Process';
+            if (isImeComposing) return;
+
+            if (e.key !== 'Enter') return;
+
+            if (sendShortcut === 'enter') {
+              if (!e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
+                e.preventDefault();
+                void handleSend();
+              }
+            } else if ((e.metaKey || e.ctrlKey) && !e.altKey) {
               e.preventDefault();
               void handleSend();
             }
           }}
         />
 
-        <button
-          type="button"
-          className="btn btn-primary"
-          disabled={sending || (!text.trim() && attachments.length === 0)}
-          onClick={() => void handleSend()}
+        <div className="composer-send-group">
+          <button
+            type="button"
+            className="btn btn-primary"
+            title={
+              sendShortcut === 'enter'
+                ? t('composer.sendTitleEnter')
+                : t('composer.sendTitleModEnter')
+            }
+            disabled={sending || (!text.trim() && attachments.length === 0)}
+            onClick={() => void handleSend()}
+          >
+            <Send size={14} />
+            <span>{t('composer.send')}</span>
+          </button>
+        </div>
+      </div>
+
+      <div className="composer-footer-row">
+        <span
+          className="composer-shortcut-hint"
+          data-testid="composer-shortcut-hint"
+          title={t('composer.hintConfigTitle')}
+          onClick={() => openSettingsModal('shortcuts')}
         >
-          <Send size={14} />
-          <span>{t('composer.send')}</span>
-        </button>
+          {sendShortcut === 'enter'
+            ? t('composer.hintEnter')
+            : t('composer.hintModEnter')}
+        </span>
       </div>
     </div>
   );

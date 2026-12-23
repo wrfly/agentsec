@@ -72,6 +72,8 @@ export interface SessionSummary {
   discuss?: boolean;
   delegated_by?: string;
   children?: string[];
+  subtask_count?: number;
+  active_subtask_count?: number;
   has_pty?: boolean;
   pending_dialog?: boolean;
   prompt_dialog?: TuiPromptDialog | null;
@@ -208,6 +210,7 @@ export interface SessionTurnsResponse {
   next_after?: string;
   offset?: number;
   live_steps?: WorkerStep[];
+  live_subtasks?: WorkerSubtask[];
   live_thinking?: string;
   live_model?: string;
 }
@@ -220,12 +223,24 @@ export interface WorkerStep {
   detail?: string;
 }
 
+export interface WorkerSubtask {
+  id: string;
+  title: string;
+  kind: 'subagent' | 'background_task' | 'swarm' | 'monitor' | 'delegate' | string;
+  status: 'running' | 'done' | 'error' | string;
+  engine?: EngineKind;
+  agent_type?: string;
+  detail?: string;
+  timestamp?: string;
+}
+
 export interface WorkerChildSummary {
   name: string;
   status: SessionStatus;
   engine?: EngineKind;
   summary?: string;
   host?: string;
+  children_count?: number;
 }
 
 export interface GitDiffFile {
@@ -270,6 +285,7 @@ export interface SessionInspector {
     ssh_attach_cmd?: string;
   };
   steps: WorkerStep[];
+  subtasks?: WorkerSubtask[];
   children: WorkerChildSummary[];
   git_diff: GitDiffResult;
   reports: ReportFileMeta[];
@@ -419,6 +435,7 @@ export type WsEventType =
   | 'state.updated'
   | 'turn.appended'
   | 'turn.updated'
+  | 'inspector.updated'
   | 'tui.state'
   | 'tui.dialog'
   | 'queue.updated'
