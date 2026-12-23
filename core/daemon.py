@@ -129,6 +129,17 @@ _VALID_CONTROL_ACTIONS = frozenset({
 })
 
 
+_SAFE_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/() \[\]=+-]{0,127}$")
+
+
+def _validate_model_name(raw: Any) -> str:
+    """Strictly validate a model identifier before passing it to CLI/config/tmux."""
+    model = str(raw or "").strip()
+    if not model or model.startswith("-") or not _SAFE_MODEL_NAME_RE.match(model):
+        raise ValueError(f"invalid model name: {raw!r}")
+    return model
+
+
 def _validate_worker_name(name: str) -> str:
     """Validate worker/session name against path traversal and CLI flag injection."""
     s = str(name or "").strip()
@@ -3307,15 +3318,94 @@ class AgentSecDaemon:
             return {**res, "session": safe_name, "action": act}
 
         # act == "model"
-        model_name = str(body.get("model") or "").strip()
-        if not model_name or model_name.startswith("-"):
-            raise ValueError("model is required for action='model'")
+        model_name = _validate_model_name(body.get("model"))
+        engine = str(meta.get("engine") or "claude").strip().lower()
+        display_model = (
+            "default"
+            if model_name == "default"
+            else (format_agy_model_display(model_name) if engine == "agy" else model_name)
+        )
+
+        if safe_name == "secretary":
+            if self.secretary is not None:
+                provider = str(body.get("provider") or self.secretary.provider.provider_name)
+                info = self.secretary.switch_model(
+                    provider,
+                    model=None if model_name == "default" else model_name,
+                )
+                self.broadcast_event("state.updated", {"state": self.state_snapshot()})
+                return {
+                    "ok": True,
+                    "session": safe_name,
+                    "action": act,
+                    "model": str(info.get("model") or display_model),
+                    "raw_model": model_name,
+                    "via": "direct_secretary",
+                }
+
+            cfg_path = self.home / "config.json"
+            cfg_data: dict[str, Any] = {}
+            if cfg_path.exists():
+                with contextlib.suppress(OSError, json.JSONDecodeError):
+                    loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        cfg_data = loaded
+            cfg_key = (
+                "agy_secretary_model"
+                if engine == "agy"
+                else ("ttadk_secretary_model" if engine == "ttadk" else "secretary_model")
+            )
+            cfg_data[cfg_key] = None if model_name == "default" else model_name
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_cfg = cfg_path.with_name(f".{cfg_path.name}.{os.getpid()}.tmp")
+            tmp_cfg.write_text(json.dumps(cfg_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            os.replace(tmp_cfg, cfg_path)
+
+            if (self.home / "registry.json").exists():
+                with _locked_registry(self.home, write=True) as reg:
+                    sec_entry = reg.get("secretary")
+                    if not isinstance(sec_entry, dict):
+                        sec_entry = {}
+                        reg["secretary"] = sec_entry
+                    sec_entry["model"] = "" if model_name == "default" else model_name
+
+            self._last_tui_models["secretary"] = "" if model_name == "default" else display_model
+
+            via = "config"
+            if engine in ("claude", "ttadk") and model_name != "default" and self._bridge_matches_meta(meta):
+                pane_target, _ = self._resolve_tmux_target("secretary")
+                if pane_target:
+                    def _check_draft(tgt: str) -> dict[str, Any]:
+                        screen = self.tmux_bridge.capture_pane(tgt, join_wrapped=True, keep_ansi=True)
+                        return self.tui_projector.project(screen, engine=engine)
+
+                    inj = self.tmux_bridge.inject_text(
+                        pane_target,
+                        f"/model {model_name}",
+                        submit=True,
+                        check_draft_fn=None if body.get("force") else _check_draft,
+                    )
+                    if inj.get("ok"):
+                        via = "config+tmux_cc"
+
+            self.broadcast_event("state.updated", {"state": self.state_snapshot()})
+            return {
+                "ok": True,
+                "session": safe_name,
+                "action": act,
+                "model": display_model,
+                "raw_model": model_name,
+                "via": via,
+            }
+
         cli_args = ["model", safe_name, model_name]
         if body.get("force"):
             cli_args.append("--force")
         res = self._run_cli_action(cli_args)
+        if res.get("ok"):
+            self._last_tui_models[safe_name] = "" if model_name == "default" else display_model
         self.broadcast_event("state.updated", {"state": self.state_snapshot()})
-        return {**res, "session": safe_name, "action": act, "model": model_name}
+        return {**res, "session": safe_name, "action": act, "model": display_model, "raw_model": model_name}
 
     def spawn_session(self, body: Mapping[str, Any]) -> dict[str, Any]:
         name = _validate_worker_name(str(body.get("name") or "").strip())

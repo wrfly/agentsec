@@ -1249,7 +1249,8 @@ export class MockServerAdapter implements DaemonClient {
   async controlSession(
     sessionName: string,
     action: WorkerControlAction,
-  ): Promise<{ ok: boolean }> {
+    extra?: { model?: string; force?: boolean; note?: string },
+  ): Promise<{ ok: boolean; model?: string; raw_model?: string; via?: string }> {
     if (action === 'close') {
       this.data.state.sessions = this.data.state.sessions.filter(
         (s) => s.name !== sessionName,
@@ -1273,6 +1274,15 @@ export class MockServerAdapter implements DaemonClient {
         sess.status = 'running';
       } else if (action === 'interrupt') {
         sess.status = 'idle';
+      } else if (action === 'model' && extra?.model) {
+        const nextModel = extra.model.trim();
+        sess.model = nextModel;
+        const turns = this.data.turnsBySession[sessionName];
+        if (turns) {
+          turns.live_model = nextModel;
+        }
+        this.emit({ type: 'state.updated', payload: { state: structuredClone(this.data.state) } });
+        return { ok: true, model: nextModel, raw_model: nextModel, via: 'mock' };
       }
       this.emit({ type: 'state.updated', payload: { state: structuredClone(this.data.state) } });
     }

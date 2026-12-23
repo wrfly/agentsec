@@ -1,30 +1,20 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
-  Brain,
-  Copy,
-  FlaskConical,
   Globe,
-  HelpCircle,
-  MessageSquare,
+  Info,
+  Keyboard,
   Monitor,
   Moon,
-  PauseCircle,
-  PlayCircle,
   Plus,
   RefreshCw,
-  Search,
   Server,
   Sliders,
   Sparkles,
-  Square,
   Sun,
-  Trash2,
-  Wrench,
   X,
 } from 'lucide-react';
 import { getDesktopBridge } from '../api/bridge';
 import {
-  sessionCacheKey,
   useWorkbenchStore,
   type SettingsTab,
   type ThemePreference,
@@ -37,10 +27,10 @@ const SHORTCUT_GROUPS: Array<{
   {
     title: '全局与界面控制',
     items: [
-      { keys: 'Ctrl / ⌘ + ,', desc: '打开统一设置中心（外观、服务器、工具、帮助）' },
+      { keys: 'Ctrl / ⌘ + ,', desc: '打开统一设置中心（外观、服务器、快捷键、关于）' },
       { keys: 'Ctrl / ⌘ + K', desc: '打开全局命令面板（快速搜索会话、服务器与动作）' },
       { keys: 'Ctrl / ⌘ + J', desc: '打开 / 关闭原生 WebGL2 终端面板' },
-      { keys: 'F1', desc: '直接打开快捷键与关于帮助页' },
+      { keys: 'F1', desc: '直接打开快捷键帮助页' },
     ],
   },
   {
@@ -54,7 +44,7 @@ const SHORTCUT_GROUPS: Array<{
   {
     title: '对话输入与划词批注',
     items: [
-      { keys: '选中任意文本', desc: '唤起浮层，一键「+ 批注」加入草稿箱或「立即追问」' },
+      { keys: '选中任意文本', desc: '唤起浮层，一键「批注」加入草稿箱（快捷键 C）' },
       { keys: 'Ctrl / ⌘ + V', desc: '在输入框或批注框内直接粘贴剪贴板截图上传' },
       { keys: 'Ctrl / ⌘ + Enter', desc: '发送输入框消息至当前活跃会话' },
     ],
@@ -77,8 +67,6 @@ export const SettingsModal: React.FC = () => {
     serverOrder,
     activeServerId,
     selectedServerId,
-    activeSessionName,
-    inspectorCache,
     setSettingsModalOpen,
     setSettingsTab,
     setThemePreference,
@@ -92,13 +80,7 @@ export const SettingsModal: React.FC = () => {
     setAddServerModalOpen,
     refreshAllServers,
     enterDemoMode,
-    openMemoryInsights,
-    setSimModalOpen,
-    setCommandPaletteOpen,
-    setSpawnModalOpen,
-    controlSession,
-    closeDoneWorkers,
-    showToast,
+    exitDemoMode,
   } = useWorkbenchStore();
 
   const [appInfo, setAppInfo] = useState<{
@@ -106,9 +88,10 @@ export const SettingsModal: React.FC = () => {
     version: string;
     electronVersion: string;
   } | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!settingsModalOpen || settingsTab !== 'help') return;
+    if (!settingsModalOpen || settingsTab !== 'about') return;
     let active = true;
     const bridge = getDesktopBridge();
     if (typeof bridge.getAppInfo === 'function') {
@@ -125,34 +108,26 @@ export const SettingsModal: React.FC = () => {
     };
   }, [settingsModalOpen, settingsTab]);
 
+  useEffect(() => {
+    if (settingsModalOpen && contentRef.current) {
+      contentRef.current.scrollTop = 0;
+    }
+  }, [settingsModalOpen, settingsTab]);
+
   if (!settingsModalOpen) return null;
 
   const activeServer = servers[selectedServerId];
   const serverInfo = activeServer?.state?.server;
-  const sessionMeta = activeServer?.state?.sessions.find(
-    (s) => s.name === activeSessionName,
-  );
-  const inspector = inspectorCache[sessionCacheKey(selectedServerId, activeSessionName)];
-  const sshAttachCmd =
-    inspector?.worker_meta.ssh_attach_cmd ||
-    sessionMeta?.ssh_attach_cmd ||
-    `tmux attach -t agentsec:${activeSessionName}`;
 
-  const handleCopyAttach = async () => {
-    await getDesktopBridge().writeClipboardText(sshAttachCmd);
-    showToast(`已复制连接命令：${sshAttachCmd}`, 'success');
-  };
-
-  const navTabs: Array<[SettingsTab, string, typeof Sliders]> = [
+  const mainNavTabs: Array<[SettingsTab, string, typeof Sliders]> = [
     ['appearance', '外观与显示', Sliders],
     ['servers', '服务器管理', Server],
-    ['tools', '会话与工具', Wrench],
-    ['help', '快捷键与关于', HelpCircle],
+    ['shortcuts', '快捷键', Keyboard],
   ];
 
   return (
     <div
-      className="modal-backdrop"
+      className="modal-backdrop settings-modal-backdrop"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) {
           setSettingsModalOpen(false);
@@ -200,7 +175,7 @@ export const SettingsModal: React.FC = () => {
             role="tablist"
             aria-label="设置分类"
           >
-            {navTabs.map(([tab, label, Icon]) => (
+            {mainNavTabs.map(([tab, label, Icon]) => (
               <button
                 key={tab}
                 type="button"
@@ -213,9 +188,28 @@ export const SettingsModal: React.FC = () => {
                 <span>{label}</span>
               </button>
             ))}
+
+            <div className="settings-nav-spacer" />
+            <div className="settings-nav-divider" />
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={settingsTab === 'about'}
+              className={`settings-nav-btn ${settingsTab === 'about' ? 'active' : ''}`}
+              onClick={() => setSettingsTab('about')}
+            >
+              <Info size={14} />
+              <span>关于</span>
+            </button>
           </nav>
 
-          <div className="settings-center-content">
+          <div
+            ref={contentRef}
+            className="settings-center-content"
+            role="tabpanel"
+            data-testid="settings-center-content"
+          >
             {settingsTab === 'appearance' && (
               <div className="settings-pane-stack">
                 <section className="settings-section">
@@ -427,197 +421,23 @@ export const SettingsModal: React.FC = () => {
                       type="button"
                       className="btn btn-sm"
                       onClick={() => {
-                        void enterDemoMode();
+                        if (mode === 'demo') {
+                          void exitDemoMode();
+                        } else {
+                          void enterDemoMode();
+                        }
                         setSettingsModalOpen(false);
                       }}
                     >
                       <Sparkles size={12} />
-                      <span>{mode === 'demo' ? '重置演示数据' : '进入演示模式'}</span>
+                      <span>{mode === 'demo' ? '退出演示模式' : '进入演示模式'}</span>
                     </button>
                   </div>
                 </section>
               </div>
             )}
 
-            {settingsTab === 'tools' && (
-              <div className="settings-pane-stack">
-                <section className="settings-section">
-                  <div className="settings-section-title">高级工具与沙箱</div>
-                  <div className="settings-tool-cards">
-                    <button
-                      type="button"
-                      className="settings-tool-card"
-                      onClick={() => {
-                        setSettingsModalOpen(false);
-                        openMemoryInsights('memory');
-                      }}
-                    >
-                      <Brain size={16} style={{ color: 'var(--accent)', flexShrink: 0 }} />
-                      <div>
-                        <div className="settings-tool-card-title">记忆库 v2 (Memory Engine)</div>
-                        <div className="settings-tool-card-desc">
-                          检索跨会话架构记忆、双向链接与项目派单简报
-                        </div>
-                      </div>
-                    </button>
-
-                    <button
-                      type="button"
-                      className="settings-tool-card"
-                      onClick={() => {
-                        setSettingsModalOpen(false);
-                        openMemoryInsights('insights');
-                      }}
-                    >
-                      <Sparkles size={16} style={{ color: 'var(--purple)', flexShrink: 0 }} />
-                      <div>
-                        <div className="settings-tool-card-title">
-                          注意力与沟通洞察 (Insights)
-                        </div>
-                        <div className="settings-tool-card-desc">
-                          查看用户沟通画像、注意力杠杆指标与反模式统计
-                        </div>
-                      </div>
-                    </button>
-
-                    <button
-                      type="button"
-                      className="settings-tool-card"
-                      onClick={() => {
-                        setSettingsModalOpen(false);
-                        setSimModalOpen(true);
-                      }}
-                    >
-                      <FlaskConical size={16} style={{ color: 'var(--green)', flexShrink: 0 }} />
-                      <div>
-                        <div className="settings-tool-card-title">
-                          零订阅模拟沙箱演练 (Sim Sandbox)
-                        </div>
-                        <div className="settings-tool-card-desc">
-                          零 Token 成本在本地模拟权限弹窗、信任框与批量批注闭环
-                        </div>
-                      </div>
-                    </button>
-
-                    <button
-                      type="button"
-                      className="settings-tool-card"
-                      onClick={() => {
-                        setSettingsModalOpen(false);
-                        setCommandPaletteOpen(true);
-                      }}
-                    >
-                      <Search size={16} style={{ color: 'var(--amber)', flexShrink: 0 }} />
-                      <div>
-                        <div className="settings-tool-card-title">
-                          全局命令面板 (Ctrl / ⌘ + K)
-                        </div>
-                        <div className="settings-tool-card-desc">
-                          键盘一键跳转任意服务器、Worker 会话或执行快捷命令
-                        </div>
-                      </div>
-                    </button>
-                  </div>
-                </section>
-
-                <section className="settings-section">
-                  <div className="settings-section-title">
-                    当前会话控制（<span className="mono">{activeSessionName}</span>）
-                  </div>
-                  <div className="settings-action-wrap">
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-primary"
-                      onClick={() => {
-                        setSettingsModalOpen(false);
-                        setSpawnModalOpen(true);
-                      }}
-                    >
-                      <Plus size={12} />
-                      <span>派发新 Worker</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() => void controlSession('interrupt')}
-                    >
-                      <Square size={12} />
-                      <span>中断当前会话</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() =>
-                        void controlSession(
-                          sessionMeta?.discuss ? 'discuss_off' : 'discuss_on',
-                        )
-                      }
-                    >
-                      <MessageSquare size={12} />
-                      <span>{sessionMeta?.discuss ? '退出讨论模式' : '切换讨论模式'}</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() =>
-                        void controlSession(
-                          sessionMeta?.status === 'shelved' ? 'wake' : 'shelve',
-                        )
-                      }
-                    >
-                      {sessionMeta?.status === 'shelved' ? (
-                        <>
-                          <PlayCircle size={12} />
-                          <span>唤醒会话</span>
-                        </>
-                      ) : (
-                        <>
-                          <PauseCircle size={12} />
-                          <span>搁置会话</span>
-                        </>
-                      )}
-                    </button>
-
-                    {activeSessionName !== 'secretary' && (
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-danger"
-                        onClick={() => {
-                          void controlSession('close');
-                          setSettingsModalOpen(false);
-                        }}
-                      >
-                        <Trash2 size={12} />
-                        <span>关闭当前 Worker</span>
-                      </button>
-                    )}
-
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() => void closeDoneWorkers()}
-                    >
-                      <span>收起全部已完结 (DONE)</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      title={sshAttachCmd}
-                      onClick={() => void handleCopyAttach()}
-                    >
-                      <Copy size={12} />
-                      <span>复制 ssh + tmux 命令</span>
-                    </button>
-                  </div>
-                </section>
-              </div>
-            )}
-
-            {settingsTab === 'help' && (
+            {settingsTab === 'shortcuts' && (
               <div className="settings-pane-stack">
                 {SHORTCUT_GROUPS.map((group) => (
                   <section key={group.title} className="settings-section">
@@ -632,16 +452,11 @@ export const SettingsModal: React.FC = () => {
                     </div>
                   </section>
                 ))}
+              </div>
+            )}
 
-                <section className="settings-section" style={{ fontSize: 12.5, lineHeight: 1.6 }}>
-                  <div className="settings-section-title">与 tmux 原生双向协同说明</div>
-                  <div style={{ color: 'var(--text-secondary)' }}>
-                    AgentSec Desktop 通过本机守护进程（<code>127.0.0.1:17830</code>）与现有{' '}
-                    <code>tmux</code> 会话实时同步同一份 <code>agy</code> / <code>claude</code> /{' '}
-                    <code>codex</code> 对话流与队列状态，无需重启或二选一，两边可同时打开随时互切。
-                  </div>
-                </section>
-
+            {settingsTab === 'about' && (
+              <div className="settings-pane-stack">
                 <section className="settings-section" style={{ fontSize: 12.5 }}>
                   <div className="settings-section-title">关于版本与连接节点</div>
                   <div className="shortcut-table">
@@ -665,6 +480,15 @@ export const SettingsModal: React.FC = () => {
                         </span>
                       </div>
                     )}
+                  </div>
+                </section>
+
+                <section className="settings-section" style={{ fontSize: 12.5, lineHeight: 1.6 }}>
+                  <div className="settings-section-title">与 tmux 原生双向协同说明</div>
+                  <div style={{ color: 'var(--text-secondary)' }}>
+                    AgentSec Desktop 通过本机守护进程（<code>127.0.0.1:17830</code>）与现有{' '}
+                    <code>tmux</code> 会话实时同步同一份 <code>agy</code> / <code>claude</code> /{' '}
+                    <code>codex</code> 对话流与队列状态，无需重启或二选一，两边可同时打开随时互切。
                   </div>
                 </section>
               </div>

@@ -1,7 +1,6 @@
 import React from 'react';
 import {
   Brain,
-  FlaskConical,
   Globe,
   Moon,
   Plus,
@@ -19,14 +18,14 @@ export const ServerRail: React.FC = () => {
     activeServerId,
     theme,
     memoryInsightsOpen,
-    simModalOpen,
     settingsModalOpen,
     selectServer,
     setAddServerModalOpen,
     openMemoryInsights,
-    setSimModalOpen,
+    setMemoryInsightsOpen,
     openSettingsModal,
-    enterDemoMode,
+    setSettingsModalOpen,
+    toggleDemoMode,
     toggleTheme,
   } = useWorkbenchStore();
 
@@ -100,29 +99,33 @@ export const ServerRail: React.FC = () => {
       <button
         type="button"
         className={`rail-btn ${memoryInsightsOpen ? 'active' : ''}`}
-        title="记忆与洞察中心 (Memory v2 & Insights)"
+        title={
+          memoryInsightsOpen
+            ? '关闭记忆与洞察中心'
+            : '记忆与洞察中心 (Memory v2 & Insights)'
+        }
         aria-label="记忆与洞察"
-        onClick={() => openMemoryInsights('memory')}
+        aria-pressed={memoryInsightsOpen}
+        onClick={() =>
+          memoryInsightsOpen
+            ? setMemoryInsightsOpen(false)
+            : openMemoryInsights('memory')
+        }
       >
         <Brain size={17} />
       </button>
 
       <button
         type="button"
-        className={`rail-btn ${simModalOpen ? 'active' : ''}`}
-        title="零订阅模拟演练 (Sim Sandbox)"
-        aria-label="模拟演练"
-        onClick={() => setSimModalOpen(true)}
-      >
-        <FlaskConical size={17} />
-      </button>
-
-      <button
-        type="button"
         className={`rail-btn ${mode === 'demo' ? 'active' : ''}`}
-        title="切换到离线演示工作台"
-        aria-label="离线演示工作台"
-        onClick={() => void enterDemoMode()}
+        title={
+          mode === 'demo'
+            ? '退出离线演示模式（恢复真实服务器连接）'
+            : '开启离线演示模式 (Demo Mode)'
+        }
+        aria-label={mode === 'demo' ? '退出离线演示模式' : '开启离线演示模式'}
+        aria-pressed={mode === 'demo'}
+        onClick={() => void toggleDemoMode()}
       >
         <Sparkles size={17} />
       </button>
@@ -140,9 +143,14 @@ export const ServerRail: React.FC = () => {
       <button
         type="button"
         className={`rail-btn ${settingsModalOpen ? 'active' : ''}`}
-        title="设置中心 (Ctrl/⌘ + ,)"
+        title={settingsModalOpen ? '关闭设置 (Ctrl/⌘ + ,)' : '设置 (Ctrl/⌘ + ,)'}
         aria-label="设置"
-        onClick={() => openSettingsModal('appearance')}
+        aria-pressed={settingsModalOpen}
+        onClick={() =>
+          settingsModalOpen
+            ? setSettingsModalOpen(false)
+            : openSettingsModal('appearance')
+        }
       >
         <Settings size={16} />
       </button>

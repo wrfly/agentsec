@@ -64,7 +64,8 @@ export interface DaemonClient {
   controlSession(
     sessionName: string,
     action: WorkerControlAction,
-  ): Promise<{ ok: boolean }>;
+    extra?: { model?: string; force?: boolean; note?: string },
+  ): Promise<{ ok: boolean; model?: string; raw_model?: string; via?: string }>;
   spawnSession(req: SpawnSessionRequest): Promise<{ ok: boolean; session?: string }>;
   decideQueueItem(num: number, answer: string): Promise<{ ok: boolean }>;
   completeNotice(num: number): Promise<{ ok: boolean }>;
@@ -277,11 +278,12 @@ export class HttpDaemonClient implements DaemonClient {
   async controlSession(
     sessionName: string,
     action: WorkerControlAction,
-  ): Promise<{ ok: boolean }> {
-    return this.request<{ ok: boolean }>(
+    extra?: { model?: string; force?: boolean; note?: string },
+  ): Promise<{ ok: boolean; model?: string; raw_model?: string; via?: string }> {
+    return this.request<{ ok: boolean; model?: string; raw_model?: string; via?: string }>(
       'POST',
       `/api/sessions/${encodeURIComponent(sessionName)}/control`,
-      { action },
+      { action, ...(extra ?? {}) },
     );
   }
 

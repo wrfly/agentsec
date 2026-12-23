@@ -8,7 +8,6 @@ import { ServerRail } from './components/ServerRail';
 import { SessionSidebar } from './components/SessionSidebar';
 import { SettingsModal } from './components/SettingsModal';
 import { SimSandboxModal } from './components/SimSandboxModal';
-import { SpawnWorkerModal } from './components/SpawnWorkerModal';
 import { WindowTitleBar } from './components/WindowTitleBar';
 import { useWorkbenchStore } from './store/workbenchStore';
 
@@ -23,7 +22,6 @@ export const App: React.FC = () => {
     rightInspectorOpen,
     commandPaletteOpen,
     addServerModalOpen,
-    spawnModalOpen,
     memoryInsightsOpen,
     simModalOpen,
     settingsModalOpen,
@@ -84,14 +82,13 @@ export const App: React.FC = () => {
       }
       if (e.key === 'F1') {
         e.preventDefault();
-        openSettingsModal('help');
+        openSettingsModal('shortcuts');
         return;
       }
       if (e.key === 'Escape') {
         if (
           commandPaletteOpen ||
           addServerModalOpen ||
-          spawnModalOpen ||
           memoryInsightsOpen ||
           simModalOpen ||
           settingsModalOpen
@@ -119,7 +116,6 @@ export const App: React.FC = () => {
   }, [
     commandPaletteOpen,
     addServerModalOpen,
-    spawnModalOpen,
     memoryInsightsOpen,
     simModalOpen,
     settingsModalOpen,
@@ -157,7 +153,6 @@ export const App: React.FC = () => {
 
         <CommandPalette />
         <AddServerModal />
-        <SpawnWorkerModal />
         <MemoryInsightsDrawer />
         <SimSandboxModal />
         <SettingsModal />

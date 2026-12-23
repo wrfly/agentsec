@@ -1254,6 +1254,52 @@ class TestDaemonV1SendControlSpawnReviewsAndAttachments(unittest.TestCase):
             self.assertEqual(code, 200, f"failed for {body}: {res}")
             self.assertTrue(res["ok"])
 
+        # Rejects empty / option-injection / shell-injection model names -> 400
+        for bad_model in ("", "--force", "-m", "opus;rm -rf /", "opus\nwhoami", "$(id)"):
+            code, _, _ = _http_req(
+                f"{self.base}/api/sessions/secretary/control",
+                method="POST",
+                token=self.token,
+                body={"action": "model", "model": bad_model},
+            )
+            self.assertEqual(code, 400, f"expected 400 for model={bad_model!r}")
+
+        # Secretary model switch works safely for agy secretary (writes agy_secretary_model & updates state)
+        cfg_path = self.home / "config.json"
+        orig_cfg = cfg_path.read_text(encoding="utf-8") if cfg_path.exists() else None
+        try:
+            cfg_path.write_text(json.dumps({"secretary_agent": "agy"}) + "\n", encoding="utf-8")
+            code, _, sec_res = _http_req(
+                f"{self.base}/api/sessions/secretary/control",
+                method="POST",
+                token=self.token,
+                body={"action": "model", "model": "gemini-4-carbon-high"},
+            )
+            self.assertEqual(code, 200, f"agy secretary model switch failed: {sec_res}")
+            self.assertTrue(sec_res["ok"])
+            self.assertEqual(sec_res["model"], "Gemini Carbon (High)")
+            saved_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved_cfg.get("agy_secretary_model"), "gemini-4-carbon-high")
+
+            # And works for claude secretary too (writes secretary_model & injects /model via tmux_cc)
+            cfg_path.write_text(json.dumps({"secretary_agent": "claude"}) + "\n", encoding="utf-8")
+            code, _, sec_claude_res = _http_req(
+                f"{self.base}/api/sessions/secretary/control",
+                method="POST",
+                token=self.token,
+                body={"action": "model", "model": "opus"},
+            )
+            self.assertEqual(code, 200, f"claude secretary model switch failed: {sec_claude_res}")
+            self.assertTrue(sec_claude_res["ok"])
+            self.assertEqual(sec_claude_res["model"], "opus")
+            saved_cfg2 = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved_cfg2.get("secretary_model"), "opus")
+        finally:
+            if orig_cfg is not None:
+                cfg_path.write_text(orig_cfg, encoding="utf-8")
+            elif cfg_path.exists():
+                cfg_path.unlink()
+
         # Spawn session
         code, _, sp = _http_req(
             f"{self.base}/api/sessions/spawn",

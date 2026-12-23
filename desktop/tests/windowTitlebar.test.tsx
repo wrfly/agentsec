@@ -272,7 +272,7 @@ describe('Titlebar & Topbar double-click maximize and Electron window controls',
     const moreBtn = topbarScope.getByRole('button', { name: '更多与设置' });
     fireEvent.doubleClick(moreBtn, { button: 0 });
 
-    const diffTab = topbarScope.getByRole('tab', { name: /实时 Git Diff/ });
+    const diffTab = topbarScope.getByRole('tab', { name: /Diff/ });
     fireEvent.doubleClick(diffTab, { button: 0 });
 
     const crumbBtn = topbar.querySelector('button.crumb-btn') as HTMLElement;
@@ -289,6 +289,9 @@ describe('Titlebar & Topbar double-click maximize and Electron window controls',
     const titlebar = await screen.findByTestId('window-titlebar');
     const brandZone = screen.getByTestId('window-titlebar-brand');
     const dragGrip = screen.getByTestId('window-titlebar-drag');
+
+    // Settings gear button must NOT exist in the window titlebar (lives exclusively in bottom-left ServerRail)
+    expect(within(titlebar).queryByRole('button', { name: /设置/ })).not.toBeInTheDocument();
 
     // Architectural invariant: pure `-webkit-app-region: drag` grip has NO dead React onDoubleClick
     // (Chromium 150 handles HTCAPTION double-click natively; jsdom must not rely on drag dblclick).

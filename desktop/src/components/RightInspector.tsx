@@ -43,6 +43,23 @@ export function formatReminderTime(rawWhen: string): string {
   return s;
 }
 
+export function formatQuotaResetTime(rawReset?: string): string {
+  const s = (rawReset || '').trim();
+  if (!s) return '';
+  if (/^\d{4}-\d{2}-\d{2}[T ]/.test(s)) {
+    const d = new Date(s);
+    if (!Number.isNaN(d.getTime())) {
+      const now = new Date();
+      const mmdd = `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+      const hhmm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+      return d.getFullYear() !== now.getFullYear()
+        ? `${d.getFullYear()}-${mmdd} ${hhmm}`
+        : `${mmdd} ${hhmm}`;
+    }
+  }
+  return s;
+}
+
 function formatEveryBadge(every?: string): string {
   const s = (every || '').trim();
   if (!s) return '';
@@ -106,6 +123,9 @@ export const RightInspector: React.FC = () => {
 
   const activeServer = servers[selectedServerId];
   const cost = activeServer?.state?.cost;
+  const activeSessionMeta = activeServer?.state?.sessions.find(
+    (s) => s.name === activeSessionName,
+  );
   const inspector = inspectorCache[sessionCacheKey(selectedServerId, activeSessionName)];
 
   const targetServerId =
@@ -264,6 +284,21 @@ export const RightInspector: React.FC = () => {
             </span>
             <span className="mono">{activeSessionName}</span>
           </div>
+
+          {activeSessionMeta &&
+            (activeSessionMeta.engine || activeSessionMeta.branch || activeSessionMeta.host) && (
+              <div className="session-meta-row">
+                {activeSessionMeta.engine && (
+                  <span className="tag mono">{activeSessionMeta.engine}</span>
+                )}
+                {activeSessionMeta.branch && (
+                  <span className="tag mono">{activeSessionMeta.branch}</span>
+                )}
+                {activeSessionMeta.host && (
+                  <span className="tag host">--host {activeSessionMeta.host}</span>
+                )}
+              </div>
+            )}
 
           {inspector.steps.length > 0 && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
@@ -595,9 +630,11 @@ export const RightInspector: React.FC = () => {
             <div style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11.5 }}>
               <div className="sidebar-title-row">
                 <span>agy 5h 窗口</span>
-                <span className="mono">
+                <span className="mono" title={cost.agy_5h_reset_at || undefined}>
                   {cost.agy_5h_used_pct}%
-                  {cost.agy_5h_reset_at ? ` · 重置 ${cost.agy_5h_reset_at}` : ''}
+                  {cost.agy_5h_reset_at
+                    ? ` · 重置 ${formatQuotaResetTime(cost.agy_5h_reset_at)}`
+                    : ''}
                 </span>
               </div>
               <div className="progress-track">
@@ -613,9 +650,11 @@ export const RightInspector: React.FC = () => {
             <div style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11.5 }}>
               <div className="sidebar-title-row">
                 <span>agy 7d 窗口</span>
-                <span className="mono">
+                <span className="mono" title={cost.agy_7d_reset_at || undefined}>
                   {cost.agy_7d_used_pct}%
-                  {cost.agy_7d_reset_at ? ` · 重置 ${cost.agy_7d_reset_at}` : ''}
+                  {cost.agy_7d_reset_at
+                    ? ` · 重置 ${formatQuotaResetTime(cost.agy_7d_reset_at)}`
+                    : ''}
                 </span>
               </div>
               <div className="progress-track">

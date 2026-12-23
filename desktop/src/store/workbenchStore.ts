@@ -36,7 +36,7 @@ export type ThemeMode = 'dark' | 'light';
 export type ThemePreference = 'dark' | 'light' | 'system';
 export type MemoryInsightsTab = 'memory' | 'insights';
 export type HelpModalTab = 'shortcuts' | 'guide' | 'about';
-export type SettingsTab = 'appearance' | 'servers' | 'tools' | 'help';
+export type SettingsTab = 'appearance' | 'servers' | 'shortcuts' | 'about';
 
 export interface BreadcrumbItem {
   serverId: string;
@@ -51,6 +51,15 @@ export interface ToastMessage {
 
 const clientsRegistry = new Map<string, DaemonClient>();
 const wsUnsubs = new Map<string, () => void>();
+
+interface LiveModeSnapshot {
+  profiles: ServerProfile[];
+  activeServerId: string;
+  selectedServerId: string;
+  activeSessionName: string;
+}
+
+let previousLiveSnapshot: LiveModeSnapshot | null = null;
 
 export function getDaemonClient(serverId: string): DaemonClient | undefined {
   return clientsRegistry.get(serverId);
@@ -144,6 +153,7 @@ interface WorkbenchState {
   commandPaletteOpen: boolean;
   addServerModalOpen: boolean;
   spawnModalOpen: boolean;
+  modelPickerOpen: boolean;
   settingsModalOpen: boolean;
   settingsTab: SettingsTab;
   helpModalOpen: boolean;
@@ -156,6 +166,8 @@ interface WorkbenchState {
 
   bootstrap: (opts?: { forceDemo?: boolean }) => Promise<void>;
   enterDemoMode: () => Promise<void>;
+  exitDemoMode: () => Promise<boolean>;
+  toggleDemoMode: () => Promise<void>;
   addAndConnectServer: (profile: ServerProfile) => Promise<void>;
   removeServer: (serverId: string) => Promise<void>;
   selectServer: (serverIdOrAll: string) => void;
@@ -192,6 +204,7 @@ interface WorkbenchState {
   setCommandPaletteOpen: (open: boolean) => void;
   setAddServerModalOpen: (open: boolean) => void;
   setSpawnModalOpen: (open: boolean) => void;
+  setModelPickerOpen: (open: boolean) => void;
   openSettingsModal: (tab?: SettingsTab) => void;
   setSettingsModalOpen: (open: boolean) => void;
   setSettingsTab: (tab: SettingsTab) => void;
@@ -210,7 +223,11 @@ interface WorkbenchState {
     sessionName: string,
     keys: string[],
   ) => Promise<void>;
-  controlSession: (action: WorkerControlAction) => Promise<void>;
+  controlSession: (
+    action: WorkerControlAction,
+    extra?: { model?: string; force?: boolean; note?: string },
+  ) => Promise<void>;
+  switchSessionModel: (model: string) => Promise<void>;
   closeDoneWorkers: () => Promise<number>;
   spawnSession: (req: SpawnSessionRequest) => Promise<void>;
   decideQueueItem: (serverId: string, num: number, answer: string) => Promise<void>;
@@ -267,6 +284,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   commandPaletteOpen: false,
   addServerModalOpen: false,
   spawnModalOpen: false,
+  modelPickerOpen: false,
   settingsModalOpen: false,
   settingsTab: 'appearance',
   helpModalOpen: false,
@@ -349,6 +367,21 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   async enterDemoMode() {
+    const prev = get();
+    if (prev.mode === 'live' && prev.serverOrder.length > 0) {
+      const liveProfiles = prev.serverOrder
+        .map((id) => prev.servers[id]?.profile)
+        .filter((p): p is ServerProfile => Boolean(p && p.kind !== 'demo'));
+      if (liveProfiles.length > 0) {
+        previousLiveSnapshot = {
+          profiles: liveProfiles,
+          activeServerId: prev.activeServerId,
+          selectedServerId: prev.selectedServerId,
+          activeSessionName: prev.activeSessionName,
+        };
+      }
+    }
+
     cleanupAllClients();
     const servers: Record<string, ServerRuntimeEntry> = {};
     const serverOrder: string[] = [];
@@ -387,6 +420,174 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     });
 
     await get().selectSession(firstServerId, 'secretary', { resetBreadcrumbs: true });
+  },
+
+  async exitDemoMode() {
+    if (get().mode !== 'demo') return false;
+    const bridge = getDesktopBridge();
+    const snapshot = previousLiveSnapshot;
+
+    let profiles: ServerProfile[] = (snapshot?.profiles ?? []).filter(
+      (p) => p.kind !== 'demo',
+    );
+
+    if (profiles.length === 0) {
+      try {
+        const saved = await bridge.listServers();
+        profiles = (saved ?? []).filter((p) => p.kind !== 'demo');
+      } catch {
+        // ignore
+      }
+    }
+
+    if (profiles.length === 0) {
+      try {
+        const localInfo = await bridge.detectLocalDaemon();
+        if (localInfo?.found) {
+          profiles = [
+            {
+              id: 'local',
+              name: 'Local Daemon',
+              kind: 'local',
+              url: localInfo.url,
+              token: localInfo.token,
+              color: '#22c55e',
+              autoConnect: true,
+            },
+          ];
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    if (profiles.length === 0) {
+      get().showToast(
+        '未检测到本地 Daemon 或已保存的真实服务器，无法退出离线演示模式',
+        'info',
+      );
+      return false;
+    }
+
+    const nextClients = new Map<string, DaemonClient>();
+    const nextServers: Record<string, ServerRuntimeEntry> = {};
+    const nextOrder: string[] = [];
+    let anyConnected = false;
+
+    for (const p of profiles) {
+      try {
+        const conn = await bridge.connectServer(p);
+        if (!conn.connected) {
+          throw new Error(conn.error || 'Connection failed');
+        }
+        const client = new HttpDaemonClient({
+          serverId: p.id,
+          baseUrl: conn.localUrl,
+          wsBaseUrl: conn.wsBaseUrl,
+          token: conn.token,
+        });
+        const daemonState = await client.getState();
+        nextClients.set(p.id, client);
+        nextServers[p.id] = {
+          profile: p,
+          connectionStatus: 'connected',
+          localUrl: conn.localUrl,
+          wsBaseUrl: conn.wsBaseUrl,
+          token: conn.token,
+          state: daemonState,
+        };
+        nextOrder.push(p.id);
+        anyConnected = true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        nextServers[p.id] = {
+          profile: p,
+          connectionStatus: 'error',
+          error: msg,
+        };
+        nextOrder.push(p.id);
+      }
+    }
+
+    if (!anyConnected) {
+      get().showToast('恢复真实服务器连接失败，仍保持离线演示模式', 'error');
+      return false;
+    }
+
+    cleanupAllClients();
+    for (const [sid, client] of nextClients.entries()) {
+      clientsRegistry.set(sid, client);
+      const unsub = client.subscribeEvents(
+        (ev) => get().handleWsEvent(sid, ev),
+        (connected) => {
+          set((s) => {
+            const cur = s.servers[sid];
+            if (!cur) return s;
+            return {
+              servers: {
+                ...s.servers,
+                [sid]: {
+                  ...cur,
+                  connectionStatus: connected ? 'connected' : 'disconnected',
+                },
+              },
+            };
+          });
+        },
+      );
+      wsUnsubs.set(sid, unsub);
+    }
+
+    const firstConnectedId =
+      (snapshot?.selectedServerId &&
+      nextServers[snapshot.selectedServerId]?.connectionStatus === 'connected'
+        ? snapshot.selectedServerId
+        : nextOrder.find((id) => nextServers[id]?.connectionStatus === 'connected')) ||
+      nextOrder[0];
+
+    const targetActiveServerId =
+      snapshot?.activeServerId &&
+      (snapshot.activeServerId === 'all' || nextServers[snapshot.activeServerId])
+        ? snapshot.activeServerId
+        : nextOrder.length === 1
+          ? firstConnectedId
+          : 'all';
+
+    const targetSessions = nextServers[firstConnectedId]?.state?.sessions ?? [];
+    const targetSessionName =
+      snapshot?.activeSessionName &&
+      targetSessions.some((s) => s.name === snapshot.activeSessionName)
+        ? snapshot.activeSessionName
+        : targetSessions[0]?.name || 'secretary';
+
+    set({
+      mode: 'live',
+      servers: nextServers,
+      serverOrder: nextOrder,
+      activeServerId: targetActiveServerId,
+      selectedServerId: firstConnectedId,
+      activeSessionName: targetSessionName,
+      navStack: [{ serverId: firstConnectedId, sessionName: targetSessionName }],
+      viewTab: 'stream',
+      selectedReportPath: null,
+      turnsCache: {},
+      inspectorCache: {},
+      fileCache: {},
+    });
+
+    await get().selectSession(firstConnectedId, targetSessionName, {
+      resetBreadcrumbs: true,
+    });
+    get().showToast('已退出离线演示模式，恢复真实服务器连接', 'success');
+    return true;
+  },
+
+  async toggleDemoMode() {
+    if (get().mode === 'demo') {
+      await get().exitDemoMode();
+    } else {
+      await get().enterDemoMode();
+    }
   },
 
   async addAndConnectServer(profile) {
@@ -755,6 +956,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     set({ spawnModalOpen: open });
   },
 
+  setModelPickerOpen(open) {
+    set({ modelPickerOpen: open });
+  },
+
   openSettingsModal(tab = 'appearance') {
     set({ settingsModalOpen: true, settingsTab: tab });
   },
@@ -770,7 +975,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   openHelpModal(tab = 'shortcuts') {
     set({
       settingsModalOpen: true,
-      settingsTab: 'help',
+      settingsTab: tab === 'about' ? 'about' : 'shortcuts',
       helpModalOpen: false,
       helpModalTab: tab,
     });
@@ -848,12 +1053,78 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
   },
 
-  async controlSession(action) {
+  async controlSession(action, extra) {
     const { selectedServerId, activeSessionName } = get();
     const client = clientsRegistry.get(selectedServerId);
     if (!client) return;
-    await client.controlSession(activeSessionName, action);
+    await client.controlSession(activeSessionName, action, extra);
     get().showToast(`已执行控制指令: ${action}`, 'info');
+  },
+
+  async switchSessionModel(model) {
+    const cleanModel = model.trim();
+    if (!cleanModel) return;
+    const { selectedServerId, activeSessionName } = get();
+    const client = clientsRegistry.get(selectedServerId);
+    if (!client) return;
+    try {
+      const res = await client.controlSession(activeSessionName, 'model', {
+        model: cleanModel,
+      });
+      if (!res.ok) {
+        throw new Error('模型切换请求未生效');
+      }
+      const resolvedModel = (res.model || cleanModel).trim();
+      const key = sessionCacheKey(selectedServerId, activeSessionName);
+      set((s) => {
+        const entry = s.servers[selectedServerId];
+        const nextServers = entry?.state
+          ? {
+              ...s.servers,
+              [selectedServerId]: {
+                ...entry,
+                state: {
+                  ...entry.state,
+                  sessions: entry.state.sessions.map((sess) =>
+                    sess.name === activeSessionName
+                      ? { ...sess, model: resolvedModel }
+                      : sess,
+                  ),
+                },
+              },
+            }
+          : s.servers;
+        const existingTurns = s.turnsCache[key];
+        const nextTurnsCache = existingTurns
+          ? {
+              ...s.turnsCache,
+              [key]: { ...existingTurns, live_model: resolvedModel },
+            }
+          : s.turnsCache;
+        return {
+          servers: nextServers,
+          turnsCache: nextTurnsCache,
+        };
+      });
+      const fresh = await client.getState().catch(() => null);
+      if (fresh) {
+        set((s) => {
+          const entry = s.servers[selectedServerId];
+          if (!entry) return s;
+          return {
+            servers: {
+              ...s.servers,
+              [selectedServerId]: { ...entry, state: fresh },
+            },
+          };
+        });
+      }
+      get().showToast(`已切换 ${activeSessionName} 模型为 ${resolvedModel}`, 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      get().showToast(`切换模型失败：${msg}`, 'error');
+      throw err;
+    }
   },
 
   async closeDoneWorkers() {

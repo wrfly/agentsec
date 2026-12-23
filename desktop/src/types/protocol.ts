@@ -383,7 +383,8 @@ export type WorkerControlAction =
   | 'discuss_off'
   | 'shelve'
   | 'wake'
-  | 'close';
+  | 'close'
+  | 'model';
 
 // ---------- WebSocket Events ----------
 

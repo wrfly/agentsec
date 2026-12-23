@@ -1,6 +1,10 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { App } from '../src/App';
+import { formatQuotaResetTime } from '../src/components/RightInspector';
+import { SelectionAnnotationOverlay } from '../src/components/SelectionAnnotationOverlay';
 import {
   StreamView,
   extractMeaningfulOutlineHeadings,
@@ -8,7 +12,7 @@ import {
 } from '../src/components/StreamView';
 import { useReviewStore } from '../src/review/reviewStore';
 import { useWorkbenchStore } from '../src/store/workbenchStore';
-import type { Turn } from '../src/types/protocol';
+import type { DesktopBridge, Turn } from '../src/types/protocol';
 
 function makeTurns(count: number, headingPrefix = ''): Turn[] {
   return Array.from({ length: count }, (_, idx) => ({
@@ -30,6 +34,7 @@ describe('StreamView Auto-Scroll, Smart Outline & Modern Chrome-Style Settings U
   beforeEach(() => {
     localStorage.clear();
     useReviewStore.getState().resetAll();
+    delete window.desktopBridge;
     useWorkbenchStore.setState({
       settingsModalOpen: false,
       settingsTab: 'appearance',
@@ -38,6 +43,8 @@ describe('StreamView Auto-Scroll, Smart Outline & Modern Chrome-Style Settings U
       rightInspectorOpen: true,
       outlineOpen: true,
       focusOnly: false,
+      memoryInsightsOpen: false,
+      simModalOpen: false,
       terminalMode: 'closed',
       preferredTerminalMode: 'bottom',
     });
@@ -45,6 +52,7 @@ describe('StreamView Auto-Scroll, Smart Outline & Modern Chrome-Style Settings U
 
   afterEach(() => {
     vi.restoreAllMocks();
+    delete window.desktopBridge;
   });
 
   it('auto-scrolls to bottom on initial load & session switch, follows near bottom, and never hijacks when scrolled up or selecting text', () => {
@@ -126,7 +134,6 @@ describe('StreamView Auto-Scroll, Smart Outline & Modern Chrome-Style Settings U
   });
 
   it('hides Outline when headings are < 2 or all duplicate words (e.g. reminder x 15), and deduplicates multi-block sections', () => {
-    // 15 repeated `reminder` headings -> hidden!
     const repeatedTurns = makeTurns(15, 'reminder');
     const repeatedHeadings = extractMeaningfulOutlineHeadings(repeatedTurns);
     expect(shouldDisplayOutline(repeatedHeadings)).toBe(false);
@@ -136,7 +143,6 @@ describe('StreamView Auto-Scroll, Smart Outline & Modern Chrome-Style Settings U
     );
     expect(screen.queryByLabelText('章节大纲')).not.toBeInTheDocument();
 
-    // Multi-section structured turn where 3 consecutive blocks share "架构总览" and 2 share "验证结果"
     const structuredTurns: Turn[] = [
       {
         turn_id: 'sec-plan',
@@ -162,7 +168,6 @@ describe('StreamView Auto-Scroll, Smart Outline & Modern Chrome-Style Settings U
     expect(within(toc).getAllByRole('button', { name: '架构总览' })).toHaveLength(1);
     expect(within(toc).getAllByRole('button', { name: '验证结果' })).toHaveLength(1);
 
-    // Collapsing shows compact `目录 (2)` pill, and clicking pill re-expands
     fireEvent.click(within(toc).getByRole('button', { name: '收起章节目录' }));
     expect(screen.queryByLabelText('章节大纲')).not.toBeInTheDocument();
     const expandPill = screen.getByRole('button', { name: '展开章节目录' });
@@ -171,22 +176,51 @@ describe('StreamView Auto-Scroll, Smart Outline & Modern Chrome-Style Settings U
     expect(screen.getByLabelText('章节大纲')).toBeInTheDocument();
   });
 
-  it('provides slim single-row topbar, Chrome-style "⋮" menu, and Ctrl+, Unified Settings Center', async () => {
+  it('provides streamlined single-row topbar, 4-tab Settings (split 快捷键 & 关于, no 会话与工具), F1 shortcut & no manual spawn entry', async () => {
     render(<App />);
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: '并行战线总览' })).toBeInTheDocument();
     });
 
-    // Legacy multi-row control-strip is completely gone
+    // Legacy multi-row control-strip & manual spawn button are completely gone
     expect(document.querySelector('.control-strip')).toBeNull();
+    expect(screen.queryByRole('button', { name: '派发新 Worker' })).not.toBeInTheDocument();
 
-    // Topbar shows compact model chip + Chrome-style "⋮" button
+    // Topbar shows concise 2-level breadcrumbs, short view tabs (对话 / 报告 / Diff), compact model switcher chip, and no cluttered token pills
     const topbar = document.querySelector('header.topbar') as HTMLElement;
-    expect(within(topbar).getByText(/Gemini 2\.5 Pro/)).toBeInTheDocument();
+    expect(within(topbar).getByRole('tab', { name: '对话' })).toBeInTheDocument();
+    expect(within(topbar).getByRole('tab', { name: /报告/ })).toBeInTheDocument();
+    expect(within(topbar).getByRole('tab', { name: /Diff/ })).toBeInTheDocument();
+    expect(within(topbar).queryByText(/tok/)).not.toBeInTheDocument();
+
+    // Compact model switcher chip opens engine-aware model picker and switches model
+    const modelBtn = within(topbar).getByRole('button', { name: '切换模型' });
+    fireEvent.click(modelBtn);
+    const modelMenu = screen.getByRole('menu', { name: '切换模型菜单' });
+    fireEvent.click(within(modelMenu).getByRole('menuitem', { name: 'Gemini Carbon (High)' }));
+    await waitFor(() => {
+      expect(within(topbar).getByRole('button', { name: '切换模型' })).toHaveTextContent(
+        'Carbon (High)',
+      );
+    });
+
+    // Also supports custom model input fallback inside model switcher
+    fireEvent.click(within(topbar).getByRole('button', { name: '切换模型' }));
+    const modelMenu2 = screen.getByRole('menu', { name: '切换模型菜单' });
+    fireEvent.change(within(modelMenu2).getByLabelText('自定义模型名'), {
+      target: { value: 'gemini-4-neon-high' },
+    });
+    fireEvent.click(within(modelMenu2).getByRole('button', { name: '切换' }));
+    await waitFor(() => {
+      expect(within(topbar).getByRole('button', { name: '切换模型' })).toHaveTextContent(
+        'Neon (High)',
+      );
+    });
 
     const moreBtn = within(topbar).getByRole('button', { name: '更多与设置' });
     fireEvent.click(moreBtn);
     const menu = screen.getByRole('menu', { name: '更多操作与设置菜单' });
+    expect(within(menu).queryByRole('menuitem', { name: /派发新 Worker/ })).not.toBeInTheDocument();
 
     // Inline theme switch inside Chrome "⋮" menu works immediately
     fireEvent.click(within(menu).getByRole('button', { name: '浅色' }));
@@ -209,6 +243,18 @@ describe('StreamView Auto-Scroll, Smart Outline & Modern Chrome-Style Settings U
 
     const dialog = await screen.findByRole('dialog', { name: '设置中心' });
 
+    // Settings nav has exactly 4 tabs in order: 外观与显示, 服务器管理, 快捷键, 关于 (at the very bottom)
+    const nav = within(dialog).getByRole('tablist', { name: '设置分类' });
+    const tabs = within(nav).getAllByRole('tab');
+    expect(tabs.map((t) => t.textContent?.trim())).toEqual([
+      '外观与显示',
+      '服务器管理',
+      '快捷键',
+      '关于',
+    ]);
+    expect(within(nav).queryByRole('tab', { name: '会话与工具' })).not.toBeInTheDocument();
+    expect(within(dialog).getByTestId('settings-center-content')).toBeInTheDocument();
+
     // Toggle Left Session Sidebar visibility inside Settings -> sidebar hides & restores
     expect(screen.getByLabelText('项目与会话列表')).toBeInTheDocument();
     const leftSidebarCheckbox = within(dialog).getByLabelText(/显示左侧项目与会话栏/);
@@ -217,22 +263,274 @@ describe('StreamView Auto-Scroll, Smart Outline & Modern Chrome-Style Settings U
     fireEvent.click(leftSidebarCheckbox);
     expect(screen.getByLabelText('项目与会话列表')).toBeInTheDocument();
 
-    // Navigate Settings tabs: 服务器管理 -> 会话与工具 -> 快捷键与关于
+    // Navigate Settings tabs: 服务器管理 -> 快捷键 -> 关于
     fireEvent.click(within(dialog).getByRole('tab', { name: '服务器管理' }));
     expect(within(dialog).getByText(/已连接服务器/)).toBeInTheDocument();
 
-    fireEvent.click(within(dialog).getByRole('tab', { name: '会话与工具' }));
-    expect(within(dialog).getByText(/记忆库 v2 \(Memory Engine\)/)).toBeInTheDocument();
-    expect(within(dialog).getByText(/零订阅模拟沙箱演练 \(Sim Sandbox\)/)).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole('tab', { name: '快捷键' }));
+    expect(within(dialog).getByText('全局与界面控制')).toBeInTheDocument();
+    expect(within(dialog).queryByText(/关于版本与连接节点/)).not.toBeInTheDocument();
 
-    fireEvent.click(within(dialog).getByRole('tab', { name: '快捷键与关于' }));
+    fireEvent.click(within(dialog).getByRole('tab', { name: '关于' }));
+    expect(within(dialog).getByText(/关于版本与连接节点/)).toBeInTheDocument();
     expect(within(dialog).getByText(/与 tmux 原生双向协同说明/)).toBeInTheDocument();
+    expect(within(dialog).queryByText('全局与界面控制')).not.toBeInTheDocument();
 
-    // Close Settings with Escape, then re-open directly via Ctrl+, shortcut
+    // Close Settings with Escape, then F1 directly opens 快捷键 tab
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(screen.queryByRole('dialog', { name: '设置中心' })).not.toBeInTheDocument();
 
+    fireEvent.keyDown(window, { key: 'F1' });
+    const f1Dialog = await screen.findByRole('dialog', { name: '设置中心' });
+    expect(within(f1Dialog).getByRole('tab', { name: '快捷键' })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    expect(within(f1Dialog).getByText('全局与界面控制')).toBeInTheDocument();
+
+    // Close and re-open directly via Ctrl+, shortcut
+    fireEvent.keyDown(window, { key: 'Escape' });
     fireEvent.keyDown(window, { key: ',', ctrlKey: true });
     expect(await screen.findByRole('dialog', { name: '设置中心' })).toBeInTheDocument();
+  });
+
+  it('keeps Settings button exclusively in bottom-left ServerRail, supports toggle-closing bottom-left icons, and exits Demo Mode back to Local Daemon', async () => {
+    const fetchMock = vi.fn().mockImplementation(async (input: string) => {
+      const url = String(input);
+      if (url.endsWith('/api/state')) {
+        return {
+          ok: true,
+          json: async () => ({
+            server: { hostname: 'my-local-box', version: 'v1' },
+            sessions: [
+              {
+                name: 'secretary',
+                role: 'secretary',
+                engine: 'agy',
+                status: 'idle',
+                dir: '/home/dev/repo',
+              },
+            ],
+            decisions: [],
+            todos: [],
+            reminders: [],
+          }),
+        };
+      }
+      if (url.includes('/turns')) {
+        return {
+          ok: true,
+          json: async () => ({
+            session: 'secretary',
+            engine: 'agy',
+            turns: [],
+            tui_state: { status: 'idle', prompt_dialog: null },
+          }),
+        };
+      }
+      if (url.includes('/inspector')) {
+        return {
+          ok: true,
+          json: async () => ({
+            session: 'secretary',
+            worker_meta: {},
+            steps: [],
+            children: [],
+            leftovers: [],
+            reports: [],
+            git_diff: { repo_dir: '/home/dev/repo', branch: 'main', files: [] },
+          }),
+        };
+      }
+      return { ok: true, json: async () => ({ items: [] }) };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const bridge: DesktopBridge = {
+      isElectron: true,
+      platform: 'linux',
+      getAppInfo: vi.fn().mockResolvedValue({
+        platform: 'linux',
+        version: '0.1.0',
+        electronVersion: '43.10.1',
+      }),
+      listServers: vi.fn().mockResolvedValue([]),
+      saveServer: vi.fn().mockResolvedValue([]),
+      removeServer: vi.fn().mockResolvedValue([]),
+      detectLocalDaemon: vi.fn().mockResolvedValue({
+        found: true,
+        url: 'http://127.0.0.1:17830',
+        port: 17830,
+        token: 'tok-local',
+      }),
+      importSshConfig: vi.fn().mockResolvedValue([]),
+      connectServer: vi.fn().mockResolvedValue({
+        serverId: 'local',
+        connected: true,
+        localUrl: 'http://127.0.0.1:17830',
+        wsBaseUrl: 'ws://127.0.0.1:17830',
+        token: 'tok-local',
+      }),
+      disconnectServer: vi.fn().mockResolvedValue({ ok: true }),
+      readClipboardImage: vi.fn().mockResolvedValue(null),
+      writeClipboardText: vi.fn().mockResolvedValue({ ok: true }),
+      pickFiles: vi.fn().mockResolvedValue([]),
+      showNotification: vi.fn().mockResolvedValue({ ok: true }),
+      openExternal: vi.fn().mockResolvedValue({ ok: true }),
+      onNavigate: vi.fn(() => () => {}),
+      minimizeWindow: vi.fn().mockResolvedValue({ ok: true }),
+      toggleMaximizeWindow: vi.fn().mockResolvedValue({ maximized: false }),
+      closeWindow: vi.fn().mockResolvedValue({ ok: true }),
+      isWindowMaximized: vi.fn().mockResolvedValue(false),
+      onWindowMaximizedChange: vi.fn(() => () => {}),
+    };
+    window.desktopBridge = bridge;
+
+    render(<App />);
+    await waitFor(() => {
+      expect(useWorkbenchStore.getState().mode).toBe('live');
+    });
+
+    // Settings button exists ONLY inside ServerRail (not in WindowTitleBar)
+    const rail = screen.getByLabelText('服务器列表');
+    const titlebar = screen.getByTestId('window-titlebar');
+    expect(within(titlebar).queryByRole('button', { name: /设置/ })).not.toBeInTheDocument();
+    expect(within(rail).getByRole('button', { name: '设置' })).toBeInTheDocument();
+    expect(within(rail).queryByRole('button', { name: '模拟演练' })).not.toBeInTheDocument();
+
+    // Clicking bottom-left Settings button toggles Settings modal open & closed
+    const settingsBtn = within(rail).getByRole('button', { name: '设置' });
+    fireEvent.click(settingsBtn);
+    expect(await screen.findByRole('dialog', { name: '设置中心' })).toBeInTheDocument();
+    fireEvent.click(settingsBtn);
+    expect(screen.queryByRole('dialog', { name: '设置中心' })).not.toBeInTheDocument();
+
+    // Clicking bottom-left Memory & Insights button toggles drawer open & closed
+    const memoryBtn = within(rail).getByRole('button', { name: '记忆与洞察' });
+    fireEvent.click(memoryBtn);
+    expect(await screen.findByRole('dialog', { name: '记忆与洞察中心' })).toBeInTheDocument();
+    fireEvent.click(memoryBtn);
+    expect(screen.queryByRole('dialog', { name: '记忆与洞察中心' })).not.toBeInTheDocument();
+
+    // Clicking Demo Mode sparkles button enters demo mode, and clicking again exits back to live Local Daemon!
+    const enterDemoBtn = within(rail).getByRole('button', { name: '开启离线演示模式' });
+    fireEvent.click(enterDemoBtn);
+    await waitFor(() => {
+      expect(useWorkbenchStore.getState().mode).toBe('demo');
+    });
+    const exitDemoBtn = within(rail).getByRole('button', { name: '退出离线演示模式' });
+    expect(exitDemoBtn).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(exitDemoBtn);
+    await waitFor(() => {
+      expect(useWorkbenchStore.getState().mode).toBe('live');
+    });
+    expect(useWorkbenchStore.getState().serverOrder).toEqual(['local']);
+  });
+
+  it('enforces flex scroll chain on SettingsModal and nowrap single-row rules on topbar & view-tabs in theme.css', () => {
+    const cssPath = path.resolve(__dirname, '../src/styles/theme.css');
+    const css = fs.readFileSync(cssPath, 'utf8');
+
+    const getRuleBody = (selector: string): string => {
+      const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const m = css.match(new RegExp(`${escaped}\\s*\\{([^}]*)\\}`));
+      return m ? m[1] : '';
+    };
+
+    const cardRule = getRuleBody('.settings-center-card');
+    expect(cardRule).toContain('display: flex');
+    expect(cardRule).toContain('flex-direction: column');
+    expect(cardRule).toContain('max-height:');
+    expect(cardRule).toContain('overflow: hidden');
+
+    const bodyRule = getRuleBody('.settings-center-body');
+    expect(bodyRule).toContain('display: flex');
+    expect(bodyRule).toContain('min-height: 0');
+    expect(bodyRule).toContain('overflow: hidden');
+
+    const contentRule = getRuleBody('.settings-center-content');
+    expect(contentRule).toContain('min-height: 0');
+    expect(contentRule).toContain('overflow-y: auto');
+    expect(contentRule).toContain('overscroll-behavior: contain');
+
+    const topbarRule = getRuleBody('.topbar');
+    expect(topbarRule).toContain('height: 48px');
+    expect(topbarRule).toContain('flex-wrap: nowrap');
+
+    const viewTabBtnRule = getRuleBody('.view-tabs button');
+    expect(viewTabBtnRule).toContain('white-space: nowrap');
+    expect(viewTabBtnRule).toContain('flex-shrink: 0');
+
+    const modelBtnRule = getRuleBody('.topbar-model-btn');
+    expect(modelBtnRule).toContain('max-width: 112px');
+    expect(modelBtnRule).toContain('white-space: nowrap');
+    expect(modelBtnRule).toContain('flex-shrink: 0');
+  });
+
+  it('formats agy quota UTC ISO reset_time into readable local time without raw Z suffix', () => {
+    const iso = '2026-12-23T06:00:12Z';
+    const formatted = formatQuotaResetTime(iso);
+    expect(formatted).not.toContain('Z');
+    expect(formatted).not.toContain('T');
+    expect(formatted).toMatch(/^\d{2,4}-\d{2}(?:-\d{2})?\s\d{2}:\d{2}$/);
+
+    // Relative demo durations pass through unchanged
+    expect(formatQuotaResetTime('2h 14m')).toBe('2h 14m');
+    expect(formatQuotaResetTime('')).toBe('');
+  });
+
+  it('shows only a single "批注" button in SelectionAnnotationOverlay and dismisses it immediately on scroll/resize', () => {
+    const onDismiss = vi.fn();
+    const onAddAnnotation = vi.fn();
+    const pending = {
+      anchor: {
+        source_type: 'turn' as const,
+        quote: { exact: 'selected snippet', prefix: '', suffix: '' },
+      },
+      rect: { top: 200, left: 300 },
+    };
+
+    const { rerender } = render(
+      <SelectionAnnotationOverlay
+        pending={pending}
+        onDismiss={onDismiss}
+        onAddAnnotation={onAddAnnotation}
+        onUploadAttachment={vi.fn()}
+      />,
+    );
+
+    const toolbar = screen.getByRole('toolbar', { name: '划词批注工具栏' });
+    const buttons = within(toolbar).getAllByRole('button');
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0]).toHaveTextContent('批注');
+    expect(within(toolbar).queryByText(/立即单问/)).not.toBeInTheDocument();
+    expect(within(toolbar).queryByText(/复制引用/)).not.toBeInTheDocument();
+
+    // Capture-phase scroll on any scrollable child immediately dismisses the floating button
+    const scrollTarget = document.createElement('div');
+    document.body.appendChild(scrollTarget);
+    fireEvent.scroll(scrollTarget);
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+
+    // Resize also dismisses the floating button
+    fireEvent(window, new Event('resize'));
+    expect(onDismiss).toHaveBeenCalledTimes(2);
+
+    // Once user clicks "批注" to enter composing mode, scroll must NOT dismiss the open comment composer
+    onDismiss.mockClear();
+    rerender(
+      <SelectionAnnotationOverlay
+        pending={{ ...pending }}
+        onDismiss={onDismiss}
+        onAddAnnotation={onAddAnnotation}
+        onUploadAttachment={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: '批注' }));
+    expect(screen.getByPlaceholderText(/输入批注意见/)).toBeInTheDocument();
+    fireEvent.scroll(scrollTarget);
+    expect(onDismiss).not.toHaveBeenCalled();
+
+    document.body.removeChild(scrollTarget);
   });
 });

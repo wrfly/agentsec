@@ -26,10 +26,12 @@ describe('AgentSec Desktop Workbench UI', () => {
     fireEvent.click(diveBtn);
 
     // Permission approval banner appears
+    let banner!: HTMLElement;
     await waitFor(() => {
-      expect(screen.getByRole('alert', { name: '权限审批横幅' })).toBeInTheDocument();
+      banner = screen.getByRole('alert', { name: '权限审批横幅' });
+      expect(banner).toBeInTheDocument();
     });
-    expect(screen.getByText(/允许执行测试命令？/)).toBeInTheDocument();
+    expect(banner).toHaveTextContent(/允许执行测试命令？/);
 
     // Click Approve (1) button -> banner disappears
     fireEvent.click(screen.getByRole('button', { name: '批准 (1)' }));
@@ -52,7 +54,7 @@ describe('AgentSec Desktop Workbench UI', () => {
     });
 
     // Switch to Git Diff view tab
-    fireEvent.click(screen.getByRole('tab', { name: /实时 Git Diff/ }));
+    fireEvent.click(screen.getByRole('tab', { name: /Diff/ }));
     await waitFor(() => {
       expect(screen.getAllByText('core/review_api.py').length).toBeGreaterThanOrEqual(1);
     });
@@ -61,8 +63,8 @@ describe('AgentSec Desktop Workbench UI', () => {
     const annotateBtns = screen.getAllByTitle('批注此行');
     fireEvent.click(annotateBtns[2]);
 
-    // Click "+ 批注 (C)" in floating toolbar
-    fireEvent.click(screen.getByRole('button', { name: /\+ 批注/ }));
+    // Click "批注" in floating toolbar (only single annotate button exists)
+    fireEvent.click(screen.getByRole('button', { name: '批注' }));
 
     // Enter comment and add to draft tray
     const textarea = screen.getByPlaceholderText(/输入批注意见/);
@@ -123,7 +125,7 @@ describe('AgentSec Desktop Workbench UI', () => {
     expect(screen.getByText('等你处理')).toBeInTheDocument();
 
     // Open .md Report tab
-    fireEvent.click(screen.getByRole('tab', { name: /报告阅读/ }));
+    fireEvent.click(screen.getByRole('tab', { name: /报告/ }));
     await waitFor(() => {
       expect(
         screen.getByRole('heading', { name: /AgentSec 跨平台桌面端架构设计/ }),
