@@ -707,6 +707,350 @@ class StuckOnDialogAndNoWaitTests(AgyBase):
         self.assertEqual(stuck_called, [])
         self.assertIn("spawned fastw", out.getvalue())
 
+    def test_stuck_on_dialog_local_agy_auto_trust_then_ready(self):
+        (self.home / "registry.json").write_text(json.dumps({
+            "focus": "gnome-topbar-mon",
+            "workers": {"gnome-topbar-mon": {"status": "STARTING", "window": "@21", "session": None}},
+        }))
+        trust_with_spinner = (
+            " Welcome to the Antigravity CLI. You are currently not signed in.\n"
+            "\n"
+            " ⣷  Signing in...\n"
+            "\n"
+            "Accessing workspace:\n"
+            "/home/dev/.agentsec/work/gnome-topbar-mon\n"
+            "Do you trust the contents of this project?\n"
+            "Antigravity CLI requires permission to read, edit, and execute files here.\n"
+            "> Yes, I trust this folder\n"
+            "  No, exit\n"
+            "  ↑/↓ Navigate · enter Confirm\n"
+        )
+        ready_screen = (
+            "────────────────────────────────────────\n"
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
+            "────────────────────────────────────────\n"
+            "auto · Gemini 4 Neon (High) │ ctx 2%\n"
+        )
+        screens = [trust_with_spinner, ready_screen]
+        sent = []
+        self.cs.resolve_worker_pane = lambda t: "%42" if t == "@21" else t
+        self.cs.pane_text = lambda t, suggestion="drop": screens.pop(0) if screens else ready_screen
+        self.cs.alive_windows = lambda: {"@21"}
+        self.cs.tmux = lambda *a, **k: (sent.append(a) or "") if a and a[0] == "send-keys" else ""
+        orig_sleep = self.cs.time.sleep
+        self.cs.time.sleep = lambda s: None
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                stuck = self.cs.stuck_on_dialog("gnome-topbar-mon", "@21", self.cs.AGENTS["agy"], wait=8)
+        finally:
+            self.cs.time.sleep = orig_sleep
+        self.assertFalse(stuck)
+        self.assertNotIn("STUCK ON A DIALOG", out.getvalue())
+        self.assertEqual(sent, [("send-keys", "-t", "%42", "Enter")])
+
+    def test_stuck_on_dialog_local_and_remote_agy_trust_persists_after_enter_reports_stuck_once(self):
+        trust_screen = (
+            "Accessing workspace:\n"
+            "/home/dev/.agentsec/work/gnome-topbar-mon\n"
+            "Do you trust the contents of this project?\n"
+            "Antigravity CLI requires permission to read, edit, and execute files here.\n"
+            "> Yes, I trust this folder\n"
+            "  No, exit\n"
+            "  ↑/↓ Navigate · enter Confirm\n"
+        )
+        orig_sleep = self.cs.time.sleep
+        self.cs.time.sleep = lambda s: None
+        try:
+            # 1) Local: Enter is sent at most once; if dialog remains, report STUCK ON A DIALOG
+            (self.home / "registry.json").write_text(json.dumps({
+                "focus": "local-stuck",
+                "workers": {"local-stuck": {"status": "STARTING", "window": "@22", "session": None}},
+            }))
+            local_sent = []
+            self.cs.resolve_worker_pane = lambda t: "%43" if t == "@22" else t
+            self.cs.pane_text = lambda t, suggestion="drop": trust_screen
+            self.cs.alive_windows = lambda: {"@22"}
+            self.cs.tmux = lambda *a, **k: (local_sent.append(a) or "") if a and a[0] == "send-keys" else ""
+            out_local = io.StringIO()
+            with contextlib.redirect_stdout(out_local):
+                stuck_local = self.cs.stuck_on_dialog("local-stuck", "@22", self.cs.AGENTS["agy"], wait=8)
+            self.assertTrue(stuck_local)
+            self.assertIn("STUCK ON A DIALOG", out_local.getvalue())
+            self.assertEqual(local_sent, [("send-keys", "-t", "%43", "Enter")])
+
+            # 2) Remote (--host): Enter is sent at most once; if dialog remains, report STUCK ON A DIALOG
+            (self.home / "registry.json").write_text(json.dumps({
+                "focus": "remote-stuck",
+                "workers": {"remote-stuck": {"status": "STARTING", "window": "@23", "session": None}},
+            }))
+            remote_sent = []
+
+            class StuckRemoteHost:
+                backend = "ssh-tmux"
+
+                def capture_screen(self, target, lines=0, suggestion="drop"):
+                    return trust_screen
+
+                def send_key(self, target, key):
+                    remote_sent.append((target, key))
+
+                def is_alive(self, target):
+                    return True
+
+            out_remote = io.StringIO()
+            with contextlib.redirect_stdout(out_remote):
+                stuck_remote = self.cs.stuck_on_dialog(
+                    "remote-stuck", "@23", self.cs.AGENTS["agy"], wait=8, host=StuckRemoteHost(),
+                )
+            self.assertTrue(stuck_remote)
+            self.assertIn("STUCK ON A DIALOG", out_remote.getvalue())
+            self.assertEqual(remote_sent, [("@23", "Enter")])
+        finally:
+            self.cs.time.sleep = orig_sleep
+
+    def test_stuck_on_dialog_agy_trust_cursor_on_no_never_presses_enter(self):
+        no_selected = (
+            "Accessing workspace:\n"
+            "/home/dev/.agentsec/work/gnome-topbar-mon\n"
+            "Do you trust the contents of this project?\n"
+            "  Yes, I trust this folder\n"
+            "> No, exit\n"
+            "  ↑/↓ Navigate · enter Confirm\n"
+        )
+        (self.home / "registry.json").write_text(json.dumps({
+            "focus": "no-sel",
+            "workers": {"no-sel": {"status": "STARTING", "window": "@24", "session": None}},
+        }))
+        sent = []
+
+        class NoSelRemoteHost:
+            backend = "ssh-tmux"
+
+            def capture_screen(self, target, lines=0, suggestion="drop"):
+                return no_selected
+
+            def send_key(self, target, key):
+                sent.append((target, key))
+
+            def is_alive(self, target):
+                return True
+
+        orig_sleep = self.cs.time.sleep
+        self.cs.time.sleep = lambda s: None
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                stuck = self.cs.stuck_on_dialog("no-sel", "@24", self.cs.AGENTS["agy"], wait=8, host=NoSelRemoteHost())
+        finally:
+            self.cs.time.sleep = orig_sleep
+        self.assertTrue(stuck)
+        self.assertEqual(sent, [])
+        self.assertIn("STUCK ON A DIALOG", out.getvalue())
+
+    def test_stuck_on_dialog_agy_trust_on_last_poll_still_verifies_outcome(self):
+        trust_screen = (
+            "Accessing workspace:\n"
+            "/home/dev/.agentsec/work/gnome-topbar-mon\n"
+            "Do you trust the contents of this project?\n"
+            "> Yes, I trust this folder\n"
+            "  No, exit\n"
+            "  ↑/↓ Navigate · enter Confirm\n"
+        )
+        ready_screen = "Antigravity CLI\n> \n? for shortcuts"
+        (self.home / "registry.json").write_text(json.dumps({
+            "focus": "late-trust",
+            "workers": {"late-trust": {"status": "STARTING", "window": "@25", "session": None}},
+        }))
+        orig_sleep = self.cs.time.sleep
+        self.cs.time.sleep = lambda s: None
+        try:
+            # Case A: trust dialog appears on final poll (wait=2), Enter clears it on verification poll
+            screens_ok = ["", trust_screen, ready_screen]
+            sent_ok = []
+
+            class LateOkHost:
+                backend = "ssh-tmux"
+
+                def capture_screen(self, target, lines=0, suggestion="drop"):
+                    return screens_ok.pop(0) if screens_ok else ready_screen
+
+                def send_key(self, target, key):
+                    sent_ok.append((target, key))
+
+                def is_alive(self, target):
+                    return True
+
+            self.assertFalse(
+                self.cs.stuck_on_dialog("late-trust", "@25", self.cs.AGENTS["agy"], wait=2, host=LateOkHost())
+            )
+            self.assertEqual(sent_ok, [("@25", "Enter")])
+            self.assertEqual(screens_ok, [])  # verification poll ran
+
+            # Case B: trust dialog appears on final poll (wait=2), Enter fails to clear -> stuck
+            screens_bad = ["", trust_screen, trust_screen]
+            sent_bad = []
+
+            class LateBadHost:
+                backend = "ssh-tmux"
+
+                def capture_screen(self, target, lines=0, suggestion="drop"):
+                    return screens_bad.pop(0) if screens_bad else trust_screen
+
+                def send_key(self, target, key):
+                    sent_bad.append((target, key))
+
+                def is_alive(self, target):
+                    return True
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                stuck = self.cs.stuck_on_dialog("late-trust", "@25", self.cs.AGENTS["agy"], wait=2, host=LateBadHost())
+            self.assertTrue(stuck)
+            self.assertEqual(sent_bad, [("@25", "Enter")])
+            self.assertIn("STUCK ON A DIALOG", out.getvalue())
+        finally:
+            self.cs.time.sleep = orig_sleep
+
+    def test_stuck_on_dialog_agy_partial_trust_render_and_live_tui_trust_quote(self):
+        partial_trust = (
+            "Accessing workspace:\n"
+            "/home/dev/.agentsec/work/gnome-topbar-mon\n"
+            "Do you trust the contents of this project?\n"
+        )
+        full_trust = (
+            partial_trust
+            + "> Yes, I trust this folder\n"
+            "  No, exit\n"
+            "  ↑/↓ Navigate · enter Confirm\n"
+        )
+        live_quoting_trust = (
+            "● Read(initial.md)\n"
+            "  ⎿  Do you trust the contents of this project?\n"
+            "────────────────────────────────────────\n"
+            ">\n"
+            "────────────────────────────────────────\n"
+            "auto · Gemini 4 Neon (High) │ ctx 4%\n"
+        )
+        (self.home / "registry.json").write_text(json.dumps({
+            "focus": "partial-w",
+            "workers": {"partial-w": {"status": "STARTING", "window": "@26", "session": None}},
+        }))
+        orig_sleep = self.cs.time.sleep
+        self.cs.time.sleep = lambda s: None
+        try:
+            screens = [partial_trust, full_trust, live_quoting_trust]
+            sent = []
+
+            class PartialHost:
+                backend = "ssh-tmux"
+
+                def capture_screen(self, target, lines=0, suggestion="drop"):
+                    return screens.pop(0) if screens else live_quoting_trust
+
+                def send_key(self, target, key):
+                    sent.append((target, key))
+
+                def is_alive(self, target):
+                    return True
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                stuck = self.cs.stuck_on_dialog("partial-w", "@26", self.cs.AGENTS["agy"], wait=8, host=PartialHost())
+            self.assertFalse(stuck)
+            self.assertEqual(sent, [("@26", "Enter")])
+            self.assertNotIn("STUCK ON A DIALOG", out.getvalue())
+        finally:
+            self.cs.time.sleep = orig_sleep
+
+    def test_cmd_spawn_local_agy_auto_trusts_without_stuck_warning(self):
+        project = self.root / "gnome-topbar-mon"
+        project.mkdir()
+        trust_screen = (
+            "Accessing workspace:\n"
+            f"{project}\n"
+            "Do you trust the contents of this project?\n"
+            "Antigravity CLI requires permission to read, edit, and execute files here.\n"
+            "> Yes, I trust this folder\n"
+            "  No, exit\n"
+            "  ↑/↓ Navigate · enter Confirm\n"
+        )
+        ready_screen = "Antigravity CLI\n> \n? for shortcuts"
+        screens = [trust_screen, ready_screen]
+        sent = []
+        self.cs.AGENTS["agy"].require = lambda what: None
+        self.cs.AGENTS["agy"].room = lambda what, **kw: None
+        self.cs.AGENTS["agy"].install = lambda: None
+        self.cs.arrange_worker_sidebar = lambda win, name: None
+        self.cs.resolve_worker_pane = lambda t: "%56" if t == "@56" else t
+        self.cs.pane_text = lambda t, suggestion="drop": screens.pop(0) if screens else ready_screen
+        self.cs.alive_windows = lambda: {"@56"}
+
+        class FakeHost:
+            backend = "tmux"
+
+            def spawn(self, name, cwd, cmd, env=None, *, target=None):
+                return SimpleNamespace(id="@56")
+
+            def send_key(self, target, key):
+                sent.append((target, key))
+
+        fake_host = FakeHost()
+        self.cs.session_host = lambda cfg=None: fake_host
+        orig_sleep = self.cs.time.sleep
+        self.cs.time.sleep = lambda s: None
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                self.cs.cmd_spawn(SimpleNamespace(
+                    name="gnome-topbar-mon", dir=str(project), host=None, model="gemini-4-neon-high",
+                    discuss=False, agent="agy", for_worker=None, budget=None, effort=None,
+                    profile=None, task="build monitor", no_wait=False,
+                ))
+        finally:
+            self.cs.time.sleep = orig_sleep
+        self.assertEqual(sent, [("%56", "Enter")])
+        self.assertIn("spawned gnome-topbar-mon", out.getvalue())
+        self.assertNotIn("STUCK ON A DIALOG", out.getvalue())
+
+    def test_confirm_resume_local_agy_auto_trust_cap_and_no_selected(self):
+        trust_screen = (
+            "Accessing workspace:\n"
+            "/home/dev/.agentsec/work/gnome-topbar-mon\n"
+            "Do you trust the contents of this project?\n"
+            "> Yes, I trust this folder\n"
+            "  No, exit\n"
+            "  ↑/↓ Navigate · enter Confirm\n"
+        )
+        no_selected = trust_screen.replace("> Yes, I trust this folder", "  Yes, I trust this folder").replace("  No, exit", "> No, exit")
+        agy = self.cs.AGENTS["agy"]
+        d = self.home / "workers" / "w-res"
+        d.mkdir(parents=True, exist_ok=True)
+        orig_sleep = self.cs.time.sleep
+        self.cs.time.sleep = lambda s: None
+        try:
+            # 1) Trust dialog persists after 1 Enter -> capped at 1 Enter, returns ("dialog", screen)
+            sent = []
+            self.cs.pane_text = lambda target, suggestion="drop": trust_screen
+            self.cs.tmux = lambda *a, **k: (
+                "0" if a and a[0] == "display"
+                else (sent.append(a) or "") if a and a[0] == "send-keys"
+                else ""
+            )
+            verdict, scr = agy.confirm_resume("w-res", "%9", d, "conv-1")
+            self.assertEqual(verdict, "dialog")
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0][-1], "Enter")
+
+            # 2) Cursor on No -> 0 keys sent, immediately returns ("dialog", screen)
+            sent.clear()
+            self.cs.pane_text = lambda target, suggestion="drop": no_selected
+            verdict2, _ = agy.confirm_resume("w-res", "%9", d, "conv-1")
+            self.assertEqual(verdict2, "dialog")
+            self.assertEqual(sent, [])
+        finally:
+            self.cs.time.sleep = orig_sleep
+
 
 if __name__ == "__main__":
     unittest.main()
