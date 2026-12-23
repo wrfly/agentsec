@@ -7,6 +7,7 @@ import {
   X,
 } from 'lucide-react';
 import { getDesktopBridge } from '../api/bridge';
+import { useI18n } from '../i18n';
 import { isSafeExternalHttpUrl } from '../utils/url';
 import {
   getDaemonClient,
@@ -53,6 +54,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   sessionName,
   mode,
 }) => {
+  const { t } = useI18n();
   const { setTerminalMode } = useWorkbenchStore();
   const mountRef = useRef<HTMLDivElement>(null);
   const fitRef = useRef<(() => void) | null>(null);
@@ -277,7 +279,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   return (
     <section
       className={`terminal-drawer ${mode === 'split' ? 'split' : ''}`}
-      aria-label="原生 PTY 终端抽屉"
+      aria-label={t('terminal.ariaLabel')}
       style={mode === 'bottom' ? { height: `${drawerHeight}px` } : undefined}
     >
       {mode === 'bottom' && (
@@ -285,8 +287,8 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
           className="terminal-resize-handle"
           role="separator"
           aria-orientation="horizontal"
-          aria-label="拖拽调整终端高度"
-          title="上下拖拽调整终端高度"
+          aria-label={t('terminal.resizeAria')}
+          title={t('terminal.resizeTitle')}
           onMouseDown={handleResizeMouseDown}
         />
       )}
@@ -300,7 +302,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
           <button
             type="button"
             className="tag mono"
-            title="切换终端渲染模式 (Canvas 兼容性最佳 / WebGL2 硬件加速)"
+            title={t('terminal.rendererToggleTitle')}
             style={{
               background: '#1a2030',
               borderColor: '#2d364a',
@@ -325,10 +327,10 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
             }}
           >
             {connState === 'connected'
-              ? '● 已连接'
+              ? t('terminal.connected')
               : connState === 'disconnected'
-                ? '○ 已断开'
-                : '◌ 连接中'}
+                ? t('terminal.disconnected')
+                : t('terminal.connecting')}
           </span>
         </div>
 
@@ -338,29 +340,29 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
               type="button"
               className="btn btn-ghost btn-sm"
               style={{ color: '#e6ebf5' }}
-              title="重新连接终端流"
+              title={t('terminal.reconnectTitle')}
               onClick={() => setReconnectNonce((n) => n + 1)}
             >
               <RefreshCw size={12} />
-              <span>重连</span>
+              <span>{t('terminal.reconnect')}</span>
             </button>
           )}
           <button
             type="button"
             className="btn btn-ghost btn-sm"
             style={{ color: '#c5cee0' }}
-            title={mode === 'split' ? '切回底部抽屉' : '切换并排分屏'}
+            title={mode === 'split' ? t('terminal.switchBottomTitle') : t('terminal.switchSplitTitle')}
             onClick={() => setTerminalMode(mode === 'split' ? 'bottom' : 'split')}
           >
             {mode === 'split' ? <PanelBottom size={13} /> : <Columns2 size={13} />}
-            <span>{mode === 'split' ? '底部抽屉' : '并排分屏'}</span>
+            <span>{mode === 'split' ? t('terminal.modeBottom') : t('terminal.modeSplit')}</span>
           </button>
           <button
             type="button"
             className="btn btn-ghost btn-sm"
             style={{ color: '#c5cee0' }}
-            aria-label="关闭终端抽屉"
-            title="关闭并立即断开 /ws/pty 连接 (Cmd/Ctrl+J)"
+            aria-label={t('terminal.closeAria')}
+            title={t('terminal.closeTitle')}
             onClick={() => setTerminalMode('closed')}
           >
             <X size={13} />

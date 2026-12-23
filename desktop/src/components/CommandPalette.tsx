@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Command, CornerDownLeft, Server, Terminal } from 'lucide-react';
+import { useI18n } from '../i18n';
 import { getAllVisibleSessions, useWorkbenchStore } from '../store/workbenchStore';
 
 interface PaletteAction {
@@ -23,6 +24,7 @@ function fuzzyMatch(query: string, text: string): boolean {
 }
 
 export const CommandPalette: React.FC = () => {
+  const { t } = useI18n();
   const {
     commandPaletteOpen,
     setCommandPaletteOpen,
@@ -69,8 +71,8 @@ export const CommandPalette: React.FC = () => {
     const commands: PaletteAction[] = [
       {
         id: 'cmd-focus',
-        label: '切换「仅看需我介入 (Focus)」过滤模式',
-        sublabel: '屏蔽后台静默推进任务，仅显示阻塞审批与待拍板会话',
+        label: t('palette.cmdFocusLabel'),
+        sublabel: t('palette.cmdFocusSub'),
         kind: 'command',
         run: () => {
           toggleFocusOnly();
@@ -79,8 +81,8 @@ export const CommandPalette: React.FC = () => {
       },
       {
         id: 'cmd-close-done',
-        label: '一键收起所有已完结 (Close DONE) Worker',
-        sublabel: '批量清理无子任务的 DONE 会话',
+        label: t('palette.cmdCloseDoneLabel'),
+        sublabel: t('palette.cmdCloseDoneSub'),
         kind: 'command',
         run: () => {
           void closeDoneWorkers().catch(() => {});
@@ -89,8 +91,8 @@ export const CommandPalette: React.FC = () => {
       },
       {
         id: 'cmd-memory',
-        label: '打开记忆库 v2 (Memory & ProjectMemoryBrief)',
-        sublabel: '检索记忆条目、检查健康度并预览派单自动注入简报',
+        label: t('palette.cmdMemoryLabel'),
+        sublabel: t('palette.cmdMemorySub'),
         kind: 'command',
         run: () => {
           openMemoryInsights('memory');
@@ -99,8 +101,8 @@ export const CommandPalette: React.FC = () => {
       },
       {
         id: 'cmd-insights',
-        label: '打开注意力与沟通洞察 (Insights)',
-        sublabel: '查看注意力杠杆比、自主闭环率与最适沟通规范',
+        label: t('palette.cmdInsightsLabel'),
+        sublabel: t('palette.cmdInsightsSub'),
         kind: 'command',
         run: () => {
           openMemoryInsights('insights');
@@ -109,8 +111,8 @@ export const CommandPalette: React.FC = () => {
       },
       {
         id: 'cmd-sim',
-        label: '启动 🧪 零订阅全保真模拟演练',
-        sublabel: '零 API 额度消耗测试权限弹窗与多处划词批注闭环',
+        label: t('palette.cmdSimLabel'),
+        sublabel: t('palette.cmdSimSub'),
         kind: 'command',
         run: () => {
           setCommandPaletteOpen(false);
@@ -119,8 +121,8 @@ export const CommandPalette: React.FC = () => {
       },
       {
         id: 'cmd-terminal',
-        label: '切换原生 WebGL2 终端抽屉 (Cmd/Ctrl+J)',
-        sublabel: '按需连接 /ws/pty/<session>',
+        label: t('palette.cmdTerminalLabel'),
+        sublabel: t('palette.cmdTerminalSub'),
         kind: 'command',
         run: () => {
           toggleTerminalDrawer();
@@ -129,8 +131,8 @@ export const CommandPalette: React.FC = () => {
       },
       {
         id: 'cmd-diff',
-        label: '切换到实时 Git Diff 视图',
-        sublabel: '同屏划词批注代码改动',
+        label: t('palette.cmdDiffLabel'),
+        sublabel: t('palette.cmdDiffSub'),
         kind: 'command',
         run: () => {
           setViewTab('diff');
@@ -139,8 +141,8 @@ export const CommandPalette: React.FC = () => {
       },
       {
         id: 'cmd-report',
-        label: '切换到关联报告阅读 (.md)',
-        sublabel: '阅读 Worker 产出报告并划词批注',
+        label: t('palette.cmdReportLabel'),
+        sublabel: t('palette.cmdReportSub'),
         kind: 'command',
         run: () => {
           setViewTab('report');
@@ -149,8 +151,8 @@ export const CommandPalette: React.FC = () => {
       },
       {
         id: 'cmd-add-server',
-        label: '添加 / 导入 SSH 服务器 (~/.ssh/config)',
-        sublabel: '支持 ProxyJump 多跳隧道',
+        label: t('palette.cmdAddServerLabel'),
+        sublabel: t('palette.cmdAddServerSub'),
         kind: 'command',
         run: () => {
           setCommandPaletteOpen(false);
@@ -159,8 +161,8 @@ export const CommandPalette: React.FC = () => {
       },
       {
         id: 'cmd-switch-model',
-        label: '切换当前会话模型...',
-        sublabel: '选择预设模型或输入自定义模型名',
+        label: t('palette.cmdSwitchModelLabel'),
+        sublabel: t('palette.cmdSwitchModelSub'),
         kind: 'command',
         run: () => {
           setCommandPaletteOpen(false);
@@ -169,8 +171,8 @@ export const CommandPalette: React.FC = () => {
       },
       {
         id: 'cmd-theme',
-        label: '切换深色 / 浅色主题',
-        sublabel: '自适应高对比度极客配色',
+        label: t('palette.cmdThemeLabel'),
+        sublabel: t('palette.cmdThemeSub'),
         kind: 'command',
         run: () => {
           toggleTheme();
@@ -186,6 +188,7 @@ export const CommandPalette: React.FC = () => {
     servers,
     serverOrder,
     query,
+    t,
     selectSession,
     setCommandPaletteOpen,
     toggleTerminalDrawer,
@@ -222,7 +225,7 @@ export const CommandPalette: React.FC = () => {
       className="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="全局快速跳转"
+      aria-label={t('palette.dialogAria')}
       onClick={() => setCommandPaletteOpen(false)}
     >
       <div className="modal-card" style={{ padding: 12 }} onClick={(e) => e.stopPropagation()}>
@@ -232,7 +235,7 @@ export const CommandPalette: React.FC = () => {
             ref={inputRef}
             className="input"
             style={{ border: 'none', background: 'transparent', padding: '4px 0' }}
-            placeholder="搜索服务器、项目、Worker 或命令..."
+            placeholder={t('palette.placeholder')}
             value={query}
             onChange={(e) => {
               setQuery(e.target.value);
@@ -253,7 +256,7 @@ export const CommandPalette: React.FC = () => {
         >
           {actions.length === 0 ? (
             <div style={{ padding: 16, textAlign: 'center', color: 'var(--text-muted)' }}>
-              未找到匹配项
+              {t('palette.empty')}
             </div>
           ) : (
             actions.map((act, idx) => (

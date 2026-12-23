@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { Download, KeyRound, Link2, Server, X } from 'lucide-react';
 import { getDesktopBridge } from '../api/bridge';
+import { useI18n } from '../i18n';
 import { useWorkbenchStore } from '../store/workbenchStore';
 import type { ServerConnectionKind, ServerProfile, SshHostEntry } from '../types/protocol';
 
 export const AddServerModal: React.FC = () => {
+  const { t } = useI18n();
   const { addServerModalOpen, setAddServerModalOpen, addAndConnectServer } =
     useWorkbenchStore();
 
@@ -96,18 +98,19 @@ export const AddServerModal: React.FC = () => {
       className="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="添加服务器"
+      aria-label={t('addServer.dialogAria')}
       onClick={() => setAddServerModalOpen(false)}
     >
       <div className="modal-card" onClick={(e) => e.stopPropagation()}>
         <div className="sidebar-title-row">
           <div className="sidebar-title" style={{ fontSize: 15 }}>
             <Server size={16} />
-            <span>添加 / 导入服务器</span>
+            <span>{t('addServer.title')}</span>
           </div>
           <button
             type="button"
             className="btn btn-ghost btn-sm"
+            aria-label={t('common.close')}
             onClick={() => setAddServerModalOpen(false)}
           >
             <X size={15} />
@@ -120,21 +123,21 @@ export const AddServerModal: React.FC = () => {
             className={kind === 'ssh' ? 'active' : ''}
             onClick={() => setKind('ssh')}
           >
-            SSH 隧道（ssh2）
+            {t('addServer.tabSsh')}
           </button>
           <button
             type="button"
             className={kind === 'local' ? 'active' : ''}
             onClick={() => void handleDetectLocal()}
           >
-            本机 Daemon
+            {t('addServer.tabLocal')}
           </button>
           <button
             type="button"
             className={kind === 'direct_url' ? 'active' : ''}
             onClick={() => setKind('direct_url')}
           >
-            Tailscale / HTTPS
+            {t('addServer.tabDirect')}
           </button>
         </div>
 
@@ -143,9 +146,9 @@ export const AddServerModal: React.FC = () => {
             <div className="inspector-heading">
               <span>
                 <Download size={12} style={{ verticalAlign: -2, marginRight: 5 }} />
-                从 ~/.ssh/config 一键导入
+                {t('addServer.importSshHeading')}
               </span>
-              <span>{sshHosts.length} hosts</span>
+              <span>{t('addServer.hostsCount', { count: sshHosts.length })}</span>
             </div>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
               {sshHosts.map((h) => (
@@ -167,10 +170,10 @@ export const AddServerModal: React.FC = () => {
 
         <form onSubmit={(e) => void handleSubmit(e)} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           <label className="field-label">
-            <span>显示名称</span>
+            <span>{t('addServer.displayName')}</span>
             <input
               className="input"
-              placeholder="例如 syd-gpu-01"
+              placeholder={t('addServer.displayNamePlaceholder')}
               value={name}
               onChange={(e) => setName(e.target.value)}
               required
@@ -181,17 +184,17 @@ export const AddServerModal: React.FC = () => {
             <>
               <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr 84px', gap: 8 }}>
                 <label className="field-label">
-                  <span>HostName / IP</span>
+                  <span>{t('addServer.hostName')}</span>
                   <input
                     className="input mono"
-                    placeholder="10.0.1.12 or syd.internal"
+                    placeholder={t('addServer.hostNamePlaceholder')}
                     value={hostName}
                     onChange={(e) => setHostName(e.target.value)}
                     required
                   />
                 </label>
                 <label className="field-label">
-                  <span>User</span>
+                  <span>{t('addServer.user')}</span>
                   <input
                     className="input mono"
                     placeholder="dev"
@@ -200,7 +203,7 @@ export const AddServerModal: React.FC = () => {
                   />
                 </label>
                 <label className="field-label">
-                  <span>Port</span>
+                  <span>{t('addServer.port')}</span>
                   <input
                     className="input mono"
                     value={port}
@@ -211,16 +214,16 @@ export const AddServerModal: React.FC = () => {
 
               <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: 8 }}>
                 <label className="field-label">
-                  <span>ProxyJump 跳板链路（可选，逗号分隔多跳）</span>
+                  <span>{t('addServer.proxyJump')}</span>
                   <input
                     className="input mono"
-                    placeholder="bastion,ops@jump2:2222"
+                    placeholder={t('addServer.proxyJumpPlaceholder')}
                     value={proxyJump}
                     onChange={(e) => setProxyJump(e.target.value)}
                   />
                 </label>
                 <label className="field-label">
-                  <span>远端 Daemon 端口</span>
+                  <span>{t('addServer.remoteDaemonPort')}</span>
                   <input
                     className="input mono"
                     value={remoteDaemonPort}
@@ -233,11 +236,11 @@ export const AddServerModal: React.FC = () => {
             <label className="field-label">
               <span>
                 <Link2 size={12} style={{ verticalAlign: -2, marginRight: 4 }} />
-                Daemon URL
+                {t('addServer.daemonUrl')}
               </span>
               <input
                 className="input mono"
-                placeholder="http://127.0.0.1:17830 或 https://syd.ts.net"
+                placeholder={t('addServer.daemonUrlPlaceholder')}
                 value={url}
                 onChange={(e) => setUrl(e.target.value)}
                 required
@@ -248,12 +251,12 @@ export const AddServerModal: React.FC = () => {
           <label className="field-label">
             <span>
               <KeyRound size={12} style={{ verticalAlign: -2, marginRight: 4 }} />
-              Bearer Token（SSH 模式会自动读取远端 ~/.agentsec/daemon.token，可留空）
+              {t('addServer.tokenLabel')}
             </span>
             <input
               className="input mono"
               type="password"
-              placeholder="自动探测或手动填写"
+              placeholder={t('addServer.tokenPlaceholder')}
               value={token}
               onChange={(e) => setToken(e.target.value)}
             />
@@ -269,10 +272,10 @@ export const AddServerModal: React.FC = () => {
               className="btn"
               onClick={() => setAddServerModalOpen(false)}
             >
-              取消
+              {t('common.cancel')}
             </button>
             <button type="submit" className="btn btn-primary" disabled={connecting}>
-              {connecting ? '连接中...' : '保存并连接'}
+              {connecting ? t('addServer.connecting') : t('addServer.saveAndConnect')}
             </button>
           </div>
         </form>

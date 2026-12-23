@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { getDesktopBridge } from '../api/bridge';
+import { useI18n } from '../i18n';
 import {
   formatShortServerName,
   sessionCacheKey,
@@ -83,13 +84,17 @@ export function formatQuotaResetTime(rawReset?: string): string {
   return s;
 }
 
-function formatEveryBadge(every?: string): string {
+function formatEveryBadge(
+  every: string | undefined,
+  translate: (key: string, params?: Record<string, string>) => string,
+): string {
   const s = (every || '').trim();
   if (!s) return '';
-  return s.startsWith('每') ? s : `每 ${s}`;
+  return s.startsWith('每') ? s : translate('inspector.reminderEveryBadge', { every: s });
 }
 
 export const RightInspector: React.FC = () => {
+  const { t } = useI18n();
   const {
     servers,
     serverOrder,
@@ -175,7 +180,7 @@ export const RightInspector: React.FC = () => {
       knownSessions: targetSessions,
       defaultTarget: 'secretary',
     });
-  }, [remInput, targetSessions]);
+  }, [remInput, targetSessions, t]);
 
   const effectiveTarget = parsedReminder?.ok
     ? remTargetOverride.trim() || parsedReminder.target
@@ -192,11 +197,16 @@ export const RightInspector: React.FC = () => {
     if (!parsedReminder?.ok) return '';
     const repeatLabel = remEveryOverride.trim()
       ? effectiveEveryValid
-        ? formatEveryBadge(remEveryOverride.trim())
-        : `周期无效 (${remEveryOverride.trim()})`
+        ? formatEveryBadge(remEveryOverride.trim(), t)
+        : t('inspector.reminderInvalidEveryBadge', { every: remEveryOverride.trim() })
       : parsedReminder.repeatDisplay;
-    return `解析结果：${parsedReminder.timeDisplay} · ${repeatLabel} · 提醒 ${effectiveTarget}：${parsedReminder.text}`;
-  }, [parsedReminder, remEveryOverride, effectiveEveryValid, effectiveTarget]);
+    return t('inspector.reminderPreview', {
+      time: parsedReminder.timeDisplay,
+      repeat: repeatLabel,
+      target: effectiveTarget,
+      text: parsedReminder.text,
+    });
+  }, [parsedReminder, remEveryOverride, effectiveEveryValid, effectiveTarget, t]);
 
   const canSubmitReminder = Boolean(
     parsedReminder?.ok && effectiveEveryValid && !remSubmitting,
@@ -205,15 +215,15 @@ export const RightInspector: React.FC = () => {
   const handleCreateReminder = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!parsedReminder || !parsedReminder.ok) {
-      setRemError(parsedReminder?.reason || '请输入自然语言提醒描述');
+      setRemError(parsedReminder?.reason || t('inspector.reminderEmptyInputError'));
       return;
     }
     if (!effectiveEveryValid) {
-      setRemError('重复周期格式无效，请使用如 30m、12h、1d、7d');
+      setRemError(t('inspector.reminderInvalidEveryError'));
       return;
     }
     if (!targetServerId) {
-      setRemError('当前没有可用服务器');
+      setRemError(t('inspector.reminderNoServerError'));
       return;
     }
     setRemError('');
@@ -259,7 +269,7 @@ export const RightInspector: React.FC = () => {
   return (
     <aside
       className="right-inspector"
-      aria-label={isSecretaryWindow ? '秘书与下钻工作台' : 'Worker 检查器'}
+      aria-label={isSecretaryWindow ? t('inspector.secretaryAria') : t('inspector.workerAria')}
     >
       {/* Decision Queue (Secretary only) */}
       {isSecretaryWindow && (
@@ -267,7 +277,7 @@ export const RightInspector: React.FC = () => {
           <div className="inspector-heading">
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
               <Scale size={13} style={{ color: 'var(--amber)' }} />
-              <span>决策队列</span>
+              <span>{t('inspector.decisionsTitle')}</span>
             </span>
             <span className={decisions.length > 0 ? 'tag warn' : 'tag'}>
               {decisions.length}
@@ -276,7 +286,7 @@ export const RightInspector: React.FC = () => {
 
           {decisions.length === 0 ? (
             <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-              暂无待拍板决策。
+              {t('inspector.decisionsEmpty')}
             </div>
           ) : (
             decisions.map(({ serverId, serverName, item }) => {
@@ -320,7 +330,7 @@ export const RightInspector: React.FC = () => {
                     <input
                       className="input"
                       style={{ fontSize: 12, padding: '4px 7px' }}
-                      placeholder="自定义决策意见..."
+                      placeholder={t('inspector.decisionInputPlaceholder')}
                       value={customAnswers[key] || ''}
                       onChange={(e) =>
                         setCustomAnswers((prev) => ({ ...prev, [key]: e.target.value }))
@@ -338,7 +348,7 @@ export const RightInspector: React.FC = () => {
                         void handleCustomDecide(serverId, item.number, key).catch(() => {})
                       }
                     >
-                      拍板
+                      {t('inspector.decisionSubmit')}
                     </button>
                   </div>
                 </div>
@@ -354,7 +364,7 @@ export const RightInspector: React.FC = () => {
           <div className="inspector-heading">
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
               <GitFork size={13} style={{ color: 'var(--accent)' }} />
-              <span>步骤与子 Worker 树</span>
+              <span>{t('inspector.stepsTitle')}</span>
             </span>
             <span className="mono">{activeSessionName}</span>
           </div>
@@ -411,7 +421,7 @@ export const RightInspector: React.FC = () => {
           {inspector.children.length > 0 && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 5, marginTop: 4 }}>
               <div style={{ fontSize: 11, color: 'var(--text-muted)', fontWeight: 600 }}>
-                下属 / 委托 Worker（点击下钻）
+                {t('inspector.childrenTitle')}
               </div>
               {inspector.children.map((child) => (
                 <button
@@ -478,13 +488,13 @@ export const RightInspector: React.FC = () => {
       {isSecretaryWindow && (
         <section className="inspector-section">
           <div className="inspector-heading">
-            <span>待办事项</span>
+            <span>{t('inspector.todosTitle')}</span>
             <span className="tag">{todos.length}</span>
           </div>
 
           {todos.length === 0 ? (
             <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-              所有待办均已完成。
+              {t('inspector.todosEmpty')}
             </div>
           ) : (
             todos.map(({ serverId, item }) => (
@@ -521,7 +531,7 @@ export const RightInspector: React.FC = () => {
                       }}
                     >
                       <ExternalLink size={11} />
-                      <span>打开外链</span>
+                      <span>{t('inspector.openExternal')}</span>
                     </button>
                   )}
                 </div>
@@ -529,7 +539,7 @@ export const RightInspector: React.FC = () => {
                 <button
                   type="button"
                   className="btn btn-sm"
-                  aria-label={`完成待办 #${item.number}`}
+                  aria-label={t('inspector.completeTodoAria', { number: item.number })}
                   onClick={() => void completeNotice(serverId, item.number).catch(() => {})}
                 >
                   <Check size={12} />
@@ -542,11 +552,11 @@ export const RightInspector: React.FC = () => {
 
       {/* Scheduled Reminders (Secretary only) */}
       {isSecretaryWindow && (
-        <section className="inspector-section" aria-label="定时任务">
+        <section className="inspector-section" aria-label={t('inspector.remindersTitle')}>
         <div className="inspector-heading">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
             <Clock size={13} style={{ color: 'var(--accent)' }} />
-            <span>定时任务</span>
+            <span>{t('inspector.remindersTitle')}</span>
             <span className="tag">{reminders.length}</span>
           </span>
           <button
@@ -559,7 +569,7 @@ export const RightInspector: React.FC = () => {
             }}
           >
             {!reminderFormOpen && <Plus size={12} />}
-            <span>{reminderFormOpen ? '收起' : '新建提醒'}</span>
+            <span>{reminderFormOpen ? t('common.collapse') : t('inspector.reminderNew')}</span>
           </button>
         </div>
 
@@ -568,8 +578,8 @@ export const RightInspector: React.FC = () => {
             <input
               className="input"
               style={{ fontSize: 12, padding: '6px 8px' }}
-              aria-label="自然语言提醒"
-              placeholder="如：明早9点半提醒我给支付宝打电话 / 30分钟后喝水"
+              aria-label={t('inspector.reminderInputAria')}
+              placeholder={t('inspector.reminderInputPlaceholder')}
               value={remInput}
               onChange={(e) => {
                 setRemInput(e.target.value);
@@ -580,7 +590,7 @@ export const RightInspector: React.FC = () => {
 
             {!remInput.trim() ? (
               <div className="reminder-parse-hint">
-                支持自然语言：「30分钟后提醒我喝水」「每天下午5点看报表」「下周一10点叫 auth 跑回归」或简写「+30m / 17:00」
+                {t('inspector.reminderHint')}
               </div>
             ) : parsedReminder?.ok ? (
               <div
@@ -596,7 +606,7 @@ export const RightInspector: React.FC = () => {
               >
                 <div>{parsedReminder?.reason}</div>
                 <div className="reminder-parse-examples">
-                  示例：「30分钟后提醒我喝水」「明早9点半给支付宝打电话」「每天下午5点看报表」
+                  {t('inspector.reminderExamples')}
                 </div>
               </div>
             )}
@@ -608,8 +618,10 @@ export const RightInspector: React.FC = () => {
                     className="input"
                     style={{ fontSize: 11.5, padding: '4px 7px' }}
                     list="reminder-target-sessions"
-                    aria-label="目标会话微调"
-                    placeholder={`对象（默认 ${parsedReminder?.ok ? parsedReminder.target : 'secretary'}）`}
+                    aria-label={t('inspector.reminderTargetAria')}
+                    placeholder={t('inspector.reminderTargetPlaceholder', {
+                      target: parsedReminder?.ok ? parsedReminder.target : 'secretary',
+                    })}
                     value={remTargetOverride}
                     onChange={(e) => setRemTargetOverride(e.target.value)}
                   />
@@ -622,8 +634,8 @@ export const RightInspector: React.FC = () => {
                 <input
                   className="input"
                   style={{ fontSize: 11.5, padding: '4px 7px' }}
-                  aria-label="重复周期微调"
-                  placeholder="周期覆盖（如 1d / 12h）"
+                  aria-label={t('inspector.reminderEveryAria')}
+                  placeholder={t('inspector.reminderEveryPlaceholder')}
                   value={remEveryOverride}
                   onChange={(e) => setRemEveryOverride(e.target.value)}
                 />
@@ -643,7 +655,11 @@ export const RightInspector: React.FC = () => {
                 style={{ padding: '2px 5px', fontSize: 11 }}
               >
                 <SlidersHorizontal size={11} />
-                <span>{remShowOverride ? '收起微调' : '微调对象/周期'}</span>
+                <span>
+                  {remShowOverride
+                    ? t('inspector.reminderToggleOverrideClose')
+                    : t('inspector.reminderToggleOverrideOpen')}
+                </span>
               </button>
 
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
@@ -655,14 +671,16 @@ export const RightInspector: React.FC = () => {
                     setRemError('');
                   }}
                 >
-                  取消
+                  {t('common.cancel')}
                 </button>
                 <button
                   type="submit"
                   className="btn btn-sm btn-primary"
                   disabled={!canSubmitReminder}
                 >
-                  {remSubmitting ? '创建中...' : '创建提醒'}
+                  {remSubmitting
+                    ? t('inspector.reminderCreating')
+                    : t('inspector.reminderCreate')}
                 </button>
               </div>
             </div>
@@ -671,7 +689,7 @@ export const RightInspector: React.FC = () => {
 
         {reminders.length === 0 ? (
           <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-            暂无未到点的定时任务。
+            {t('inspector.remindersEmpty')}
           </div>
         ) : (
           <div className="reminder-list">
@@ -686,7 +704,7 @@ export const RightInspector: React.FC = () => {
                     {item.every && (
                       <span className="tag ok" style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
                         <Repeat size={10} />
-                        <span>{formatEveryBadge(item.every)}</span>
+                        <span>{formatEveryBadge(item.every, t)}</span>
                       </span>
                     )}
                     <span className="tag">{item.target || 'secretary'}</span>
@@ -696,8 +714,8 @@ export const RightInspector: React.FC = () => {
                     type="button"
                     className="btn btn-sm btn-ghost"
                     style={{ padding: '2px 4px', flexShrink: 0 }}
-                    aria-label={`取消定时任务 ${item.id}`}
-                    title={`取消定时任务 ${item.id}`}
+                    aria-label={t('inspector.reminderCancelAria', { id: item.id })}
+                    title={t('inspector.reminderCancelAria', { id: item.id })}
                     onClick={() => void cancelReminder(serverId, item.id).catch(() => {})}
                   >
                     <X size={12} />
@@ -717,7 +735,7 @@ export const RightInspector: React.FC = () => {
           <div className="inspector-heading">
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
               <DollarSign size={13} style={{ color: 'var(--green)' }} />
-              <span>今日花费 & agy 额度</span>
+              <span>{t('inspector.costTitle')}</span>
             </span>
             <span className="mono" style={{ color: 'var(--text-primary)' }}>
               ${cost.today_usd.toFixed(2)}
@@ -740,11 +758,11 @@ export const RightInspector: React.FC = () => {
           {cost.agy_5h_used_pct !== undefined && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11.5 }}>
               <div className="sidebar-title-row">
-                <span>agy 5h 窗口</span>
+                <span>{t('inspector.quota5h')}</span>
                 <span className="mono" title={cost.agy_5h_reset_at || undefined}>
                   {cost.agy_5h_used_pct}%
                   {cost.agy_5h_reset_at
-                    ? ` · 重置 ${formatQuotaResetTime(cost.agy_5h_reset_at)}`
+                    ? ` · ${t('inspector.quotaReset', { time: formatQuotaResetTime(cost.agy_5h_reset_at) })}`
                     : ''}
                 </span>
               </div>
@@ -760,11 +778,11 @@ export const RightInspector: React.FC = () => {
           {cost.agy_7d_used_pct !== undefined && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11.5 }}>
               <div className="sidebar-title-row">
-                <span>agy 7d 窗口</span>
+                <span>{t('inspector.quota7d')}</span>
                 <span className="mono" title={cost.agy_7d_reset_at || undefined}>
                   {cost.agy_7d_used_pct}%
                   {cost.agy_7d_reset_at
-                    ? ` · 重置 ${formatQuotaResetTime(cost.agy_7d_reset_at)}`
+                    ? ` · ${t('inspector.quotaReset', { time: formatQuotaResetTime(cost.agy_7d_reset_at) })}`
                     : ''}
                 </span>
               </div>

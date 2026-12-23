@@ -1,3 +1,5 @@
+import { t } from '../i18n';
+
 export interface ParsedNaturalReminder {
   ok: true;
   /** Backend-compatible `when` value: +30m, +2h, YYYY-MM-DD HH:MM, etc. */
@@ -35,8 +37,6 @@ export interface ParseNaturalReminderOptions {
   /** Fallback target session (defaults to 'secretary') */
   defaultTarget?: string;
 }
-
-const WEEKDAY_NAMES = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const;
 
 const WEEKDAY_CHAR_TO_NUM: Record<string, number> = {
   日: 0,
@@ -142,37 +142,50 @@ function calendarDayDiff(target: Date, now: Date): number {
   return Math.round((t0 - n0) / 86_400_000);
 }
 
+function getWeekdayName(day: number): string {
+  return t(`nlReminder.weekday${day}`);
+}
+
+function getUnitLabel(unit: 's' | 'm' | 'h' | 'd'): string {
+  if (unit === 's') return t('nlReminder.unitSeconds');
+  if (unit === 'm') return t('nlReminder.unitMinutes');
+  if (unit === 'h') return t('nlReminder.unitHours');
+  return t('nlReminder.unitDays');
+}
+
 function formatAbsoluteTimeDisplay(due: Date, now: Date): string {
   const hhmm = `${pad2(due.getHours())}:${pad2(due.getMinutes())}`;
   const diff = calendarDayDiff(due, now);
-  if (diff === 0) return `今天 ${hhmm}`;
-  if (diff === 1) return `明天 ${hhmm}`;
-  if (diff === 2) return `后天 ${hhmm}`;
-  if (diff === 3) return `大后天 ${hhmm}`;
+  if (diff === 0) return t('nlReminder.today', { time: hhmm });
+  if (diff === 1) return t('nlReminder.tomorrow', { time: hhmm });
+  if (diff === 2) return t('nlReminder.dayAfterTomorrow', { time: hhmm });
+  if (diff === 3) return t('nlReminder.in3Days', { time: hhmm });
   const mmdd = `${pad2(due.getMonth() + 1)}-${pad2(due.getDate())}`;
   if (due.getFullYear() !== now.getFullYear()) {
     return `${due.getFullYear()}-${mmdd} ${hhmm}`;
   }
-  return `${mmdd} (${WEEKDAY_NAMES[due.getDay()]}) ${hhmm}`;
+  return `${mmdd} (${getWeekdayName(due.getDay())}) ${hhmm}`;
 }
 
 function formatEveryDisplay(every?: string, weekdayHint?: number): string {
-  if (!every) return '仅一次';
+  if (!every) return t('nlReminder.once');
   const m = /^(\d+)([mhd])$/.exec(every);
-  if (!m) return `每 ${every}`;
+  if (!m) return t('nlReminder.everyGeneric', { every });
   const n = Number.parseInt(m[1], 10);
   const unit = m[2];
   if (unit === 'd') {
-    if (n === 1) return '每天';
+    if (n === 1) return t('nlReminder.daily');
     if (n === 7) {
-      return weekdayHint !== undefined ? `每${WEEKDAY_NAMES[weekdayHint]}` : '每周';
+      return weekdayHint !== undefined
+        ? t('nlReminder.weeklyOnDay', { weekday: getWeekdayName(weekdayHint) })
+        : t('nlReminder.weekly');
     }
-    return `每 ${n} 天`;
+    return t('nlReminder.everyDays', { n });
   }
   if (unit === 'h') {
-    return n === 1 ? '每小时' : `每 ${n} 小时`;
+    return n === 1 ? t('nlReminder.hourly') : t('nlReminder.everyHours', { n });
   }
-  return n === 1 ? '每分钟' : `每 ${n} 分钟`;
+  return n === 1 ? t('nlReminder.minutely') : t('nlReminder.everyMinutes', { n });
 }
 
 function stripLeadingSeparators(s: string): string {
@@ -342,7 +355,11 @@ function parseClockTime(s: string): { result?: ParsedClockTime; error?: string }
     const hour = Number.parseInt(colonMatch[1], 10);
     const minute = Number.parseInt(colonMatch[2], 10);
     if (hour < 0 || hour > 23 || minute < 0 || minute > 59) {
-      return { error: `时间「${colonMatch[1]}:${colonMatch[2]}」超出有效范围（应为 00:00-23:59）` };
+      return {
+        error: t('nlReminder.errInvalidClockRange', {
+          raw: `${colonMatch[1]}:${colonMatch[2]}`,
+        }),
+      };
     }
     return {
       result: {
@@ -362,7 +379,7 @@ function parseClockTime(s: string): { result?: ParsedClockTime; error?: string }
   if (cnClockMatch) {
     const hour = parseChineseOrArabicNumber(cnClockMatch[1]);
     if (hour === null || hour < 0 || hour > 24) {
-      return { error: `时间小时「${cnClockMatch[1]}」超出有效范围` };
+      return { error: t('nlReminder.errInvalidHour', { raw: cnClockMatch[1] }) };
     }
     let minute = 0;
     if (cnClockMatch[2] === '半') {
@@ -374,12 +391,12 @@ function parseClockTime(s: string): { result?: ParsedClockTime; error?: string }
     } else if (cnClockMatch[4]) {
       const parsedMin = parseChineseOrArabicNumber(cnClockMatch[4]);
       if (parsedMin === null || parsedMin < 0 || parsedMin > 59) {
-        return { error: `时间分钟「${cnClockMatch[4]}」超出有效范围（应为 0-59）` };
+        return { error: t('nlReminder.errInvalidMinute', { raw: cnClockMatch[4] }) };
       }
       minute = parsedMin;
     }
     if (hour === 24 && minute > 0) {
-      return { error: '时间超出有效范围（应为 00:00-23:59）' };
+      return { error: t('nlReminder.errClockOutOfRange') };
     }
     return {
       result: {
@@ -404,7 +421,12 @@ function buildSuccess(params: {
   weekdayHint?: number;
 }): ParsedNaturalReminder {
   const repeatDisplay = formatEveryDisplay(params.every, params.weekdayHint);
-  const previewText = `解析结果：${params.timeDisplay} · ${repeatDisplay} · 提醒 ${params.target}：${params.text}`;
+  const previewText = t('inspector.reminderPreview', {
+    time: params.timeDisplay,
+    repeat: repeatDisplay,
+    target: params.target,
+    text: params.text,
+  });
   return {
     ok: true,
     when: params.when,
@@ -451,7 +473,7 @@ export function parseNaturalReminder(
   if (!input) {
     return {
       ok: false,
-      reason: '请输入自然语言提醒，例如：「30分钟后提醒我喝水」或「明早9点半提醒我给支付宝打电话」',
+      reason: t('nlReminder.errEmpty'),
     };
   }
 
@@ -553,7 +575,7 @@ export function parseNaturalReminder(
     const amount = Number.parseInt(shorthandRel[1], 10);
     const unit = shorthandRel[2].toLowerCase() as 's' | 'm' | 'h' | 'd';
     if (amount <= 0) {
-      return { ok: false, reason: '相对时间必须大于 0（例如 +30m、+2h）' };
+      return { ok: false, reason: t('nlReminder.errRelativePositive') };
     }
     let afterRel = cursor.slice(shorthandRel[0].length).trimStart();
     if (!every) {
@@ -562,13 +584,12 @@ export function parseNaturalReminder(
     }
     const { target, text } = extractTargetAndText(afterRel, knownSessions, defaultTarget);
     if (!text) {
-      return { ok: false, reason: '请补充提醒内容，例如：「+30m 核对回归测试日志」' };
+      return { ok: false, reason: t('nlReminder.errMissingTextShorthand') };
     }
     if (text.startsWith('-')) {
-      return { ok: false, reason: '提醒内容不能以 "-" 开头' };
+      return { ok: false, reason: t('nlReminder.errLeadingDash') };
     }
     const mult = { s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 }[unit];
-    const unitZh = { s: '秒', m: '分钟', h: '小时', d: '天' }[unit];
     const dueDate = new Date(now.getTime() + amount * mult);
     const hhmm = `${pad2(dueDate.getHours())}:${pad2(dueDate.getMinutes())}`;
     return buildSuccess({
@@ -577,7 +598,11 @@ export function parseNaturalReminder(
       target,
       text,
       dueDate,
-      timeDisplay: `${amount}${unitZh}后 (${hhmm})`,
+      timeDisplay: t('nlReminder.inRelative', {
+        amount,
+        unit: getUnitLabel(unit),
+        time: hhmm,
+      }),
       weekdayHint: everyDisplayHintWeekday,
     });
   }
@@ -594,7 +619,7 @@ export function parseNaturalReminder(
         if (midRec.matched) after = midRec.rest;
       }
       const { target, text } = extractTargetAndText(after, knownSessions, defaultTarget);
-      if (!text) return { ok: false, reason: '请补充提醒内容，例如：「半小时后提醒我喝水」' };
+      if (!text) return { ok: false, reason: t('nlReminder.errMissingTextHalfHour') };
       const dueDate = new Date(now.getTime() + 30 * 60_000);
       return buildSuccess({
         when: '+30m',
@@ -602,7 +627,11 @@ export function parseNaturalReminder(
         target,
         text,
         dueDate,
-        timeDisplay: `30分钟后 (${pad2(dueDate.getHours())}:${pad2(dueDate.getMinutes())})`,
+        timeDisplay: t('nlReminder.inRelative', {
+          amount: 30,
+          unit: getUnitLabel('m'),
+          time: `${pad2(dueDate.getHours())}:${pad2(dueDate.getMinutes())}`,
+        }),
         weekdayHint: everyDisplayHintWeekday,
       });
     }
@@ -619,7 +648,7 @@ export function parseNaturalReminder(
           if (midRec.matched) after = midRec.rest;
         }
         const { target, text } = extractTargetAndText(after, knownSessions, defaultTarget);
-        if (!text) return { ok: false, reason: '请补充提醒内容' };
+        if (!text) return { ok: false, reason: t('nlReminder.errMissingText') };
         const dueDate = new Date(now.getTime() + mins * 60_000);
         return buildSuccess({
           when: `+${mins}m`,
@@ -627,7 +656,11 @@ export function parseNaturalReminder(
           target,
           text,
           dueDate,
-          timeDisplay: `${hours}小时30分钟后 (${pad2(dueDate.getHours())}:${pad2(dueDate.getMinutes())})`,
+          timeDisplay: t('nlReminder.inHoursMinutes', {
+            hours,
+            minutes: 30,
+            time: `${pad2(dueDate.getHours())}:${pad2(dueDate.getMinutes())}`,
+          }),
           weekdayHint: everyDisplayHintWeekday,
         });
       }
@@ -648,18 +681,28 @@ export function parseNaturalReminder(
           if (midRec.matched) after = midRec.rest;
         }
         const { target, text } = extractTargetAndText(after, knownSessions, defaultTarget);
-        if (!text) return { ok: false, reason: '请补充提醒内容' };
+        if (!text) return { ok: false, reason: t('nlReminder.errMissingText') };
         const dueDate = new Date(now.getTime() + totalMins * 60_000);
         const when = mins === 0 ? `+${hours}h` : `+${totalMins}m`;
-        const label =
-          mins === 0 ? `${hours}小时后` : `${hours}小时${mins}分钟后`;
+        const hhmm = `${pad2(dueDate.getHours())}:${pad2(dueDate.getMinutes())}`;
         return buildSuccess({
           when,
           every,
           target,
           text,
           dueDate,
-          timeDisplay: `${label} (${pad2(dueDate.getHours())}:${pad2(dueDate.getMinutes())})`,
+          timeDisplay:
+            mins === 0
+              ? t('nlReminder.inRelative', {
+                  amount: hours,
+                  unit: getUnitLabel('h'),
+                  time: hhmm,
+                })
+              : t('nlReminder.inHoursMinutes', {
+                  hours,
+                  minutes: mins,
+                  time: hhmm,
+                }),
           weekdayHint: everyDisplayHintWeekday,
         });
       }
@@ -676,7 +719,7 @@ export function parseNaturalReminder(
           if (midRec.matched) after = midRec.rest;
         }
         const { target, text } = extractTargetAndText(after, knownSessions, defaultTarget);
-        if (!text) return { ok: false, reason: '请补充提醒内容，例如：「30分钟后提醒我喝水」' };
+        if (!text) return { ok: false, reason: t('nlReminder.errMissingTextMinutes') };
         const dueDate = new Date(now.getTime() + mins * 60_000);
         return buildSuccess({
           when: `+${mins}m`,
@@ -684,7 +727,11 @@ export function parseNaturalReminder(
           target,
           text,
           dueDate,
-          timeDisplay: `${mins}分钟后 (${pad2(dueDate.getHours())}:${pad2(dueDate.getMinutes())})`,
+          timeDisplay: t('nlReminder.inRelative', {
+            amount: mins,
+            unit: getUnitLabel('m'),
+            time: `${pad2(dueDate.getHours())}:${pad2(dueDate.getMinutes())}`,
+          }),
           weekdayHint: everyDisplayHintWeekday,
         });
       }
@@ -701,7 +748,7 @@ export function parseNaturalReminder(
           if (midRec.matched) after = midRec.rest;
         }
         const { target, text } = extractTargetAndText(after, knownSessions, defaultTarget);
-        if (!text) return { ok: false, reason: '请补充提醒内容' };
+        if (!text) return { ok: false, reason: t('nlReminder.errMissingText') };
         const dueDate = new Date(now.getTime() + secs * 1000);
         return buildSuccess({
           when: `+${secs}s`,
@@ -709,7 +756,11 @@ export function parseNaturalReminder(
           target,
           text,
           dueDate,
-          timeDisplay: `${secs}秒后 (${pad2(dueDate.getHours())}:${pad2(dueDate.getMinutes())})`,
+          timeDisplay: t('nlReminder.inRelative', {
+            amount: secs,
+            unit: getUnitLabel('s'),
+            time: `${pad2(dueDate.getHours())}:${pad2(dueDate.getMinutes())}`,
+          }),
           weekdayHint: everyDisplayHintWeekday,
         });
       }
@@ -760,7 +811,7 @@ export function parseNaturalReminder(
             if (midRec.matched) rem = midRec.rest;
           }
           const { target, text } = extractTargetAndText(rem, knownSessions, defaultTarget);
-          if (!text) return { ok: false, reason: '请补充提醒内容' };
+          if (!text) return { ok: false, reason: t('nlReminder.errMissingText') };
           return buildSuccess({
             when: formatLocalDateTime(dueDate),
             every,
@@ -777,7 +828,7 @@ export function parseNaturalReminder(
           if (midRec.matched) after = midRec.rest;
         }
         const { target, text } = extractTargetAndText(after, knownSessions, defaultTarget);
-        if (!text) return { ok: false, reason: '请补充提醒内容' };
+        if (!text) return { ok: false, reason: t('nlReminder.errMissingText') };
         const dueDate = new Date(now.getTime() + days * 86_400_000);
         return buildSuccess({
           when: `+${days}d`,
@@ -785,7 +836,11 @@ export function parseNaturalReminder(
           target,
           text,
           dueDate,
-          timeDisplay: `${days}天后 (${pad2(dueDate.getMonth() + 1)}-${pad2(dueDate.getDate())} ${pad2(dueDate.getHours())}:${pad2(dueDate.getMinutes())})`,
+          timeDisplay: t('nlReminder.inRelative', {
+            amount: days,
+            unit: getUnitLabel('d'),
+            time: `${pad2(dueDate.getMonth() + 1)}-${pad2(dueDate.getDate())} ${pad2(dueDate.getHours())}:${pad2(dueDate.getMinutes())}`,
+          }),
           weekdayHint: everyDisplayHintWeekday,
         });
       }
@@ -892,7 +947,7 @@ export function parseNaturalReminder(
       const mo = Number.parseInt(ymdMatch[2], 10);
       const d = Number.parseInt(ymdMatch[3], 10);
       if (mo < 1 || mo > 12 || d < 1 || d > 31) {
-        return { ok: false, reason: `日期「${ymdMatch[0].trim()}」无效` };
+        return { ok: false, reason: t('nlReminder.errInvalidDate', { raw: ymdMatch[0].trim() }) };
       }
       targetYear = y;
       targetMonth = mo - 1;
@@ -909,7 +964,7 @@ export function parseNaturalReminder(
         const mo = Number.parseInt(mdMatch[1], 10);
         const d = Number.parseInt(mdMatch[2], 10);
         if (mo < 1 || mo > 12 || d < 1 || d > 31) {
-          return { ok: false, reason: `日期「${mdMatch[0].trim()}」无效` };
+          return { ok: false, reason: t('nlReminder.errInvalidDate', { raw: mdMatch[0].trim() }) };
         }
         targetYear = now.getFullYear();
         targetMonth = mo - 1;
@@ -971,10 +1026,10 @@ export function parseNaturalReminder(
       const unit = em[2] as 'm' | 'h' | 'd';
       const { target, text } = extractTargetAndText(cursor, knownSessions, defaultTarget);
       if (!text) {
-        return { ok: false, reason: '请补充提醒内容，例如：「每天下午5点提醒我看报表」' };
+        return { ok: false, reason: t('nlReminder.errMissingTextDaily') };
       }
       if (text.startsWith('-')) {
-        return { ok: false, reason: '提醒内容不能以 "-" 开头' };
+        return { ok: false, reason: t('nlReminder.errLeadingDash') };
       }
       // For "每天" without clock time -> default next 09:00; for hourly/minutely -> +period from now
       if (unit === 'd' && amount === 1) {
@@ -1001,7 +1056,6 @@ export function parseNaturalReminder(
         });
       }
       const mult = { m: 60_000, h: 3_600_000, d: 86_400_000 }[unit];
-      const unitZh = { m: '分钟', h: '小时', d: '天' }[unit];
       const dueDate = new Date(now.getTime() + amount * mult);
       return buildSuccess({
         when: `+${amount}${unit}`,
@@ -1009,7 +1063,11 @@ export function parseNaturalReminder(
         target,
         text,
         dueDate,
-        timeDisplay: `${amount}${unitZh}后 (${pad2(dueDate.getHours())}:${pad2(dueDate.getMinutes())})`,
+        timeDisplay: t('nlReminder.inRelative', {
+          amount,
+          unit: getUnitLabel(unit),
+          time: `${pad2(dueDate.getHours())}:${pad2(dueDate.getMinutes())}`,
+        }),
         weekdayHint: everyDisplayHintWeekday,
       });
     }
@@ -1019,7 +1077,7 @@ export function parseNaturalReminder(
   if (!hasExplicitDate && !period && !hasClockTime) {
     return {
       ok: false,
-      reason: '未能识别触发时间，试试「30分钟后…」「明早9点半…」「每天下午5点…」或「+30m …」',
+      reason: t('nlReminder.errUnrecognizedTime'),
     };
   }
 
@@ -1047,7 +1105,7 @@ export function parseNaturalReminder(
     !adjusted.nextDay &&
     (dueDate.getMonth() !== targetMonth || dueDate.getDate() !== targetDay)
   ) {
-    return { ok: false, reason: '输入的日期不存在，请检查月份和日期' };
+    return { ok: false, reason: t('nlReminder.errDateNotExist') };
   }
 
   // Auto-roll forward if no explicit future date was pinned and time already passed today
@@ -1063,11 +1121,11 @@ export function parseNaturalReminder(
   if (!text) {
     return {
       ok: false,
-      reason: '请补充提醒内容，例如：「明早9点半提醒我给支付宝打电话」',
+      reason: t('nlReminder.errMissingTextAbsolute'),
     };
   }
   if (text.startsWith('-')) {
-    return { ok: false, reason: '提醒内容不能以 "-" 开头' };
+    return { ok: false, reason: t('nlReminder.errLeadingDash') };
   }
 
   return buildSuccess({

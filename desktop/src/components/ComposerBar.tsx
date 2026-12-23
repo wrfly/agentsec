@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { AlertTriangle, ImagePlus, Paperclip, Send, X } from 'lucide-react';
 import { getDesktopBridge } from '../api/bridge';
 import { DaemonHttpError } from '../api/client';
+import { useI18n } from '../i18n';
 import { useWorkbenchStore } from '../store/workbenchStore';
 import type { UploadedAttachment } from '../types/protocol';
 import {
@@ -15,6 +16,7 @@ interface ComposerBarProps {
 }
 
 export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
+  const { t } = useI18n();
   const { sendMessage, uploadAttachment, showToast } = useWorkbenchStore();
   const [text, setText] = useState('');
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
@@ -36,9 +38,14 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
     } catch (err) {
       if (err instanceof DaemonHttpError && err.status === 409) {
         setDraftConflict(true);
-        showToast('终端输入框中存在未发送草稿，请确认是否强制发送', 'error');
+        showToast(t('composer.draftConflictToast'), 'error');
       } else {
-        showToast(`发送失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+        showToast(
+          t('composer.sendFailed', {
+            error: err instanceof Error ? err.message : String(err),
+          }),
+          'error',
+        );
       }
     } finally {
       setSending(false);
@@ -106,7 +113,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
         >
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             <AlertTriangle size={13} style={{ color: 'var(--amber)', flexShrink: 0 }} />
-            <span>目标终端内有未发送的草稿，为避免误拼已暂缓注入。</span>
+            <span>{t('composer.draftConflictMessage')}</span>
           </span>
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
             <button
@@ -115,14 +122,14 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
               disabled={sending}
               onClick={() => void handleSend(true)}
             >
-              强制发送
+              {t('composer.forceSend')}
             </button>
             <button
               type="button"
               className="btn btn-sm btn-ghost"
               onClick={() => setDraftConflict(false)}
             >
-              取消
+              {t('common.cancel')}
             </button>
           </span>
         </div>
@@ -146,7 +153,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
                 type="button"
                 className="btn btn-ghost btn-sm"
                 style={{ padding: 1 }}
-                aria-label={`移除附件 ${att.filename}`}
+                aria-label={t('composer.removeAttachmentAria', { filename: att.filename })}
                 onClick={() =>
                   setAttachments((prev) => prev.filter((a) => a.id !== att.id))
                 }
@@ -162,8 +169,8 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
         <button
           type="button"
           className="btn btn-ghost"
-          title="上传文件或截图（也可直接 Ctrl/Cmd+V 粘贴图片或拖拽上传）"
-          aria-label="添加附件"
+          title={t('composer.addAttachmentTitle')}
+          aria-label={t('composer.addAttachmentAria')}
           onClick={() => void handlePickFiles()}
         >
           <ImagePlus size={16} />
@@ -172,7 +179,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
         <textarea
           className="composer-textarea"
           rows={1}
-          placeholder={`发消息给 ${sessionName}（Ctrl/Cmd+V 粘贴截图 · 拖拽上传 · ⌘Enter 发送）`}
+          placeholder={t('composer.placeholder', { session: sessionName })}
           value={text}
           onChange={(e) => setText(e.target.value)}
           onPaste={(e) => void handlePaste(e)}
@@ -191,7 +198,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
           onClick={() => void handleSend()}
         >
           <Send size={14} />
-          <span>发送</span>
+          <span>{t('composer.send')}</span>
         </button>
       </div>
     </div>

@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { DaemonHttpError } from '../api/client';
+import { useI18n } from '../i18n';
 import { getDaemonClient, useWorkbenchStore } from '../store/workbenchStore';
 import type {
   InsightsCategoryStat,
@@ -238,6 +239,7 @@ function renderContentWithWikiLinks(
 }
 
 export const MemoryInsightsDrawer: React.FC = () => {
+  const { t } = useI18n();
   const {
     memoryInsightsOpen,
     memoryInsightsTab,
@@ -494,7 +496,7 @@ export const MemoryInsightsDrawer: React.FC = () => {
     } catch (err) {
       setBriefError(
         isNotFoundError(err)
-          ? '当前后端节点暂不支持 /api/memory/brief（HTTP 404），升级后端后即可预览派单自动注入简报。'
+          ? t('memory.briefUnsupported')
           : err instanceof Error
             ? err.message
             : String(err),
@@ -537,7 +539,7 @@ export const MemoryInsightsDrawer: React.FC = () => {
       className="drawer-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="记忆与洞察中心"
+      aria-label={t('memory.drawerAria')}
       onClick={() => setMemoryInsightsOpen(false)}
     >
       <div className="memory-insights-drawer" onClick={(e) => e.stopPropagation()}>
@@ -545,10 +547,10 @@ export const MemoryInsightsDrawer: React.FC = () => {
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <div className="sidebar-title" style={{ fontSize: 15 }}>
               <Brain size={17} style={{ color: 'var(--purple)' }} />
-              <span>记忆与洞察中心</span>
+              <span>{t('memory.title')}</span>
             </div>
 
-            <div className="view-tabs" role="tablist" aria-label="记忆与洞察页签">
+            <div className="view-tabs" role="tablist" aria-label={t('memory.tabsAria')}>
               <button
                 type="button"
                 role="tab"
@@ -557,7 +559,7 @@ export const MemoryInsightsDrawer: React.FC = () => {
                 onClick={() => setMemoryInsightsTab('memory')}
               >
                 <BookOpen size={13} />
-                <span>记忆库 v2</span>
+                <span>{t('memory.tabMemory')}</span>
               </button>
               <button
                 type="button"
@@ -567,7 +569,7 @@ export const MemoryInsightsDrawer: React.FC = () => {
                 onClick={() => setMemoryInsightsTab('insights')}
               >
                 <BarChart3 size={13} />
-                <span>注意力与沟通洞察</span>
+                <span>{t('memory.tabInsights')}</span>
               </button>
             </div>
           </div>
@@ -576,7 +578,7 @@ export const MemoryInsightsDrawer: React.FC = () => {
             {serverOrder.length > 1 && (
               <select
                 className="input"
-                aria-label="选择目标服务器"
+                aria-label={t('memory.serverSelectAria')}
                 style={{ width: 'auto', padding: '4px 8px', fontSize: 12 }}
                 value={effectiveServerId}
                 onChange={(e) => setTargetServerId(e.target.value)}
@@ -592,8 +594,8 @@ export const MemoryInsightsDrawer: React.FC = () => {
             <button
               type="button"
               className="btn btn-sm btn-ghost"
-              title="刷新数据"
-              aria-label="刷新记忆与洞察"
+              title={t('memory.refreshTitle')}
+              aria-label={t('memory.refreshAria')}
               onClick={() => {
                 if (memoryInsightsTab === 'memory') {
                   void loadMemoryList(effectiveServerId, queryText, typeFilter);
@@ -608,7 +610,7 @@ export const MemoryInsightsDrawer: React.FC = () => {
             <button
               type="button"
               className="btn btn-sm btn-ghost"
-              aria-label="关闭记忆与洞察中心"
+              aria-label={t('memory.closeAria')}
               onClick={() => setMemoryInsightsOpen(false)}
             >
               <X size={15} />
@@ -624,11 +626,10 @@ export const MemoryInsightsDrawer: React.FC = () => {
                   <AlertTriangle size={20} style={{ color: 'var(--amber)' }} />
                   <div>
                     <div style={{ fontWeight: 600, marginBottom: 4 }}>
-                      当前节点后端尚未升级「记忆库 v2」接口
+                      {t('memory.unsupportedTitle')}
                     </div>
                     <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                      请求 <code>GET /api/memory</code> 返回 404。请升级该服务器上的 AgentSec
-                      Daemon 到最新版本，或切换到离线演示模式体验记忆库与 ProjectMemoryBrief 召回。
+                      {t('memory.unsupportedDesc')}
                     </div>
                     <div style={{ marginTop: 10 }}>
                       <button
@@ -643,7 +644,7 @@ export const MemoryInsightsDrawer: React.FC = () => {
                         }}
                       >
                         <Sparkles size={12} />
-                        <span>切换演示数据预览</span>
+                        <span>{t('memory.switchDemoBtn')}</span>
                       </button>
                     </div>
                   </div>
@@ -651,19 +652,19 @@ export const MemoryInsightsDrawer: React.FC = () => {
               ) : memoryError ? (
                 <div className="fallback-card" role="alert">
                   <AlertTriangle size={18} style={{ color: 'var(--red)' }} />
-                  <div>加载记忆库失败：{memoryError}</div>
+                  <div>{t('memory.loadFailed', { error: memoryError })}</div>
                 </div>
               ) : (
                 <>
                   {/* Health Summary Cards */}
                   {healthMetrics && (
-                    <section className="memory-health-bar" aria-label="记忆健康度摘要">
+                    <section className="memory-health-bar" aria-label={t('memory.healthAria')}>
                       <div className="health-stat-card">
-                        <span className="health-label">总条目</span>
+                        <span className="health-label">{t('memory.healthTotal')}</span>
                         <strong className="health-value mono">{healthMetrics.total}</strong>
                       </div>
                       <div className="health-stat-card">
-                        <span className="health-label">已索引</span>
+                        <span className="health-label">{t('memory.healthIndexed')}</span>
                         <strong className="health-value mono" style={{ color: 'var(--green)' }}>
                           {healthMetrics.indexed}
                         </strong>
@@ -671,19 +672,19 @@ export const MemoryInsightsDrawer: React.FC = () => {
                       <div
                         className={`health-stat-card ${healthMetrics.orphans > 0 ? 'warn' : ''}`}
                       >
-                        <span className="health-label">孤儿文件</span>
+                        <span className="health-label">{t('memory.healthOrphans')}</span>
                         <strong className="health-value mono">{healthMetrics.orphans}</strong>
                       </div>
                       <div
                         className={`health-stat-card ${healthMetrics.broken > 0 ? 'danger' : ''}`}
                       >
-                        <span className="health-label">断链</span>
+                        <span className="health-label">{t('memory.healthBroken')}</span>
                         <strong className="health-value mono">{healthMetrics.broken}</strong>
                       </div>
                       <div
                         className={`health-stat-card ${healthMetrics.duplicates > 0 ? 'warn' : ''}`}
                       >
-                        <span className="health-label">疑似重复</span>
+                        <span className="health-label">{t('memory.healthDuplicates')}</span>
                         <strong className="health-value mono">{healthMetrics.duplicates}</strong>
                       </div>
                     </section>
@@ -693,8 +694,11 @@ export const MemoryInsightsDrawer: React.FC = () => {
                     <div className="memory-health-alert">
                       <AlertTriangle size={13} style={{ color: 'var(--amber)', flexShrink: 0 }} />
                       <span>
-                        健康检查提示：发现 {healthMetrics.orphans} 个孤儿文件、
-                        {healthMetrics.broken} 处断链、{healthMetrics.duplicates} 组疑似重复记忆，建议定期归并索引。
+                        {t('memory.healthWarning', {
+                          orphans: healthMetrics.orphans,
+                          broken: healthMetrics.broken,
+                          duplicates: healthMetrics.duplicates,
+                        })}
                       </span>
                     </div>
                   )}
@@ -706,21 +710,21 @@ export const MemoryInsightsDrawer: React.FC = () => {
                       <input
                         className="input"
                         style={{ border: 'none', background: 'transparent', padding: '5px 0' }}
-                        aria-label="检索记忆"
-                        placeholder="按关键词、标题或标签检索记忆..."
+                        aria-label={t('memory.searchAria')}
+                        placeholder={t('memory.searchPlaceholder')}
                         value={queryText}
                         onChange={(e) => setQueryText(e.target.value)}
                       />
                     </div>
-                    <div className="memory-type-chips" role="group" aria-label="记忆类型筛选">
-                      {MEMORY_TYPES.map((t) => (
+                    <div className="memory-type-chips" role="group" aria-label={t('memory.typeFilterAria')}>
+                      {MEMORY_TYPES.map((mt) => (
                         <button
-                          key={t.id || 'all'}
+                          key={mt.id || 'all'}
                           type="button"
-                          className={`btn btn-sm ${typeFilter === t.id ? 'btn-primary' : ''}`}
-                          onClick={() => setTypeFilter(t.id)}
+                          className={`btn btn-sm ${typeFilter === mt.id ? 'btn-primary' : ''}`}
+                          onClick={() => setTypeFilter(mt.id)}
                         >
-                          {t.label}
+                          {mt.id === '' ? t('common.all') : mt.label}
                         </button>
                       ))}
                     </div>
@@ -728,14 +732,14 @@ export const MemoryInsightsDrawer: React.FC = () => {
 
                   {/* Master-Detail Memory List & Reader */}
                   <div className="memory-split-grid">
-                    <div className="memory-list-pane" aria-label="记忆条目列表">
+                    <div className="memory-list-pane" aria-label={t('memory.listAria')}>
                       {memoryLoading ? (
                         <div style={{ padding: 16, color: 'var(--text-muted)' }}>
-                          正在检索记忆...
+                          {t('memory.searching')}
                         </div>
                       ) : (memoryData?.items.length ?? 0) === 0 ? (
                         <div style={{ padding: 16, color: 'var(--text-muted)' }}>
-                          未找到匹配的记忆条目。
+                          {t('memory.emptyList')}
                         </div>
                       ) : (
                         memoryData!.items.map((item) => {
@@ -762,7 +766,7 @@ export const MemoryInsightsDrawer: React.FC = () => {
                                 ))}
                                 {item.score !== undefined && (
                                   <span className="tag ok mono">
-                                    score {Number(item.score).toFixed(2)}
+                                    {t('memory.scoreTag', { score: Number(item.score).toFixed(2) })}
                                   </span>
                                 )}
                               </div>
@@ -772,7 +776,7 @@ export const MemoryInsightsDrawer: React.FC = () => {
                       )}
                     </div>
 
-                    <div className="memory-detail-pane" aria-label="记忆详情阅读器">
+                    <div className="memory-detail-pane" aria-label={t('memory.detailAria')}>
                       {selectedMemory ? (
                         <>
                           <div className="sidebar-title-row">
@@ -783,13 +787,13 @@ export const MemoryInsightsDrawer: React.FC = () => {
                             className="mono"
                             style={{ fontSize: 11, color: 'var(--text-muted)' }}
                           >
-                            {selectedMemory.file} · 更新于 {selectedMemory.updated_at}
+                            {selectedMemory.file} · {t('memory.updatedAt', { time: selectedMemory.updated_at })}
                           </div>
 
                           {(selectedMemory.related?.length ?? 0) > 0 && (
                             <div className="memory-related-row">
                               <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                                关联记忆：
+                                {t('memory.relatedLabel')}
                               </span>
                               {(selectedMemory.related ?? []).map((rel) => (
                                 <button
@@ -807,7 +811,9 @@ export const MemoryInsightsDrawer: React.FC = () => {
 
                           <div className="memory-content-body">
                             {loadingBody ? (
-                              <span style={{ color: 'var(--text-muted)' }}>加载内容中...</span>
+                              <span style={{ color: 'var(--text-muted)' }}>
+                                {t('memory.loadingContent')}
+                              </span>
                             ) : (
                               renderContentWithWikiLinks(selectedBody, (name) => {
                                 void handleJumpToMemory(name);
@@ -817,18 +823,18 @@ export const MemoryInsightsDrawer: React.FC = () => {
                         </>
                       ) : (
                         <div style={{ color: 'var(--text-muted)', padding: 16 }}>
-                          点击左侧记忆条目查看完整内容与双向关联跳转。
+                          {t('memory.selectHint')}
                         </div>
                       )}
                     </div>
                   </div>
 
                   {/* ProjectMemoryBrief Preview */}
-                  <section className="memory-brief-box" aria-label="项目记忆简报预览">
+                  <section className="memory-brief-box" aria-label={t('memory.briefAria')}>
                     <div className="inspector-heading">
                       <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                         <FileSearch size={13} style={{ color: 'var(--accent)' }} />
-                        <span>派单自动注入预览 (ProjectMemoryBrief)</span>
+                        <span>{t('memory.briefTitle')}</span>
                       </span>
                     </div>
 
@@ -838,15 +844,15 @@ export const MemoryInsightsDrawer: React.FC = () => {
                     >
                       <input
                         className="input mono"
-                        aria-label="项目目录"
+                        aria-label={t('memory.briefProjectDirAria')}
                         placeholder="/home/dev/github/claudesec"
                         value={briefProjectDir}
                         onChange={(e) => setBriefProjectDir(e.target.value)}
                       />
                       <input
                         className="input"
-                        aria-label="模拟任务提示"
-                        placeholder="任务提示（可选，如：修复桌面端注意力栏）"
+                        aria-label={t('memory.briefPromptAria')}
+                        placeholder={t('memory.briefPromptPlaceholder')}
                         value={briefPrompt}
                         onChange={(e) => setBriefPrompt(e.target.value)}
                       />
@@ -855,7 +861,7 @@ export const MemoryInsightsDrawer: React.FC = () => {
                         className="btn btn-primary btn-sm"
                         disabled={briefLoading || !briefProjectDir.trim()}
                       >
-                        {briefLoading ? '召回中...' : '预览派单简报'}
+                        {briefLoading ? t('memory.briefLoading') : t('memory.briefPreviewBtn')}
                       </button>
                     </form>
 
@@ -866,7 +872,7 @@ export const MemoryInsightsDrawer: React.FC = () => {
                     {briefResult && (
                       <div className="memory-brief-result">
                         <div className="session-meta-row" style={{ marginBottom: 6 }}>
-                          <span>已召回 {briefResult.items.length} 条相关记忆：</span>
+                          <span>{t('memory.briefRecalled', { count: briefResult.items.length })}</span>
                           {briefResult.items.map((m) => (
                             <button
                               key={m.name}
@@ -894,58 +900,64 @@ export const MemoryInsightsDrawer: React.FC = () => {
                   <AlertTriangle size={20} style={{ color: 'var(--amber)' }} />
                   <div>
                     <div style={{ fontWeight: 600, marginBottom: 4 }}>
-                      当前节点后端尚未升级「注意力与沟通洞察」接口
+                      {t('insights.unsupportedTitle')}
                     </div>
                     <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                      请求 <code>GET /api/insights</code> 返回 404。升级后端后即可查看注意力杠杆比与最适沟通规范。
+                      {t('insights.unsupportedDesc')}
                     </div>
                   </div>
                 </div>
               ) : insightsError ? (
                 <div className="fallback-card" role="alert">
                   <AlertTriangle size={18} style={{ color: 'var(--red)' }} />
-                  <div>加载注意力洞察失败：{insightsError}</div>
+                  <div>{t('insights.loadFailed', { error: insightsError })}</div>
                 </div>
               ) : insightsLoading || !insightsData ? (
                 <div style={{ padding: 20, color: 'var(--text-muted)' }}>
-                  正在分析注意力杠杆与沟通画像...
+                  {t('insights.loading')}
                 </div>
               ) : (
                 <>
                   {/* Attention Leverage KPI Cards */}
-                  <section className="insights-kpi-grid" aria-label="注意力杠杆指标卡">
+                  <section className="insights-kpi-grid" aria-label={t('insights.kpiGridAria')}>
                     <div className="kpi-card accent">
-                      <span className="kpi-label">注意力杠杆比</span>
+                      <span className="kpi-label">{t('insights.kpiLeverage')}</span>
                       <strong className="kpi-value mono">
                         {(Number(insightsData.activity?.attention_leverage) || 0).toFixed(1)}x
                       </strong>
-                      <span className="kpi-sub">产出任务数 ÷ 用户介入次数</span>
+                      <span className="kpi-sub">{t('insights.kpiLeverageSub')}</span>
                     </div>
 
                     <div className="kpi-card ok">
-                      <span className="kpi-label">自主静默闭环率</span>
+                      <span className="kpi-label">{t('insights.kpiAutonomous')}</span>
                       <strong className="kpi-value mono">
                         {formatRatioPct(insightsData.activity?.autonomous_ratio)}
                       </strong>
                       <span className="kpi-sub">
-                        总计 {insightsData.activity?.total_tasks ?? 0} 个任务
+                        {t('insights.kpiTotalTasks', {
+                          count: insightsData.activity?.total_tasks ?? 0,
+                        })}
                       </span>
                     </div>
 
                     <div className="kpi-card purple">
-                      <span className="kpi-label">推荐方案采纳率</span>
+                      <span className="kpi-label">{t('insights.kpiAdopt')}</span>
                       <strong className="kpi-value mono">
                         {formatRatioPct(insightsData.profile?.recommend_adopt_rate)}
                       </strong>
                       <span className="kpi-sub">
-                        自动决策率 {formatRatioPct(insightsData.profile?.auto_decide_rate)}
+                        {t('insights.kpiAutoDecide', {
+                          pct: formatRatioPct(insightsData.profile?.auto_decide_rate),
+                        })}
                       </span>
                     </div>
 
                     <div className="kpi-card">
-                      <span className="kpi-label">平均指令字数</span>
+                      <span className="kpi-label">{t('insights.kpiAvgChars')}</span>
                       <strong className="kpi-value mono">
-                        {Math.round(Number(insightsData.profile?.avg_prompt_chars) || 0)} 字
+                        {t('insights.kpiCharsValue', {
+                          count: Math.round(Number(insightsData.profile?.avg_prompt_chars) || 0),
+                        })}
                       </strong>
                       <span className="kpi-sub">
                         {insightsData.profile?.brevity_level || 'concise'}
@@ -954,11 +966,11 @@ export const MemoryInsightsDrawer: React.FC = () => {
                   </section>
 
                   {/* Preferred Style & Anti-Patterns */}
-                  <section className="insights-guide-grid" aria-label="最适沟通规范">
+                  <section className="insights-guide-grid" aria-label={t('insights.guideGridAria')}>
                     <div className="guide-card preferred">
                       <div className="guide-card-title">
                         <ThumbsUp size={14} style={{ color: 'var(--green)' }} />
-                        <span>用户偏好沟通方式 (Preferred Style)</span>
+                        <span>{t('insights.preferredTitle')}</span>
                       </div>
                       <ul className="guide-list">
                         {(insightsData.profile?.preferred_style ?? []).map((item, idx) => (
@@ -976,7 +988,7 @@ export const MemoryInsightsDrawer: React.FC = () => {
                     <div className="guide-card anti">
                       <div className="guide-card-title">
                         <ShieldAlert size={14} style={{ color: 'var(--red)' }} />
-                        <span>严禁踩雷项 (Anti-Patterns)</span>
+                        <span>{t('insights.antiPatternsTitle')}</span>
                       </div>
                       <ul className="guide-list">
                         {(insightsData.profile?.anti_patterns ?? []).map((item, idx) => (
@@ -996,7 +1008,7 @@ export const MemoryInsightsDrawer: React.FC = () => {
                   {(insightsData.profile?.code_switching_terms?.length ?? 0) > 0 && (
                     <div className="insights-terms-row">
                       <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                        高频专业术语：
+                        {t('insights.termsLabel')}
                       </span>
                       {(insightsData.profile?.code_switching_terms ?? []).map((term) => (
                         <span key={term} className="tag mono">
@@ -1004,19 +1016,21 @@ export const MemoryInsightsDrawer: React.FC = () => {
                         </span>
                       ))}
                       <span className="tag">
-                        讨论占比 {formatRatioPct(insightsData.activity?.discuss_ratio)}
+                        {t('insights.discussRatio', {
+                          pct: formatRatioPct(insightsData.activity?.discuss_ratio),
+                        })}
                       </span>
                     </div>
                   )}
 
                   {/* Charts Grid: Top Projects, Peak Hours, Correction Categories */}
-                  <section className="insights-charts-grid" aria-label="项目与时段效率分布">
+                  <section className="insights-charts-grid" aria-label={t('insights.chartsGridAria')}>
                     {/* Top Projects */}
                     <div className="chart-card">
                       <div className="inspector-heading">
                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                           <FolderGit2 size={13} style={{ color: 'var(--accent)' }} />
-                          <span>高频项目分布</span>
+                          <span>{t('insights.topProjectsTitle')}</span>
                         </span>
                       </div>
                       <div className="hbar-list">
@@ -1045,13 +1059,13 @@ export const MemoryInsightsDrawer: React.FC = () => {
                       <div className="inspector-heading">
                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                           <Clock size={13} style={{ color: 'var(--purple)' }} />
-                          <span>活跃时段分布</span>
+                          <span>{t('insights.peakHoursTitle')}</span>
                         </span>
                       </div>
-                      <div className="vbar-chart" aria-label="活跃时段条形图">
+                      <div className="vbar-chart" aria-label={t('insights.peakHoursChartAria')}>
                         {hourStats.length === 0 ? (
                           <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                            暂无活跃时段数据
+                            {t('insights.peakHoursEmpty')}
                           </div>
                         ) : (
                           hourStats.map((h) => (
@@ -1060,12 +1074,15 @@ export const MemoryInsightsDrawer: React.FC = () => {
                               className="vbar-col"
                               title={
                                 h.hasCount
-                                  ? `${h.hour}: ${h.count} 次`
-                                  : `${h.hour}: 活跃高峰时段`
+                                  ? t('insights.peakHourCountTitle', {
+                                      hour: h.hour,
+                                      count: h.count,
+                                    })
+                                  : t('insights.peakHourPeakTitle', { hour: h.hour })
                               }
                             >
                               <span className="vbar-count mono">
-                                {h.hasCount ? h.count : '峰值'}
+                                {h.hasCount ? h.count : t('insights.peakLabel')}
                               </span>
                               <div className="vbar-track">
                                 <div
@@ -1089,7 +1106,7 @@ export const MemoryInsightsDrawer: React.FC = () => {
                       <div className="inspector-heading">
                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                           <AlertTriangle size={13} style={{ color: 'var(--amber)' }} />
-                          <span>纠偏分类统计</span>
+                          <span>{t('insights.correctionTitle')}</span>
                         </span>
                       </div>
                       <div className="hbar-list">
@@ -1119,11 +1136,11 @@ export const MemoryInsightsDrawer: React.FC = () => {
 
                   {/* Actionable Recommendations */}
                   {(insightsData.recommendations?.length ?? 0) > 0 && (
-                    <section className="chart-card" aria-label="注意力优化建议">
+                    <section className="chart-card" aria-label={t('insights.recommendationsAria')}>
                       <div className="inspector-heading">
                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                           <Sparkles size={13} style={{ color: 'var(--green)' }} />
-                          <span>注意力保护行动建议</span>
+                          <span>{t('insights.recommendationsTitle')}</span>
                         </span>
                       </div>
                       <ul className="guide-list">

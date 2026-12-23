@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { ChevronDown, ChevronUp, ShieldAlert } from 'lucide-react';
+import { useI18n } from '../i18n';
 import {
   formatShortServerName,
   getSessionPromptDialog,
@@ -9,6 +10,7 @@ import {
 } from '../store/workbenchStore';
 
 export const AttentionTriageBar: React.FC = () => {
+  const { t } = useI18n();
   const {
     servers,
     serverOrder,
@@ -55,7 +57,7 @@ export const AttentionTriageBar: React.FC = () => {
           serverId: sid,
           serverLabel,
           sessionName: sess.name,
-          title: dialog?.title || sess.summary || '等待审批放行',
+          title: dialog?.title || sess.summary || t('triage.defaultTitle'),
           detail: dialog?.command_or_detail || sess.summary || '',
           primaryKeys: primaryOpt?.keys ?? (sess.pending_dialog ? ['1'] : null),
           hasDialog: Boolean(dialog || sess.pending_dialog),
@@ -73,7 +75,7 @@ export const AttentionTriageBar: React.FC = () => {
     });
 
     return list;
-  }, [connectedIds, servers, turnsCache, selectedServerId, activeSessionName]);
+  }, [connectedIds, servers, turnsCache, selectedServerId, activeSessionName, t]);
 
   // Completely hidden (0px height) when no session is blocked on approval
   if (blockedSessions.length === 0) {
@@ -101,7 +103,7 @@ export const AttentionTriageBar: React.FC = () => {
   const extraCount = blockedSessions.length - 1;
 
   return (
-    <section className="attention-triage-bar" aria-label="注意力焦点栏">
+    <section className="attention-triage-bar" aria-label={t('triage.ariaLabel')}>
       <div className="triage-single-row">
         <div
           className="triage-inline-msg"
@@ -122,7 +124,7 @@ export const AttentionTriageBar: React.FC = () => {
               type="button"
               className="btn btn-primary btn-sm"
               disabled={busyKey === primaryRowKey}
-              aria-label={`一键批准 ${primary.sessionName}`}
+              aria-label={t('triage.approveAria', { session: primary.sessionName })}
               onClick={() =>
                 void handleQuickApprove(
                   primary.serverId,
@@ -131,27 +133,27 @@ export const AttentionTriageBar: React.FC = () => {
                 )
               }
             >
-              批准
+              {t('triage.approve')}
             </button>
           )}
           <button
             type="button"
             className="btn btn-sm"
-            aria-label={`跳入处理 ${primary.sessionName}`}
+            aria-label={t('triage.jumpAria', { session: primary.sessionName })}
             onClick={() =>
               void selectSession(primary.serverId, primary.sessionName, {
                 resetBreadcrumbs: true,
               })
             }
           >
-            跳转
+            {t('triage.jump')}
           </button>
           {extraCount > 0 && (
             <button
               type="button"
               className="btn btn-ghost btn-sm"
               aria-expanded={expanded}
-              aria-label={`展开其余 ${extraCount} 个待审批会话`}
+              aria-label={t('triage.expandExtraAria', { count: extraCount })}
               onClick={() => setExpanded((v) => !v)}
             >
               <span className="mono">+{extraCount}</span>
@@ -162,7 +164,7 @@ export const AttentionTriageBar: React.FC = () => {
       </div>
 
       {expanded && extraCount > 0 && (
-        <div className="triage-drawer" role="region" aria-label="阻塞与审批详情">
+        <div className="triage-drawer" role="region" aria-label={t('triage.drawerAria')}>
           {blockedSessions.slice(1).map((blk) => {
             const rowKey = `${blk.serverId}::${blk.sessionName}`;
             return (
@@ -180,7 +182,7 @@ export const AttentionTriageBar: React.FC = () => {
                       type="button"
                       className="btn btn-primary btn-sm"
                       disabled={busyKey === rowKey}
-                      aria-label={`一键批准 ${blk.sessionName}`}
+                      aria-label={t('triage.approveAria', { session: blk.sessionName })}
                       onClick={() =>
                         void handleQuickApprove(
                           blk.serverId,
@@ -189,13 +191,13 @@ export const AttentionTriageBar: React.FC = () => {
                         )
                       }
                     >
-                      批准
+                      {t('triage.approve')}
                     </button>
                   )}
                   <button
                     type="button"
                     className="btn btn-sm"
-                    aria-label={`跳入处理 ${blk.sessionName}`}
+                    aria-label={t('triage.jumpAria', { session: blk.sessionName })}
                     onClick={() => {
                       setExpanded(false);
                       void selectSession(blk.serverId, blk.sessionName, {
@@ -203,7 +205,7 @@ export const AttentionTriageBar: React.FC = () => {
                       });
                     }}
                   >
-                    跳转
+                    {t('triage.jump')}
                   </button>
                 </div>
               </div>

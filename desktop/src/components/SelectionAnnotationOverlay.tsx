@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { MessageSquarePlus, Paperclip, X } from 'lucide-react';
 import { getDesktopBridge } from '../api/bridge';
+import { useI18n } from '../i18n';
 import type { CommentAnchor, UploadedAttachment } from '../types/protocol';
 import {
   extractFilesFromClipboard,
@@ -35,6 +36,7 @@ export const SelectionAnnotationOverlay: React.FC<SelectionAnnotationOverlayProp
   onAddAnnotation,
   onUploadAttachment,
 }) => {
+  const { t } = useI18n();
   const [composing, setComposing] = useState(false);
   const [commentText, setCommentText] = useState('');
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
@@ -120,20 +122,20 @@ export const SelectionAnnotationOverlay: React.FC<SelectionAnnotationOverlayProp
         className="selection-popover"
         style={{ top, left }}
         role="toolbar"
-        aria-label="划词批注工具栏"
+        aria-label={t('annotation.toolbarAria')}
         onMouseDown={(e) => e.preventDefault()}
       >
         <button
           type="button"
           className="btn btn-primary btn-sm"
-          title="批注 (C)"
+          title={t('annotation.annotateTitle')}
           onClick={() => {
             setComposing(true);
             setTimeout(() => textareaRef.current?.focus(), 10);
           }}
         >
           <MessageSquarePlus size={13} />
-          <span>批注</span>
+          <span>{t('annotation.annotateBtn')}</span>
         </button>
       </div>
     );
@@ -167,7 +169,7 @@ export const SelectionAnnotationOverlay: React.FC<SelectionAnnotationOverlayProp
         ref={textareaRef}
         className="composer-textarea"
         style={{ minHeight: 64 }}
-        placeholder="输入批注意见（支持 Ctrl/Cmd+V 粘贴截图，Cmd/Ctrl+Enter 加入草稿箱）..."
+        placeholder={t('annotation.placeholder')}
         value={commentText}
         onChange={(e) => setCommentText(e.target.value)}
         onPaste={(e) => void handlePaste(e)}
@@ -199,7 +201,7 @@ export const SelectionAnnotationOverlay: React.FC<SelectionAnnotationOverlayProp
 
       <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
         <button type="button" className="btn btn-sm" onClick={onDismiss}>
-          取消
+          {t('common.cancel')}
         </button>
         <button
           type="button"
@@ -207,7 +209,7 @@ export const SelectionAnnotationOverlay: React.FC<SelectionAnnotationOverlayProp
           disabled={!commentText.trim()}
           onClick={handleSave}
         >
-          加入批注草稿箱
+          {t('annotation.addToTray')}
         </button>
       </div>
     </div>

@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import type { DaemonClient } from '../api/client';
+import { t } from '../i18n';
 import type {
   AnchorSourceType,
   CommentAnchor,
@@ -425,7 +426,7 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
         writeStoredDrafts(nextDrafts);
         set({ drafts: nextDrafts, submittingKey: null, focusedItemId: null });
       } else {
-        set({ submittingKey: null, lastError: '提交批注失败' });
+        set({ submittingKey: null, lastError: t('review.submitFailed') });
       }
       return res;
     } catch (err) {

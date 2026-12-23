@@ -1,9 +1,11 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
+  Download,
   Globe,
   Info,
   Keyboard,
+  Languages,
   Monitor,
   Moon,
   Pencil,
@@ -13,60 +15,67 @@ import {
   Sliders,
   Sparkles,
   Sun,
+  Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import { getDesktopBridge } from '../api/bridge';
 import {
+  BUILTIN_LOCALES,
+  buildLocaleExportDocument,
+  isBuiltinLocale,
+  parseLocaleImportJson,
+  useI18n,
+  type BuiltinLocaleId,
+} from '../i18n';
+import {
+  getDaemonClient,
   useWorkbenchStore,
   type SettingsTab,
   type ThemePreference,
 } from '../store/workbenchStore';
 
-const SHORTCUT_GROUPS: Array<{
-  title: string;
-  items: Array<{ keys: string; desc: string }>;
-}> = [
-  {
-    title: '全局与界面控制',
-    items: [
-      { keys: 'Ctrl / ⌘ + ,', desc: '打开统一设置中心（外观、服务器、快捷键、关于）' },
-      { keys: 'Ctrl / ⌘ + K', desc: '打开全局命令面板（快速搜索会话、切换模型与动作）' },
-      { keys: 'Ctrl / ⌘ + J', desc: '打开 / 关闭原生 WebGL2 终端面板' },
-      { keys: 'Ctrl / ⌘ + B', desc: '收起 / 展开左侧项目与会话栏' },
-      { keys: 'Ctrl / ⌘ + Shift + B', desc: '收起 / 展开右侧信息检查器栏' },
-      { keys: 'F1', desc: '直接打开快捷键帮助页' },
-      { keys: '双击标题栏 / 顶栏空白处', desc: '最大化 / 还原桌面窗口' },
-    ],
-  },
-  {
-    title: '会话浏览与下钻',
-    items: [
-      { keys: 'j / k', desc: '在左侧会话列表中上下移动焦点' },
-      { keys: 'Enter', desc: '进入当前高亮选中的会话' },
-      { keys: 'Esc', desc: '关闭当前菜单/弹窗，或从子 Worker 返回上一级面包屑' },
-      { keys: '↑ / ↓ + Enter', desc: '在全局命令面板中上下选择并立即执行' },
-    ],
-  },
-  {
-    title: '对话输入与划词批注',
-    items: [
-      { keys: '选中任意文本', desc: '唤起浮层，一键「批注」加入草稿箱（快捷键 C）' },
-      { keys: 'C', desc: '选中文字后直接打开内联批注编辑框' },
-      { keys: 'Ctrl / ⌘ + V', desc: '在输入框或批注框内直接粘贴剪贴板截图上传' },
-      { keys: '拖拽图片 / 文件', desc: '拖入输入框或批注框直接上传多模态附件' },
-      { keys: 'Ctrl / ⌘ + Enter', desc: '保存内联批注或发送输入框消息至当前活跃会话' },
-    ],
-  },
-  {
-    title: '原生终端与注意力审批',
-    items: [
-      { keys: '点击终端内 URL', desc: '经安全协议白名单校验后在系统浏览器打开外链' },
-      { keys: '顶部注意力焦点栏', desc: '阻塞审批会话出现时支持「批准」一键放行或「跳转」定位' },
-    ],
-  },
-];
+function triggerJsonDownload(filename: string, data: unknown): void {
+  const jsonText = `${JSON.stringify(data, null, 2)}\n`;
+  if (
+    typeof document === 'undefined' ||
+    typeof Blob === 'undefined' ||
+    typeof URL === 'undefined' ||
+    typeof URL.createObjectURL !== 'function'
+  ) {
+    return;
+  }
+  const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // ignore
+    }
+  }, 100);
+}
 
 export const SettingsModal: React.FC = () => {
+  const {
+    t,
+    locale,
+    customPacks,
+    localeOptions,
+    syncingDaemon,
+    setLocale,
+    saveCustomPack,
+    deleteCustomPack,
+    hydrateFromDaemon,
+  } = useI18n();
+
   const {
     settingsModalOpen,
     settingsTab,
@@ -96,6 +105,7 @@ export const SettingsModal: React.FC = () => {
     setAddServerModalOpen,
     refreshAllServers,
     toggleDemoMode,
+    showToast,
   } = useWorkbenchStore();
 
   const [appInfo, setAppInfo] = useState<{
@@ -107,6 +117,61 @@ export const SettingsModal: React.FC = () => {
   const [renameDraft, setRenameDraft] = useState('');
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
+
+  // Language import / override form state
+  const [importOpen, setImportOpen] = useState(false);
+  const [importLocaleId, setImportLocaleId] = useState('');
+  const [importDisplayName, setImportDisplayName] = useState('');
+  const [importBaseLocale, setImportBaseLocale] = useState<BuiltinLocaleId>('en');
+  const [importJsonText, setImportJsonText] = useState('');
+  const [importApplyNow, setImportApplyNow] = useState(true);
+  const [importError, setImportError] = useState('');
+  const [savingPack, setSavingPack] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const shortcutGroups = useMemo(
+    () => [
+      {
+        title: t('shortcuts.groupGlobal'),
+        items: [
+          { keys: 'Ctrl / ⌘ + ,', desc: t('shortcuts.globalSettings') },
+          { keys: 'Ctrl / ⌘ + K', desc: t('shortcuts.globalPalette') },
+          { keys: 'Ctrl / ⌘ + J', desc: t('shortcuts.globalTerminal') },
+          { keys: 'Ctrl / ⌘ + B', desc: t('shortcuts.globalLeftSidebar') },
+          { keys: 'Ctrl / ⌘ + Shift + B', desc: t('shortcuts.globalRightInspector') },
+          { keys: 'F1', desc: t('shortcuts.globalF1') },
+          { keys: t('shortcuts.globalDblClickKey'), desc: t('shortcuts.globalDblClick') },
+        ],
+      },
+      {
+        title: t('shortcuts.groupNav'),
+        items: [
+          { keys: 'j / k', desc: t('shortcuts.navJK') },
+          { keys: 'Enter', desc: t('shortcuts.navEnter') },
+          { keys: 'Esc', desc: t('shortcuts.navEsc') },
+          { keys: '↑ / ↓ + Enter', desc: t('shortcuts.navPaletteArrows') },
+        ],
+      },
+      {
+        title: t('shortcuts.groupCompose'),
+        items: [
+          { keys: t('shortcuts.composeSelectKey'), desc: t('shortcuts.composeSelect') },
+          { keys: 'C', desc: t('shortcuts.composeC') },
+          { keys: 'Ctrl / ⌘ + V', desc: t('shortcuts.composePaste') },
+          { keys: t('shortcuts.composeDropKey'), desc: t('shortcuts.composeDrop') },
+          { keys: 'Ctrl / ⌘ + Enter', desc: t('shortcuts.composeSend') },
+        ],
+      },
+      {
+        title: t('shortcuts.groupTerminal'),
+        items: [
+          { keys: t('shortcuts.terminalUrlKey'), desc: t('shortcuts.terminalUrl') },
+          { keys: t('shortcuts.terminalTriageKey'), desc: t('shortcuts.terminalTriage') },
+        ],
+      },
+    ],
+    [t],
+  );
 
   useEffect(() => {
     if (!settingsModalOpen || settingsTab !== 'about') return;
@@ -159,15 +224,144 @@ export const SettingsModal: React.FC = () => {
     setRenameDraft('');
   };
 
+  const handleExportLocale = (targetLocaleId: string) => {
+    const doc = buildLocaleExportDocument(targetLocaleId, customPacks);
+    const filename = `agentsec-locale-${targetLocaleId}.json`;
+    triggerJsonDownload(filename, doc);
+    showToast(t('language.toastExported', { filename }), 'success');
+  };
+
+  const handleSyncDaemonLocales = async () => {
+    const client = getDaemonClient(selectedServerId);
+    const res = await hydrateFromDaemon(client);
+    if (res.ok) {
+      showToast(t('language.toastSynced', { count: res.count }), 'success');
+    } else {
+      showToast(t('language.toastSyncUnavailable'), 'info');
+    }
+  };
+
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setImportError('');
+    try {
+      const text = await file.text();
+      setImportJsonText(text);
+      const stem = file.name.replace(/\.json$/i, '').replace(/^agentsec-locale-/i, '').trim();
+      try {
+        const parsed = JSON.parse(text) as Record<string, unknown>;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const metaId =
+            Object.prototype.hasOwnProperty.call(parsed, 'id') &&
+            typeof parsed.id === 'string'
+              ? parsed.id.trim()
+              : '';
+          const metaName =
+            Object.prototype.hasOwnProperty.call(parsed, 'name') &&
+            typeof parsed.name === 'string'
+              ? parsed.name.trim()
+              : '';
+          const metaBase =
+            Object.prototype.hasOwnProperty.call(parsed, 'baseLocale') &&
+            typeof parsed.baseLocale === 'string'
+              ? parsed.baseLocale.trim()
+              : '';
+          if (!importLocaleId.trim() && (metaId || stem)) {
+            setImportLocaleId(metaId || stem);
+          }
+          if (!importDisplayName.trim() && metaName) {
+            setImportDisplayName(metaName);
+          }
+          if (metaBase && isBuiltinLocale(metaBase)) {
+            setImportBaseLocale(metaBase);
+          }
+        }
+      } catch {
+        if (!importLocaleId.trim() && stem) {
+          setImportLocaleId(stem);
+        }
+      }
+    } catch (err) {
+      setImportError(
+        t('language.errInvalidJson', {
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  const handleSaveCustomLocale = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setImportError('');
+    const parsed = parseLocaleImportJson(importJsonText, {
+      localeIdOverride: importLocaleId.trim() || undefined,
+      displayNameOverride: importDisplayName.trim() || undefined,
+      baseLocaleOverride: importBaseLocale,
+    });
+
+    if (!parsed.ok) {
+      setImportError(t(parsed.errorKey, parsed.errorParams));
+      return;
+    }
+
+    setSavingPack(true);
+    try {
+      const client = getDaemonClient(selectedServerId);
+      const res = await saveCustomPack(
+        {
+          id: parsed.id,
+          name: parsed.name,
+          baseLocale: parsed.baseLocale,
+          messages: parsed.messages,
+        },
+        {
+          client,
+          activate: importApplyNow,
+        },
+      );
+      const count = Object.keys(parsed.messages).length;
+      if (res.syncedToDaemon) {
+        showToast(t('language.toastSaved', { name: parsed.name, count }), 'success');
+      } else {
+        showToast(
+          t('language.toastSavedLocalOnly', { name: parsed.name, count }),
+          'success',
+        );
+      }
+      setImportJsonText('');
+      setImportLocaleId('');
+      setImportDisplayName('');
+      setImportOpen(false);
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingPack(false);
+    }
+  };
+
+  const handleDeleteCustomPack = async (packId: string) => {
+    const client = getDaemonClient(selectedServerId);
+    await deleteCustomPack(packId, { client });
+    showToast(t('language.toastDeleted', { id: packId }), 'info');
+  };
+
   if (!settingsModalOpen) return null;
 
   const activeServer = servers[selectedServerId];
   const serverInfo = activeServer?.state?.server;
+  const builtinOptions = localeOptions.filter((o) => o.isBuiltin);
+  const customOnlyOptions = localeOptions.filter((o) => !o.isBuiltin);
+  const installedCustomPacks = Object.values(customPacks).sort((a, b) =>
+    a.id.localeCompare(b.id),
+  );
 
   const mainNavTabs: Array<[SettingsTab, string, typeof Sliders]> = [
-    ['appearance', '外观与显示', Sliders],
-    ['servers', '服务器管理', Server],
-    ['shortcuts', '快捷键', Keyboard],
+    ['appearance', t('settings.tabAppearance'), Sliders],
+    ['servers', t('settings.tabServers'), Server],
+    ['shortcuts', t('settings.tabShortcuts'), Keyboard],
   ];
 
   return (
@@ -183,7 +377,7 @@ export const SettingsModal: React.FC = () => {
         className="modal-card settings-center-card"
         role="dialog"
         aria-modal="true"
-        aria-label="设置中心"
+        aria-label={t('settings.dialogAria')}
         onKeyDown={(e) => {
           if (e.key === 'Escape') {
             e.stopPropagation();
@@ -202,12 +396,12 @@ export const SettingsModal: React.FC = () => {
             }}
           >
             <Sliders size={15} style={{ color: 'var(--accent)' }} />
-            <span>设置</span>
+            <span>{t('settings.title')}</span>
           </span>
           <button
             type="button"
             className="btn btn-ghost btn-sm"
-            aria-label="关闭设置"
+            aria-label={t('settings.closeAria')}
             onClick={() => setSettingsModalOpen(false)}
           >
             <X size={14} />
@@ -218,7 +412,7 @@ export const SettingsModal: React.FC = () => {
           <nav
             className="settings-center-nav"
             role="tablist"
-            aria-label="设置分类"
+            aria-label={t('settings.navAria')}
           >
             {mainNavTabs.map(([tab, label, Icon]) => (
               <button
@@ -245,7 +439,7 @@ export const SettingsModal: React.FC = () => {
               onClick={() => setSettingsTab('about')}
             >
               <Info size={14} />
-              <span>关于</span>
+              <span>{t('settings.tabAbout')}</span>
             </button>
           </nav>
 
@@ -258,13 +452,17 @@ export const SettingsModal: React.FC = () => {
             {settingsTab === 'appearance' && (
               <div className="settings-pane-stack">
                 <section className="settings-section">
-                  <div className="settings-section-title">外观主题</div>
-                  <div className="segmented" role="radiogroup" aria-label="外观主题选择">
+                  <div className="settings-section-title">{t('settings.themeTitle')}</div>
+                  <div
+                    className="segmented"
+                    role="radiogroup"
+                    aria-label={t('settings.themeGroupAria')}
+                  >
                     {(
                       [
-                        ['dark', '深色 (Dark)', Moon],
-                        ['light', '浅色 (Light)', Sun],
-                        ['system', '自动 (跟随系统)', Monitor],
+                        ['dark', t('settings.themeDark'), Moon],
+                        ['light', t('settings.themeLight'), Sun],
+                        ['system', t('settings.themeSystem'), Monitor],
                       ] as Array<[ThemePreference, string, typeof Moon]>
                     ).map(([val, label, Icon]) => (
                       <button
@@ -288,8 +486,311 @@ export const SettingsModal: React.FC = () => {
                   </div>
                 </section>
 
+                {/* Language & Custom Locale Mapping */}
+                <section
+                  className="settings-section"
+                  data-testid="settings-language-section"
+                >
+                  <div className="sidebar-title-row">
+                    <span
+                      className="settings-section-title"
+                      style={{
+                        marginBottom: 0,
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 6,
+                      }}
+                    >
+                      <Languages size={13} style={{ color: 'var(--accent)' }} />
+                      <span>{t('language.sectionTitle')}</span>
+                    </span>
+                    <span className="tag mono">{locale}</span>
+                  </div>
+
+                  <div className="settings-lang-row">
+                    <select
+                      className="input settings-lang-select"
+                      aria-label={t('language.selectorAria')}
+                      value={locale}
+                      onChange={(e) => setLocale(e.target.value)}
+                    >
+                      <optgroup label={t('language.builtinGroup')}>
+                        {builtinOptions.map((opt) => (
+                          <option key={opt.id} value={opt.id}>
+                            {opt.name} ({opt.id})
+                            {opt.hasOverride ? ` · ${t('language.badgeOverride')}` : ''}
+                          </option>
+                        ))}
+                      </optgroup>
+                      {customOnlyOptions.length > 0 && (
+                        <optgroup label={t('language.customGroup')}>
+                          {customOnlyOptions.map((opt) => (
+                            <option key={opt.id} value={opt.id}>
+                              {opt.name} ({opt.id})
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                    </select>
+                  </div>
+
+                  <div className="settings-action-wrap">
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      title={t('language.exportTemplateTitle')}
+                      onClick={() => handleExportLocale(locale)}
+                    >
+                      <Download size={12} />
+                      <span>{t('language.exportTemplate')}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${importOpen ? 'btn-primary' : ''}`}
+                      aria-expanded={importOpen}
+                      onClick={() => {
+                        setImportOpen((v) => !v);
+                        setImportError('');
+                      }}
+                    >
+                      <Upload size={12} />
+                      <span>
+                        {importOpen
+                          ? t('language.importCancel')
+                          : t('language.importToggle')}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      title={t('language.syncDaemonTitle')}
+                      disabled={syncingDaemon}
+                      onClick={() => void handleSyncDaemonLocales()}
+                    >
+                      <RefreshCw size={12} />
+                      <span>{t('language.syncDaemon')}</span>
+                    </button>
+                  </div>
+
+                  <div className="settings-lang-hint">{t('language.fallbackHint')}</div>
+
+                  {importOpen && (
+                    <form
+                      className="settings-lang-import-form"
+                      data-testid="language-import-form"
+                      onSubmit={(e) => void handleSaveCustomLocale(e)}
+                    >
+                      <div className="sidebar-title-row">
+                        <span style={{ fontSize: 12, fontWeight: 600 }}>
+                          {t('language.importPanelTitle')}
+                        </span>
+                        <div>
+                          <input
+                            ref={fileInputRef}
+                            type="file"
+                            accept=".json,application/json"
+                            aria-label={t('language.uploadFileBtn')}
+                            style={{ display: 'none' }}
+                            onChange={(e) => void handleFileUpload(e)}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => fileInputRef.current?.click()}
+                          >
+                            <Upload size={11} />
+                            <span>{t('language.uploadFileBtn')}</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="settings-lang-form-grid">
+                        <label className="field-label">
+                          <span>{t('language.localeIdLabel')}</span>
+                          <input
+                            className="input mono"
+                            placeholder={t('language.localeIdPlaceholder')}
+                            value={importLocaleId}
+                            onChange={(e) => setImportLocaleId(e.target.value)}
+                          />
+                        </label>
+
+                        <label className="field-label">
+                          <span>{t('language.displayNameLabel')}</span>
+                          <input
+                            className="input"
+                            placeholder={t('language.displayNamePlaceholder')}
+                            value={importDisplayName}
+                            onChange={(e) => setImportDisplayName(e.target.value)}
+                          />
+                        </label>
+                      </div>
+
+                      <label className="field-label">
+                        <span>{t('language.baseLocaleLabel')}</span>
+                        <select
+                          className="input"
+                          value={importBaseLocale}
+                          onChange={(e) =>
+                            setImportBaseLocale(e.target.value as BuiltinLocaleId)
+                          }
+                        >
+                          {BUILTIN_LOCALES.map((b) => (
+                            <option key={b.id} value={b.id}>
+                              {b.nativeName} ({b.id})
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
+                      <label className="field-label">
+                        <span>{t('language.jsonContentLabel')}</span>
+                        <textarea
+                          className="input mono settings-lang-textarea"
+                          rows={5}
+                          placeholder={t('language.jsonContentPlaceholder')}
+                          value={importJsonText}
+                          onChange={(e) => {
+                            setImportJsonText(e.target.value);
+                            if (importError) setImportError('');
+                          }}
+                        />
+                      </label>
+
+                      <label className="settings-checkbox-row">
+                        <input
+                          type="checkbox"
+                          checked={importApplyNow}
+                          onChange={(e) => setImportApplyNow(e.target.checked)}
+                        />
+                        <span>{t('language.applyNow')}</span>
+                      </label>
+
+                      {importError && (
+                        <div
+                          role="alert"
+                          style={{ fontSize: 11.5, color: 'var(--red)' }}
+                        >
+                          {importError}
+                        </div>
+                      )}
+
+                      <div
+                        style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}
+                      >
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => {
+                            setImportOpen(false);
+                            setImportError('');
+                          }}
+                        >
+                          {t('common.cancel')}
+                        </button>
+                        <button
+                          type="submit"
+                          className="btn btn-sm btn-primary"
+                          disabled={savingPack}
+                        >
+                          {savingPack
+                            ? t('language.savingPack')
+                            : t('language.savePack')}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+
+                  {installedCustomPacks.length > 0 && (
+                    <div className="settings-lang-custom-list">
+                      <div className="settings-lang-custom-heading">
+                        {t('language.customListTitle', {
+                          count: installedCustomPacks.length,
+                        })}
+                      </div>
+                      {installedCustomPacks.map((pack) => {
+                        const isOverride = isBuiltinLocale(pack.id);
+                        const isActive = locale === pack.id;
+                        const keyCount = Object.keys(pack.messages).length;
+                        return (
+                          <div
+                            key={pack.id}
+                            className={`settings-server-row ${isActive ? 'active' : ''}`}
+                          >
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: 6,
+                                flexWrap: 'wrap',
+                                minWidth: 0,
+                              }}
+                            >
+                              <strong>{pack.name}</strong>
+                              <span className="tag mono">{pack.id}</span>
+                              <span className="tag">
+                                {isOverride
+                                  ? t('language.badgeOverride')
+                                  : t('language.badgeCustom')}
+                              </span>
+                              <span className="tag mono">
+                                {t('language.keysCount', { count: keyCount })}
+                              </span>
+                              <span className="tag">
+                                {pack.source === 'daemon' || pack.source === 'synced'
+                                  ? t('language.badgeDaemon')
+                                  : t('language.badgeLocal')}
+                              </span>
+                            </div>
+                            <div
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 4,
+                                flexShrink: 0,
+                              }}
+                            >
+                              {isActive ? (
+                                <span className="tag ok">{t('language.activeTag')}</span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  onClick={() => setLocale(pack.id)}
+                                >
+                                  {t('language.useLocale')}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-sm"
+                                aria-label={t('language.exportPackAria', { id: pack.id })}
+                                title={t('common.export')}
+                                onClick={() => handleExportLocale(pack.id)}
+                              >
+                                <Download size={12} />
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-sm"
+                                aria-label={t('language.deletePackAria', { id: pack.id })}
+                                title={t('common.delete')}
+                                onClick={() => void handleDeleteCustomPack(pack.id)}
+                              >
+                                <Trash2 size={12} />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </section>
+
                 <section className="settings-section">
-                  <div className="settings-section-title">工作台面板与阅读布局</div>
+                  <div className="settings-section-title">{t('settings.layoutTitle')}</div>
                   <div className="settings-toggle-grid">
                     <label className="settings-checkbox-row">
                       <input
@@ -297,7 +798,7 @@ export const SettingsModal: React.FC = () => {
                         checked={serverRailOpen}
                         onChange={(e) => setServerRailOpen(e.target.checked)}
                       />
-                      <span>显示极左服务器图标栏 (Server Rail)</span>
+                      <span>{t('settings.toggleServerRail')}</span>
                     </label>
                     <label className="settings-checkbox-row">
                       <input
@@ -305,7 +806,7 @@ export const SettingsModal: React.FC = () => {
                         checked={leftSidebarOpen}
                         onChange={(e) => setLeftSidebarOpen(e.target.checked)}
                       />
-                      <span>显示左侧项目与会话栏 (Session Sidebar)</span>
+                      <span>{t('settings.toggleLeftSidebar')}</span>
                     </label>
                     <label className="settings-checkbox-row">
                       <input
@@ -313,7 +814,7 @@ export const SettingsModal: React.FC = () => {
                         checked={rightInspectorOpen}
                         onChange={(e) => setRightInspectorOpen(e.target.checked)}
                       />
-                      <span>显示右侧决策与检查器栏 (Right Inspector)</span>
+                      <span>{t('settings.toggleRightInspector')}</span>
                     </label>
                     <label className="settings-checkbox-row">
                       <input
@@ -321,7 +822,7 @@ export const SettingsModal: React.FC = () => {
                         checked={outlineOpen}
                         onChange={(e) => setOutlineOpen(e.target.checked)}
                       />
-                      <span>长文含多个不同章节标题时自动显示章节目录</span>
+                      <span>{t('settings.toggleOutline')}</span>
                     </label>
                     <label className="settings-checkbox-row">
                       <input
@@ -329,20 +830,20 @@ export const SettingsModal: React.FC = () => {
                         checked={focusOnly}
                         onChange={(e) => setFocusOnly(e.target.checked)}
                       />
-                      <span>仅看需我介入的会话 (Focus 模式)</span>
+                      <span>{t('settings.toggleFocusOnly')}</span>
                     </label>
                   </div>
                 </section>
 
                 <section className="settings-section">
                   <div className="settings-section-title">
-                    原生终端默认打开布局 (Ctrl / ⌘ + J)
+                    {t('settings.terminalTitle')}
                   </div>
                   <div
                     className="segmented"
                     style={{ gridTemplateColumns: 'repeat(2, 1fr)' }}
                     role="radiogroup"
-                    aria-label="终端默认打开方式"
+                    aria-label={t('settings.terminalGroupAria')}
                   >
                     <button
                       type="button"
@@ -351,7 +852,7 @@ export const SettingsModal: React.FC = () => {
                       className={preferredTerminalMode === 'bottom' ? 'active' : ''}
                       onClick={() => setPreferredTerminalMode('bottom')}
                     >
-                      底部终端抽屉
+                      {t('settings.terminalBottom')}
                     </button>
                     <button
                       type="button"
@@ -360,7 +861,7 @@ export const SettingsModal: React.FC = () => {
                       className={preferredTerminalMode === 'split' ? 'active' : ''}
                       onClick={() => setPreferredTerminalMode('split')}
                     >
-                      左右并排分屏
+                      {t('settings.terminalSplit')}
                     </button>
                   </div>
                 </section>
@@ -372,7 +873,7 @@ export const SettingsModal: React.FC = () => {
                 <section className="settings-section">
                   <div className="sidebar-title-row">
                     <span className="settings-section-title" style={{ marginBottom: 0 }}>
-                      已连接服务器 ({serverOrder.length})
+                      {t('settings.serversConnected', { count: serverOrder.length })}
                     </span>
                     <div style={{ display: 'inline-flex', gap: 6 }}>
                       <button
@@ -381,7 +882,7 @@ export const SettingsModal: React.FC = () => {
                         onClick={() => void refreshAllServers()}
                       >
                         <RefreshCw size={12} />
-                        <span>刷新状态</span>
+                        <span>{t('settings.serversRefresh')}</span>
                       </button>
                       <button
                         type="button"
@@ -392,7 +893,7 @@ export const SettingsModal: React.FC = () => {
                         }}
                       >
                         <Plus size={12} />
-                        <span>添加 / 导入 SSH</span>
+                        <span>{t('settings.serversAddSsh')}</span>
                       </button>
                     </div>
                   </div>
@@ -407,9 +908,11 @@ export const SettingsModal: React.FC = () => {
                     >
                       <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
                         <Globe size={13} style={{ color: 'var(--accent)' }} />
-                        <strong>All Servers（全局聚合视图）</strong>
+                        <strong>{t('settings.serversAllLabel')}</strong>
                       </span>
-                      {activeServerId === 'all' && <span className="tag ok">当前视图</span>}
+                      {activeServerId === 'all' && (
+                        <span className="tag ok">{t('settings.serversCurrentView')}</span>
+                      )}
                     </button>
 
                     {serverOrder.map((sid) => {
@@ -434,8 +937,8 @@ export const SettingsModal: React.FC = () => {
                               <input
                                 ref={renameInputRef}
                                 className="input settings-server-rename-input"
-                                aria-label="编辑服务器名称"
-                                placeholder="输入新名称（留空恢复默认）"
+                                aria-label={t('settings.serversRenameInputAria')}
+                                placeholder={t('settings.serversRenamePlaceholder')}
                                 value={renameDraft}
                                 onChange={(e) => setRenameDraft(e.target.value)}
                                 onKeyDown={(e) => {
@@ -453,8 +956,8 @@ export const SettingsModal: React.FC = () => {
                               <button
                                 type="button"
                                 className="btn btn-sm btn-primary"
-                                aria-label="保存服务器名称"
-                                title="保存 (Enter)"
+                                aria-label={t('settings.serversRenameSaveAria')}
+                                title={t('settings.serversRenameSaveTitle')}
                                 onClick={() => void commitRenameServer(sid)}
                               >
                                 <Check size={12} />
@@ -462,8 +965,8 @@ export const SettingsModal: React.FC = () => {
                               <button
                                 type="button"
                                 className="btn btn-sm btn-ghost"
-                                aria-label="取消重命名"
-                                title="取消 (Esc)"
+                                aria-label={t('settings.serversRenameCancelAria')}
+                                title={t('settings.serversRenameCancelTitle')}
                                 onClick={cancelRenameServer}
                               >
                                 <X size={12} />
@@ -510,7 +1013,11 @@ export const SettingsModal: React.FC = () => {
                                 flexShrink: 0,
                               }}
                             >
-                              {isCurrent && <span className="tag ok">当前视图</span>}
+                              {isCurrent && (
+                                <span className="tag ok">
+                                  {t('settings.serversCurrentView')}
+                                </span>
+                              )}
                               <span
                                 className={`tag ${
                                   entry.connectionStatus === 'connected'
@@ -520,7 +1027,7 @@ export const SettingsModal: React.FC = () => {
                                       : ''
                                 }`}
                               >
-                                {entry.connectionStatus}
+                                {t(`conn.${entry.connectionStatus}`)}
                               </span>
                             </span>
                           </button>
@@ -528,8 +1035,10 @@ export const SettingsModal: React.FC = () => {
                           <button
                             type="button"
                             className="btn btn-ghost btn-sm settings-server-rename-btn"
-                            aria-label={`重命名服务器 ${entry.profile.name}`}
-                            title="重命名服务器"
+                            aria-label={t('settings.serversRenameBtnAria', {
+                              name: entry.profile.name,
+                            })}
+                            title={t('settings.serversRenameBtnTitle')}
                             onClick={(e) => {
                               e.stopPropagation();
                               startRenameServer(sid, entry.profile.name);
@@ -556,11 +1065,13 @@ export const SettingsModal: React.FC = () => {
                         }}
                       >
                         <Sparkles size={13} style={{ color: 'var(--purple)' }} />
-                        <span>离线演示模式 (Demo Mode)</span>
-                        {mode === 'demo' && <span className="demo-chip">已开启</span>}
+                        <span>{t('settings.demoTitle')}</span>
+                        {mode === 'demo' && (
+                          <span className="demo-chip">{t('common.enabled')}</span>
+                        )}
                       </div>
                       <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                        无需本地 Daemon 即可预览多服务器聚合、权限审批与划词批注流程；关闭后恢复真实服务器连接。
+                        {t('settings.demoDesc')}
                       </div>
                     </div>
                     <button
@@ -568,7 +1079,9 @@ export const SettingsModal: React.FC = () => {
                       role="switch"
                       aria-checked={mode === 'demo'}
                       aria-label={
-                        mode === 'demo' ? '关闭离线演示模式' : '开启离线演示模式'
+                        mode === 'demo'
+                          ? t('settings.demoTurnOffAria')
+                          : t('settings.demoTurnOnAria')
                       }
                       className={`settings-switch ${mode === 'demo' ? 'checked' : ''}`}
                       onClick={() => void toggleDemoMode()}
@@ -582,7 +1095,7 @@ export const SettingsModal: React.FC = () => {
 
             {settingsTab === 'shortcuts' && (
               <div className="settings-pane-stack">
-                {SHORTCUT_GROUPS.map((group) => (
+                {shortcutGroups.map((group) => (
                   <section key={group.title} className="settings-section">
                     <div className="settings-section-title">{group.title}</div>
                     <div className="shortcut-table">
@@ -601,14 +1114,18 @@ export const SettingsModal: React.FC = () => {
             {settingsTab === 'about' && (
               <div className="settings-pane-stack">
                 <section className="settings-section" style={{ fontSize: 12.5 }}>
-                  <div className="settings-section-title">关于版本与连接节点</div>
+                  <div className="settings-section-title">{t('settings.aboutTitle')}</div>
                   <div className="shortcut-table">
                     <div className="shortcut-row">
-                      <span style={{ color: 'var(--text-muted)' }}>桌面端版本</span>
+                      <span style={{ color: 'var(--text-muted)' }}>
+                        {t('settings.aboutVersion')}
+                      </span>
                       <span className="mono">{appInfo?.version || '0.1.0'}</span>
                     </div>
                     <div className="shortcut-row">
-                      <span style={{ color: 'var(--text-muted)' }}>运行环境</span>
+                      <span style={{ color: 'var(--text-muted)' }}>
+                        {t('settings.aboutRuntime')}
+                      </span>
                       <span className="mono">
                         {appInfo
                           ? `Electron ${appInfo.electronVersion} (${appInfo.platform})`
@@ -617,7 +1134,9 @@ export const SettingsModal: React.FC = () => {
                     </div>
                     {serverInfo && (
                       <div className="shortcut-row">
-                        <span style={{ color: 'var(--text-muted)' }}>当前节点</span>
+                        <span style={{ color: 'var(--text-muted)' }}>
+                          {t('settings.aboutNode')}
+                        </span>
                         <span className="mono">
                           {serverInfo.hostname} · API {serverInfo.version}
                         </span>
@@ -627,11 +1146,11 @@ export const SettingsModal: React.FC = () => {
                 </section>
 
                 <section className="settings-section" style={{ fontSize: 12.5, lineHeight: 1.6 }}>
-                  <div className="settings-section-title">与 tmux 原生双向协同说明</div>
+                  <div className="settings-section-title">
+                    {t('settings.aboutTmuxTitle')}
+                  </div>
                   <div style={{ color: 'var(--text-secondary)' }}>
-                    AgentSec Desktop 通过本机守护进程（<code>127.0.0.1:17830</code>）与现有{' '}
-                    <code>tmux</code> 会话实时同步同一份 <code>agy</code> / <code>claude</code> /{' '}
-                    <code>codex</code> 对话流与队列状态，无需重启或二选一，两边可同时打开随时互切。
+                    {t('settings.aboutTmuxDesc')}
                   </div>
                 </section>
               </div>

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FileCode2, MessageSquarePlus } from 'lucide-react';
+import { useI18n } from '../i18n';
 import { buildCommentAnchor, getDomRangeTextOffsets } from '../review/anchoring';
 import {
   applyCssReviewHighlights,
@@ -46,6 +47,7 @@ export const GitDiffView: React.FC<GitDiffViewProps> = ({
   sessionName,
   gitDiff,
 }) => {
+  const { t } = useI18n();
   const { sendMessage, uploadAttachment } = useWorkbenchStore();
   const drafts = useReviewStore((s) => s.drafts);
   const focusedItemId = useReviewStore((s) => s.focusedItemId);
@@ -142,7 +144,7 @@ export const GitDiffView: React.FC<GitDiffViewProps> = ({
   if (!activeFile) {
     return (
       <div className="scroll-pane" style={{ color: 'var(--text-muted)', textAlign: 'center' }}>
-        当前工作区暂无未提交的 Git Diff。
+        {t('diff.empty')}
       </div>
     );
   }
@@ -222,7 +224,7 @@ export const GitDiffView: React.FC<GitDiffViewProps> = ({
     <div className="diff-layout">
       <div className="diff-file-list">
         <div className="group-heading">
-          <span>改动文件 ({files.length})</span>
+          <span>{t('diff.changedFiles', { count: files.length })}</span>
         </div>
         {files.map((f) => (
           <button
@@ -268,7 +270,7 @@ export const GitDiffView: React.FC<GitDiffViewProps> = ({
             {activeFile.path}
           </span>
           <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-            划选任意代码片段或点击行尾按钮添加批注
+            {t('diff.hint')}
           </span>
         </div>
 
@@ -294,7 +296,7 @@ export const GitDiffView: React.FC<GitDiffViewProps> = ({
                 <button
                   type="button"
                   className="diff-line-annotate-btn"
-                  title="批注此行"
+                  title={t('diff.annotateLineTitle')}
                   onClick={(e) => handleQuickLineAnnotate(e, idx, line)}
                 >
                   <MessageSquarePlus size={11} />
@@ -341,7 +343,10 @@ export const GitDiffView: React.FC<GitDiffViewProps> = ({
         }}
         onAskImmediately={(anchor) => {
           void sendMessage(
-            `关于 \`${activeFile.path}\` 代码段 \`${anchor.quote.exact}\`：`,
+            t('diff.askImmediatelyPrompt', {
+              path: activeFile.path,
+              quote: anchor.quote.exact,
+            }),
           );
         }}
         onUploadAttachment={(req) => uploadAttachment(req)}

@@ -7,9 +7,11 @@ import {
   Settings,
   Sun,
 } from 'lucide-react';
+import { useI18n } from '../i18n';
 import { useWorkbenchStore } from '../store/workbenchStore';
 
 export const ServerRail: React.FC = () => {
+  const { t } = useI18n();
   const {
     servers,
     serverOrder,
@@ -35,12 +37,12 @@ export const ServerRail: React.FC = () => {
   }, 0);
 
   return (
-    <aside className="server-rail" aria-label="服务器列表">
+    <aside className="server-rail" aria-label={t('rail.ariaLabel')}>
       <button
         type="button"
         className={`rail-btn ${activeServerId === 'all' ? 'active' : ''}`}
-        title="All Servers（全局聚合视图）"
-        aria-label="All Servers"
+        title={t('rail.allServersTitle')}
+        aria-label={t('rail.allServersAria')}
         onClick={() => selectServer('all')}
       >
         <Globe size={18} />
@@ -62,14 +64,18 @@ export const ServerRail: React.FC = () => {
               ? 'var(--amber)'
               : 'var(--red)';
         const initials = entry.profile.name.slice(0, 2).toUpperCase();
+        const connLabel = t(`conn.${entry.connectionStatus}`);
 
         return (
           <button
             key={id}
             type="button"
             className={`rail-btn ${activeServerId === id ? 'active' : ''}`}
-            title={`${entry.profile.name} (${entry.connectionStatus})`}
-            aria-label={`服务器 ${entry.profile.name}`}
+            title={t('rail.serverTitle', {
+              name: entry.profile.name,
+              status: connLabel,
+            })}
+            aria-label={t('rail.serverAria', { name: entry.profile.name })}
             onClick={() => selectServer(id)}
           >
             <span className="mono" style={{ fontSize: 11.5, fontWeight: 700 }}>
@@ -84,8 +90,8 @@ export const ServerRail: React.FC = () => {
       <button
         type="button"
         className="rail-btn"
-        title="添加 / 导入 SSH 服务器"
-        aria-label="添加服务器"
+        title={t('rail.addServerTitle')}
+        aria-label={t('rail.addServerAria')}
         onClick={() => setAddServerModalOpen(true)}
       >
         <Plus size={18} />
@@ -98,10 +104,10 @@ export const ServerRail: React.FC = () => {
         className={`rail-btn ${memoryInsightsOpen ? 'active' : ''}`}
         title={
           memoryInsightsOpen
-            ? '关闭记忆与洞察中心'
-            : '记忆与洞察中心 (Memory v2 & Insights)'
+            ? t('rail.memoryCloseTitle')
+            : t('rail.memoryOpenTitle')
         }
-        aria-label="记忆与洞察"
+        aria-label={t('rail.memoryAria')}
         aria-pressed={memoryInsightsOpen}
         onClick={() =>
           memoryInsightsOpen
@@ -115,8 +121,8 @@ export const ServerRail: React.FC = () => {
       <button
         type="button"
         className="rail-btn"
-        title={theme === 'dark' ? '切换为浅色主题' : '切换为深色主题'}
-        aria-label="切换主题"
+        title={theme === 'dark' ? t('rail.switchLightTitle') : t('rail.switchDarkTitle')}
+        aria-label={t('rail.toggleThemeAria')}
         onClick={toggleTheme}
       >
         {theme === 'dark' ? <Sun size={17} /> : <Moon size={17} />}
@@ -125,8 +131,8 @@ export const ServerRail: React.FC = () => {
       <button
         type="button"
         className={`rail-btn ${settingsModalOpen ? 'active' : ''}`}
-        title={settingsModalOpen ? '关闭设置 (Ctrl/⌘ + ,)' : '设置 (Ctrl/⌘ + ,)'}
-        aria-label="设置"
+        title={settingsModalOpen ? t('rail.settingsCloseTitle') : t('rail.settingsOpenTitle')}
+        aria-label={t('rail.settingsAria')}
         aria-pressed={settingsModalOpen}
         onClick={() =>
           settingsModalOpen
