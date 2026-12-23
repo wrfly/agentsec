@@ -3560,6 +3560,62 @@ class TestWorkerSubtasksInspectorAndPolling(unittest.TestCase):
         self.assertTrue(insp_events)
         self.assertEqual(insp_events[-1]["payload"]["steps"][1]["status"], "done")
 
+    def test_symlink_safety_turns_parity_and_poller_cache_hygiene(self) -> None:
+        # 1. Symlink escape & broken symlink inside Claude subagents dir must be safely ignored
+        outside = self.root / "secret.jsonl"
+        outside.write_text('{"secret":true}\n', encoding="utf-8")
+        disk_sub_dir = self.claude_dir / "projects" / "repo" / self.claude_sid / "subagents"
+        (disk_sub_dir / "agent-escape.jsonl").symlink_to(outside)
+        (disk_sub_dir / "agent-broken.jsonl").symlink_to(self.root / "does-not-exist.jsonl")
+        (disk_sub_dir / "agent-dir.jsonl").mkdir(exist_ok=True)
+
+        # Both /inspector AND /turns must include valid disk99 and exclude symlink/dir entries
+        code, _, c_insp = _http_req(f"{self.base}/api/sessions/w-claude/inspector", token=self.token)
+        self.assertEqual(code, 200)
+        insp_ids = {s["id"] for s in c_insp["subtasks"]}
+        self.assertIn("disk99", insp_ids)
+        self.assertNotIn("escape", insp_ids)
+        self.assertNotIn("broken", insp_ids)
+        self.assertNotIn("dir", insp_ids)
+
+        code, _, c_turns = _http_req(f"{self.base}/api/sessions/w-claude/turns", token=self.token)
+        self.assertEqual(code, 200)
+        turns_ids = {s["id"] for s in c_turns["live_subtasks"]}
+        self.assertEqual(turns_ids, insp_ids)
+
+        # 2. Symlink task.md escaping worker dir must NOT be read as steps
+        wdir = self.home / "workers" / "w-child"
+        wdir.mkdir(parents=True, exist_ok=True)
+        outside_task = self.root / "outside_task.md"
+        outside_task.write_text("- [ ] leaked secret step\n", encoding="utf-8")
+        (wdir / "task.md").symlink_to(outside_task)
+        code, _, ch_insp = _http_req(f"{self.base}/api/sessions/w-child/inspector", token=self.token)
+        self.assertEqual(code, 200)
+        self.assertEqual(ch_insp["steps"], [])
+
+        # Replace symlink with normal local task.md -> parsed properly
+        (wdir / "task.md").unlink()
+        (wdir / "task.md").write_text("- [x] Done step\n- [ ] Pending step\n", encoding="utf-8")
+        code, _, ch_insp2 = _http_req(f"{self.base}/api/sessions/w-child/inspector", token=self.token)
+        self.assertEqual(code, 200)
+        self.assertEqual(
+            [(s["title"], s["status"]) for s in ch_insp2["steps"]],
+            [("Done step", "done"), ("Pending step", "pending")],
+        )
+
+        # 3. Poller must prune stale deleted sessions from _last_inspector_sigs & _last_subtask_counts
+        self.daemon._last_inspector_sigs["deleted-worker"] = "deadbeef"
+        self.daemon._last_subtask_counts["deleted-worker"] = (3, 1)
+        with self.daemon._ws_lock:
+            self.daemon._event_clients.append(object())  # type: ignore[arg-type]
+        try:
+            self.daemon._poll_once({})
+        finally:
+            with self.daemon._ws_lock:
+                self.daemon._event_clients.clear()
+        self.assertNotIn("deleted-worker", self.daemon._last_inspector_sigs)
+        self.assertNotIn("deleted-worker", self.daemon._last_subtask_counts)
+
 
 if __name__ == "__main__":
     unittest.main()

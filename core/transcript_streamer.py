@@ -94,7 +94,7 @@ _AGY_CONV_ID_RE = re.compile(
     r'["\']?(?:conversationId|conversation_id)["\']?\s*[:=]\s*["\']?([A-Za-z0-9_.:/-]+)["\']?'
 )
 _AGY_INTERNAL_WATCH_RE = re.compile(
-    r"(?:^|[\s/\"'&;|(])agentsec['\"]?\s+watch(?:\s|$|['\"&;|)])"
+    r"^\s*(?:(?:nohup|env|exec)\s+)*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*['\"]?(?:[^\s'\"&;|()]*/)?agentsec['\"]?\s+watch(?:\s+[^\s&;|()<>`]+)*\s*(?:(?:[0-9]*>>?|<)\s*[^\s&;|()<>`]+\s*)*&?\s*$"
 )
 _CLAUDE_TASK_NOTIF_ID_RE = re.compile(r"<task-id>([^<]+)</task-id>")
 _CLAUDE_TASK_NOTIF_STATUS_RE = re.compile(r"<status>([^<]+)</status>")
@@ -468,11 +468,22 @@ def _upsert_subtask(
         "timestamp": timestamp,
     }
     state.live_subtasks.append(entry)
-    # Keep bounded history while preserving indices
+    # Keep bounded history while preserving indices and all registered aliases
     if len(state.live_subtasks) > 60:
-        state.live_subtasks = state.live_subtasks[-50:]
-        state.subtask_index_by_id = {
-            item["id"]: i for i, item in enumerate(state.live_subtasks)
+        drop = len(state.live_subtasks) - 50
+        state.live_subtasks = state.live_subtasks[drop:]
+        shifted: dict[str, int] = {}
+        for alias_k, old_idx in state.subtask_index_by_id.items():
+            new_idx = old_idx - drop
+            if 0 <= new_idx < len(state.live_subtasks):
+                shifted[alias_k] = new_idx
+        for i, item in enumerate(state.live_subtasks):
+            shifted[item["id"]] = i
+        state.subtask_index_by_id = shifted
+        state.subtask_id_by_call_id = {
+            cid: target
+            for cid, target in state.subtask_id_by_call_id.items()
+            if target in state.subtask_index_by_id
         }
     else:
         state.subtask_index_by_id[sid] = len(state.live_subtasks) - 1
@@ -1237,6 +1248,21 @@ class TranscriptStreamer:
                     same_stream = state.ino == st.st_ino and st.st_size >= state.offset
                 except OSError:
                     same_stream = False
+                if same_stream and st.st_size == state.offset:
+                    total_turns = (
+                        len(state.turns)
+                        if include_system
+                        else sum(1 for t in state.turns if t["role"] != "system")
+                    )
+                    return {
+                        "source": src,
+                        "path": str(real_path),
+                        "offset": state.offset,
+                        "total_turns": total_turns,
+                        "turns": [],
+                        "live_steps": list(state.live_steps),
+                        "live_subtasks": _clean_subtasks(state.live_subtasks),
+                    }
                 if same_stream:
                     before_fps = {t["turn_id"]: _turn_fingerprint(t) for t in state.turns}
 
@@ -1368,12 +1394,15 @@ class TranscriptStreamer:
 
             # Always track background task & subagent completion notifications regardless of round state
             inner_sys = _extract_agy_system_inner(raw_content)
+            fin_tid = ""
             tm_fin = _AGY_TASK_FINISHED_RE.search(inner_sys)
             if tm_fin:
                 fin_tid = tm_fin.group(1).strip()
-                is_err = bool(
-                    re.search(r"Command exited with code [1-9]\d*", inner_sys)
-                    or re.search(r"\bFAILED\b", inner_sys)
+                exited_zero = bool(re.search(r"Command exited with code 0\b", inner_sys))
+                exited_nonzero = bool(re.search(r"Command exited with code [1-9]\d*\b", inner_sys))
+                is_err = exited_nonzero or (
+                    not exited_zero
+                    and bool(re.search(r"(?:^|\n)\s*(?:Status:\s*FAILED|Error:|Task failed\b)", inner_sys, re.I))
                 )
                 _update_subtask_status(
                     state,
@@ -1384,13 +1413,14 @@ class TranscriptStreamer:
             sm_sender = _AGY_SENDER_RE.search(inner_sys)
             if sm_sender:
                 sender_id = sm_sender.group(1).strip()
-                is_err = bool(re.search(r"Command exited with code [1-9]\d*", inner_sys))
-                _update_subtask_status(
-                    state,
-                    sender_id,
-                    "error" if is_err else "done",
-                    timestamp=ts,
-                )
+                if sender_id and sender_id != fin_tid:
+                    is_err = bool(re.search(r"Command exited with code [1-9]\d*\b", inner_sys))
+                    _update_subtask_status(
+                        state,
+                        sender_id,
+                        "error" if is_err else "done",
+                        timestamp=ts,
+                    )
 
             sm_kind, sm_label = _classify_agy_system_message(raw_content)
             if sm_kind == "desktop_user" and sm_label:
@@ -1703,6 +1733,13 @@ class TranscriptStreamer:
 
             # Reconcile invoke_subagent conversationId / sync completion & background run_command tasks
             if call_id and call_id in state.subtask_id_by_call_id:
+                mapped_id = state.subtask_id_by_call_id[call_id]
+                mapped_idx = state.subtask_index_by_id.get(mapped_id)
+                mapped_kind = (
+                    str(state.live_subtasks[mapped_idx].get("kind") or "")
+                    if mapped_idx is not None and 0 <= mapped_idx < len(state.live_subtasks)
+                    else ""
+                )
                 conv_m = _AGY_CONV_ID_RE.search(out_text)
                 if conv_m:
                     _alias_subtask_id(state, call_id, conv_m.group(1).strip())
@@ -1710,7 +1747,7 @@ class TranscriptStreamer:
                         _update_subtask_status(state, call_id, "error", detail=_truncate_preview(out_text, 160), timestamp=ts)
                 elif is_error:
                     _update_subtask_status(state, call_id, "error", detail=_truncate_preview(out_text, 160), timestamp=ts)
-                elif status in ("DONE", "COMPLETED") and "background" not in out_text.lower():
+                elif mapped_kind != "swarm" and status in ("DONE", "COMPLETED") and "background" not in out_text.lower():
                     _update_subtask_status(state, call_id, "done", detail=_truncate_preview(out_text, 160), timestamp=ts)
 
             bg_m = _AGY_BG_TASK_ID_RE.search(out_text)
@@ -1818,7 +1855,15 @@ class TranscriptStreamer:
             # Handle async subagent / background task / monitor results & sync tool_result resolution
             tu_result = entry.get("toolUseResult")
             async_resolved_calls: set[str] = set()
-            first_tu_id = str(tool_results[0].get("tool_use_id") or "") if tool_results else ""
+            first_tu_id = ""
+            if tool_results:
+                for tr in tool_results:
+                    cand = str(tr.get("tool_use_id") or "")
+                    if cand and cand in state.subtask_id_by_call_id:
+                        first_tu_id = cand
+                        break
+                if not first_tu_id:
+                    first_tu_id = str(tool_results[0].get("tool_use_id") or "")
             if isinstance(tu_result, dict):
                 if tu_result.get("isAsync") and tu_result.get("agentId"):
                     aid = str(tu_result["agentId"]).strip()

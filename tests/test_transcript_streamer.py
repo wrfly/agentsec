@@ -1503,6 +1503,149 @@ class TestMultiEngineStepsAndSubtasks(unittest.TestCase):
         self.assertEqual(res["live_subtasks"][0]["title"], "Diff Reviewer")
         self.assertEqual(res["live_subtasks"][0]["status"], "done")
 
+    def test_watch_filter_precision_swarm_lifecycle_and_exit_zero_failed_stdout(self):
+        conv = "agy-edge-conv-2"
+        tpath = self.root / "agy" / "brain" / conv / ".system_generated" / "logs" / "transcript.jsonl"
+        _write_jsonl(tpath, [
+            {
+                "step_index": 0,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-23T12:10:00Z",
+                "content": "Running grep and swarm.",
+                "tool_calls": [
+                    {
+                        "id": "tc-watch-env",
+                        "name": "run_command",
+                        "args": {
+                            "CommandLine": "AGENTSEC_HOME=/tmp/x /usr/local/bin/agentsec watch --timeout 60",
+                            "toolSummary": "Arm watch",
+                        },
+                    },
+                    {
+                        "id": "tc-grep-watch",
+                        "name": "run_command",
+                        "args": {
+                            "CommandLine": 'grep -rn "agentsec watch" core/',
+                            "toolSummary": "Grep watch usages",
+                        },
+                    },
+                    {
+                        "id": "tc-swarm-add",
+                        "name": "swarm",
+                        "args": {
+                            "action": "add",
+                            "name": "auditor",
+                            "brief": "Audit daemon poller",
+                        },
+                    },
+                ],
+            },
+            {
+                "step_index": 1,
+                "type": "GENERIC",
+                "tool_call_id": "tc-watch-env",
+                "status": "DONE",
+                "content": "Tool is running as a background task with task id: conv/task-w",
+            },
+            {
+                "step_index": 2,
+                "type": "GENERIC",
+                "tool_call_id": "tc-grep-watch",
+                "status": "DONE",
+                "content": "Tool is running as a background task with task id: conv/task-grep",
+            },
+            {
+                "step_index": 3,
+                "type": "GENERIC",
+                "tool_call_id": "tc-swarm-add",
+                "status": "DONE",
+                "content": "Added worker auditor to swarm.",
+            },
+        ])
+
+        res1 = self.streamer.read_turns("agy", conv)
+        by_t = {s["title"]: s for s in res1["live_subtasks"]}
+        self.assertNotIn("Arm watch", by_t)
+        # Normal command mentioning "agentsec watch" in args must NOT be filtered out
+        self.assertIn("Grep watch usages", by_t)
+        self.assertEqual(by_t["Grep watch usages"]["status"], "running")
+        # Swarm worker must remain running after immediate GENERIC ack
+        self.assertIn("auditor", by_t)
+        self.assertEqual(by_t["auditor"]["status"], "running")
+
+        # Idle delta fast-path returns no turns while preserving subtasks
+        idle = self.streamer.read_delta_turns("agy", conv)
+        self.assertEqual(idle["turns"], [])
+        self.assertEqual(len(idle["live_subtasks"]), 2)
+
+        # Finish grep with exit code 0 even though stdout contains the word "FAILED", and kill swarm worker
+        with open(tpath, "a", encoding="utf-8") as fh:
+            for item in [
+                {
+                    "step_index": 4,
+                    "type": "SYSTEM_MESSAGE",
+                    "created_at": "2026-12-23T12:10:20Z",
+                    "content": (
+                        '<SYSTEM_MESSAGE>[Message] sender=conv/task-grep content=Task id "conv/task-grep" '
+                        "finished with result:\nCommand exited with code 0.\n0 FAILED tests</SYSTEM_MESSAGE>"
+                    ),
+                },
+                {
+                    "step_index": 5,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-23T12:10:25Z",
+                    "content": "Stopping swarm worker.",
+                    "tool_calls": [
+                        {"id": "tc-swarm-kill", "name": "swarm", "args": {"action": "kill", "name": "auditor"}}
+                    ],
+                },
+            ]:
+                fh.write(json.dumps(item, ensure_ascii=False) + "\n")
+
+        res2 = self.streamer.read_turns("agy", conv)
+        by_t2 = {s["title"]: s for s in res2["live_subtasks"]}
+        self.assertEqual(by_t2["Grep watch usages"]["status"], "done")
+        self.assertEqual(by_t2["auditor"]["status"], "done")
+
+    def test_subtask_eviction_preserves_aliases_after_60_items(self):
+        conv = "agy-evict-conv-3"
+        tpath = self.root / "agy" / "brain" / conv / ".system_generated" / "logs" / "transcript.jsonl"
+        entries = []
+        step = 0
+        for i in range(65):
+            entries.append({
+                "step_index": step,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-23T12:20:00Z",
+                "content": f"Launch {i}",
+                "tool_calls": [{
+                    "id": f"tc-sub-{i}",
+                    "name": "invoke_subagent",
+                    "args": {"TypeName": "research", "Role": f"Worker {i}", "Prompt": "check"},
+                }],
+            })
+            step += 1
+            entries.append({
+                "step_index": step,
+                "type": "GENERIC",
+                "tool_call_id": f"tc-sub-{i}",
+                "status": "DONE",
+                "content": json.dumps({"conversationId": f"conv-alias-{i}"}),
+            })
+            step += 1
+        # Complete the 64th subagent via its aliased conversationId AFTER eviction happened at >60
+        entries.append({
+            "step_index": step,
+            "type": "SYSTEM_MESSAGE",
+            "created_at": "2026-12-23T12:25:00Z",
+            "content": "<SYSTEM_MESSAGE>[Message] sender=conv-alias-63 content=Finished</SYSTEM_MESSAGE>",
+        })
+        _write_jsonl(tpath, entries)
+        res = self.streamer.read_turns("agy", conv)
+        self.assertLessEqual(len(res["live_subtasks"]), 60)
+        by_t = {s["title"]: s for s in res["live_subtasks"]}
+        self.assertEqual(by_t["Worker 63"]["status"], "done")
+
 
 if __name__ == "__main__":
     unittest.main()

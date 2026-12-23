@@ -6,6 +6,7 @@ import { StreamView } from '../src/components/StreamView';
 import { useI18nStore } from '../src/i18n';
 import { useReviewStore } from '../src/review/reviewStore';
 import {
+  getInitialSendShortcut,
   SEND_SHORTCUT_STORAGE_KEY,
   useWorkbenchStore,
 } from '../src/store/workbenchStore';
@@ -314,5 +315,64 @@ describe('Configurable Send Shortcut (Default Enter + IME Guard) & Worker Sub-Ta
     const groupBlock = screen.getByTestId('tool-group-block');
     expect(groupBlock).toHaveTextContent('含 1 个子任务');
     expect(groupBlock).toHaveTextContent('invoke_subagent: Codebase Researcher (research)');
+  });
+
+  it('falls back to enter on invalid localStorage send_shortcut and renders delegated sub-workers cleanly across project/server/status groupings', async () => {
+    localStorage.setItem(SEND_SHORTCUT_STORAGE_KEY, 'invalid_mode_xyz');
+    expect(getInitialSendShortcut()).toBe('enter');
+    localStorage.setItem(SEND_SHORTCUT_STORAGE_KEY, 'mod_enter');
+    expect(getInitialSendShortcut()).toBe('mod_enter');
+    localStorage.removeItem(SEND_SHORTCUT_STORAGE_KEY);
+    expect(getInitialSendShortcut()).toBe('enter');
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: '并行战线总览' })).toBeInTheDocument();
+    });
+
+    const sidebar = screen.getByLabelText('项目与会话列表');
+
+    // 1. Project grouping: delegated child appears once, indented under parent
+    expect(
+      within(sidebar).getAllByRole('button', { name: /^as-tmux-cc-parser\b/ }),
+    ).toHaveLength(1);
+
+    // 2. Server grouping: delegated child appears once, still nested under parent
+    fireEvent.click(within(sidebar).getByRole('tab', { name: '服务器' }));
+    const serverChildCards = within(sidebar).getAllByRole('button', {
+      name: /^as-tmux-cc-parser\b/,
+    });
+    expect(serverChildCards).toHaveLength(1);
+    expect(serverChildCards[0]).toHaveClass('is-subtask');
+    expect(serverChildCards[0]).toHaveTextContent('为 as-tmux-core');
+
+    // 3. Status grouping: delegated child appears once with parent tag, click navigates cleanly, and group collapse/expand works
+    fireEvent.click(within(sidebar).getByRole('tab', { name: '状态' }));
+    const statusChildCards = within(sidebar).getAllByRole('button', {
+      name: /^as-tmux-cc-parser\b/,
+    });
+    expect(statusChildCards).toHaveLength(1);
+    expect(statusChildCards[0]).toHaveTextContent('为 as-tmux-core');
+
+    fireEvent.click(statusChildCards[0]);
+    await waitFor(() => {
+      expect(useWorkbenchStore.getState().activeSessionName).toBe('as-tmux-cc-parser');
+    });
+
+    // Collapse and re-expand the status group containing as-tmux-cc-parser
+    const runningGroup = sidebar.querySelector('[data-status-group="running"]') as HTMLElement;
+    expect(runningGroup).toBeTruthy();
+    const toggleBtn = within(runningGroup).getByRole('button', { expanded: true });
+    fireEvent.click(toggleBtn);
+    expect(within(sidebar).queryByRole('button', { name: /^as-tmux-cc-parser\b/ })).toBeNull();
+    fireEvent.click(
+      within(sidebar.querySelector('[data-status-group="running"]') as HTMLElement).getByRole(
+        'button',
+        { expanded: false },
+      ),
+    );
+    expect(
+      within(sidebar).getByRole('button', { name: /^as-tmux-cc-parser\b/ }),
+    ).toBeInTheDocument();
   });
 });
