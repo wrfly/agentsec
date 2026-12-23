@@ -317,6 +317,7 @@ export interface UploadedAttachment {
   id: string;
   filename: string;
   mime_type: string;
+  path?: string;
   url?: string;
   remote_path?: string;
   preview_data_url?: string;

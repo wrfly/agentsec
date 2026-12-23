@@ -1,0 +1,332 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import {
+  DaemonHttpError,
+  formatPtySnapshotChunk,
+  type DaemonClient,
+} from '../src/api/client';
+import { ComposerBar } from '../src/components/ComposerBar';
+import {
+  StreamView,
+  extractBlockImages,
+  formatTurnLocalTime,
+} from '../src/components/StreamView';
+import { TerminalDrawer } from '../src/components/TerminalDrawer';
+import { useReviewStore } from '../src/review/reviewStore';
+import {
+  reconcileOptimisticTurns,
+  sessionCacheKey,
+  useWorkbenchStore,
+} from '../src/store/workbenchStore';
+import type { Turn } from '../src/types/protocol';
+
+const fitCalls: number[] = [];
+const writtenChunks: string[] = [];
+
+vi.mock('@xterm/xterm', () => ({
+  Terminal: class MockTerminal {
+    cols = 110;
+    rows = 24;
+    loadAddon() {}
+    open() {}
+    write(chunk: string) {
+      writtenChunks.push(chunk);
+    }
+    onData() {
+      return { dispose() {} };
+    }
+    onResize() {
+      return { dispose() {} };
+    }
+    dispose() {}
+  },
+}));
+
+vi.mock('@xterm/addon-fit', () => ({
+  FitAddon: class MockFitAddon {
+    fit() {
+      fitCalls.push(Date.now());
+    }
+  },
+}));
+
+vi.mock('@xterm/addon-web-links', () => ({
+  WebLinksAddon: class MockWebLinksAddon {},
+}));
+
+vi.mock('@xterm/addon-webgl', () => ({
+  WebglAddon: class MockWebglAddon {
+    onContextLoss() {}
+    dispose() {}
+  },
+}));
+
+describe('Secretary Chat Persistence, Local Time, Image Lightbox, 3-Role Bubbles & PTY Drawer', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    fitCalls.length = 0;
+    writtenChunks.length = 0;
+    useReviewStore.getState().resetAll();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('formats UTC ISO timestamps into local time without UTC Z suffix and preserves date tooltips', () => {
+    const refNow = new Date(2026, 11, 23, 23, 30, 0); // Local 2026-12-23 23:30:00
+    const sameDayLocal = new Date(2026, 11, 23, 23, 16, 42);
+    const prevDayLocal = new Date(2026, 11, 22, 9, 5, 11);
+    const prevYearLocal = new Date(2025, 4, 9, 14, 20, 0);
+
+    const r1 = formatTurnLocalTime(sameDayLocal.toISOString(), refNow);
+    expect(r1.display).toBe('23:16:42');
+    expect(r1.full).toBe('2026-12-23 23:16:42');
+    expect(r1.display).not.toContain('Z');
+
+    const r2 = formatTurnLocalTime(prevDayLocal.toISOString(), refNow);
+    expect(r2.display).toBe('12-22 09:05');
+    expect(r2.full).toBe('2026-12-22 09:05:11');
+
+    const r3 = formatTurnLocalTime(prevYearLocal.toISOString(), refNow);
+    expect(r3.display).toBe('2025-05-09 14:20');
+
+    expect(formatTurnLocalTime('12:04:00', refNow).display).toBe('12:04:00');
+  });
+
+  it('extracts 附图： and [Attachments] image paths cleanly while keeping non-image attachments', () => {
+    const md1 =
+      '秘书永远放在最上面;\n\n附图：\n- `/home/mr/.gemini/antigravity-cli/brain/7e1f/.user_uploaded/uploaded_media_0.png`\n- `/home/mr/.gemini/antigravity-cli/brain/7e1f/.user_uploaded/uploaded_media_1.jpg`';
+    const parsed1 = extractBlockImages(md1);
+    expect(parsed1.cleanMarkdown).toBe('秘书永远放在最上面;');
+    expect(parsed1.imagePaths).toEqual([
+      '/home/mr/.gemini/antigravity-cli/brain/7e1f/.user_uploaded/uploaded_media_0.png',
+      '/home/mr/.gemini/antigravity-cli/brain/7e1f/.user_uploaded/uploaded_media_1.jpg',
+    ]);
+
+    const mdMixed =
+      '[Attachments]\n- /home/mr/.agentsec/attachments/2026-12/shot.webp\n- /home/mr/.agentsec/attachments/2026-12/spec.pdf';
+    const parsedMixed = extractBlockImages(mdMixed);
+    expect(parsedMixed.imagePaths).toEqual([
+      '/home/mr/.agentsec/attachments/2026-12/shot.webp',
+    ]);
+    expect(parsedMixed.cleanMarkdown).toContain('spec.pdf');
+    expect(parsedMixed.cleanMarkdown).not.toContain('shot.webp');
+  });
+
+  it('renders chat-style bubbles (user right, assistant left, tool group distinct), image thumbnails, lightbox & error fallback', async () => {
+    await useWorkbenchStore.getState().enterDemoMode();
+    const serverId = useWorkbenchStore.getState().selectedServerId;
+
+    const turns: Turn[] = [
+      {
+        turn_id: 'agy-step-675',
+        role: 'user',
+        timestamp: '2026-12-23T15:16:42Z',
+        blocks: [
+          {
+            block_index: 0,
+            type: 'markdown',
+            raw_markdown: '秘书永远放在最上面',
+          },
+          {
+            block_index: 1,
+            type: 'markdown',
+            raw_markdown:
+              '附图：\n- `/home/mr/.gemini/antigravity-cli/brain/7e1f/.user_uploaded/shot_ok.png`\n- `/home/mr/.gemini/antigravity-cli/brain/7e1f/.user_uploaded/shot_broken.png`',
+          },
+        ],
+      },
+      {
+        turn_id: 'agy-step-676',
+        role: 'assistant',
+        author: 'secretary',
+        timestamp: '2026-12-23T15:17:27Z',
+        blocks: [
+          {
+            block_index: 0,
+            type: 'tool_group',
+            raw_markdown: '[1 tool call: run_command]',
+            tool_calls: [
+              {
+                id: 'tc-1',
+                name: 'run_command',
+                summary: 'Inspect daemon state',
+                status: 'done',
+                output_preview: 'daemon: healthy on 127.0.0.1:17830',
+              },
+            ],
+          },
+          {
+            block_index: 1,
+            type: 'markdown',
+            raw_markdown: '已定位并修复消息投递与聊天样式。',
+          },
+        ],
+      },
+    ];
+
+    render(<StreamView serverId={serverId} sessionName="secretary" turns={turns} />);
+
+    // Raw ugly filesystem path text is gone; replaced by rounded thumbnail buttons
+    expect(screen.queryByText(/\.user_uploaded\/shot_ok\.png/)).not.toBeInTheDocument();
+    const okBtn = screen.getByRole('button', { name: '预览附图 shot_ok.png' });
+    const brokenBtn = screen.getByRole('button', { name: '预览附图 shot_broken.png' });
+    expect(okBtn).toBeInTheDocument();
+
+    // Chat alignment classes distinguish user (right), assistant (left), and tool group
+    expect(document.querySelector('.turn-row.user .turn-card.user')).not.toBeNull();
+    expect(document.querySelector('.turn-row.assistant .turn-card.assistant')).not.toBeNull();
+    const toolGroup = screen.getByTestId('tool-group-block');
+    expect(toolGroup).toHaveTextContent('执行工具（1 项）');
+
+    // Expand tool group -> renders tool output preview
+    fireEvent.click(within(toolGroup).getByRole('button', { name: /执行工具/ }));
+    expect(within(toolGroup).getByText(/daemon: healthy on 127\.0\.0\.1:17830/)).toBeInTheDocument();
+
+    // Click thumbnail -> opens full-screen lightbox; Escape closes it
+    fireEvent.click(okBtn);
+    const dialog = screen.getByRole('dialog', { name: '图片预览 shot_ok.png' });
+    expect(dialog).toBeInTheDocument();
+    act(() => {
+      fireEvent.keyDown(window, { key: 'Escape' });
+    });
+    expect(screen.queryByRole('dialog', { name: '图片预览 shot_ok.png' })).not.toBeInTheDocument();
+
+    // Simulate broken image load -> gracefully degrades to filename fallback chip
+    const brokenImg = within(brokenBtn).getByRole('img', { name: 'shot_broken.png' });
+    fireEvent.error(brokenImg);
+    expect(screen.getByTestId('chat-image-fallback')).toHaveTextContent('shot_broken.png');
+  });
+
+  it('keeps optimistic user messages visible across polls before transcript flush and deduplicates on arrival', () => {
+    const existingServerTurns: Turn[] = [
+      {
+        turn_id: 'agy-step-1',
+        role: 'assistant',
+        timestamp: '2026-12-23T15:00:00Z',
+        blocks: [{ block_index: 0, type: 'markdown', raw_markdown: '你好，我是秘书。' }],
+      },
+    ];
+    const nowMs = Date.now();
+    const optimisticTurn: Turn = {
+      turn_id: `optimistic-user-${nowMs}-1`,
+      role: 'user',
+      timestamp: new Date(nowMs).toISOString(),
+      blocks: [{ block_index: 0, type: 'markdown', raw_markdown: '新建提醒用自然语言描述' }],
+    };
+
+    // Poll before transcript.jsonl flushed -> optimistic turn MUST stay visible (never disappear!)
+    const beforeFlush = reconcileOptimisticTurns(
+      existingServerTurns,
+      [...existingServerTurns, optimisticTurn],
+      nowMs + 500,
+    );
+    expect(beforeFlush).toHaveLength(2);
+    expect(beforeFlush[1].turn_id).toBe(optimisticTurn.turn_id);
+
+    // Poll after transcript.jsonl flushed real agy-step-2 -> optimistic turn is cleanly replaced
+    const flushedServerTurns: Turn[] = [
+      ...existingServerTurns,
+      {
+        turn_id: 'agy-step-2',
+        role: 'user',
+        timestamp: new Date(nowMs + 200).toISOString(),
+        blocks: [{ block_index: 0, type: 'markdown', raw_markdown: '新建提醒用自然语言描述' }],
+      },
+    ];
+    const afterFlush = reconcileOptimisticTurns(
+      flushedServerTurns,
+      beforeFlush,
+      nowMs + 900,
+    );
+    expect(afterFlush).toHaveLength(2);
+    expect(afterFlush[1].turn_id).toBe('agy-step-2');
+  });
+
+  it('preserves user message on 409 terminal draft conflict and supports 1-click force send', async () => {
+    await useWorkbenchStore.getState().enterDemoMode();
+    const sid = useWorkbenchStore.getState().selectedServerId;
+    const key = sessionCacheKey(sid, 'secretary');
+
+    let calls = 0;
+    const sendSpy = vi
+      .spyOn(useWorkbenchStore.getState(), 'sendMessage')
+      .mockImplementation(async (text, _atts, opts) => {
+        calls += 1;
+        if (!opts?.force) {
+          throw new DaemonHttpError(409, '/api/sessions/secretary/send', '{"reason":"user_draft_present"}');
+        }
+        const cur = useWorkbenchStore.getState().turnsCache[key];
+        if (cur) {
+          useWorkbenchStore.setState({
+            turnsCache: {
+              ...useWorkbenchStore.getState().turnsCache,
+              [key]: {
+                ...cur,
+                turns: [
+                  ...cur.turns,
+                  {
+                    turn_id: 'forced-1',
+                    role: 'user',
+                    timestamp: new Date().toISOString(),
+                    blocks: [{ block_index: 0, type: 'markdown', raw_markdown: text }],
+                  },
+                ],
+              },
+            },
+          });
+        }
+      });
+
+    render(<ComposerBar sessionName="secretary" />);
+    const textarea = screen.getByPlaceholderText(/发消息给 secretary/) as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: '请汇总当前进展' } });
+    fireEvent.click(screen.getByRole('button', { name: /发送/ }));
+
+    // 409 conflict: text is preserved in input box and force-send alert appears
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/未发送的草稿/);
+    });
+    expect(textarea.value).toBe('请汇总当前进展');
+    expect(calls).toBe(1);
+
+    // Click "强制发送" -> sends with force: true and clears composer
+    fireEvent.click(screen.getByRole('button', { name: '强制发送' }));
+    await waitFor(() => {
+      expect(textarea.value).toBe('');
+    });
+    expect(sendSpy).toHaveBeenLastCalledWith('请汇总当前进展', [], { force: true });
+  });
+
+  it('normalizes PTY snapshot CRLF + clear/home and renders resizable Canvas-default TerminalDrawer', async () => {
+    const formatted = formatPtySnapshotChunk('● Ran gh run watch\n> \nGemini Neon (High)\n\n   ');
+    expect(formatted).toBe(
+      '\x1b[2J\x1b[3J\x1b[H● Ran gh run watch\r\n> \r\nGemini Neon (High)',
+    );
+
+    await useWorkbenchStore.getState().enterDemoMode();
+    const sid = useWorkbenchStore.getState().selectedServerId;
+
+    render(<TerminalDrawer serverId={sid} sessionName="rv-al802" mode="bottom" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('pty-conn-status')).toHaveTextContent('已连接');
+    });
+
+    // Defaults to CANVAS renderer (avoiding Electron Wayland WebGL2 black screen)
+    expect(screen.getByRole('button', { name: 'CANVAS' })).toBeInTheDocument();
+    expect(fitCalls.length).toBeGreaterThanOrEqual(1);
+
+    // Drag resize handle updates height & persists to localStorage
+    const handle = screen.getByRole('separator', { name: '拖拽调整终端高度' });
+    fireEvent.mouseDown(handle, { clientY: 500 });
+    fireEvent.mouseMove(window, { clientY: 420 });
+    fireEvent.mouseUp(window);
+    expect(localStorage.getItem('agentsec.desktop.terminal_height')).toBe('400');
+
+    // Verify client snapshot formatting integrates cleanly
+    const dummyClient: Partial<DaemonClient> = {};
+    expect(dummyClient).toBeDefined();
+  });
+});

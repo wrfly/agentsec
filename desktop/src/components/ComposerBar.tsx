@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { ImagePlus, Paperclip, Send, X } from 'lucide-react';
+import { AlertTriangle, ImagePlus, Paperclip, Send, X } from 'lucide-react';
 import { getDesktopBridge } from '../api/bridge';
+import { DaemonHttpError } from '../api/client';
 import { useWorkbenchStore } from '../store/workbenchStore';
 import type { UploadedAttachment } from '../types/protocol';
 import {
@@ -18,16 +19,23 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
   const [text, setText] = useState('');
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
   const [sending, setSending] = useState(false);
+  const [draftConflict, setDraftConflict] = useState(false);
 
-  const handleSend = async () => {
+  const handleSend = async (force = false) => {
     if (sending || (!text.trim() && attachments.length === 0)) return;
     setSending(true);
     try {
-      await sendMessage(text, attachments);
+      await sendMessage(text, attachments, force ? { force: true } : undefined);
       setText('');
       setAttachments([]);
+      setDraftConflict(false);
     } catch (err) {
-      showToast(`发送失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+      if (err instanceof DaemonHttpError && err.status === 409) {
+        setDraftConflict(true);
+        showToast('终端输入框中存在未发送草稿，请确认是否强制发送', 'error');
+      } else {
+        showToast(`发送失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+      }
     } finally {
       setSending(false);
     }
@@ -76,6 +84,46 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
       onDragOver={(e) => e.preventDefault()}
       onDrop={(e) => void handleDrop(e)}
     >
+      {draftConflict && (
+        <div
+          className="composer-draft-conflict"
+          role="alert"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+            padding: '6px 10px',
+            borderRadius: 7,
+            background: 'var(--amber-soft)',
+            border: '1px solid var(--amber)',
+            fontSize: 12,
+          }}
+        >
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <AlertTriangle size={13} style={{ color: 'var(--amber)', flexShrink: 0 }} />
+            <span>目标终端内有未发送的草稿，为避免误拼已暂缓注入。</span>
+          </span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={sending}
+              onClick={() => void handleSend(true)}
+            >
+              强制发送
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              onClick={() => setDraftConflict(false)}
+            >
+              取消
+            </button>
+          </span>
+        </div>
+      )}
+
       {attachments.length > 0 && (
         <div className="attachment-chips">
           {attachments.map((att) => (

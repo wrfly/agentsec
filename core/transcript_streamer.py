@@ -33,6 +33,7 @@ import os
 from pathlib import Path
 import re
 import selectors
+import stat
 import subprocess
 import threading
 import time
@@ -76,6 +77,10 @@ _AGY_FORWARDED_MSG_RE = re.compile(
     r"(?:（不是用户在你窗口里打的字）)?[：:]?\s*(.*)",
     re.S,
 )
+_AGY_DESKTOP_USER_MSG_RE = re.compile(
+    r"\[agentsec\]\s*用户从桌面端发来的消息[：:]\s*(.*)",
+    re.S,
+)
 _ATX_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 _FENCE_OPEN_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
 _REPORT_HEADER_RE = re.compile(r"^===\s+(\S+)\s+(.+?)\s*$")
@@ -85,6 +90,8 @@ DEFAULT_MAX_DIFF_BYTES = 512 * 1024        # 512 KiB total diff cap
 DEFAULT_MAX_FILE_DIFF_BYTES = 128 * 1024   # 128 KiB per-file patch cap
 DEFAULT_MAX_DIFF_FILES = 200
 DEFAULT_MAX_READ_BYTES = 1024 * 1024       # 1 MiB safe file read cap
+DEFAULT_MAX_IMAGE_BYTES = 25 * 1024 * 1024  # 25 MiB safe image preview cap
+ALLOWED_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
 DEFAULT_GIT_TIMEOUT_SECS = 10.0
 _MAX_GIT_STDERR_BYTES = 64 * 1024          # 64 KiB captured stderr cap (excess drained)
 _SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._:@-]+$")
@@ -567,6 +574,13 @@ def _classify_agy_system_message(raw_content: str) -> tuple[str, str]:
 
     # Strip trailing `Log: file:///...` lines from background task notifications
     cleaned_inner = re.sub(r"\n+Log:\s*file://\S+\s*$", "", inner.replace("\r\n", "\n")).strip()
+
+    # 0. Direct user message delivered via AgentSec Desktop event queue
+    dm = _AGY_DESKTOP_USER_MSG_RE.search(cleaned_inner)
+    if dm:
+        body = dm.group(1).strip()
+        if body:
+            return "desktop_user", body
 
     # 1. Forwarded message from secretary / delegating worker (`agentsec send`)
     fm = _AGY_FORWARDED_MSG_RE.search(cleaned_inner)
@@ -1165,11 +1179,26 @@ class TranscriptStreamer:
             if not raw_content:
                 return
 
+            sm_kind, sm_label = _classify_agy_system_message(raw_content)
+            if sm_kind == "desktop_user" and sm_label:
+                state.agy_bg_pending_turn = None
+                state.agy_bg_promoted = False
+                state.agy_round_kind = "user"
+                state.agy_user_round_done = False
+                blocks, heading = split_markdown_blocks(sm_label)
+                turn_id = f"agy-step-{step_key}"
+                state.turns.append({
+                    "turn_id": turn_id,
+                    "role": "user",
+                    "timestamp": ts,
+                    "blocks": blocks,
+                })
+                state.heading_by_turn[turn_id] = heading
+                return
+
             # Hook / subagent notifications injected during an active user turn: never dump into stream.
             if state.agy_round_kind == "user" and not state.agy_user_round_done:
                 return
-
-            sm_kind, sm_label = _classify_agy_system_message(raw_content)
             if state.agy_round_kind != "background" or state.agy_bg_round_done:
                 state.agy_round_kind = "background"
                 state.agy_bg_round_done = False
@@ -1957,6 +1986,19 @@ def parse_unified_diff(
     return files, any_truncated
 
 
+def detect_image_magic_mime(header: bytes) -> Optional[str]:
+    """Verify raster image magic bytes and return the canonical MIME type, or None."""
+    if header.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if header.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if header.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
 # ---------- SessionInspector ----------
 
 
@@ -2013,6 +2055,76 @@ class SessionInspector:
             "truncated": truncated,
             "line_count": len(text.splitlines()),
             "mtime": mtime_iso,
+        }
+
+    def read_safe_image(
+        self,
+        path: str | Path,
+        allowed_roots: Sequence[str | Path],
+        *,
+        max_bytes: int = DEFAULT_MAX_IMAGE_BYTES,
+    ) -> dict[str, Any]:
+        """Safely read a whitelisted raster image file (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`).
+
+        Strictly rejects `..` traversal segments, symlinks, non-image extensions, credential
+        directories/filenames, oversized files, and payloads whose magic bytes do not match a
+        supported raster image format.
+        """
+        raw = str(path or "").strip()
+        if not raw or "\x00" in raw:
+            raise PathAccessError("empty or invalid image path")
+
+        expanded = Path(os.path.expanduser(raw))
+        if ".." in expanded.parts:
+            raise PathAccessError(f"path traversal '..' is forbidden: {path}")
+        ext = expanded.suffix.lower()
+        if ext not in ALLOWED_IMAGE_EXTENSIONS:
+            raise PathAccessError(f"unsupported image extension: {ext!r}")
+        try:
+            if expanded.is_symlink():
+                raise PathAccessError(f"symlink image path is forbidden: {path}")
+        except OSError as exc:
+            raise PathAccessError(f"unable to stat image path: {path}") from exc
+
+        real_path = validate_safe_file_path(expanded, allowed_roots)
+        if real_path.suffix.lower() not in ALLOWED_IMAGE_EXTENSIONS:
+            raise PathAccessError(f"unsupported resolved image extension: {real_path.suffix!r}")
+
+        limit = max(1024, int(max_bytes))
+        open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(str(real_path), open_flags)
+        except FileNotFoundError:
+            raise
+        except OSError as exc:
+            raise PathAccessError(f"unable to safely open image file: {path}") from exc
+
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise PathAccessError(f"not a regular image file: {real_path}")
+            if st.st_size <= 0:
+                raise PathAccessError(f"empty image file: {real_path}")
+            if st.st_size > limit:
+                raise PathAccessError(f"image exceeds size limit ({st.st_size} > {limit} bytes)")
+            with os.fdopen(os.dup(fd), "rb") as fh:
+                data = fh.read(limit + 1)
+        finally:
+            os.close(fd)
+
+        if len(data) > limit:
+            raise PathAccessError(f"image exceeds size limit ({len(data)} > {limit} bytes)")
+
+        mime_type = detect_image_magic_mime(data[:16])
+        if mime_type is None:
+            raise PathAccessError("file content is not a valid raster image")
+
+        return {
+            "path": str(real_path),
+            "name": real_path.name,
+            "size": len(data),
+            "mime_type": mime_type,
+            "data": data,
         }
 
     def get_git_diff(
