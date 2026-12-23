@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Copy, MessageSquarePlus, Paperclip, Send, X } from 'lucide-react';
+import { MessageSquarePlus, Paperclip, X } from 'lucide-react';
 import { getDesktopBridge } from '../api/bridge';
 import type { CommentAnchor, UploadedAttachment } from '../types/protocol';
 import {
@@ -21,7 +21,7 @@ interface SelectionAnnotationOverlayProps {
     comment: string,
     attachments: UploadedAttachment[],
   ) => void;
-  onAskImmediately: (anchor: CommentAnchor) => void;
+  onAskImmediately?: (anchor: CommentAnchor) => void;
   onUploadAttachment: (req: {
     filename: string;
     mime_type: string;
@@ -33,7 +33,6 @@ export const SelectionAnnotationOverlay: React.FC<SelectionAnnotationOverlayProp
   pending,
   onDismiss,
   onAddAnnotation,
-  onAskImmediately,
   onUploadAttachment,
 }) => {
   const [composing, setComposing] = useState(false);
@@ -58,16 +57,24 @@ export const SelectionAnnotationOverlay: React.FC<SelectionAnnotationOverlayProp
         onDismiss();
       }
     };
+    const onViewportChange = () => {
+      onDismiss();
+    };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('scroll', onViewportChange, { capture: true, passive: true });
+    window.addEventListener('resize', onViewportChange, { passive: true });
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('scroll', onViewportChange, { capture: true });
+      window.removeEventListener('resize', onViewportChange);
+    };
   }, [pending, composing, onDismiss]);
 
   if (!pending) return null;
 
-  const left = Math.max(
-    16,
-    Math.min(pending.rect.left, (typeof window !== 'undefined' ? window.innerWidth : 1200) - 340),
-  );
+  const viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1200;
+  const maxRightOffset = composing ? 380 : 120;
+  const left = Math.max(16, Math.min(pending.rect.left, viewportWidth - maxRightOffset));
   const top = Math.max(54, pending.rect.top - (composing ? 170 : 44));
 
   const handleSave = () => {
@@ -119,35 +126,14 @@ export const SelectionAnnotationOverlay: React.FC<SelectionAnnotationOverlayProp
         <button
           type="button"
           className="btn btn-primary btn-sm"
+          title="批注 (C)"
           onClick={() => {
             setComposing(true);
             setTimeout(() => textareaRef.current?.focus(), 10);
           }}
         >
           <MessageSquarePlus size={13} />
-          <span>+ 批注 (C)</span>
-        </button>
-        <button
-          type="button"
-          className="btn btn-sm"
-          onClick={() => {
-            onAskImmediately(pending.anchor);
-            onDismiss();
-          }}
-        >
-          <Send size={12} />
-          <span>立即单问</span>
-        </button>
-        <button
-          type="button"
-          className="btn btn-ghost btn-sm"
-          onClick={() => {
-            void getDesktopBridge().writeClipboardText(`> ${pending.anchor.quote.exact}`);
-            onDismiss();
-          }}
-        >
-          <Copy size={12} />
-          <span>复制引用</span>
+          <span>批注</span>
         </button>
       </div>
     );

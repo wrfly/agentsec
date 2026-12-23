@@ -10,6 +10,8 @@ import type {
   MemoryItemContentResponse,
   MemoryListResponse,
   MemoryQueryParams,
+  EngineModelCatalog,
+  ModelsCatalogResponse,
   ReminderItem,
   ReviewDraft,
   ReviewSubmitPayload,
@@ -1094,6 +1096,100 @@ export class MockServerAdapter implements DaemonClient {
     return structuredClone(this.data.state);
   }
 
+  async getModels(opts?: {
+    engine?: string;
+    refresh?: boolean;
+  }): Promise<ModelsCatalogResponse> {
+    const allEngines: Record<string, EngineModelCatalog> = {
+      agy: {
+        engine: 'agy',
+        installed: true,
+        source: 'cli',
+        default_model: 'gemini-4-neon-high',
+        models: [
+          { id: 'gemini-4-neon-high', label: 'Gemini Neon (High)', is_default: true },
+          { id: 'gemini-4-neon-xhigh', label: 'Gemini Neon (XHigh)', is_default: false },
+          { id: 'gemini-4-neon-medium', label: 'Gemini Neon (Medium)', is_default: false },
+          { id: 'gemini-4-carbon-high', label: 'Gemini Carbon (High)', is_default: false },
+          { id: 'gemini-4-carbon-medium', label: 'Gemini Carbon (Medium)', is_default: false },
+          { id: 'gemini-helium-high', label: 'Gemini Helium (High)', is_default: false },
+          { id: 'gemini-4-hydrogen-high', label: 'Gemini Hydrogen (High)', is_default: false },
+          {
+            id: 'gemini-pro-orchestrator-neon',
+            label: 'Orchestrator (Neon)',
+            is_default: false,
+          },
+          { id: 'claude-sonnet-5-5-high', label: 'Claude Sonnet 5.5 (High)', is_default: false },
+          { id: 'default', label: '默认 (default)', is_default: false },
+        ],
+      },
+      claude: {
+        engine: 'claude',
+        installed: true,
+        source: 'cli_catalog',
+        default_model: 'claude-sonnet-5-5',
+        models: [
+          { id: 'opus', label: 'Claude Opus (Opus 5.5)', is_default: false },
+          { id: 'sonnet', label: 'Claude Sonnet (Sonnet 5.5)', is_default: false },
+          { id: 'haiku', label: 'Claude Haiku (Haiku 5.5)', is_default: false },
+          { id: 'fable', label: 'Claude Fable (Fable 5.2)', is_default: false },
+          { id: 'opusplan', label: 'Opus Plan Mode', is_default: false },
+          { id: 'claude-opus-5-5', label: 'Claude Opus 5.5', is_default: false },
+          { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5', is_default: true },
+          { id: 'claude-haiku-5-5', label: 'Claude Haiku 5.5', is_default: false },
+          { id: 'default', label: '默认 (default)', is_default: false },
+        ],
+      },
+      codex: {
+        engine: 'codex',
+        installed: true,
+        source: 'cache',
+        default_model: 'gpt-5.3-codex',
+        models: [
+          { id: 'gpt-5.3-codex', label: 'GPT-5.3 Codex', is_default: true },
+          { id: 'gpt-5.3-codex-high', label: 'GPT-5.3 Codex (High)', is_default: false },
+          { id: 'gpt-5.4', label: 'GPT-5.4', is_default: false },
+          { id: 'gpt-6.1-sol', label: 'GPT-6.1 Sol', is_default: false },
+          { id: 'o3', label: 'o3', is_default: false },
+          { id: 'default', label: '默认 (default)', is_default: false },
+        ],
+      },
+      cursor: {
+        engine: 'cursor',
+        installed: true,
+        source: 'cli',
+        default_model: 'gemini-4-neon[context=1m,reasoning_effort=high]',
+        models: [
+          { id: 'auto', label: 'Auto (default)', is_default: false },
+          {
+            id: 'gemini-4-neon[context=1m,reasoning_effort=high]',
+            label: 'Gemini 4 Neon (1M High)',
+            is_default: true,
+          },
+          { id: 'gemini-4-neon-high', label: 'Gemini Neon High', is_default: false },
+          { id: 'gemini-4-carbon-high', label: 'Gemini Carbon High', is_default: false },
+          { id: 'gpt-5.6-sol-high', label: 'GPT-5.6 Sol 1M High', is_default: false },
+          { id: 'gpt-6.2-sol-high', label: 'GPT-6.2 Sol High', is_default: false },
+          { id: 'composer-2.5', label: 'Composer 2.5', is_default: false },
+          { id: 'default', label: '默认 (default)', is_default: false },
+        ],
+      },
+    };
+    const eng = opts?.engine?.trim().toLowerCase();
+    if (eng) {
+      const hit = allEngines[eng];
+      if (!hit) {
+        throw new DaemonHttpError(400, '/api/models', `unsupported engine: ${eng}`);
+      }
+      return structuredClone({
+        ok: true,
+        engines: { [eng]: hit },
+        ...hit,
+      });
+    }
+    return structuredClone({ ok: true, engines: allEngines });
+  }
+
   async getSessionTurns(
     sessionName: string,
     opts?: { after?: string; limit?: number },
@@ -1249,7 +1345,8 @@ export class MockServerAdapter implements DaemonClient {
   async controlSession(
     sessionName: string,
     action: WorkerControlAction,
-  ): Promise<{ ok: boolean }> {
+    extra?: { model?: string; force?: boolean; note?: string },
+  ): Promise<{ ok: boolean; model?: string; raw_model?: string; via?: string }> {
     if (action === 'close') {
       this.data.state.sessions = this.data.state.sessions.filter(
         (s) => s.name !== sessionName,
@@ -1273,6 +1370,15 @@ export class MockServerAdapter implements DaemonClient {
         sess.status = 'running';
       } else if (action === 'interrupt') {
         sess.status = 'idle';
+      } else if (action === 'model' && extra?.model) {
+        const nextModel = extra.model.trim();
+        sess.model = nextModel;
+        const turns = this.data.turnsBySession[sessionName];
+        if (turns) {
+          turns.live_model = nextModel;
+        }
+        this.emit({ type: 'state.updated', payload: { state: structuredClone(this.data.state) } });
+        return { ok: true, model: nextModel, raw_model: nextModel, via: 'mock' };
       }
       this.emit({ type: 'state.updated', payload: { state: structuredClone(this.data.state) } });
     }

@@ -24,6 +24,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -1253,6 +1254,52 @@ class TestDaemonV1SendControlSpawnReviewsAndAttachments(unittest.TestCase):
             )
             self.assertEqual(code, 200, f"failed for {body}: {res}")
             self.assertTrue(res["ok"])
+
+        # Rejects empty / option-injection / shell-injection model names -> 400
+        for bad_model in ("", "--force", "-m", "opus;rm -rf /", "opus\nwhoami", "$(id)"):
+            code, _, _ = _http_req(
+                f"{self.base}/api/sessions/secretary/control",
+                method="POST",
+                token=self.token,
+                body={"action": "model", "model": bad_model},
+            )
+            self.assertEqual(code, 400, f"expected 400 for model={bad_model!r}")
+
+        # Secretary model switch works safely for agy secretary (writes agy_secretary_model & updates state)
+        cfg_path = self.home / "config.json"
+        orig_cfg = cfg_path.read_text(encoding="utf-8") if cfg_path.exists() else None
+        try:
+            cfg_path.write_text(json.dumps({"secretary_agent": "agy"}) + "\n", encoding="utf-8")
+            code, _, sec_res = _http_req(
+                f"{self.base}/api/sessions/secretary/control",
+                method="POST",
+                token=self.token,
+                body={"action": "model", "model": "gemini-4-carbon-high"},
+            )
+            self.assertEqual(code, 200, f"agy secretary model switch failed: {sec_res}")
+            self.assertTrue(sec_res["ok"])
+            self.assertEqual(sec_res["model"], "Gemini Carbon (High)")
+            saved_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved_cfg.get("agy_secretary_model"), "gemini-4-carbon-high")
+
+            # And works for claude secretary too (writes secretary_model & injects /model via tmux_cc)
+            cfg_path.write_text(json.dumps({"secretary_agent": "claude"}) + "\n", encoding="utf-8")
+            code, _, sec_claude_res = _http_req(
+                f"{self.base}/api/sessions/secretary/control",
+                method="POST",
+                token=self.token,
+                body={"action": "model", "model": "opus"},
+            )
+            self.assertEqual(code, 200, f"claude secretary model switch failed: {sec_claude_res}")
+            self.assertTrue(sec_claude_res["ok"])
+            self.assertEqual(sec_claude_res["model"], "opus")
+            saved_cfg2 = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved_cfg2.get("secretary_model"), "opus")
+        finally:
+            if orig_cfg is not None:
+                cfg_path.write_text(orig_cfg, encoding="utf-8")
+            elif cfg_path.exists():
+                cfg_path.unlink()
 
         # Spawn session
         code, _, sp = _http_req(
@@ -3053,6 +3100,240 @@ class TestDaemonV1SecretaryLiveAgyResolution(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(len(c_turns["turns"]), 2)
         self.assertIn("Claude 秘书你好", c_turns["turns"][0]["blocks"][0]["raw_markdown"])
+
+
+class TestDaemonModelsEndpointAndValidation(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.home = self.root / "agentsec_home"
+        self.home.mkdir(parents=True, exist_ok=True)
+        self.user_home = self.root / "user_home"
+        self.user_home.mkdir(parents=True, exist_ok=True)
+        self.bin_dir = self.root / "bin"
+        self.bin_dir.mkdir(parents=True, exist_ok=True)
+
+        self._orig_env = os.environ.copy()
+        os.environ["HOME"] = str(self.user_home)
+        os.environ["PATH"] = str(self.bin_dir)
+        os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        os.environ.pop("CODEX_HOME", None)
+
+        self.daemon = AgentSecDaemon(
+            self.home,
+            host="127.0.0.1",
+            port=0,
+            enable_event_poller=False,
+        )
+        info = self.daemon.start(background=True)
+        self.base = info["url"]
+        self.token = self.daemon.token
+
+    def tearDown(self) -> None:
+        self.daemon.stop()
+        os.environ.clear()
+        os.environ.update(self._orig_env)
+        self.tmp.cleanup()
+
+    def test_model_regex_accepts_display_names_and_parameterized_models_and_preserves_config_json(self) -> None:
+        cfg_path = self.home / "config.json"
+        initial_cfg = {
+            "secretary_agent": "agy",
+            "agy_max_running": 4,
+            "worker_model": "deepseek-flash[1m]",
+            "dashboard": True,
+            "hosts": {"syd": {"ssh": "dev@51.161.160.169"}},
+        }
+        cfg_path.write_text(json.dumps(initial_cfg, indent=2) + "\n", encoding="utf-8")
+        os.chmod(cfg_path, 0o600)
+
+        valid_models = (
+            "Gemini Carbon (High)",
+            "Gemini Neon (High)",
+            "claude-sonnet-4-5",
+            "gpt-5.6-sol",
+            "gemini-4-neon[context=1m,reasoning_effort=high]",
+            "claude-sonnet-5-5-high",
+            "default",
+        )
+        for valid_m in valid_models:
+            code, _, res = _http_req(
+                f"{self.base}/api/sessions/secretary/control",
+                method="POST",
+                token=self.token,
+                body={"action": "model", "model": valid_m},
+            )
+            self.assertEqual(code, 200, f"expected 200 for valid model={valid_m!r}, got {code}: {res}")
+            self.assertTrue(res["ok"])
+
+        saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+        for k, v in initial_cfg.items():
+            self.assertEqual(saved.get(k), v, f"config key {k!r} was not preserved")
+        self.assertIsNone(saved.get("agy_secretary_model"))
+        self.assertEqual(stat.S_IMODE(cfg_path.stat().st_mode), 0o600)
+
+        for bad_m in ("", "   ", "--force", "-m", "opus;id", "opus|cat", "opus\nwhoami", "$(id)", "`id`"):
+            code, _, _ = _http_req(
+                f"{self.base}/api/sessions/secretary/control",
+                method="POST",
+                token=self.token,
+                body={"action": "model", "model": bad_m},
+            )
+            self.assertEqual(code, 400, f"expected 400 for invalid model={bad_m!r}")
+
+    def test_get_models_auth_validation_live_cli_probes_ttl_cache_and_offline_fallbacks(self) -> None:
+        # 1. Auth required; query-string token rejected (`allow_query=False`)
+        code_no_auth, _, _ = _http_req(f"{self.base}/api/models")
+        self.assertEqual(code_no_auth, 401)
+        code_q_tok, _, _ = _http_req(f"{self.base}/api/models?token={self.token}")
+        self.assertEqual(code_q_tok, 401)
+
+        # 2. Invalid ?engine=... rejected with 400
+        code_bad_eng, _, _ = _http_req(f"{self.base}/api/models?engine=invalid_eng", token=self.token)
+        self.assertEqual(code_bad_eng, 400)
+
+        # 3. With no CLIs installed in isolated PATH/HOME, all 4 engines gracefully fall back
+        code_fb, _, fb_res = _http_req(f"{self.base}/api/models", token=self.token)
+        self.assertEqual(code_fb, 200)
+        self.assertTrue(fb_res["ok"])
+        for eng in ("agy", "claude", "codex", "cursor"):
+            info = fb_res["engines"][eng]
+            self.assertFalse(info["installed"], f"expected installed=False for {eng}")
+            self.assertEqual(info["source"], "fallback")
+            self.assertGreater(len(info["models"]), 2)
+            self.assertTrue(any(m["id"] == "default" for m in info["models"]))
+
+        # 4. Install deterministic non-LLM CLI shims & local metadata, then refresh
+        agy_count_file = self.root / "agy_calls.txt"
+        agy_extra_file = self.root / "agy_extra.txt"
+        python_exe = sys.executable
+
+        agy_shim = self.bin_dir / "agy"
+        agy_shim.write_text(
+            f"#!{python_exe}\n"
+            "import pathlib, sys\n"
+            "assert sys.argv[1:] == ['models'], f'unexpected args: {sys.argv}'\n"
+            f"p = pathlib.Path({str(agy_count_file)!r})\n"
+            "n = int(p.read_text()) if p.exists() else 0\n"
+            "p.write_text(str(n + 1))\n"
+            "sys.stderr.write('Fetching available models...\\n')\n"
+            "print('gemini-4-neon-high\\tGemini Neon (High)')\n"
+            "print('gemini-4-carbon-high\\tGemini Carbon (High)')\n"
+            "print('gemini-helium-high\\tGemini Helium (High)')\n"
+            "print('gemini-pro-orchestrator-neon\\tOrchestrator (Neon)')\n"
+            f"ex = pathlib.Path({str(agy_extra_file)!r})\n"
+            "if ex.exists():\n"
+            "    print(ex.read_text().strip())\n",
+            encoding="utf-8",
+        )
+        os.chmod(agy_shim, 0o755)
+
+        agent_shim = self.bin_dir / "agent"
+        agent_shim.write_text(
+            f"#!{python_exe}\n"
+            "import sys\n"
+            "assert sys.argv[1:] == ['--list-models']\n"
+            "print('Available models\\n')\n"
+            "print('auto - Auto (default)')\n"
+            "print('gpt-5.6-sol-high - GPT-5.6 Sol 1M High\\u200b\\u200b')\n"
+            "print('gemini-4-neon-high - Gemini Neon High')\n",
+            encoding="utf-8",
+        )
+        os.chmod(agent_shim, 0o755)
+
+        claude_shim = self.bin_dir / "claude"
+        claude_shim.write_text(
+            f"#!{python_exe}\n"
+            '# Embedded catalog fixture: [{id:"claude-sonnet-5-5",family:"sonnet",display_name:"Sonnet 5.5"},'
+            '{id:"claude-opus-5-5",family:"opus",display_name:"Opus 5.5"},'
+            '{id:"claude-fable-5-2",family:"fable",display_name:"Fable 5.2"},'
+            '{id:"claude-haiku-5-5",family:"haiku",display_name:"Haiku 5.5"}],'
+            'latest_per_family:{fable:"claude-fable-5-2",opus:"claude-opus-5-5",sonnet:"claude-sonnet-5-5",haiku:"claude-haiku-5-5"}\n',
+            encoding="utf-8",
+        )
+        os.chmod(claude_shim, 0o755)
+
+        claude_dir = self.user_home / ".claude"
+        claude_dir.mkdir(parents=True, exist_ok=True)
+        (claude_dir / "settings.json").write_text(
+            json.dumps({"model": "deepseek-flash[1m]"}),
+            encoding="utf-8",
+        )
+
+        codex_dir = self.user_home / ".codex"
+        codex_dir.mkdir(parents=True, exist_ok=True)
+        (codex_dir / "config.toml").write_text('model = "gpt-5.3-codex-high"\n', encoding="utf-8")
+        (codex_dir / "models_cache.json").write_text(
+            json.dumps({
+                "models": [
+                    {"slug": "gpt-5.3-codex-high", "display_name": "GPT-5.3 Codex High"},
+                    {"slug": "gpt-6.1-sol", "display_name": "GPT-6.1 Sol"},
+                ]
+            }),
+            encoding="utf-8",
+        )
+
+        (self.home / "config.json").write_text(
+            json.dumps({
+                "secretary_agent": "agy",
+                "agy_secretary_model": "gemini-4-carbon-high",
+                "cursor_worker_model": "gemini-4-neon[context=1m,reasoning_effort=high]",
+            }),
+            encoding="utf-8",
+        )
+
+        code_live, _, live_res = _http_req(f"{self.base}/api/models?refresh=1", token=self.token)
+        self.assertEqual(code_live, 200)
+
+        agy_info = live_res["engines"]["agy"]
+        self.assertTrue(agy_info["installed"])
+        self.assertEqual(agy_info["source"], "cli")
+        self.assertEqual(agy_info["default_model"], "gemini-4-carbon-high")
+        agy_by_id = {m["id"]: m for m in agy_info["models"]}
+        self.assertEqual(agy_by_id["gemini-helium-high"]["label"], "Gemini Helium (High)")
+        self.assertEqual(agy_by_id["gemini-pro-orchestrator-neon"]["label"], "Orchestrator (Neon)")
+        self.assertTrue(agy_by_id["gemini-4-carbon-high"]["is_default"])
+        self.assertEqual(int(agy_count_file.read_text()), 1)
+
+        cur_info = live_res["engines"]["cursor"]
+        self.assertTrue(cur_info["installed"])
+        self.assertEqual(cur_info["source"], "cli")
+        cur_by_id = {m["id"]: m for m in cur_info["models"]}
+        # Zero-width spaces stripped and parameterized config default merged
+        self.assertEqual(cur_by_id["gpt-5.6-sol-high"]["label"], "GPT-5.6 Sol 1M High")
+        self.assertIn("gemini-4-neon[context=1m,reasoning_effort=high]", cur_by_id)
+        self.assertTrue((self.home / "cursor-models.json").is_file())
+
+        claude_info = live_res["engines"]["claude"]
+        self.assertTrue(claude_info["installed"])
+        self.assertEqual(claude_info["source"], "cli_catalog")
+        claude_by_id = {m["id"]: m for m in claude_info["models"]}
+        self.assertEqual(claude_by_id["opus"]["label"], "Claude Opus (Opus 5.5)")
+        self.assertIn("claude-fable-5-2", claude_by_id)
+        self.assertIn("deepseek-flash[1m]", claude_by_id)
+
+        codex_info = live_res["engines"]["codex"]
+        self.assertEqual(codex_info["source"], "cache")
+        self.assertEqual(codex_info["default_model"], "gpt-5.3-codex-high")
+        codex_by_id = {m["id"]: m for m in codex_info["models"]}
+        self.assertEqual(codex_by_id["gpt-6.1-sol"]["label"], "GPT-6.1 Sol")
+
+        # 5. Subsequent single-engine query hits in-memory TTL cache without spawning subprocess
+        agy_extra_file.write_text("claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)\n", encoding="utf-8")
+        code_cached, _, cached_agy = _http_req(f"{self.base}/api/models?engine=agy", token=self.token)
+        self.assertEqual(code_cached, 200)
+        self.assertEqual(cached_agy["engine"], "agy")
+        self.assertEqual(int(agy_count_file.read_text()), 1)
+        self.assertNotIn("claude-sonnet-5-5-high", {m["id"] for m in cached_agy["models"]})
+
+        # 6. Explicit refresh=1 re-probes CLI and picks up the new model
+        code_ref, _, refreshed_agy = _http_req(
+            f"{self.base}/api/models?engine=agy&refresh=1",
+            token=self.token,
+        )
+        self.assertEqual(code_ref, 200)
+        self.assertEqual(int(agy_count_file.read_text()), 2)
+        self.assertIn("claude-sonnet-5-5-high", {m["id"] for m in refreshed_agy["models"]})
 
 
 if __name__ == "__main__":

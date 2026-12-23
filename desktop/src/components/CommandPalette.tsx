@@ -34,6 +34,7 @@ export const CommandPalette: React.FC = () => {
     closeDoneWorkers,
     openMemoryInsights,
     setSimModalOpen,
+    setModelPickerOpen,
     setViewTab,
     setAddServerModalOpen,
     toggleTheme,
@@ -157,6 +158,16 @@ export const CommandPalette: React.FC = () => {
         },
       },
       {
+        id: 'cmd-switch-model',
+        label: '切换当前会话模型...',
+        sublabel: '选择预设模型或输入自定义模型名',
+        kind: 'command',
+        run: () => {
+          setCommandPaletteOpen(false);
+          setModelPickerOpen(true);
+        },
+      },
+      {
         id: 'cmd-theme',
         label: '切换深色 / 浅色主题',
         sublabel: '自适应高对比度极客配色',
@@ -182,6 +193,7 @@ export const CommandPalette: React.FC = () => {
     closeDoneWorkers,
     openMemoryInsights,
     setSimModalOpen,
+    setModelPickerOpen,
     setViewTab,
     setAddServerModalOpen,
     toggleTheme,

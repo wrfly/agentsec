@@ -4,31 +4,35 @@ import {
   ArrowLeft,
   Brain,
   Check,
-  ChevronRight,
+  ChevronDown,
   Columns2,
   Copy,
+  Cpu,
   FileCode2,
   FileText,
-  FlaskConical,
-  HelpCircle,
+  Info,
+  Keyboard,
+  Loader2,
   MessageSquare,
   MoreVertical,
   PauseCircle,
   PlayCircle,
-  Plus,
+  RefreshCw,
   Search,
   Settings,
   Square,
   Terminal,
-  Wrench,
 } from 'lucide-react';
 import { getDesktopBridge } from '../api/bridge';
 import {
+  modelCatalogCacheKey,
+  normalizeCatalogEngine,
   sessionCacheKey,
   useWorkbenchStore,
   type ThemePreference,
   type ViewTab,
 } from '../store/workbenchStore';
+import type { ModelCatalogItem } from '../types/protocol';
 import { handleTitlebarDoubleClick } from '../utils/windowTitlebar';
 import { AttentionTriageBar } from './AttentionTriageBar';
 import { ComposerBar } from './ComposerBar';
@@ -38,6 +42,70 @@ import { ReportView } from './ReportView';
 import { ReviewDraftTray } from './ReviewDraftTray';
 import { StreamView } from './StreamView';
 import { TerminalDrawer } from './TerminalDrawer';
+
+const LEGACY_FALLBACK_MODELS: Record<string, ModelCatalogItem[]> = {
+  agy: [
+    { id: 'gemini-4-neon-high', label: 'Gemini Neon (High)' },
+    { id: 'gemini-4-carbon-high', label: 'Gemini Carbon (High)' },
+    { id: 'gemini-4-hydrogen-high', label: 'Gemini Hydrogen (High)' },
+    { id: 'default', label: '默认 (default)' },
+  ],
+  claude: [
+    { id: 'opus', label: 'Claude Opus' },
+    { id: 'sonnet', label: 'Claude Sonnet' },
+    { id: 'haiku', label: 'Claude Haiku' },
+    { id: 'default', label: '默认 (default)' },
+  ],
+  codex: [
+    { id: 'gpt-5.3-codex', label: 'GPT-5.3 Codex' },
+    { id: 'gpt-5.4', label: 'GPT-5.4' },
+    { id: 'default', label: '默认 (default)' },
+  ],
+  cursor: [
+    { id: 'auto', label: 'Auto (default)' },
+    {
+      id: 'gemini-4-neon[context=1m,reasoning_effort=high]',
+      label: 'Gemini 4 Neon (1M High)',
+    },
+    { id: 'gpt-5.6-sol-high', label: 'GPT-5.6 Sol 1M High' },
+    { id: 'default', label: '默认 (default)' },
+  ],
+};
+
+export function formatCompactModelChip(rawModel?: string): string {
+  const m = (rawModel || '').trim();
+  if (!m) return 'default';
+  const low = m.toLowerCase();
+  if (low === 'gemini-pro-orchestrator-neon') return 'Orchestrator (Neon)';
+  if (low === 'gemini-pro-orchestrator') return 'Orchestrator (Carbon)';
+  const gemMatch = m.match(/^Gemini(?:\s+\d+)?\s+([A-Za-z]+)(?:\s*\(([^)]+)\))?$/i);
+  if (gemMatch) {
+    return gemMatch[2] ? `${gemMatch[1]} (${gemMatch[2]})` : gemMatch[1];
+  }
+  const slugMatch = m.match(/^gemini-(?:\d+-)?([a-z]+)-([a-z]+)$/i);
+  if (slugMatch) {
+    const fam = slugMatch[1][0].toUpperCase() + slugMatch[1].slice(1).toLowerCase();
+    const tier =
+      slugMatch[2].toLowerCase() === 'xhigh'
+        ? 'XHigh'
+        : slugMatch[2][0].toUpperCase() + slugMatch[2].slice(1).toLowerCase();
+    return `${fam} (${tier})`;
+  }
+  const agyClaudeMatch = m.match(
+    /^claude-(opus|sonnet|haiku)-(\d+)-(\d+)-(xhigh|high|medium|low)$/i,
+  );
+  if (agyClaudeMatch) {
+    const fam =
+      agyClaudeMatch[1][0].toUpperCase() + agyClaudeMatch[1].slice(1).toLowerCase();
+    const tier =
+      agyClaudeMatch[4].toLowerCase() === 'xhigh'
+        ? 'XHigh'
+        : agyClaudeMatch[4][0].toUpperCase() +
+          agyClaudeMatch[4].slice(1).toLowerCase();
+    return `${fam} ${agyClaudeMatch[2]}.${agyClaudeMatch[3]} (${tier})`;
+  }
+  return m;
+}
 
 export const MainWorkspace: React.FC = () => {
   const {
@@ -50,8 +118,11 @@ export const MainWorkspace: React.FC = () => {
     themePreference,
     outlineOpen,
     focusOnly,
+    modelPickerOpen,
     turnsCache,
     inspectorCache,
+    modelsCatalogCache,
+    loadingModels,
     popBreadcrumb,
     jumpBreadcrumb,
     setViewTab,
@@ -61,18 +132,22 @@ export const MainWorkspace: React.FC = () => {
     toggleOutline,
     toggleFocusOnly,
     openMemoryInsights,
-    setSimModalOpen,
     setCommandPaletteOpen,
-    setSpawnModalOpen,
+    setModelPickerOpen,
     openSettingsModal,
     sendTuiAction,
     controlSession,
+    switchSessionModel,
+    fetchEngineModels,
     closeDoneWorkers,
     showToast,
   } = useWorkbenchStore();
 
   const [moreOpen, setMoreOpen] = useState(false);
+  const [customModelInput, setCustomModelInput] = useState('');
+  const [switchingModel, setSwitchingModel] = useState(false);
   const moreWrapRef = useRef<HTMLDivElement | null>(null);
+  const modelWrapRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!moreOpen) return;
@@ -94,6 +169,28 @@ export const MainWorkspace: React.FC = () => {
       window.removeEventListener('keydown', onKeyDown, true);
     };
   }, [moreOpen]);
+
+  useEffect(() => {
+    if (!modelPickerOpen) return;
+    setCustomModelInput('');
+    const onMouseDown = (e: MouseEvent) => {
+      if (modelWrapRef.current && !modelWrapRef.current.contains(e.target as Node)) {
+        setModelPickerOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setModelPickerOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [modelPickerOpen, setModelPickerOpen]);
 
   const cacheKey = sessionCacheKey(selectedServerId, activeSessionName);
   const turnsResp = turnsCache[cacheKey];
@@ -121,19 +218,82 @@ export const MainWorkspace: React.FC = () => {
   };
 
   const tuiStatusLabel = (() => {
-    if (!tui) return '就绪';
-    if (tui.status === 'waiting_permission') return '等待审批';
-    if (tui.status === 'thinking') return tui.spinner_text || '思考中...';
-    if (tui.status === 'tool') return `执行工具: ${tui.active_tool || 'tool'}`;
-    if (tui.status === 'streaming') return '流式生成中';
+    if (!tui) return '待命';
+    if (tui.status === 'waiting_permission') return '待审批';
+    if (tui.status === 'thinking') return '思考中';
+    if (tui.status === 'tool') return '工具中';
+    if (tui.status === 'streaming') return '生成中';
     if (tui.status === 'error') return '异常';
     return '待命';
+  })();
+
+  const tuiTooltip = (() => {
+    const parts: string[] = [tuiStatusLabel];
+    if (tui?.active_tool) parts.push(`工具: ${tui.active_tool}`);
+    if (tui?.spinner_text) parts.push(tui.spinner_text);
+    if (tui?.stream_tokens !== undefined && tui.stream_tokens > 0) {
+      parts.push(`${tui.stream_tokens.toLocaleString()} tok`);
+    }
+    return parts.join(' · ');
   })();
 
   const diffCount = inspector?.git_diff?.files?.length ?? 0;
   const reportCount = inspector?.reports?.length ?? 0;
   const activeEngine = sessionMeta?.engine || turnsResp?.engine || 'claude';
+  const normCatalogEngine = normalizeCatalogEngine(activeEngine);
   const activeModel = turnsResp?.live_model || sessionMeta?.model || '';
+  const modelChipText = formatCompactModelChip(activeModel);
+  const catalogKey = modelCatalogCacheKey(selectedServerId, normCatalogEngine);
+  const dynamicCatalog = modelsCatalogCache[catalogKey];
+  const allEngineModels: ModelCatalogItem[] =
+    dynamicCatalog?.models && dynamicCatalog.models.length > 0
+      ? dynamicCatalog.models
+      : LEGACY_FALLBACK_MODELS[normCatalogEngine];
+
+  const filterNeedle = customModelInput.trim().toLowerCase();
+  const visibleModels = filterNeedle
+    ? allEngineModels.filter(
+        (m) =>
+          m.id.toLowerCase().includes(filterNeedle) ||
+          m.label.toLowerCase().includes(filterNeedle),
+      )
+    : allEngineModels;
+
+  useEffect(() => {
+    if (!modelPickerOpen || !selectedServerId) return;
+    void fetchEngineModels(selectedServerId, normCatalogEngine);
+  }, [modelPickerOpen, selectedServerId, normCatalogEngine, fetchEngineModels]);
+
+  const handleSelectModel = async (targetModel: string) => {
+    const clean = targetModel.trim();
+    if (!clean || switchingModel) return;
+    setSwitchingModel(true);
+    try {
+      await switchSessionModel(clean);
+      setModelPickerOpen(false);
+      setCustomModelInput('');
+    } catch {
+      // toast already shown by store
+    } finally {
+      setSwitchingModel(false);
+    }
+  };
+
+  const sessionDetailsTooltip = [
+    serverLabel,
+    sessionMeta?.repo_name,
+    activeSessionName,
+    activeModel ? `${activeEngine} · ${activeModel}` : activeEngine,
+    sessionMeta?.branch ? `branch: ${sessionMeta.branch}` : '',
+    sessionMeta?.host ? `--host ${sessionMeta.host}` : '',
+  ]
+    .filter(Boolean)
+    .join(' / ');
+
+  const parentCrumbIdx = navStack.length >= 2 ? navStack.length - 2 : -1;
+  const currentCrumbIdx = navStack.length >= 1 ? navStack.length - 1 : -1;
+  const parentCrumb = parentCrumbIdx >= 0 ? navStack[parentCrumbIdx] : null;
+  const currentCrumb = currentCrumbIdx >= 0 ? navStack[currentCrumbIdx] : null;
 
   const runMenuAction = (fn: () => void) => {
     setMoreOpen(false);
@@ -142,7 +302,7 @@ export const MainWorkspace: React.FC = () => {
 
   return (
     <main className="main-workspace" aria-label="主工作区">
-      {/* Slim Modern Single-Row Top Bar (Chrome / Cursor minimal style) */}
+      {/* Slim Modern Single-Row Top Bar (fixed 48px, zero wrap, zero overlap) */}
       <header
         className="topbar"
         onDoubleClick={(e) => handleTitlebarDoubleClick(e)}
@@ -151,72 +311,68 @@ export const MainWorkspace: React.FC = () => {
           {isDrilledIn && (
             <button
               type="button"
-              className="btn btn-sm"
+              className="btn btn-sm topbar-back-btn"
               onClick={() => void popBreadcrumb()}
               title="返回上一级 (Esc)"
             >
               <ArrowLeft size={13} />
               <span>返回</span>
-              <span className="kbd">Esc</span>
             </button>
           )}
 
-          <nav className="breadcrumbs" aria-label="面包屑导航">
-            <span className="crumb-btn" style={{ cursor: 'default' }}>
-              {serverLabel}
-            </span>
-            {sessionMeta?.repo_name && (
+          <nav
+            className="breadcrumbs"
+            aria-label="面包屑导航"
+            title={sessionDetailsTooltip}
+          >
+            {isDrilledIn && parentCrumb && currentCrumb ? (
               <>
-                <ChevronRight size={13} style={{ color: 'var(--text-muted)' }} />
-                <span className="crumb-btn" style={{ cursor: 'default' }}>
-                  {sessionMeta.repo_name}
+                <button
+                  type="button"
+                  className="crumb-btn"
+                  onClick={() => void jumpBreadcrumb(parentCrumbIdx)}
+                >
+                  {parentCrumb.sessionName}
+                </button>
+                <span className="crumb-sep" aria-hidden="true">
+                  /
                 </span>
+                <button
+                  type="button"
+                  className="crumb-btn current"
+                  onClick={() => void jumpBreadcrumb(currentCrumbIdx)}
+                >
+                  {currentCrumb.sessionName}
+                </button>
+              </>
+            ) : (
+              <>
+                <span className="crumb-text">{serverLabel}</span>
+                <span className="crumb-sep" aria-hidden="true">
+                  /
+                </span>
+                <button
+                  type="button"
+                  className="crumb-btn current"
+                  onClick={() => {
+                    if (currentCrumbIdx >= 0) {
+                      void jumpBreadcrumb(currentCrumbIdx);
+                    }
+                  }}
+                >
+                  {currentCrumb?.sessionName || activeSessionName}
+                </button>
               </>
             )}
-            {navStack.map((crumb, idx) => {
-              const isLast = idx === navStack.length - 1;
-              return (
-                <React.Fragment key={`${crumb.serverId}-${crumb.sessionName}-${idx}`}>
-                  <ChevronRight size={13} style={{ color: 'var(--text-muted)' }} />
-                  <button
-                    type="button"
-                    className={`crumb-btn ${isLast ? 'current' : ''}`}
-                    onClick={() => void jumpBreadcrumb(idx)}
-                  >
-                    {crumb.sessionName}
-                  </button>
-                </React.Fragment>
-              );
-            })}
           </nav>
 
-          {/* Compact inline engine & model pill */}
-          <span className="topbar-model-chip mono" title={`${activeEngine} · ${activeModel || 'default'}`}>
-            <span>{activeEngine}</span>
-            {activeModel && (
-              <>
-                <span style={{ opacity: 0.45 }}>·</span>
-                <span>{activeModel}</span>
-              </>
-            )}
-          </span>
-
-          {sessionMeta?.branch && (
-            <span className="tag mono">{sessionMeta.branch}</span>
-          )}
-          {sessionMeta?.host && (
-            <span className="tag host">--host {sessionMeta.host}</span>
-          )}
-
-          {/* Real-time tui_state status capsule */}
-          <div className={`tui-capsule ${tui?.status || 'idle'}`} title={tui?.spinner_text}>
-            {tui?.active_tool ? <Wrench size={12} /> : <Activity size={12} />}
+          {/* Compact single-line status indicator */}
+          <div
+            className={`tui-capsule ${tui?.status || 'idle'}`}
+            title={tuiTooltip}
+          >
+            <span className="tui-dot" aria-hidden="true" />
             <span>{tuiStatusLabel}</span>
-            {tui?.stream_tokens !== undefined && tui.stream_tokens > 0 && (
-              <span className="mono" style={{ opacity: 0.78 }}>
-                · {tui.stream_tokens.toLocaleString()} tok
-              </span>
-            )}
           </div>
         </div>
 
@@ -224,9 +380,9 @@ export const MainWorkspace: React.FC = () => {
           <div className="view-tabs" role="tablist" aria-label="主视图模式">
             {(
               [
-                ['stream', '对话流', MessageSquare, null],
-                ['report', '报告阅读 (.md)', FileText, reportCount],
-                ['diff', '实时 Git Diff', FileCode2, diffCount],
+                ['stream', '对话', MessageSquare, null],
+                ['report', '报告', FileText, reportCount],
+                ['diff', 'Diff', FileCode2, diffCount],
               ] as Array<[ViewTab, string, typeof MessageSquare, number | null]>
             ).map(([tab, label, Icon, count]) => (
               <button
@@ -240,12 +396,144 @@ export const MainWorkspace: React.FC = () => {
                 <Icon size={13} />
                 <span>{label}</span>
                 {count !== null && count > 0 && (
-                  <span className="tag" style={{ padding: '0 4px', fontSize: 10 }}>
-                    {count}
-                  </span>
+                  <span className="view-tab-count mono">{count}</span>
                 )}
               </button>
             ))}
+          </div>
+
+          {/* Compact single-line model switcher chip */}
+          <div
+            ref={modelWrapRef}
+            className="chrome-more-wrap"
+            data-no-window-dblclick="true"
+          >
+            <button
+              type="button"
+              className={`btn btn-sm topbar-model-btn ${modelPickerOpen ? 'active' : ''}`}
+              aria-label="切换模型"
+              aria-haspopup="menu"
+              aria-expanded={modelPickerOpen}
+              title={`当前模型：${activeModel || 'default'}（${activeEngine} · 点击切换）`}
+              onClick={() => {
+                setMoreOpen(false);
+                setModelPickerOpen(!modelPickerOpen);
+              }}
+            >
+              <span className="topbar-model-btn-label">{modelChipText}</span>
+              <ChevronDown size={11} style={{ flexShrink: 0, opacity: 0.72 }} />
+            </button>
+
+            {modelPickerOpen && (
+              <div
+                className="chrome-more-popover model-picker-popover"
+                role="menu"
+                aria-label="切换模型菜单"
+              >
+                <div className="model-picker-header">
+                  <span>切换模型</span>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    <span className="tag mono">{activeEngine}</span>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      style={{ padding: '2px 4px' }}
+                      aria-label="刷新模型列表"
+                      title="重新探测服务器引擎模型列表"
+                      disabled={loadingModels}
+                      onClick={() =>
+                        void fetchEngineModels(selectedServerId, normCatalogEngine, {
+                          refresh: true,
+                        })
+                      }
+                    >
+                      <RefreshCw size={11} />
+                    </button>
+                  </span>
+                </div>
+
+                {loadingModels && !dynamicCatalog && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      padding: '6px 8px',
+                      fontSize: 11.5,
+                      color: 'var(--text-muted)',
+                    }}
+                  >
+                    <Loader2 size={12} />
+                    <span>正在加载 {activeEngine} 模型列表...</span>
+                  </div>
+                )}
+
+                <div className="model-picker-list">
+                  {visibleModels.map((preset) => {
+                    const isCurrent =
+                      activeModel.toLowerCase() === preset.id.toLowerCase() ||
+                      activeModel.toLowerCase() === preset.label.toLowerCase() ||
+                      (!activeModel && preset.id === 'default');
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        role="menuitem"
+                        className="chrome-menu-item"
+                        disabled={switchingModel}
+                        title={preset.id}
+                        onClick={() => void handleSelectModel(preset.id)}
+                      >
+                        <span className="chrome-menu-left">
+                          <Cpu size={12} style={{ opacity: 0.75, flexShrink: 0 }} />
+                          <span className="model-picker-item-label">{preset.label}</span>
+                        </span>
+                        <span className="chrome-menu-right">
+                          {preset.is_default && !isCurrent && (
+                            <span className="tag" style={{ fontSize: 10 }}>
+                              默认
+                            </span>
+                          )}
+                          {isCurrent && (
+                            <Check
+                              size={13}
+                              style={{ color: 'var(--accent)', flexShrink: 0 }}
+                            />
+                          )}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="chrome-menu-divider" />
+
+                <form
+                  className="model-picker-custom"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleSelectModel(customModelInput);
+                  }}
+                >
+                  <input
+                    className="input"
+                    style={{ fontSize: 12, padding: '4px 7px' }}
+                    aria-label="自定义模型名"
+                    placeholder="筛选或输入自定义模型名..."
+                    value={customModelInput}
+                    disabled={switchingModel}
+                    onChange={(e) => setCustomModelInput(e.target.value)}
+                  />
+                  <button
+                    type="submit"
+                    className="btn btn-sm btn-primary"
+                    disabled={switchingModel || !customModelInput.trim()}
+                  >
+                    切换
+                  </button>
+                </form>
+              </div>
+            )}
           </div>
 
           {/* Single compact terminal icon toggle */}
@@ -261,7 +549,7 @@ export const MainWorkspace: React.FC = () => {
             <Terminal size={14} />
           </button>
 
-          {/* Chrome-style single compact "⋮" overflow & Settings menu */}
+          {/* Chrome-style single compact "⋮" session action menu */}
           <div
             ref={moreWrapRef}
             className="chrome-more-wrap"
@@ -273,7 +561,7 @@ export const MainWorkspace: React.FC = () => {
               aria-label="更多与设置"
               aria-haspopup="menu"
               aria-expanded={moreOpen}
-              title="设置与更多操作 (Ctrl/⌘ + ,)"
+              title="会话动作与更多操作"
               onClick={() => setMoreOpen((v) => !v)}
             >
               <MoreVertical size={15} />
@@ -379,11 +667,11 @@ export const MainWorkspace: React.FC = () => {
                   type="button"
                   role="menuitem"
                   className="chrome-menu-item"
-                  onClick={() => runMenuAction(() => setSpawnModalOpen(true))}
+                  onClick={() => runMenuAction(() => setModelPickerOpen(true))}
                 >
                   <span className="chrome-menu-left">
-                    <Plus size={13} />
-                    <span>派发新 Worker...</span>
+                    <Cpu size={13} />
+                    <span>切换模型...</span>
                   </span>
                 </button>
 
@@ -481,18 +769,6 @@ export const MainWorkspace: React.FC = () => {
                   type="button"
                   role="menuitem"
                   className="chrome-menu-item"
-                  onClick={() => runMenuAction(() => setSimModalOpen(true))}
-                >
-                  <span className="chrome-menu-left">
-                    <FlaskConical size={13} />
-                    <span>零订阅模拟沙箱演练...</span>
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="chrome-menu-item"
                   onClick={() => runMenuAction(() => setCommandPaletteOpen(true))}
                 >
                   <span className="chrome-menu-left">
@@ -521,13 +797,25 @@ export const MainWorkspace: React.FC = () => {
                   type="button"
                   role="menuitem"
                   className="chrome-menu-item"
-                  onClick={() => runMenuAction(() => openSettingsModal('help'))}
+                  onClick={() => runMenuAction(() => openSettingsModal('shortcuts'))}
                 >
                   <span className="chrome-menu-left">
-                    <HelpCircle size={13} />
-                    <span>快捷键与关于...</span>
+                    <Keyboard size={13} />
+                    <span>快捷键...</span>
                   </span>
                   <span className="kbd">F1</span>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="chrome-menu-item"
+                  onClick={() => runMenuAction(() => openSettingsModal('about'))}
+                >
+                  <span className="chrome-menu-left">
+                    <Info size={13} />
+                    <span>关于...</span>
+                  </span>
                 </button>
               </div>
             )}
@@ -535,7 +823,7 @@ export const MainWorkspace: React.FC = () => {
         </div>
       </header>
 
-      {/* Attention Triage Bar (High Signal-to-Noise Focus Center) */}
+      {/* Restrained single-row urgent permission bar (hidden when 0 blocked) */}
       <AttentionTriageBar />
 
       {/* Main Content + Optional Split Terminal */}

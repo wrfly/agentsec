@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import base64
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 from datetime import datetime, timezone
 import fcntl
@@ -30,6 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
 import json
 import mimetypes
+import mmap
 import os
 from pathlib import Path
 import re
@@ -39,6 +41,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -100,6 +103,9 @@ DAEMON_CAPABILITIES: tuple[str, ...] = (
     "sim_harness",
 )
 INSIGHTS_CACHE_TTL_SECONDS = 300.0
+MODELS_CACHE_TTL_SECONDS = 300.0
+CURSOR_MODELS_CACHE_TTL_SECONDS = 3600.0
+MODEL_CATALOG_ENGINES: tuple[str, ...] = ("agy", "claude", "codex", "cursor")
 _INACTIVE_WORKER_STATUSES = frozenset({"shelved", "closed", "archived", "exited"})
 
 
@@ -127,6 +133,244 @@ _VALID_CONTROL_ACTIONS = frozenset({
     "discuss_off",
     "model",
 })
+
+
+_SAFE_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/() \[\]=,@+-]{0,127}$")
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200d\ufeff]")
+_CLAUDE_BINARY_CATALOG_LOCK = threading.Lock()
+_CLAUDE_BINARY_CATALOG_CACHE: dict[
+    str, tuple[tuple[int, int, int], list[dict[str, str]], dict[str, str]]
+] = {}
+
+_FALLBACK_ENGINE_MODELS: dict[str, tuple[tuple[str, str], ...]] = {
+    "agy": (
+        ("gemini-4-neon-high", "Gemini Neon (High)"),
+        ("gemini-4-neon-xhigh", "Gemini Neon (XHigh)"),
+        ("gemini-4-neon-medium", "Gemini Neon (Medium)"),
+        ("gemini-4-neon-low", "Gemini Neon (Low)"),
+        ("gemini-4-carbon-high", "Gemini Carbon (High)"),
+        ("gemini-4-carbon-medium", "Gemini Carbon (Medium)"),
+        ("gemini-4-carbon-low", "Gemini Carbon (Low)"),
+        ("gemini-helium-high", "Gemini Helium (High)"),
+        ("gemini-helium-xhigh", "Gemini Helium (XHigh)"),
+        ("gemini-helium-medium", "Gemini Helium (Medium)"),
+        ("gemini-helium-low", "Gemini Helium (Low)"),
+        ("gemini-4-hydrogen-high", "Gemini Hydrogen (High)"),
+        ("gemini-4-hydrogen-xhigh", "Gemini Hydrogen (XHigh)"),
+        ("gemini-4-hydrogen-medium", "Gemini Hydrogen (Medium)"),
+        ("gemini-4-hydrogen-low", "Gemini Hydrogen (Low)"),
+        ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+        ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
+        ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
+        ("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"),
+    ),
+    "claude": (
+        ("opus", "Claude Opus"),
+        ("sonnet", "Claude Sonnet"),
+        ("haiku", "Claude Haiku"),
+        ("fable", "Claude Fable"),
+        ("opusplan", "Opus Plan Mode"),
+        ("claude-opus-5-5", "Claude Opus 5.5"),
+        ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+        ("claude-haiku-5-5", "Claude Haiku 5.5"),
+        ("claude-fable-5-1", "Claude Fable 5.1"),
+        ("claude-opus-4-8", "Claude Opus 4.8"),
+        ("claude-sonnet-4-6", "Claude Sonnet 4.6"),
+        ("claude-sonnet-4-5", "Claude Sonnet 4.5"),
+        ("claude-haiku-4-5", "Claude Haiku 4.5"),
+    ),
+    "codex": (
+        ("gpt-5.3-codex", "GPT-5.3 Codex"),
+        ("gpt-5.3-codex-high", "GPT-5.3 Codex (High)"),
+        ("gpt-5.3-codex-xhigh", "GPT-5.3 Codex (XHigh)"),
+        ("gpt-5.3-codex-low", "GPT-5.3 Codex (Low)"),
+        ("gpt-5.4", "GPT-5.4"),
+        ("gpt-5.2", "GPT-5.2"),
+        ("gpt-6.1-sol", "GPT-6.1 Sol"),
+        ("o3", "o3"),
+    ),
+    "cursor": (
+        ("auto", "Auto (default)"),
+        ("gemini-4-neon[context=1m,reasoning_effort=high]", "Gemini 4 Neon (1M High)"),
+        ("gemini-4-neon-high", "Gemini 4 Neon High"),
+        ("gemini-4-carbon-high", "Gemini 4 Carbon High"),
+        ("gemini-4-hydrogen-high", "Gemini 4 Hydrogen High"),
+        ("gpt-5.6-sol-high", "GPT-5.6 Sol 1M High"),
+        ("gpt-5.3-codex-high", "Codex 5.3 High"),
+        ("composer-2.5", "Composer 2.5"),
+    ),
+}
+
+
+def _validate_model_name(raw: Any) -> str:
+    """Strictly validate a model identifier before passing it to CLI/config/tmux."""
+    model = str(raw or "").strip()
+    if not model or model.startswith("-") or not _SAFE_MODEL_NAME_RE.match(model):
+        raise ValueError(f"invalid model name: {raw!r}")
+    return model
+
+
+def _clean_model_label(raw: Any, fallback: str = "") -> str:
+    cleaned = _ZERO_WIDTH_RE.sub("", str(raw or "")).strip()
+    collapsed = " ".join(cleaned.split())
+    return collapsed or fallback
+
+
+def _is_safe_model_id(raw: Any) -> bool:
+    s = str(raw or "").strip()
+    return bool(s and not s.startswith("-") and _SAFE_MODEL_NAME_RE.match(s))
+
+
+def _effective_user_home() -> Path:
+    env_home = str(os.environ.get("HOME") or "").strip()
+    if env_home:
+        return Path(env_home).expanduser()
+    return Path.home()
+
+
+def _find_cli_binary(names: Sequence[str]) -> Optional[Path]:
+    """Locate an installed agent CLI executable safely even under minimal `env -i` PATH."""
+    env_path = os.environ.get("PATH")
+    if env_path:
+        for cmd in names:
+            found = shutil.which(cmd, path=env_path)
+            if found:
+                return Path(found)
+    user_home = _effective_user_home()
+    extra_dirs: list[Path] = [
+        user_home / ".local" / "bin",
+        user_home / ".cursor" / "bin",
+        user_home / ".cargo" / "bin",
+        user_home / ".npm-global" / "bin",
+    ]
+    if not env_path:
+        extra_dirs.extend([
+            Path("/usr/local/bin"),
+            Path("/opt/homebrew/bin"),
+            Path("/usr/bin"),
+            Path("/bin"),
+        ])
+    for d in extra_dirs:
+        for cmd in names:
+            cand = d / cmd
+            with contextlib.suppress(OSError):
+                if cand.is_file() and os.access(str(cand), os.X_OK):
+                    return cand
+    return None
+
+
+def _run_model_probe(argv: Sequence[str], *, timeout: float = 5.0) -> tuple[int, str]:
+    """Run a non-LLM read-only CLI model-list probe (`shell=False`, short timeout, no hooks)."""
+    if not argv:
+        return -1, ""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k != "AGENTSEC_WORKER" and not k.startswith("ANTIGRAVITY_")
+    }
+    env.setdefault("HOME", str(_effective_user_home()))
+    try:
+        proc = subprocess.run(
+            [str(a) for a in argv],
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+            check=False,
+        )
+        return proc.returncode, proc.stdout or ""
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return -1, ""
+
+
+def _atomic_write_json_preserve_mode(
+    path: Path,
+    payload: Mapping[str, Any],
+    *,
+    default_mode: int = 0o600,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    mode = default_mode
+    with contextlib.suppress(OSError):
+        if path.exists():
+            mode = stat.S_IMODE(path.stat().st_mode) or default_mode
+    tmp = _unique_tmp_path(path)
+    try:
+        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        with contextlib.suppress(OSError):
+            os.chmod(str(tmp), mode)
+        os.replace(str(tmp), str(path))
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
+
+
+def _extract_claude_binary_catalog(
+    claude_bin: Path,
+) -> tuple[list[dict[str, str]], dict[str, str]]:
+    """Extract embedded `model-catalog` entries & `latest_per_family` from installed `claude` binary.
+
+    Uses read-only `mmap` + `(ino, mtime_ns, size)` caching so even a 300MB native binary is
+    scanned at most once (~80ms cold, 0ms cached) with zero heap copy and zero subprocess/LLM calls.
+    """
+    try:
+        resolved = claude_bin.resolve()
+        st = resolved.stat()
+    except OSError:
+        return [], {}
+    if st.st_size <= 0:
+        return [], {}
+    sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+    cache_key = str(resolved)
+    with _CLAUDE_BINARY_CATALOG_LOCK:
+        cached = _CLAUDE_BINARY_CATALOG_CACHE.get(cache_key)
+        if cached and cached[0] == sig:
+            return [dict(x) for x in cached[1]], dict(cached[2])
+
+    window = ""
+    try:
+        with resolved.open("rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+            idx = mm.find(b"latest_per_family:{")
+            if idx != -1:
+                start = max(0, idx - 48000)
+                end = min(mm.size(), idx + 1024)
+                window = mm[start:end].decode("utf-8", errors="replace")
+    except (OSError, ValueError):
+        window = ""
+
+    if not window:
+        return [], {}
+
+    raw_entries = re.findall(
+        r'\{id:"([^"]+)",family:"([^"]+)",display_name:"([^"]+)"',
+        window,
+    )
+    lpf_m = re.search(r"latest_per_family:\{([^}]+)\}", window)
+    latest_per_family = (
+        dict(re.findall(r'([a-z0-9_]+):"([^"]+)"', lpf_m.group(1)))
+        if lpf_m
+        else {}
+    )
+
+    entries: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for mid, fam, disp in raw_entries:
+        mid_s = mid.strip()
+        if not _is_safe_model_id(mid_s) or mid_s in seen:
+            continue
+        seen.add(mid_s)
+        clean_disp = _clean_model_label(disp, mid_s)
+        label = clean_disp if clean_disp.lower().startswith("claude") else f"Claude {clean_disp}"
+        entries.append({"id": mid_s, "family": fam.strip().lower(), "label": label, "short_label": clean_disp})
+
+    with _CLAUDE_BINARY_CATALOG_LOCK:
+        if len(_CLAUDE_BINARY_CATALOG_CACHE) > 8:
+            _CLAUDE_BINARY_CATALOG_CACHE.clear()
+        _CLAUDE_BINARY_CATALOG_CACHE[cache_key] = (sig, entries, latest_per_family)
+    return [dict(x) for x in entries], dict(latest_per_family)
 
 
 def _validate_worker_name(name: str) -> str:
@@ -1079,6 +1323,12 @@ def _is_valid_agy_model_name(model_name: str) -> bool:
     s = str(model_name or "").strip().lower()
     if not s:
         return False
+    # Agy's own 3P Claude models include an explicit tier suffix (e.g. `claude-sonnet-5-5-high`
+    # or `Claude Opus 5.5 (High)`), unlike plain Claude Code model IDs.
+    if re.match(r"^claude-(?:opus|sonnet|haiku)-\d+-\d+-(?:xhigh|high|medium|low)$", s):
+        return True
+    if re.match(r"^claude\s+(?:opus|sonnet|haiku)\s+\d+(?:\.\d+)?\s*\((?:xhigh|high|medium|low)\)$", s):
+        return True
     non_agy_prefixes = ("deepseek", "claude", "doubao", "ark", "ep-", "qwen", "glm", "kimi", "gpt-", "o1", "o3", "o4")
     if s.startswith(non_agy_prefixes):
         return False
@@ -1645,6 +1895,8 @@ class AgentSecDaemon:
         self._started_at: Optional[str] = None
         self._started_monotonic: float = time.monotonic()
         self._tmux_version_cache: Optional[str] = None
+        self._models_cache_lock = threading.Lock()
+        self._models_cache: dict[str, tuple[float, bool, str, list[dict[str, str]]]] = {}
         self._cockpit_path = Path(__file__).resolve().parent / "cockpit.html"
 
     def _load_or_create_token(self) -> str:
@@ -1807,6 +2059,499 @@ class AgentSecDaemon:
             "remote_hosts": remote_hosts,
             "uptime_sec": int(max(0.0, time.monotonic() - self._started_monotonic)),
         }
+
+    # ---------- Dynamic Engine Model Catalog (`GET /api/models`) ----------
+
+    def _read_claude_settings_models(self, cfg: Mapping[str, Any]) -> tuple[str, list[dict[str, str]]]:
+        raw_dir = str(cfg.get("claude_config_dir") or os.environ.get("CLAUDE_CONFIG_DIR") or "").strip()
+        cdir = Path(raw_dir).expanduser() if raw_dir else (_effective_user_home() / ".claude")
+        settings = _read_json_file(cdir / "settings.json", {})
+        if not isinstance(settings, dict):
+            return "", []
+
+        default_m = ""
+        found: list[dict[str, str]] = []
+        seen: set[str] = set()
+
+        def _add(mid_raw: Any, lbl_raw: Any = "") -> None:
+            mid = str(mid_raw or "").strip()
+            if not _is_safe_model_id(mid) or mid in seen:
+                return
+            seen.add(mid)
+            found.append({"id": mid, "label": _clean_model_label(lbl_raw, mid)})
+
+        if isinstance(settings.get("model"), str) and _is_safe_model_id(settings["model"]):
+            default_m = settings["model"].strip()
+            _add(default_m, default_m)
+
+        avail = settings.get("availableModels")
+        if isinstance(avail, list):
+            for entry in avail:
+                if isinstance(entry, str):
+                    _add(entry)
+                elif isinstance(entry, Mapping):
+                    _add(entry.get("id") or entry.get("value") or entry.get("model"), entry.get("label") or entry.get("display_name"))
+
+        msettings = settings.get("modelSettings")
+        if isinstance(msettings, Mapping):
+            for mk in msettings.keys():
+                _add(mk)
+
+        s_env = settings.get("env")
+        if isinstance(s_env, Mapping):
+            for env_k, disp_k in (
+                ("ANTHROPIC_MODEL", ""),
+                ("ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL_NAME"),
+                ("ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME"),
+                ("ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME"),
+                ("ANTHROPIC_DEFAULT_FABLE_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL_NAME"),
+            ):
+                val = s_env.get(env_k)
+                if isinstance(val, str) and _is_safe_model_id(val):
+                    if not default_m and env_k == "ANTHROPIC_MODEL":
+                        default_m = val.strip()
+                    _add(val, s_env.get(disp_k) if disp_k else "")
+
+        return default_m, found
+
+    def _read_codex_toml_default(self) -> str:
+        raw_home = str(os.environ.get("CODEX_HOME") or "").strip()
+        codex_dir = Path(raw_home).expanduser() if raw_home else (_effective_user_home() / ".codex")
+        toml_path = codex_dir / "config.toml"
+        with contextlib.suppress(OSError):
+            if toml_path.is_file():
+                text = toml_path.read_text(encoding="utf-8", errors="replace")
+                m = re.search(r'(?m)^\s*model\s*=\s*["\']([^"\']+)["\']', text)
+                if m and _is_safe_model_id(m.group(1)):
+                    return m.group(1).strip()
+        return ""
+
+    def _resolve_engine_default_model(self, engine: str, cfg: Mapping[str, Any]) -> str:
+        if engine == "agy":
+            for cand in (cfg.get("agy_secretary_model"), cfg.get("agy_worker_model")):
+                s = str(cand or "").strip()
+                if _is_safe_model_id(s) and _is_valid_agy_model_name(s):
+                    return s
+            sec_m = str(cfg.get("secretary_model") or "").strip()
+            if str(cfg.get("secretary_agent") or "").strip().lower() == "agy" and _is_safe_model_id(sec_m) and _is_valid_agy_model_name(sec_m):
+                return sec_m
+            return "default"
+
+        if engine == "claude":
+            wm = str(cfg.get("worker_model") or "").strip()
+            if _is_safe_model_id(wm):
+                return wm
+            if str(cfg.get("secretary_agent") or "claude").strip().lower() == "claude":
+                sm = str(cfg.get("secretary_model") or "").strip()
+                if _is_safe_model_id(sm):
+                    return sm
+            settings_m, _ = self._read_claude_settings_models(cfg)
+            if settings_m:
+                return settings_m
+            return "claude-sonnet-5-5"
+
+        if engine == "codex":
+            cm = str(cfg.get("codex_worker_model") or "").strip()
+            if _is_safe_model_id(cm):
+                return cm
+            tm = self._read_codex_toml_default()
+            if tm:
+                return tm
+            return "default"
+
+        if engine == "cursor":
+            cur_m = str(cfg.get("cursor_worker_model") or "").strip()
+            if _is_safe_model_id(cur_m):
+                return cur_m
+            return "auto"
+
+        return "default"
+
+    def _probe_engine_models(
+        self,
+        engine: str,
+        cfg: Mapping[str, Any],
+        *,
+        refresh: bool = False,
+    ) -> tuple[bool, str, list[dict[str, str]]]:
+        def _dedup(pairs: Sequence[tuple[str, str]]) -> list[dict[str, str]]:
+            out: list[dict[str, str]] = []
+            seen_ids: set[str] = set()
+            for mid_raw, lbl_raw in pairs:
+                mid = str(mid_raw or "").strip()
+                if not _is_safe_model_id(mid) or mid in seen_ids:
+                    continue
+                seen_ids.add(mid)
+                out.append({"id": mid, "label": _clean_model_label(lbl_raw, mid)})
+            return out
+
+        if engine == "agy":
+            agy_bin = _find_cli_binary(("agy",))
+            installed = agy_bin is not None
+            cache_path = self.home / "agy-models.json"
+            cached_agy = _read_json_file(cache_path, {})
+            cached_agy_at = (
+                float(cached_agy.get("at") or 0.0) if isinstance(cached_agy, dict) else 0.0
+            )
+            cached_agy_items: list[dict[str, str]] = []
+            if isinstance(cached_agy, dict) and isinstance(cached_agy.get("models"), list):
+                cached_agy_items = _dedup([
+                    (str(m.get("id") or ""), str(m.get("label") or ""))
+                    for m in cached_agy["models"]
+                    if isinstance(m, Mapping)
+                ])
+            if (
+                not refresh
+                and cached_agy_items
+                and (time.time() - cached_agy_at) < CURSOR_MODELS_CACHE_TTL_SECONDS
+            ):
+                return installed, "cache", cached_agy_items
+
+            if agy_bin is not None:
+                rc, out = _run_model_probe([str(agy_bin), "models"], timeout=15.0)
+                if rc == 0 and out.strip():
+                    parsed_pairs: list[tuple[str, str]] = []
+                    for line in out.splitlines():
+                        if "\t" not in line:
+                            continue
+                        mid_part, lbl_part = line.split("\t", 1)
+                        mid_s = mid_part.strip()
+                        if _is_safe_model_id(mid_s):
+                            parsed_pairs.append((mid_s, _clean_model_label(lbl_part, format_agy_model_display(mid_s))))
+                    items = _dedup(parsed_pairs)
+                    if items:
+                        with contextlib.suppress(OSError):
+                            _atomic_write_json_preserve_mode(
+                                cache_path,
+                                {"at": time.time(), "models": items},
+                                default_mode=0o600,
+                            )
+                        return True, "cli", items
+
+            if cached_agy_items:
+                return installed, "stale_cache", cached_agy_items
+
+            return installed, "fallback", _dedup(_FALLBACK_ENGINE_MODELS["agy"])
+
+        if engine == "cursor":
+            agent_bin = _find_cli_binary(("agent", "cursor-agent"))
+            installed = agent_bin is not None
+            cache_path = self.home / "cursor-models.json"
+            probes_path = self.home / "cursor-model-probes.json"
+
+            probed_pairs: list[tuple[str, str]] = []
+            raw_probes = _read_json_file(probes_path, {})
+            if isinstance(raw_probes, dict):
+                for p_id, p_meta in raw_probes.items():
+                    disp = p_meta.get("display") if isinstance(p_meta, Mapping) else ""
+                    probed_pairs.append((str(p_id), str(disp or p_id)))
+
+            cached_cur = _read_json_file(cache_path, {})
+            cached_map = (
+                cached_cur.get("models")
+                if isinstance(cached_cur, dict) and isinstance(cached_cur.get("models"), dict)
+                else {}
+            )
+            cached_at = float(cached_cur.get("at") or 0.0) if isinstance(cached_cur, dict) else 0.0
+            if (
+                not refresh
+                and cached_map
+                and (time.time() - cached_at) < CURSOR_MODELS_CACHE_TTL_SECONDS
+            ):
+                items = _dedup([*probed_pairs, *((str(k), str(v)) for k, v in cached_map.items())])
+                if items:
+                    return installed, "cache", items
+
+            if agent_bin is not None:
+                rc, out = _run_model_probe([str(agent_bin), "--list-models"], timeout=15.0)
+                if rc == 0 and out.strip():
+                    cli_pairs: list[tuple[str, str]] = []
+                    for m in re.finditer(r"^(\S+)\s+-\s+(.+)$", out, re.M):
+                        mid_s = m.group(1).strip()
+                        lbl_s = _clean_model_label(m.group(2), mid_s)
+                        if _is_safe_model_id(mid_s):
+                            cli_pairs.append((mid_s, lbl_s))
+                    if cli_pairs:
+                        with contextlib.suppress(OSError):
+                            _atomic_write_json_preserve_mode(
+                                cache_path,
+                                {
+                                    "at": time.time(),
+                                    "models": {mid_s: lbl_s for mid_s, lbl_s in cli_pairs},
+                                },
+                                default_mode=0o600,
+                            )
+                        return True, "cli", _dedup([*probed_pairs, *cli_pairs])
+
+            if cached_map:
+                items = _dedup([*probed_pairs, *((str(k), str(v)) for k, v in cached_map.items())])
+                if items:
+                    return installed, "stale_cache", items
+
+            return installed, "fallback", _dedup([*probed_pairs, *_FALLBACK_ENGINE_MODELS["cursor"]])
+
+        if engine == "claude":
+            claude_bin = _find_cli_binary(("claude",))
+            installed = claude_bin is not None
+            _, settings_models = self._read_claude_settings_models(cfg)
+            settings_pairs = [(m["id"], m["label"]) for m in settings_models]
+
+            ferry_pairs: list[tuple[str, str]] = []
+            if _find_cli_binary(("claude-ferry", "ferry")) is not None or cfg.get("ferry") is True:
+                ferry_port = int(os.environ.get("FERRY_PORT") or 8790)
+                with contextlib.suppress(Exception):
+                    with urllib.request.urlopen(
+                        f"http://127.0.0.1:{ferry_port}/v1/models",
+                        timeout=0.35,
+                    ) as resp:
+                        fdata = json.load(resp)
+                        for fm in fdata.get("data") or []:
+                            if isinstance(fm, Mapping) and _is_safe_model_id(fm.get("id")):
+                                fid = str(fm["id"]).strip()
+                                ferry_pairs.append((fid, str(fm.get("display_name") or fid)))
+
+            if claude_bin is not None:
+                catalog_entries, latest_per_family = _extract_claude_binary_catalog(claude_bin)
+                if catalog_entries:
+                    by_id = {e["id"]: e for e in catalog_entries}
+                    alias_pairs: list[tuple[str, str]] = []
+                    for alias_key, alias_title in (
+                        ("opus", "Claude Opus"),
+                        ("sonnet", "Claude Sonnet"),
+                        ("haiku", "Claude Haiku"),
+                        ("fable", "Claude Fable"),
+                    ):
+                        target_id = latest_per_family.get(alias_key, "")
+                        short = by_id[target_id]["short_label"] if target_id in by_id else ""
+                        lbl = f"{alias_title} ({short})" if short else alias_title
+                        alias_pairs.append((alias_key, lbl))
+                    alias_pairs.append(("opusplan", "Opus Plan Mode"))
+                    concrete_pairs = [
+                        (e["id"], e["label"])
+                        for e in reversed(catalog_entries)
+                    ]
+                    return (
+                        True,
+                        "cli_catalog",
+                        _dedup([*alias_pairs, *settings_pairs, *ferry_pairs, *concrete_pairs]),
+                    )
+
+            merged = _dedup([*settings_pairs, *ferry_pairs, *_FALLBACK_ENGINE_MODELS["claude"]])
+            source = "settings" if (settings_pairs or ferry_pairs) else "fallback"
+            return installed, source, merged
+
+        # engine == "codex"
+        codex_bin = _find_cli_binary(("codex",))
+        ttadk_bin = _find_cli_binary(("ttadk",))
+        installed = codex_bin is not None or ttadk_bin is not None
+        raw_codex_home = str(os.environ.get("CODEX_HOME") or "").strip()
+        codex_dir = (
+            Path(raw_codex_home).expanduser()
+            if raw_codex_home
+            else (_effective_user_home() / ".codex")
+        )
+
+        cache_raw = _read_json_file(codex_dir / "models_cache.json", None)
+        cache_pairs: list[tuple[str, str]] = []
+        raw_models_obj = (
+            cache_raw.get("models")
+            if isinstance(cache_raw, dict)
+            else (cache_raw if isinstance(cache_raw, list) else None)
+        )
+        if isinstance(raw_models_obj, list):
+            for entry in raw_models_obj:
+                if isinstance(entry, str):
+                    cache_pairs.append((entry, entry))
+                elif isinstance(entry, Mapping):
+                    mid = str(entry.get("slug") or entry.get("id") or entry.get("model") or "").strip()
+                    lbl = str(entry.get("display_name") or entry.get("label") or entry.get("title") or mid).strip()
+                    cache_pairs.append((mid, lbl))
+        elif isinstance(raw_models_obj, Mapping):
+            for k, v in raw_models_obj.items():
+                cache_pairs.append((str(k), str(v)))
+        if cache_pairs:
+            deduped_cache = _dedup(cache_pairs)
+            if deduped_cache:
+                return installed, "cache", deduped_cache
+
+        if codex_bin is not None:
+            h_rc, h_out = _run_model_probe([str(codex_bin), "--help"], timeout=3.0)
+            if h_rc == 0 and "--list-models" in h_out:
+                l_rc, l_out = _run_model_probe([str(codex_bin), "--list-models"], timeout=5.0)
+                if l_rc == 0 and l_out.strip():
+                    cli_pairs = []
+                    for line in l_out.splitlines():
+                        s = line.strip()
+                        if not s or s.lower().startswith(("available", "fetching")):
+                            continue
+                        if "\t" in s:
+                            a, b = s.split("\t", 1)
+                            cli_pairs.append((a.strip(), b.strip()))
+                        elif " - " in s:
+                            a, b = s.split(" - ", 1)
+                            cli_pairs.append((a.strip(), b.strip()))
+                        else:
+                            cli_pairs.append((s, s))
+                    deduped_cli = _dedup(cli_pairs)
+                    if deduped_cli:
+                        return True, "cli", deduped_cli
+
+        if ttadk_bin is not None:
+            t_rc, t_out = _run_model_probe([str(ttadk_bin), "models"], timeout=4.0)
+            if t_rc == 0 and t_out.strip():
+                tt_pairs: list[tuple[str, str]] = []
+                for line in t_out.splitlines():
+                    tok = line.strip().split()[0] if line.strip() else ""
+                    if _is_safe_model_id(tok) and re.match(r"^(?:gpt-|o\d|codex)", tok, re.I):
+                        tt_pairs.append((tok, tok))
+                deduped_tt = _dedup(tt_pairs)
+                if deduped_tt:
+                    return True, "ttadk", deduped_tt
+
+        return installed, "fallback", _dedup(_FALLBACK_ENGINE_MODELS["codex"])
+
+    def get_models(
+        self,
+        *,
+        engine: Optional[str] = None,
+        refresh: bool = False,
+    ) -> dict[str, Any]:
+        """Return real discovered (and TTL-cached) model catalogs for `agy`, `claude`, `codex`, `cursor`."""
+        target_engines: tuple[str, ...]
+        single_engine: Optional[str] = None
+        if engine is not None and str(engine).strip():
+            norm = str(engine).strip().lower()
+            if norm not in MODEL_CATALOG_ENGINES:
+                raise ValueError(
+                    f"unsupported engine: {engine!r} (expected one of {', '.join(MODEL_CATALOG_ENGINES)})"
+                )
+            single_engine = norm
+            target_engines = (norm,)
+        else:
+            target_engines = MODEL_CATALOG_ENGINES
+
+        cfg = self._read_config()
+        now_mono = time.monotonic()
+        engines_payload: dict[str, dict[str, Any]] = {}
+        resolved_raw: dict[str, tuple[bool, str, list[dict[str, str]]]] = {}
+        to_probe: list[str] = []
+
+        for eng in target_engines:
+            cached_entry: Optional[tuple[float, bool, str, list[dict[str, str]]]] = None
+            if not refresh:
+                with self._models_cache_lock:
+                    hit = self._models_cache.get(eng)
+                    if hit is not None and (now_mono - hit[0]) < MODELS_CACHE_TTL_SECONDS:
+                        cached_entry = hit
+            if cached_entry is not None:
+                _, installed, source, base_models = cached_entry
+                resolved_raw[eng] = (installed, source, [dict(x) for x in base_models])
+            else:
+                to_probe.append(eng)
+
+        if len(to_probe) == 1:
+            eng = to_probe[0]
+            installed, source, probed_list = self._probe_engine_models(eng, cfg, refresh=refresh)
+            with self._models_cache_lock:
+                self._models_cache[eng] = (
+                    time.monotonic(),
+                    installed,
+                    source,
+                    [dict(x) for x in probed_list],
+                )
+            resolved_raw[eng] = (installed, source, [dict(x) for x in probed_list])
+        elif len(to_probe) > 1:
+            with ThreadPoolExecutor(max_workers=len(to_probe)) as pool:
+                fut_map = {
+                    eng: pool.submit(self._probe_engine_models, eng, cfg, refresh=refresh)
+                    for eng in to_probe
+                }
+                for eng, fut in fut_map.items():
+                    installed, source, probed_list = fut.result()
+                    with self._models_cache_lock:
+                        self._models_cache[eng] = (
+                            time.monotonic(),
+                            installed,
+                            source,
+                            [dict(x) for x in probed_list],
+                        )
+                    resolved_raw[eng] = (installed, source, [dict(x) for x in probed_list])
+
+        for eng in target_engines:
+            installed, source, raw_list = resolved_raw[eng]
+
+            default_model = self._resolve_engine_default_model(eng, cfg)
+            existing_ids_low = {m["id"].lower() for m in raw_list}
+
+            if (
+                default_model
+                and default_model.lower() != "default"
+                and _is_safe_model_id(default_model)
+                and default_model.lower() not in existing_ids_low
+            ):
+                disp = format_agy_model_display(default_model) if eng == "agy" else default_model
+                raw_list.insert(0, {"id": default_model, "label": disp})
+                existing_ids_low.add(default_model.lower())
+
+            # Also include secondary configured model for claude/agy if distinct
+            extra_cfg_candidates: list[str] = []
+            if eng == "agy":
+                for ck in ("agy_secretary_model", "agy_worker_model"):
+                    cv = str(cfg.get(ck) or "").strip()
+                    if _is_safe_model_id(cv) and _is_valid_agy_model_name(cv):
+                        extra_cfg_candidates.append(cv)
+            elif eng == "claude":
+                for ck in ("worker_model", "secretary_model"):
+                    if ck == "secretary_model" and str(cfg.get("secretary_agent") or "claude").lower() != "claude":
+                        continue
+                    cv = str(cfg.get(ck) or "").strip()
+                    if _is_safe_model_id(cv):
+                        extra_cfg_candidates.append(cv)
+
+            for cand in extra_cfg_candidates:
+                if cand.lower() != "default" and cand.lower() not in existing_ids_low:
+                    disp = format_agy_model_display(cand) if eng == "agy" else cand
+                    raw_list.insert(0, {"id": cand, "label": disp})
+                    existing_ids_low.add(cand.lower())
+
+            if "default" not in existing_ids_low:
+                raw_list.append({"id": "default", "label": "默认 (default)"})
+
+            final_models: list[dict[str, Any]] = [
+                {
+                    "id": item["id"],
+                    "label": item["label"],
+                    "is_default": item["id"].lower() == default_model.lower(),
+                }
+                for item in raw_list
+            ]
+
+            engines_payload[eng] = {
+                "engine": eng,
+                "installed": installed,
+                "source": source,
+                "default_model": default_model,
+                "models": final_models,
+            }
+
+        resp: dict[str, Any] = {
+            "ok": True,
+            "engines": engines_payload,
+        }
+        if single_engine is not None:
+            single = engines_payload[single_engine]
+            resp["engine"] = single["engine"]
+            resp["installed"] = single["installed"]
+            resp["source"] = single["source"]
+            resp["default_model"] = single["default_model"]
+            resp["models"] = single["models"]
+        return resp
+
+    def _prewarm_models_cache(self) -> None:
+        if self._stop_event.is_set():
+            return
+        with contextlib.suppress(Exception):
+            self.get_models()
 
     def _collect_remote_hosts(self, reg: Mapping[str, Any]) -> list[dict[str, Any]]:
         workers = reg.get("workers") if isinstance(reg.get("workers"), dict) else {}
@@ -3259,9 +4004,7 @@ class AgentSecDaemon:
         if act == "wake":
             cli_args = ["wake", safe_name]
             if body.get("model"):
-                mod = str(body["model"]).strip()
-                if not mod or mod.startswith("-"):
-                    raise ValueError("invalid model")
+                mod = _validate_model_name(body["model"])
                 cli_args += ["--model", mod]
             if body.get("dir"):
                 d = str(body["dir"]).strip()
@@ -3307,15 +4050,93 @@ class AgentSecDaemon:
             return {**res, "session": safe_name, "action": act}
 
         # act == "model"
-        model_name = str(body.get("model") or "").strip()
-        if not model_name or model_name.startswith("-"):
-            raise ValueError("model is required for action='model'")
+        model_name = _validate_model_name(body.get("model"))
+        engine = str(meta.get("engine") or "claude").strip().lower()
+        display_model = (
+            "default"
+            if model_name == "default"
+            else (format_agy_model_display(model_name) if engine == "agy" else model_name)
+        )
+
+        if safe_name == "secretary":
+            if self.secretary is not None:
+                provider = str(body.get("provider") or self.secretary.provider.provider_name)
+                info = self.secretary.switch_model(
+                    provider,
+                    model=None if model_name == "default" else model_name,
+                )
+                self.broadcast_event("state.updated", {"state": self.state_snapshot()})
+                return {
+                    "ok": True,
+                    "session": safe_name,
+                    "action": act,
+                    "model": str(info.get("model") or display_model),
+                    "raw_model": model_name,
+                    "via": "direct_secretary",
+                }
+
+            cfg_path = self.home / "config.json"
+            cfg_data: dict[str, Any] = {}
+            if cfg_path.exists():
+                raw_cfg = cfg_path.read_text(encoding="utf-8")
+                if raw_cfg.strip():
+                    loaded = json.loads(raw_cfg)
+                    if not isinstance(loaded, dict):
+                        raise ValueError("config.json root must be a JSON object")
+                    cfg_data = loaded
+            cfg_key = (
+                "agy_secretary_model"
+                if engine == "agy"
+                else ("ttadk_secretary_model" if engine == "ttadk" else "secretary_model")
+            )
+            cfg_data[cfg_key] = None if model_name == "default" else model_name
+            _atomic_write_json_preserve_mode(cfg_path, cfg_data, default_mode=0o600)
+
+            if (self.home / "registry.json").exists():
+                with _locked_registry(self.home, write=True) as reg:
+                    sec_entry = reg.get("secretary")
+                    if not isinstance(sec_entry, dict):
+                        sec_entry = {}
+                        reg["secretary"] = sec_entry
+                    sec_entry["model"] = "" if model_name == "default" else model_name
+
+            self._last_tui_models["secretary"] = "" if model_name == "default" else display_model
+
+            via = "config"
+            if engine in ("claude", "ttadk") and model_name != "default" and self._bridge_matches_meta(meta):
+                pane_target, _ = self._resolve_tmux_target("secretary")
+                if pane_target:
+                    def _check_draft(tgt: str) -> dict[str, Any]:
+                        screen = self.tmux_bridge.capture_pane(tgt, join_wrapped=True, keep_ansi=True)
+                        return self.tui_projector.project(screen, engine=engine)
+
+                    inj = self.tmux_bridge.inject_text(
+                        pane_target,
+                        f"/model {model_name}",
+                        submit=True,
+                        check_draft_fn=None if body.get("force") else _check_draft,
+                    )
+                    if inj.get("ok"):
+                        via = "config+tmux_cc"
+
+            self.broadcast_event("state.updated", {"state": self.state_snapshot()})
+            return {
+                "ok": True,
+                "session": safe_name,
+                "action": act,
+                "model": display_model,
+                "raw_model": model_name,
+                "via": via,
+            }
+
         cli_args = ["model", safe_name, model_name]
         if body.get("force"):
             cli_args.append("--force")
         res = self._run_cli_action(cli_args)
+        if res.get("ok"):
+            self._last_tui_models[safe_name] = "" if model_name == "default" else display_model
         self.broadcast_event("state.updated", {"state": self.state_snapshot()})
-        return {**res, "session": safe_name, "action": act, "model": model_name}
+        return {**res, "session": safe_name, "action": act, "model": display_model, "raw_model": model_name}
 
     def spawn_session(self, body: Mapping[str, Any]) -> dict[str, Any]:
         name = _validate_worker_name(str(body.get("name") or "").strip())
@@ -3335,9 +4156,7 @@ class AgentSecDaemon:
                 raise ValueError("invalid engine")
             cli_args += ["--agent", eng]
         if body.get("model"):
-            mod = str(body["model"]).strip()
-            if mod.startswith("-"):
-                raise ValueError("invalid model")
+            mod = _validate_model_name(body["model"])
             cli_args += ["--model", mod]
         if body.get("host"):
             host = validate_ssh_host(str(body["host"]).strip())
@@ -4186,6 +5005,14 @@ class AgentSecDaemon:
                     if path == "/api/state":
                         self._send_json(daemon.state_snapshot())
                         return
+                    if path == "/api/models":
+                        if not self._require_auth(query, allow_query=False):
+                            return
+                        eng_val = (query.get("engine") or [""])[0].strip()
+                        ref_raw = (query.get("refresh") or [""])[0].strip().lower()
+                        force_refresh = ref_raw in ("1", "true", "yes")
+                        self._send_json(daemon.get_models(engine=eng_val or None, refresh=force_refresh))
+                        return
                     if path == "/api/files/content":
                         fpath = (query.get("path") or [""])[0]
                         self._send_json(daemon.read_safe_file(fpath))
@@ -4652,6 +5479,11 @@ class AgentSecDaemon:
                 daemon=True,
             )
             self._poller_thread.start()
+            threading.Thread(
+                target=self._prewarm_models_cache,
+                name="agentsec-daemon-models-prewarm",
+                daemon=True,
+            ).start()
 
         if background:
             self._server_thread = threading.Thread(

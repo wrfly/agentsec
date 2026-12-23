@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Minus, Settings, Square, X } from 'lucide-react';
+import { Minus, Square, X } from 'lucide-react';
 import { getDesktopBridge } from '../api/bridge';
 import { useWorkbenchStore } from '../store/workbenchStore';
 import { handleTitlebarDoubleClick } from '../utils/windowTitlebar';
@@ -28,8 +28,7 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
 }) => {
   const bridge = getDesktopBridge();
   const isElectron = bridge.isElectron;
-  const { servers, selectedServerId, activeSessionName, openSettingsModal } =
-    useWorkbenchStore();
+  const { servers, selectedServerId, activeSessionName } = useWorkbenchStore();
 
   // Synchronous platform from preload avoids flashing right-side window controls on macOS first paint.
   const [platform, setPlatform] = useState<string>(() => bridge.platform ?? '');
@@ -149,52 +148,40 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
         aria-hidden="true"
       />
 
-      <div
-        className="window-titlebar-controls"
-        data-no-window-dblclick="true"
-      >
-        <button
-          type="button"
-          className="window-ctrl-btn"
-          aria-label="标题栏打开设置"
-          title="设置 (Ctrl+,)"
-          onClick={() => openSettingsModal('appearance')}
+      {!isMac && (
+        <div
+          className="window-titlebar-controls"
+          data-no-window-dblclick="true"
         >
-          <Settings size={13} />
-        </button>
-
-        {!isMac && (
-          <>
-            <button
-              type="button"
-              className="window-ctrl-btn"
-              aria-label="最小化窗口"
-              title="最小化"
-              onClick={handleMinimize}
-            >
-              <Minus size={13} />
-            </button>
-            <button
-              type="button"
-              className="window-ctrl-btn"
-              aria-label={maximized ? '还原窗口' : '最大化窗口'}
-              title={maximized ? '还原' : '最大化'}
-              onClick={handleToggleMaximizeButton}
-            >
-              {maximized ? <RestoreIcon /> : <Square size={11} />}
-            </button>
-            <button
-              type="button"
-              className="window-ctrl-btn close"
-              aria-label="关闭窗口"
-              title="关闭"
-              onClick={handleClose}
-            >
-              <X size={13} />
-            </button>
-          </>
-        )}
-      </div>
+          <button
+            type="button"
+            className="window-ctrl-btn"
+            aria-label="最小化窗口"
+            title="最小化"
+            onClick={handleMinimize}
+          >
+            <Minus size={13} />
+          </button>
+          <button
+            type="button"
+            className="window-ctrl-btn"
+            aria-label={maximized ? '还原窗口' : '最大化窗口'}
+            title={maximized ? '还原' : '最大化'}
+            onClick={handleToggleMaximizeButton}
+          >
+            {maximized ? <RestoreIcon /> : <Square size={11} />}
+          </button>
+          <button
+            type="button"
+            className="window-ctrl-btn close"
+            aria-label="关闭窗口"
+            title="关闭"
+            onClick={handleClose}
+          >
+            <X size={13} />
+          </button>
+        </div>
+      )}
     </div>
   );
 };

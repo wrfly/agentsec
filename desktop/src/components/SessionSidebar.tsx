@@ -4,7 +4,6 @@ import {
   Filter,
   FolderGit2,
   GitBranch,
-  Plus,
   Search,
   Server,
   ShieldAlert,
@@ -65,7 +64,6 @@ export const SessionSidebar: React.FC = () => {
     closeDoneWorkers,
     selectSession,
     setCommandPaletteOpen,
-    setSpawnModalOpen,
   } = useWorkbenchStore();
 
   const [focusedIdx, setFocusedIdx] = useState<number>(-1);
@@ -195,15 +193,6 @@ export const SessionSidebar: React.FC = () => {
             </span>
             {mode === 'demo' && <span className="demo-chip">DEMO</span>}
           </div>
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            title="派发新 Worker"
-            aria-label="派发新 Worker"
-            onClick={() => setSpawnModalOpen(true)}
-          >
-            <Plus size={14} />
-          </button>
         </div>
 
         <button

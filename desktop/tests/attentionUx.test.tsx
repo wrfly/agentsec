@@ -32,7 +32,7 @@ describe('Attention UX, Memory v2, Insights & Zero-Sub Sim Sandbox', () => {
     vi.restoreAllMocks();
   });
 
-  it('aggregates cross-server attention signals, supports one-click approve/decide/todo, and enters zero-interruption cruise mode', async () => {
+  it('shows restrained single-row permission bar only for blocked sessions and hides completely once approved', async () => {
     render(<App />);
 
     await waitFor(() => {
@@ -40,48 +40,21 @@ describe('Attention UX, Memory v2, Insights & Zero-Sub Sim Sandbox', () => {
     });
 
     const triage = screen.getByRole('region', { name: '注意力焦点栏' });
-    // Demo servers have: 1 blocked/permission (as-tmux-core), 2 decisions (#14, #15), 3 todos (syd #8, #9 + local #1)
-    expect(within(triage).getByRole('button', { name: /阻塞\/审批\s*1/ })).toBeInTheDocument();
-    expect(within(triage).getByRole('button', { name: /待拍板决策\s*2/ })).toBeInTheDocument();
-    expect(within(triage).getByRole('button', { name: /待办事项\s*3/ })).toBeInTheDocument();
+    // Single-row blocker bar shows as-tmux-core without duplicating RightInspector decision/todo pills
+    expect(within(triage).getByText('as-tmux-core')).toBeInTheDocument();
+    expect(within(triage).queryByRole('button', { name: /待拍板决策/ })).not.toBeInTheDocument();
+    expect(within(triage).queryByRole('button', { name: /待办事项/ })).not.toBeInTheDocument();
 
-    // 1. One-click approve permission directly from Attention Triage Bar without switching away from secretary
+    // One-click approve permission directly from Attention Triage Bar without switching away from secretary
     fireEvent.click(within(triage).getByRole('button', { name: '一键批准 as-tmux-core' }));
+
+    // Once 0 sessions are blocked, AttentionTriageBar hides completely (0px height, no cruise banner)
     await waitFor(() => {
-      expect(within(triage).getByRole('button', { name: /阻塞\/审批\s*0/ })).toBeDisabled();
+      expect(screen.queryByRole('region', { name: '注意力焦点栏' })).not.toBeInTheDocument();
     });
+    expect(screen.queryByText(/零打扰巡航中/)).not.toBeInTheDocument();
     // Still viewing secretary
     expect(screen.getByRole('heading', { name: '并行战线总览' })).toBeInTheDocument();
-
-    // 2. Expand pending decisions and quick-adopt recommended choices for #14 and #15
-    fireEvent.click(within(triage).getByRole('button', { name: /待拍板决策\s*2/ }));
-    await waitFor(() => {
-      expect(screen.getByRole('region', { name: '快速拍板面板' })).toBeInTheDocument();
-    });
-    fireEvent.click(screen.getByRole('button', { name: '采纳推荐决策 #14' }));
-    await waitFor(() => {
-      expect(within(triage).getByRole('button', { name: /待拍板决策\s*1/ })).toBeInTheDocument();
-    });
-    fireEvent.click(screen.getByRole('button', { name: '采纳推荐决策 #15' }));
-    await waitFor(() => {
-      expect(within(triage).getByRole('button', { name: /待拍板决策\s*0/ })).toBeDisabled();
-    });
-
-    // 3. Expand open todos and complete all 3 across demo-syd & demo-local
-    fireEvent.click(within(triage).getByRole('button', { name: /待办事项\s*3/ }));
-    await waitFor(() => {
-      expect(screen.getByRole('region', { name: '待办快速处理面板' })).toBeInTheDocument();
-    });
-    fireEvent.click(screen.getByRole('button', { name: '焦点栏完成待办 #8' }));
-    fireEvent.click(screen.getByRole('button', { name: '焦点栏完成待办 #9' }));
-    fireEvent.click(screen.getByRole('button', { name: '焦点栏完成待办 #1' }));
-
-    // 4. All three signals == 0 -> calm zero-interruption cruise capsule appears
-    await waitFor(() => {
-      expect(
-        screen.getByText(/✓ 零打扰巡航中 · \d+ 个任务后台推进/),
-      ).toBeInTheDocument();
-    });
   });
 
   it('filters sidebar sessions with Focus Mode and cleans up DONE workers via Close DONE', async () => {
@@ -230,13 +203,18 @@ describe('Attention UX, Memory v2, Insights & Zero-Sub Sim Sandbox', () => {
     expect(within(drawer).getByText(/纠偏分类统计/)).toBeInTheDocument();
   });
 
-  it('launches a zero-subscription simulated session via SimSandboxModal and displays live trust dialog', async () => {
+  it('launches a zero-subscription simulated session via CommandPalette -> SimSandboxModal and displays live trust dialog', async () => {
     render(<App />);
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: '并行战线总览' })).toBeInTheDocument();
     });
 
-    fireEvent.click(screen.getByRole('button', { name: '模拟演练' }));
+    // Sim Sandbox is intentionally removed from ServerRail and accessed via CommandPalette (Ctrl+K)
+    expect(screen.queryByRole('button', { name: '模拟演练' })).not.toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    const palette = await screen.findByRole('dialog', { name: '全局快速跳转' });
+    fireEvent.click(within(palette).getByRole('button', { name: /零订阅全保真模拟演练/ }));
+
     const modal = await screen.findByRole('dialog', { name: '零订阅模拟演练' });
 
     // Choose agy engine & agy_trust_dialog scenario
@@ -251,10 +229,12 @@ describe('Attention UX, Memory v2, Insights & Zero-Sub Sim Sandbox', () => {
     await waitFor(() => {
       expect(screen.queryByRole('dialog', { name: '零订阅模拟演练' })).not.toBeInTheDocument();
     });
+    let banner!: HTMLElement;
     await waitFor(() => {
-      expect(screen.getByRole('alert', { name: '权限审批横幅' })).toBeInTheDocument();
+      banner = screen.getByRole('alert', { name: '权限审批横幅' });
+      expect(banner).toBeInTheDocument();
     });
-    expect(screen.getByText(/AGY 工作区信任确认（模拟演练）/)).toBeInTheDocument();
+    expect(banner).toHaveTextContent(/AGY 工作区信任确认（模拟演练）/);
 
     // Also appears in Attention Triage Bar for one-click approve
     const triage = screen.getByRole('region', { name: '注意力焦点栏' });
@@ -729,23 +709,11 @@ describe('Attention UX, Memory v2, Insights & Zero-Sub Sim Sandbox', () => {
       expect(inspectorLinks).toHaveLength(1);
       fireEvent.click(inspectorLinks[0]);
 
-      // AttentionTriageBar: expand todos panel and verify only 1 safe link button is rendered
-      const triage = screen.getByRole('region', { name: '注意力焦点栏' });
-      fireEvent.click(within(triage).getByRole('button', { name: /待办事项\s*4/ }));
-      const todoPanel = await screen.findByRole('region', { name: '待办快速处理面板' });
-      const triageLinks = within(todoPanel).getAllByRole('button', { name: '打开外链' });
-      expect(triageLinks).toHaveLength(1);
-      fireEvent.click(triageLinks[0]);
-
       await waitFor(() => {
-        expect(openExternal).toHaveBeenCalledTimes(2);
+        expect(openExternal).toHaveBeenCalledTimes(1);
       });
       expect(openExternal).toHaveBeenNthCalledWith(
         1,
-        'https://github.com/wrfly/agentsec/pull/45',
-      );
-      expect(openExternal).toHaveBeenNthCalledWith(
-        2,
         'https://github.com/wrfly/agentsec/pull/45',
       );
     } finally {

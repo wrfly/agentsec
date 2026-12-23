@@ -122,6 +122,8 @@ button {
 }
 
 .window-titlebar {
+  position: relative;
+  z-index: 120;
   height: 36px;
   flex-shrink: 0;
   display: flex;
@@ -221,6 +223,8 @@ button {
 
 /* Far-left Server Rail */
 .server-rail {
+  position: relative;
+  z-index: 115;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -537,26 +541,42 @@ button {
 }
 
 .topbar {
-  min-height: 42px;
-  padding: 5px 14px;
+  height: 48px;
+  min-height: 48px;
+  flex-shrink: 0;
+  padding: 0 12px;
   border-bottom: 1px solid var(--border-subtle);
   background: var(--bg-surface);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: nowrap;
   user-select: none;
   -webkit-app-region: no-drag;
 }
 
-.topbar-left,
-.topbar-right {
+.topbar-left {
   display: flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
   flex-wrap: nowrap;
+}
+
+.topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  flex-wrap: nowrap;
+}
+
+.topbar-back-btn {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .breadcrumbs {
@@ -564,15 +584,41 @@ button {
   align-items: center;
   gap: 4px;
   font-size: 12.5px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.crumb-text {
+  color: var(--text-muted);
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  max-width: 110px;
+  flex-shrink: 1;
+}
+
+.crumb-sep {
+  color: var(--text-muted);
+  opacity: 0.55;
+  flex-shrink: 0;
 }
 
 .crumb-btn {
   border: none;
   background: transparent;
   color: var(--text-secondary);
-  padding: 2px 5px;
+  padding: 2px 3px;
   border-radius: 5px;
   font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  max-width: 160px;
+  flex-shrink: 1;
 }
 
 .crumb-btn:hover {
@@ -588,13 +634,25 @@ button {
 .tui-capsule {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 2px 9px;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
   border-radius: 99px;
   font-size: 11.5px;
+  line-height: 1;
   border: 1px solid var(--border-subtle);
   background: var(--bg-elevated);
   color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.tui-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  flex-shrink: 0;
 }
 
 .tui-capsule.thinking,
@@ -605,38 +663,71 @@ button {
   color: var(--accent);
 }
 
+.tui-capsule.thinking .tui-dot,
+.tui-capsule.tool .tui-dot,
+.tui-capsule.streaming .tui-dot {
+  background: var(--accent);
+}
+
 .tui-capsule.waiting_permission {
   border-color: var(--amber);
   background: var(--amber-soft);
   color: var(--amber);
 }
 
+.tui-capsule.waiting_permission .tui-dot {
+  background: var(--amber);
+}
+
+.tui-capsule.error {
+  border-color: var(--red);
+  background: var(--red-soft);
+  color: var(--red);
+}
+
+.tui-capsule.error .tui-dot {
+  background: var(--red);
+}
+
 .view-tabs {
   display: inline-flex;
   align-items: center;
+  height: 30px;
   background: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
   border-radius: 7px;
   padding: 2px;
   gap: 2px;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .view-tabs button {
   border: none;
   background: transparent;
   color: var(--text-secondary);
-  font-size: 12px;
-  padding: 3px 9px;
+  font-size: 11.5px;
+  line-height: 1;
+  height: 24px;
+  padding: 0 7px;
   border-radius: 5px;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 3px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .view-tabs button.active {
   background: var(--bg-surface);
   color: var(--text-primary);
   font-weight: 600;
+}
+
+.view-tab-count {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  padding: 0 3px;
 }
 
 .btn {
@@ -1508,7 +1599,7 @@ button {
   position: fixed;
   bottom: 18px;
   right: 20px;
-  z-index: 120;
+  z-index: 130;
   padding: 9px 14px;
   border-radius: 8px;
   background: var(--bg-elevated);
@@ -1565,120 +1656,69 @@ button {
   gap: 8px;
 }
 
-/* ---------- Attention Triage Bar ---------- */
+/* ---------- Attention Triage Bar (Restrained Single-Row Blocker Strip) ---------- */
 
 .attention-triage-bar {
+  flex-shrink: 0;
   border-bottom: 1px solid var(--border-subtle);
   background: var(--bg-elevated);
-  padding: 6px 14px;
+  padding: 5px 16px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
 }
 
-.attention-triage-bar.cruise {
-  background: var(--green-soft);
-  border-bottom-color: rgba(34, 197, 94, 0.25);
-  padding: 5px 14px;
+.triage-single-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 26px;
+  flex-wrap: nowrap;
 }
 
-.triage-cruise-capsule {
-  display: inline-flex;
+.triage-inline-msg {
+  display: flex;
   align-items: center;
   gap: 7px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  white-space: nowrap;
   font-size: 12px;
-  font-weight: 500;
-  color: var(--text-primary);
-}
-
-.triage-summary-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.triage-label {
-  font-size: 11px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--text-muted);
-}
-
-.triage-pills {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.triage-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 3px 9px;
-  border-radius: 99px;
-  border: 1px solid var(--border-strong);
-  background: var(--bg-surface);
   color: var(--text-secondary);
-  font-size: 11.5px;
-  transition: background 100ms ease, border-color 100ms ease;
 }
 
-.triage-pill:disabled {
-  opacity: 0.45;
-  cursor: default;
+.triage-inline-session {
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
-.triage-pill.danger:not(:disabled) {
-  border-color: var(--red);
-  background: var(--red-soft);
-  color: var(--red);
+.triage-inline-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
 }
 
-.triage-pill.warn:not(:disabled) {
-  border-color: var(--amber);
-  background: var(--amber-soft);
-  color: var(--amber);
-}
-
-.triage-pill.info:not(:disabled) {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-  color: var(--accent);
-}
-
-.triage-pill.active {
-  box-shadow: 0 0 0 1px currentColor;
-}
-
-.triage-inline-blockers {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  margin-left: auto;
-}
-
-.triage-blocker-chip {
+.triage-inline-actions {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 2px 7px;
-  border-radius: 7px;
-  background: var(--bg-surface);
-  border: 1px solid var(--amber);
-  font-size: 11.5px;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .triage-drawer {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  max-height: 210px;
+  gap: 5px;
+  max-height: 180px;
   overflow-y: auto;
-  padding-top: 2px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-subtle);
 }
 
 .triage-card {
@@ -1686,8 +1726,8 @@ button {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 7px 10px;
-  border-radius: 7px;
+  padding: 5px 8px;
+  border-radius: 6px;
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
 }
@@ -1695,7 +1735,7 @@ button {
 .triage-card-main {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 2px;
   min-width: 0;
   flex: 1;
 }
@@ -1704,14 +1744,9 @@ button {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex-wrap: wrap;
-  font-size: 12.2px;
+  font-size: 12px;
   font-weight: 500;
-}
-
-.triage-card-sub {
-  font-size: 11.5px;
-  color: var(--text-secondary);
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1722,6 +1757,7 @@ button {
   align-items: center;
   gap: 5px;
   flex-shrink: 0;
+  white-space: nowrap;
 }
 
 /* ---------- Memory & Insights Drawer ---------- */
@@ -1736,8 +1772,8 @@ button {
 }
 
 .memory-insights-drawer {
-  width: min(980px, calc(100vw - 48px));
-  height: 100vh;
+  width: min(980px, calc(100vw - 64px));
+  height: 100%;
   background: var(--bg-surface);
   border-left: 1px solid var(--border-strong);
   box-shadow: var(--shadow-popover);
@@ -2229,20 +2265,68 @@ button {
 
 /* ---------- Modern Slim Topbar, Chrome "⋮" Menu & Unified Settings Center ---------- */
 
-.topbar-model-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 8px;
-  border-radius: 6px;
-  font-size: 11px;
+.topbar-model-btn {
+  max-width: 112px;
+  height: 28px;
+  padding: 0 7px;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
   background: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
-  color: var(--text-secondary);
-  max-width: 240px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.topbar-model-btn:hover,
+.topbar-model-btn.active {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.topbar-model-btn-label {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
+}
+
+.model-picker-popover {
+  width: 268px;
+}
+
+.model-picker-list {
+  max-height: 280px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.model-picker-item-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.model-picker-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 8px 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.model-picker-custom {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 4px 2px;
 }
 
 .icon-only-btn {
@@ -2345,33 +2429,60 @@ button {
   color: var(--accent);
 }
 
+.settings-modal-backdrop {
+  align-items: center;
+  padding: 24px 16px;
+}
+
 .settings-center-card {
   width: 720px;
+  height: min(600px, calc(100vh - 64px));
+  max-height: calc(100vh - 64px);
   padding: 0;
   gap: 0;
   overflow: hidden;
+  display: flex;
+  flex-direction: column;
 }
 
 .settings-center-header {
+  flex-shrink: 0;
   padding: 13px 18px;
   border-bottom: 1px solid var(--border-subtle);
   background: var(--bg-elevated);
 }
 
 .settings-center-body {
-  display: grid;
-  grid-template-columns: 176px minmax(0, 1fr);
-  min-height: 410px;
-  max-height: calc(100vh - 180px);
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
 }
 
 .settings-center-nav {
+  width: 176px;
+  flex-shrink: 0;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 10px 8px;
   border-right: 1px solid var(--border-subtle);
   background: var(--bg-canvas);
   display: flex;
   flex-direction: column;
   gap: 3px;
+}
+
+.settings-nav-spacer {
+  flex: 1 1 auto;
+  min-height: 12px;
+}
+
+.settings-nav-divider {
+  height: 1px;
+  background: var(--border-subtle);
+  margin: 4px 6px;
+  flex-shrink: 0;
 }
 
 .settings-nav-btn {
@@ -2386,6 +2497,8 @@ button {
   align-items: center;
   gap: 8px;
   text-align: left;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .settings-nav-btn:hover {
@@ -2401,8 +2514,13 @@ button {
 }
 
 .settings-center-content {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  max-height: 100%;
   padding: 16px 18px;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .settings-pane-stack {
@@ -2525,6 +2643,11 @@ button {
   gap: 12px;
   font-size: 12.2px;
   padding: 3px 0;
+}
+
+.shortcut-row .kbd {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .toc-header-row {
