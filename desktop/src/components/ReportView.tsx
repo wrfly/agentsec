@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { FileText } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { FileText, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 import { buildCommentAnchor, getDomRangeTextOffsets } from '../review/anchoring';
 import {
   applyCssReviewHighlights,
@@ -15,6 +15,48 @@ import {
   SelectionAnnotationOverlay,
   type PendingSelection,
 } from './SelectionAnnotationOverlay';
+
+export const REPORT_LIST_OPEN_STORAGE_KEY = 'agentsec.desktop.report_list';
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+export function formatReportMtime(rawMtime?: string): string {
+  const s = (rawMtime || '').trim();
+  if (!s) return '';
+  if (/^\d{4}-\d{2}-\d{2}[T ]/.test(s)) {
+    const d = new Date(s);
+    if (!Number.isNaN(d.getTime())) {
+      const now = new Date();
+      const mmdd = `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+      const hhmm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+      return d.getFullYear() !== now.getFullYear()
+        ? `${d.getFullYear()}-${mmdd} ${hhmm}`
+        : `${mmdd} ${hhmm}`;
+    }
+  }
+  return s;
+}
+
+export function loadReportListOpen(): boolean {
+  try {
+    const v = localStorage.getItem(REPORT_LIST_OPEN_STORAGE_KEY);
+    if (v === 'false') return false;
+    if (v === 'true') return true;
+  } catch {
+    // ignore storage errors
+  }
+  return true;
+}
+
+export function saveReportListOpen(open: boolean): void {
+  try {
+    localStorage.setItem(REPORT_LIST_OPEN_STORAGE_KEY, String(open));
+  } catch {
+    // ignore storage errors
+  }
+}
 
 interface ReportViewProps {
   serverId: string;
@@ -46,6 +88,17 @@ export const ReportView: React.FC<ReportViewProps> = ({
   const contentRef = useRef<HTMLDivElement>(null);
   const resolvedRef = useRef<Map<string, ResolvedHighlightEntry>>(new Map());
   const [pendingSelection, setPendingSelection] = useState<PendingSelection | null>(null);
+  const [reportListOpen, setReportListOpen] = useState<boolean>(() =>
+    loadReportListOpen(),
+  );
+
+  const toggleReportList = useCallback(() => {
+    setReportListOpen((prev) => {
+      const next = !prev;
+      saveReportListOpen(next);
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
     if (activePath && !contentObj) {
@@ -117,42 +170,64 @@ export const ReportView: React.FC<ReportViewProps> = ({
   }
 
   return (
-    <div className="diff-layout">
-      <div className="diff-file-list">
-        <div className="group-heading">关联报告 (.md)</div>
-        {reports.map((r) => (
-          <button
-            key={r.path}
-            type="button"
-            className={`diff-file-btn ${r.path === activePath ? 'active' : ''}`}
-            onClick={() => void selectReport(r.path)}
-          >
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontWeight: 600 }}>
-              <FileText size={12} />
-              <span>{r.title}</span>
-            </span>
-            <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
-              {r.mtime}
-            </span>
-          </button>
-        ))}
-      </div>
+    <div className={`diff-layout ${reportListOpen ? '' : 'report-list-collapsed'}`}>
+      {reportListOpen && (
+        <div className="diff-file-list" aria-label="关联报告列表">
+          <div className="group-heading report-list-heading">
+            <span>关联报告 (.md)</span>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm pane-collapse-btn"
+              aria-label="收起关联报告栏"
+              title="收起关联报告栏"
+              onClick={toggleReportList}
+            >
+              <PanelLeftClose size={13} />
+            </button>
+          </div>
+          {reports.map((r) => (
+            <button
+              key={r.path}
+              type="button"
+              className={`diff-file-btn ${r.path === activePath ? 'active' : ''}`}
+              onClick={() => void selectReport(r.path)}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontWeight: 600 }}>
+                <FileText size={12} />
+                <span>{r.title}</span>
+              </span>
+              <span
+                className="mono"
+                style={{ fontSize: 10.5, color: 'var(--text-muted)' }}
+                title={r.mtime}
+              >
+                {formatReportMtime(r.mtime)}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
 
       <div className="scroll-pane" onMouseUp={handleMouseUp}>
-        <div
-          className="mono"
-          style={{
-            fontSize: 11.5,
-            color: 'var(--text-muted)',
-            marginBottom: 10,
-            paddingBottom: 6,
-            borderBottom: '1px solid var(--border-subtle)',
-          }}
-        >
-          {activePath}
+        <div className="report-header-bar">
+          {!reportListOpen && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm report-expand-btn"
+              aria-label="展开关联报告栏"
+              title="展开关联报告栏"
+              onClick={toggleReportList}
+            >
+              <PanelLeftOpen size={13} />
+              <span>关联报告 ({reports.length})</span>
+            </button>
+          )}
+          <span className="mono report-header-path" title={activePath}>
+            {activePath}
+          </span>
         </div>
 
-        <div ref={contentRef} style={{ maxWidth: 820 }}>
+        <div ref={contentRef} style={{ maxWidth: reportListOpen ? 820 : 1040 }}>
           <MarkdownRenderer markdown={contentObj?.content ?? '加载报告中...'} />
         </div>
 

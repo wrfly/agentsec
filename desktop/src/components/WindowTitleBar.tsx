@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Minus, Square, X } from 'lucide-react';
 import { getDesktopBridge } from '../api/bridge';
-import { useWorkbenchStore } from '../store/workbenchStore';
+import { formatShortServerName, useWorkbenchStore } from '../store/workbenchStore';
 import { handleTitlebarDoubleClick } from '../utils/windowTitlebar';
 
 interface WindowTitleBarProps {
@@ -87,8 +87,8 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
   const isMac = platform === 'darwin';
   const serverEntry = servers[selectedServerId];
   const serverLabel =
+    formatShortServerName(serverEntry?.profile.name) ||
     serverEntry?.state?.server.ssh_host_label ||
-    serverEntry?.profile.name.split(' ')[0] ||
     '';
 
   const handleMinimize = () => {

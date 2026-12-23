@@ -3,13 +3,17 @@ import { AddServerModal } from './components/AddServerModal';
 import { CommandPalette } from './components/CommandPalette';
 import { MainWorkspace } from './components/MainWorkspace';
 import { MemoryInsightsDrawer } from './components/MemoryInsightsDrawer';
-import { RightInspector } from './components/RightInspector';
+import {
+  RightInspector,
+  hasWorkerInspectorDetails,
+  isSecretaryActiveSession,
+} from './components/RightInspector';
 import { ServerRail } from './components/ServerRail';
 import { SessionSidebar } from './components/SessionSidebar';
 import { SettingsModal } from './components/SettingsModal';
 import { SimSandboxModal } from './components/SimSandboxModal';
 import { WindowTitleBar } from './components/WindowTitleBar';
-import { useWorkbenchStore } from './store/workbenchStore';
+import { sessionCacheKey, useWorkbenchStore } from './store/workbenchStore';
 
 export const App: React.FC = () => {
   const [windowMaximized, setWindowMaximized] = useState(false);
@@ -20,6 +24,10 @@ export const App: React.FC = () => {
     serverRailOpen,
     leftSidebarOpen,
     rightInspectorOpen,
+    servers,
+    selectedServerId,
+    activeSessionName,
+    inspectorCache,
     commandPaletteOpen,
     addServerModalOpen,
     memoryInsightsOpen,
@@ -31,6 +39,8 @@ export const App: React.FC = () => {
     openSettingsModal,
     setSettingsModalOpen,
     toggleTerminalDrawer,
+    toggleLeftSidebar,
+    toggleRightInspector,
     popBreadcrumb,
   } = useWorkbenchStore();
 
@@ -71,6 +81,15 @@ export const App: React.FC = () => {
         toggleTerminalDrawer();
         return;
       }
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'b') {
+        e.preventDefault();
+        if (e.shiftKey) {
+          toggleRightInspector();
+        } else {
+          toggleLeftSidebar();
+        }
+        return;
+      }
       if ((e.metaKey || e.ctrlKey) && e.key === ',') {
         e.preventDefault();
         if (settingsModalOpen) {
@@ -86,6 +105,9 @@ export const App: React.FC = () => {
         return;
       }
       if (e.key === 'Escape') {
+        if (e.defaultPrevented) {
+          return;
+        }
         if (
           commandPaletteOpen ||
           addServerModalOpen ||
@@ -123,14 +145,26 @@ export const App: React.FC = () => {
     openSettingsModal,
     setSettingsModalOpen,
     toggleTerminalDrawer,
+    toggleLeftSidebar,
+    toggleRightInspector,
     popBreadcrumb,
   ]);
+
+  const activeSessionMeta = servers[selectedServerId]?.state?.sessions.find(
+    (s) => s.name === activeSessionName,
+  );
+  const activeInspector =
+    inspectorCache[sessionCacheKey(selectedServerId, activeSessionName)];
+  const showRightInspector =
+    rightInspectorOpen &&
+    (isSecretaryActiveSession(activeSessionName, activeSessionMeta) ||
+      hasWorkerInspectorDetails(activeInspector));
 
   const gridCols = [
     serverRailOpen ? '56px' : '',
     leftSidebarOpen ? '264px' : '',
     'minmax(0, 1fr)',
-    rightInspectorOpen ? '316px' : '',
+    showRightInspector ? '316px' : '',
   ]
     .filter(Boolean)
     .join(' ');
@@ -149,7 +183,7 @@ export const App: React.FC = () => {
         {serverRailOpen && <ServerRail />}
         {leftSidebarOpen && <SessionSidebar />}
         <MainWorkspace />
-        {rightInspectorOpen && <RightInspector />}
+        {showRightInspector && <RightInspector />}
 
         <CommandPalette />
         <AddServerModal />
