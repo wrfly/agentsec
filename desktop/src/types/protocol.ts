@@ -206,6 +206,10 @@ export interface SessionTurnsResponse {
   turns: Turn[];
   tui_state: TuiState;
   next_after?: string;
+  offset?: number;
+  live_steps?: WorkerStep[];
+  live_thinking?: string;
+  live_model?: string;
 }
 
 export interface WorkerStep {

@@ -906,5 +906,257 @@ class TestSessionInspector(unittest.TestCase):
         self.assertEqual(files[0]["deletions"], 1)
 
 
+class TestAgyPurificationAndPagination(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.agy_dir = self.root / "agy"
+        self.streamer = TranscriptStreamer(state_dir=self.root / "state", agy_dir=self.agy_dir)
+        self.conv_id = "05a90211-9980-45b5-a5ea-4ebfff5d0847"
+        self.logs_dir = self.agy_dir / "brain" / self.conv_id / ".system_generated" / "logs"
+        self.compact = self.logs_dir / "transcript.jsonl"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_agy_user_request_purification_images_and_hook_stripping(self):
+        huge_hook_manual = (
+            "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n"
+            "<SYSTEM_MESSAGE>\n"
+            "The following system message was injected by a SessionStart hook:\n"
+            "# 你是 AgentSec 秘书\n\n## 铁律（永不自改）\n" + ("长篇系统提示词内容 " * 300) + "\n"
+            "</SYSTEM_MESSAGE>"
+        )
+        _write_jsonl(self.compact, [
+            {
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-23T04:00:00Z",
+                "content": (
+                    "<USER_REQUEST>\n"
+                    "[agentsec] 秘书会话启动 / 重启 / 恢复初始化（不是用户说的话）：立刻用后台命令挂上 `agentsec watch`（不要等它）。\n"
+                    "</USER_REQUEST>\n"
+                    "<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-23T12:00:00+08:00.\n</ADDITIONAL_METADATA>\n"
+                    "<USER_SETTINGS_CHANGE>\n"
+                    "The user changed setting `Model Selection` from None to Gemini Neon (High). No need to comment.\n"
+                    "</USER_SETTINGS_CHANGE>"
+                ),
+            },
+            {
+                "step_index": 1,
+                "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-12-23T04:00:00Z",
+                "content": huge_hook_manual,
+            },
+            {
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-23T04:00:02Z",
+                "model": "gemini-4-neon-high",
+                "content": "秘书已就绪。",
+            },
+            {
+                "step_index": 10,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-23T04:30:51Z",
+                "media": [{"mime_type": "image/jpeg", "uri": "/home/mr/uploads/shot1.jpg"}],
+                "content": (
+                    "<USER_REQUEST>\n我怎么找不到当前的对话\n</USER_REQUEST>\n"
+                    "<USER_REQUEST>\n顺便看看右上角按钮\n</USER_REQUEST>\n"
+                    "<ADDITIONAL_METADATA>\n"
+                    "The current local time is: 2026-12-23T12:30:51+08:00.\n\n"
+                    "The user has uploaded 1 image(s):\n"
+                    "- /home/mr/uploads/shot1.jpg\n"
+                    "You can embed this image in an artifact.\n"
+                    "</ADDITIONAL_METADATA>\n"
+                    "<USER_SETTINGS_CHANGE>\n"
+                    "The user changed setting `Model Selection` from Gemini Neon (High) to Gemini Carbon (High).\n"
+                    "</USER_SETTINGS_CHANGE>"
+                    + huge_hook_manual
+                ),
+            },
+            {
+                "step_index": 11,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-23T04:30:55Z",
+                "model": "gemini-4-carbon-high",
+                "content": "已经查明根因并正在修复。",
+            },
+        ])
+
+        res = self.streamer.read_turns("agy", self.conv_id)
+        self.assertEqual(res["live_model"], "gemini-4-carbon-high")
+        self.assertEqual(res["live_model_display"], "Gemini Carbon (High)")
+        # Turns: [0: compact startup system note, 1: secretary ready, 2: purified user turn, 3: assistant reply]
+        self.assertEqual([t["role"] for t in res["turns"]], ["system", "assistant", "user", "assistant"])
+        self.assertEqual(res["turns"][0]["blocks"][0]["raw_markdown"], "[后台事件] 秘书会话启动初始化")
+        self.assertEqual(res["turns"][0]["blocks"][0]["section_heading"], "")
+
+        user_md = "\n\n".join(b["raw_markdown"] for b in res["turns"][2]["blocks"])
+        self.assertIn("我怎么找不到当前的对话", user_md)
+        self.assertIn("顺便看看右上角按钮", user_md)
+        self.assertIn("附图：", user_md)
+        self.assertIn("/home/mr/uploads/shot1.jpg", user_md)
+        # Zero leakage of hook manuals, settings tags, or timestamp noise
+        all_rendered = json.dumps(res["turns"], ensure_ascii=False)
+        self.assertNotIn("你是 AgentSec 秘书", all_rendered)
+        self.assertNotIn("Model Selection", all_rendered)
+        self.assertNotIn("The current local time is", all_rendered)
+        self.assertNotIn("<SYSTEM_MESSAGE>", all_rendered)
+
+    def test_agy_silent_background_rounds_filtered_and_formal_reports_condensed(self):
+        _write_jsonl(self.compact, [
+            {
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-23T04:00:00Z",
+                "content": "<USER_REQUEST>帮我盯着后台任务</USER_REQUEST>",
+            },
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-23T04:00:02Z",
+                "model": "gemini-4-carbon-high",
+                "content": "好的，完成后第一时间汇报。",
+            },
+            # Pure silent background wakeup #1 (watch received PROGRESS -> status check + agentsec silent)
+            {
+                "step_index": 2,
+                "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-12-23T04:05:00Z",
+                "content": (
+                    "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n"
+                    "<SYSTEM_MESSAGE>\n"
+                    "The following system message was injected by a PreInvocation hook:\n"
+                    "[agentsec 进度] 仅同步进度（不用转告用户）：\n- [w-fix 12:05] 正在跑单测\n"
+                    "</SYSTEM_MESSAGE>"
+                ),
+            },
+            {
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-23T04:05:02Z",
+                "tool_calls": [
+                    {"id": "tc-s1", "name": "run_command", "args": {"CommandLine": "agentsec status && agentsec silent"}},
+                ],
+            },
+            {
+                "step_index": 4,
+                "type": "GENERIC",
+                "tool_call_id": "tc-s1",
+                "status": "DONE",
+                "exit_code": 0,
+                "content": "No output",
+            },
+            # Background wakeup #2 where secretary outputs a formal DONE report to user
+            {
+                "step_index": 5,
+                "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-12-23T04:10:00Z",
+                "content": (
+                    "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n"
+                    "<SYSTEM_MESSAGE>\n"
+                    '[Message] timestamp=2026-12-23T04:10:00Z sender=conv/task-9 content=Task id "conv/task-9" finished with result:\n'
+                    "Command output:\n"
+                    "[agentsec 通知]\n（通知）Antigravity worker 的汇报「w-fix」：\nTYPE: DONE\nDID: 修复完成\n"
+                    "</SYSTEM_MESSAGE>"
+                ),
+            },
+            {
+                "step_index": 6,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-23T04:10:01Z",
+                "tool_calls": [
+                    {"id": "tc-w1", "name": "run_command", "args": {"CommandLine": "agentsec watch"}},
+                ],
+            },
+            {
+                "step_index": 7,
+                "type": "GENERIC",
+                "tool_call_id": "tc-w1",
+                "status": "RUNNING",
+                "content": "Tool is running as a background task",
+            },
+            {
+                "step_index": 8,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-23T04:10:05Z",
+                "content": "── **✓ DONE** · `w-fix` ──────────────\n修复已验证通过。",
+            },
+            # Background wakeup #3 in a worker receiving forwarded instruction from secretary
+            {
+                "step_index": 9,
+                "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-12-23T04:12:00Z",
+                "content": (
+                    "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n"
+                    "<SYSTEM_MESSAGE>\n"
+                    'Task id "conv/task-10" finished with result:\nCommand output:\n'
+                    "[agentsec] 秘书转来的消息（不是用户在你窗口里打的字）：\n请改用极简设置入口\n"
+                    "Log: file:///tmp/task-10.log\n"
+                    "</SYSTEM_MESSAGE>"
+                ),
+            },
+            {
+                "step_index": 10,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-23T04:12:03Z",
+                "content": "收到，立刻调整为极简设置中心。",
+            },
+        ])
+
+        res = self.streamer.read_turns("agy", self.conv_id)
+        turns = res["turns"]
+        # Silent round (steps 2..4) completely omitted!
+        self.assertEqual([t["turn_id"] for t in turns], [
+            "agy-step-0",
+            "agy-step-1",
+            "agy-step-5",
+            "agy-step-6",
+            "agy-step-9",
+            "agy-step-10",
+        ])
+        self.assertEqual(turns[2]["role"], "system")
+        self.assertEqual(turns[2]["blocks"][0]["raw_markdown"], "[后台事件] 收到 worker 汇报（w-fix · DONE）")
+        self.assertEqual(turns[2]["blocks"][0]["section_heading"], "")
+        self.assertIn("✓ DONE", "\n".join(b["raw_markdown"] for b in turns[3]["blocks"]))
+        self.assertEqual(turns[4]["blocks"][0]["raw_markdown"], "[秘书转达] 请改用极简设置入口")
+        self.assertNotIn("agentsec silent", json.dumps(turns, ensure_ascii=False))
+
+    def test_turns_limit_returns_latest_without_after_and_incremental_with_after(self):
+        entries = []
+        for idx in range(6):
+            entries.append({
+                "step_index": idx * 2,
+                "type": "USER_INPUT",
+                "created_at": f"2026-12-23T04:0{idx}:00Z",
+                "content": f"<USER_REQUEST>User msg {idx}</USER_REQUEST>",
+            })
+            entries.append({
+                "step_index": idx * 2 + 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": f"2026-12-23T04:0{idx}:05Z",
+                "content": f"Assistant reply {idx}",
+            })
+        _write_jsonl(self.compact, entries)
+
+        # Without `after` (`since_turn_id=None`), `limit=3` returns the LATEST last 3 turns (`turns[-3:]`)
+        latest = self.streamer.read_turns("agy", self.conv_id, limit=3)
+        self.assertEqual(latest["total_turns"], 12)
+        self.assertTrue(latest["has_more"])
+        self.assertEqual(
+            [t["turn_id"] for t in latest["turns"]],
+            ["agy-step-9", "agy-step-10", "agy-step-11"],
+        )
+
+        # With `since_turn_id="agy-step-3"` and `limit=3`, returns forward incremental slice right after step-3
+        inc = self.streamer.read_turns("agy", self.conv_id, since_turn_id="agy-step-3", limit=3)
+        self.assertTrue(inc["has_more"])
+        self.assertEqual(
+            [t["turn_id"] for t in inc["turns"]],
+            ["agy-step-4", "agy-step-5", "agy-step-6"],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

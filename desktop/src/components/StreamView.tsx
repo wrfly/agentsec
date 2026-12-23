@@ -1,11 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Clock,
+  ListTree,
   Loader2,
   Wrench,
+  X,
   XCircle,
 } from 'lucide-react';
 import { buildCommentAnchor, getDomRangeTextOffsets } from '../review/anchoring';
@@ -23,6 +26,54 @@ import {
   SelectionAnnotationOverlay,
   type PendingSelection,
 } from './SelectionAnnotationOverlay';
+
+const NEAR_BOTTOM_THRESHOLD_PX = 96;
+
+export interface OutlineHeadingItem {
+  id: string;
+  label: string;
+}
+
+/**
+ * Extract deduplicated ATX section headings from conversation turns,
+ * ignoring system/report noise and consecutive blocks sharing the same heading.
+ */
+export function extractMeaningfulOutlineHeadings(turns: Turn[]): OutlineHeadingItem[] {
+  const items: OutlineHeadingItem[] = [];
+  for (const t of turns) {
+    if (t.role === 'system') continue;
+    let lastHeadingInTurn = '';
+    for (const b of t.blocks) {
+      if (b.type === 'tool_group' || b.type === 'report') continue;
+      const heading = (b.section_heading || '').trim();
+      if (!heading || heading === lastHeadingInTurn) continue;
+      lastHeadingInTurn = heading;
+      items.push({
+        id: `block-${t.turn_id}-${b.block_index}`,
+        label: heading,
+      });
+    }
+  }
+  return items;
+}
+
+/**
+ * Only show the Outline sidebar when there are >= 2 meaningful headings
+ * that are NOT all repeating the exact same word (e.g. `reminder` x 20).
+ */
+export function shouldDisplayOutline(headings: OutlineHeadingItem[]): boolean {
+  if (headings.length < 2) return false;
+  const distinct = new Set(headings.map((h) => h.label.trim().toLowerCase()));
+  return distinct.size >= 2;
+}
+
+function hasActiveDomTextSelection(): boolean {
+  if (typeof window === 'undefined' || typeof window.getSelection !== 'function') {
+    return false;
+  }
+  const sel = window.getSelection();
+  return Boolean(sel && !sel.isCollapsed && sel.toString().trim().length > 0);
+}
 
 const ToolGroupBlock: React.FC<{ block: TurnBlock }> = ({ block }) => {
   const [expanded, setExpanded] = useState(false);
@@ -85,7 +136,8 @@ export const StreamView: React.FC<StreamViewProps> = ({
   sessionName,
   turns,
 }) => {
-  const { outlineOpen, sendMessage, uploadAttachment } = useWorkbenchStore();
+  const { outlineOpen, toggleOutline, sendMessage, uploadAttachment } =
+    useWorkbenchStore();
   const drafts = useReviewStore((s) => s.drafts);
   const focusedItemId = useReviewStore((s) => s.focusedItemId);
   const focusNonce = useReviewStore((s) => s.focusNonce);
@@ -98,14 +150,76 @@ export const StreamView: React.FC<StreamViewProps> = ({
     [draft],
   );
 
+  const scrollPaneRef = useRef<HTMLDivElement | null>(null);
+  const initialScrolledSessionRef = useRef<string | null>(null);
+  const isNearBottomRef = useRef<boolean>(true);
+  const [showJumpBottom, setShowJumpBottom] = useState(false);
+
   const blockElsRef = useRef<Map<string, HTMLElement>>(new Map());
   const resolvedRef = useRef<Map<string, ResolvedHighlightEntry>>(new Map());
   const [pendingSelection, setPendingSelection] = useState<PendingSelection | null>(null);
+
+  const sessionKey = `${serverId}::${sessionName}`;
 
   const setBlockRef = useCallback((key: string, el: HTMLElement | null) => {
     if (el) blockElsRef.current.set(key, el);
     else blockElsRef.current.delete(key);
   }, []);
+
+  const scrollToBottom = useCallback(() => {
+    const el = scrollPaneRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    isNearBottomRef.current = true;
+    setShowJumpBottom(false);
+  }, []);
+
+  const handleScroll = useCallback(() => {
+    const el = scrollPaneRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const near = distanceFromBottom <= NEAR_BOTTOM_THRESHOLD_PX;
+    isNearBottomRef.current = near;
+    if (near) {
+      setShowJumpBottom(false);
+    }
+  }, []);
+
+  // Reset scroll tracking when switching sessions
+  useEffect(() => {
+    isNearBottomRef.current = true;
+    setShowJumpBottom(false);
+    setPendingSelection(null);
+    if (turns.length === 0) {
+      initialScrolledSessionRef.current = null;
+    }
+  }, [sessionKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Auto-scroll to bottom on initial session load / switch, and smart follow-scroll on new turns
+  useEffect(() => {
+    const el = scrollPaneRef.current;
+    if (!el || turns.length === 0) return;
+
+    if (initialScrolledSessionRef.current !== sessionKey) {
+      el.scrollTop = el.scrollHeight;
+      initialScrolledSessionRef.current = sessionKey;
+      isNearBottomRef.current = true;
+      setShowJumpBottom(false);
+      return;
+    }
+
+    // Never hijack scroll while user is actively selecting text or annotating
+    if (pendingSelection || hasActiveDomTextSelection()) {
+      return;
+    }
+
+    if (isNearBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+      setShowJumpBottom(false);
+    } else {
+      setShowJumpBottom(true);
+    }
+  }, [sessionKey, turns, pendingSelection]);
 
   // Apply Chromium CSS Custom Highlights API (zero DOM mutation)
   useEffect(() => {
@@ -140,20 +254,14 @@ export const StreamView: React.FC<StreamViewProps> = ({
     }
   }, [focusedItemId, focusNonce, turns]);
 
-  const outlineHeadings = useMemo(() => {
-    const items: Array<{ id: string; label: string }> = [];
-    for (const t of turns) {
-      for (const b of t.blocks) {
-        if (b.section_heading) {
-          items.push({
-            id: `block-${t.turn_id}-${b.block_index}`,
-            label: b.section_heading,
-          });
-        }
-      }
-    }
-    return items;
-  }, [turns]);
+  const outlineHeadings = useMemo(
+    () => extractMeaningfulOutlineHeadings(turns),
+    [turns],
+  );
+  const hasMeaningfulOutline = useMemo(
+    () => shouldDisplayOutline(outlineHeadings),
+    [outlineHeadings],
+  );
 
   const handleMouseUp = () => {
     const sel = window.getSelection();
@@ -194,7 +302,13 @@ export const StreamView: React.FC<StreamViewProps> = ({
 
   return (
     <div className="stream-with-toc">
-      <div className="scroll-pane" onMouseUp={handleMouseUp}>
+      <div
+        ref={scrollPaneRef}
+        className="scroll-pane"
+        data-testid="stream-scroll-pane"
+        onScroll={handleScroll}
+        onMouseUp={handleMouseUp}
+      >
         {turns.length === 0 ? (
           <div style={{ color: 'var(--text-muted)', padding: '32px 0', textAlign: 'center' }}>
             暂无结构化对话记录。可以直接在下方输入框发消息，或按 <span className="kbd">⌘J</span> 打开原生终端抽屉。
@@ -282,9 +396,46 @@ export const StreamView: React.FC<StreamViewProps> = ({
         )}
       </div>
 
-      {outlineOpen && outlineHeadings.length > 0 && (
+      {showJumpBottom && (
+        <button
+          type="button"
+          className="btn btn-sm btn-primary stream-jump-bottom-btn"
+          onClick={scrollToBottom}
+        >
+          <ArrowDown size={12} />
+          <span>最新消息</span>
+        </button>
+      )}
+
+      {!outlineOpen && hasMeaningfulOutline && (
+        <button
+          type="button"
+          className="btn btn-sm toc-expand-pill"
+          aria-label="展开章节目录"
+          title="展开章节目录"
+          onClick={toggleOutline}
+        >
+          <ListTree size={12} />
+          <span>目录 ({outlineHeadings.length})</span>
+        </button>
+      )}
+
+      {outlineOpen && hasMeaningfulOutline && (
         <aside className="toc-sidebar" aria-label="章节大纲">
-          <div className="toc-title">章节目录</div>
+          <div className="toc-header-row">
+            <span className="toc-title" style={{ marginBottom: 0 }}>
+              章节目录
+            </span>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm icon-only-btn"
+              aria-label="收起章节目录"
+              title="收起目录"
+              onClick={toggleOutline}
+            >
+              <X size={12} />
+            </button>
+          </div>
           {outlineHeadings.map((h) => (
             <button
               key={h.id}

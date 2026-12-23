@@ -2817,5 +2817,243 @@ class TestDaemonV1RegistryLockSocketIsolationAndPtyClose(unittest.TestCase):
             daemon.stop()
 
 
+class TestDaemonV1SecretaryLiveAgyResolution(unittest.TestCase):
+    """Regression tests for live `secretary` session/model/steps/pagination resolution:
+    - Resolves `agy` secretary conversation via `agy-secretary-state.json` & `secretary.session`
+      when `registry.json` has no `"secretary"` key, never falling back to stale `reports/secretary.log`.
+    - Extracts real human-readable `agy` model (TUI status bar / transcript / `agy_secretary_model`),
+      never displaying leftover Claude `deepseek-flash[1m]` from `config.json` (falls back to `default`).
+    - `GET /api/sessions/secretary/turns?limit=N` returns `turns[-N:]` (latest N) without `after`,
+      and forward delta after `after` when `after` is supplied.
+    - `GET /api/sessions/secretary/inspector` never treats `=== <ts> reminder` in `reports/secretary.log` as `steps`.
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="agentsec-v1-sec-live-")
+        self.root = Path(self.tmp.name)
+        self.home = self.root / "state"
+        self.agy_dir = self.root / "agy"
+        self.claude_custom_dir = self.root / "custom-claude"
+        self.home.mkdir(parents=True, exist_ok=True)
+        self.fake_tmux = _FakeTmuxBridge(version=(3, 6))
+
+        self.conv_id = "05a90211-9980-45b5-a5ea-4ebfff5d0847"
+        self.transcript_path = (
+            self.agy_dir / "brain" / self.conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+        )
+        self.transcript_path.parent.mkdir(parents=True, exist_ok=True)
+
+        # Seed stale `reports/secretary.log` full of old reminders (must NEVER pollute turns or steps!)
+        rep_dir = self.home / "reports"
+        rep_dir.mkdir(parents=True, exist_ok=True)
+        (rep_dir / "secretary.log").write_text(
+            "=== 2026-11-28T18:19:31+08:00 shelved\n"
+            "session a83154d1, old claude session\n"
+            "=== 2026-12-01T10:00:09+08:00 reminder\n"
+            "陈年定时提醒 1\n"
+            "=== 2026-12-19T12:34:24+08:00 reminder\n"
+            "陈年定时提醒 2\n",
+            encoding="utf-8",
+        )
+
+        # Seed real config.json with leftover Claude `secretary_model: "deepseek-flash[1m]"`
+        (self.home / "config.json").write_text(
+            json.dumps({
+                "secretary_name": "secretary",
+                "secretary_agent": "agy",
+                "secretary_model": "deepseek-flash[1m]",
+                "agy_secretary_model": "gemini-4-neon-high",
+                "claude_config_dir": str(self.claude_custom_dir),
+            }),
+            encoding="utf-8",
+        )
+        # Real registry.json only tracks workers, NOT secretary
+        (self.home / "registry.json").write_text(
+            json.dumps({"focus": None, "workers": {}}),
+            encoding="utf-8",
+        )
+        (self.home / "agy-secretary-state.json").write_text(
+            json.dumps({
+                "pid": os.getpid(),
+                "session_id": self.conv_id,
+                "status": "idle",
+                "pane": "%0",
+            }),
+            encoding="utf-8",
+        )
+        (self.home / "secretary.session").write_text(self.conv_id + "\n", encoding="utf-8")
+
+        # Seed 4 conversation turns + 1 silent internal round + SessionStart hook in agy transcript.jsonl
+        rows = [
+            {
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-23T04:10:00Z",
+                "content": "<USER_REQUEST>第一轮提问</USER_REQUEST>\n<ADDITIONAL_METADATA>time</ADDITIONAL_METADATA>",
+            },
+            {
+                "step_index": 1,
+                "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-12-23T04:10:00Z",
+                "content": (
+                    "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n"
+                    "<SYSTEM_MESSAGE>\nThe following system message was injected by a SessionStart hook:\n"
+                    "# 你是 AgentSec 秘书\n</SYSTEM_MESSAGE>"
+                ),
+            },
+            {
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-23T04:10:05Z",
+                "model": "gemini-4-neon-high",
+                "content": "第一轮回答",
+            },
+            # Silent internal background check -> must be filtered out
+            {
+                "step_index": 3,
+                "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-12-23T04:20:00Z",
+                "content": (
+                    "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n"
+                    "<SYSTEM_MESSAGE>\nThe following system message was injected by a PreInvocation hook:\n"
+                    "[agentsec 进度] 仅同步进度\n</SYSTEM_MESSAGE>"
+                ),
+            },
+            {
+                "step_index": 4,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-23T04:20:02Z",
+                "model": "gemini-4-carbon-high",
+                "tool_calls": [
+                    {"id": "tc-silent", "name": "run_command", "args": {"CommandLine": "agentsec silent"}},
+                ],
+            },
+            {
+                "step_index": 5,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-23T04:30:51Z",
+                "content": "<USER_REQUEST>我怎么找不到当前的对话</USER_REQUEST>",
+            },
+            {
+                "step_index": 6,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-23T04:31:00Z",
+                "model": "gemini-4-carbon-high",
+                "content": "正在修复秘书实时对话流加载。",
+            },
+        ]
+        with open(self.transcript_path, "w", encoding="utf-8") as fh:
+            for r in rows:
+                fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+        self.streamer = TranscriptStreamer(
+            state_dir=self.home,
+            agy_dir=self.agy_dir,
+            claude_dir=self.root / "default-claude",
+            codex_dir=self.root / "codex",
+        )
+        self.daemon = AgentSecDaemon(
+            self.home,
+            host="127.0.0.1",
+            port=0,
+            transcript_streamer=self.streamer,
+            tmux_bridge=self.fake_tmux,
+            enable_event_poller=False,
+        )
+        self.info = self.daemon.start(background=True)
+        self.base = self.info["url"]
+        self.token = self.daemon.token
+
+    def tearDown(self) -> None:
+        self.daemon.stop()
+        self.tmp.cleanup()
+
+    def test_secretary_agy_live_turns_model_pagination_and_clean_inspector_steps(self) -> None:
+        # 1. Unified state resolves `Gemini Carbon (High)` from transcript, NOT `deepseek-flash[1m]`
+        code, _, state = _http_req(f"{self.base}/api/state", token=self.token)
+        self.assertEqual(code, 200)
+        sec = next(s for s in state["sessions"] if s["name"] == "secretary")
+        self.assertEqual(sec["engine"], "agy")
+        self.assertEqual(sec["model"], "Gemini Carbon (High)")
+        self.assertNotEqual(sec["model"], "deepseek-flash[1m]")
+
+        # If TUI statusbar has an even newer live model, TUI statusbar wins
+        self.fake_tmux.panes["%0"] = (
+            "──────────────────────────────────────────────\n"
+            "> \n"
+            "──────────────────────────────────────────────\n"
+            "Gemini Helium (XHigh) │ ctx 42% │ ⛁ 90%\n"
+        )
+        code, _, latest_two = _http_req(
+            f"{self.base}/api/sessions/secretary/turns?limit=2",
+            token=self.token,
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(latest_two["live_model"], "Gemini Helium (XHigh)")
+        # Returns LATEST 2 turns (`turns[-2:]`), NOT oldest 2 and NOT stale reports/secretary.log!
+        self.assertEqual([t["turn_id"] for t in latest_two["turns"]], ["agy-step-5", "agy-step-6"])
+        self.assertIn("我怎么找不到当前的对话", latest_two["turns"][0]["blocks"][0]["raw_markdown"])
+        self.assertNotIn("陈年定时提醒", json.dumps(latest_two, ensure_ascii=False))
+
+        # Forward incremental `after=agy-step-0` returns turns after step-0
+        code, _, after_res = _http_req(
+            f"{self.base}/api/sessions/secretary/turns?after=agy-step-0&limit=2",
+            token=self.token,
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual([t["turn_id"] for t in after_res["turns"]], ["agy-step-2", "agy-step-5"])
+
+        # Inspector steps must NOT synthesize fake `=== ... reminder` steps from reports/secretary.log
+        code, _, insp = _http_req(f"{self.base}/api/sessions/secretary/inspector", token=self.token)
+        self.assertEqual(code, 200)
+        self.assertEqual(insp["steps"], [])
+        self.assertEqual(insp["worker_meta"]["model"], "Gemini Helium (XHigh)")
+
+    def test_secretary_agy_falls_back_to_default_when_no_agy_model_and_claude_custom_dir(self) -> None:
+        # Remove TUI screen, transcript, and agy_secretary_model while keeping Claude's deepseek-flash[1m]
+        self.fake_tmux.panes.clear()
+        self.daemon._last_tui_models.clear()
+        self.transcript_path.unlink(missing_ok=True)
+        (self.home / "config.json").write_text(
+            json.dumps({
+                "secretary_agent": "agy",
+                "secretary_model": "deepseek-flash[1m]",
+            }),
+            encoding="utf-8",
+        )
+        code, _, state = _http_req(f"{self.base}/api/state", token=self.token)
+        self.assertEqual(code, 200)
+        sec = next(s for s in state["sessions"] if s["name"] == "secretary")
+        self.assertEqual(sec["model"], "default")
+
+        # Even when active agy transcript doesn't exist yet, turns returns [] rather than stale secretary.log
+        code, _, turns_empty = _http_req(f"{self.base}/api/sessions/secretary/turns", token=self.token)
+        self.assertEqual(code, 200)
+        self.assertEqual(turns_empty["turns"], [])
+
+        # Switch config to Claude secretary with custom `claude_config_dir` + `secretary.session`
+        claude_sid = "claude-sec-uuid-99"
+        c_proj = self.claude_custom_dir / "projects" / "-home-mr--agentsec"
+        c_proj.mkdir(parents=True, exist_ok=True)
+        (c_proj / f"{claude_sid}.jsonl").write_text(
+            json.dumps({"type": "user", "uuid": "u1", "message": {"content": "Claude 秘书你好"}}) + "\n"
+            + json.dumps({"type": "assistant", "uuid": "a1", "message": {"model": "claude-opus-4-6", "content": "在的！"}}) + "\n",
+            encoding="utf-8",
+        )
+        (self.home / "secretary.session").write_text(claude_sid + "\n", encoding="utf-8")
+        (self.home / "config.json").write_text(
+            json.dumps({
+                "secretary_agent": "claude",
+                "secretary_model": "claude-opus-4-6",
+                "claude_config_dir": str(self.claude_custom_dir),
+            }),
+            encoding="utf-8",
+        )
+        code, _, c_turns = _http_req(f"{self.base}/api/sessions/secretary/turns", token=self.token)
+        self.assertEqual(code, 200)
+        self.assertEqual(len(c_turns["turns"]), 2)
+        self.assertIn("Claude 秘书你好", c_turns["turns"][0]["blocks"][0]["raw_markdown"])
+
+
 if __name__ == "__main__":
     unittest.main()

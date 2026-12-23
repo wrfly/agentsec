@@ -266,12 +266,11 @@ describe('Titlebar & Topbar double-click maximize and Electron window controls',
 
     // Double-clicking interactive children inside topbar must NOT trigger maximize
     const topbarScope = within(topbar);
-    const memoryBtn = topbarScope.getByRole('button', { name: /记忆与洞察/ });
-    fireEvent.doubleClick(memoryBtn, { button: 0 });
-    fireEvent.doubleClick(memoryBtn.querySelector('span')!, { button: 0 });
+    const termBtn = topbarScope.getByRole('button', { name: '切换终端面板' });
+    fireEvent.doubleClick(termBtn, { button: 0 });
 
-    const simBtn = topbarScope.getByRole('button', { name: /模拟演练/ });
-    fireEvent.doubleClick(simBtn, { button: 0 });
+    const moreBtn = topbarScope.getByRole('button', { name: '更多与设置' });
+    fireEvent.doubleClick(moreBtn, { button: 0 });
 
     const diffTab = topbarScope.getByRole('tab', { name: /实时 Git Diff/ });
     fireEvent.doubleClick(diffTab, { button: 0 });

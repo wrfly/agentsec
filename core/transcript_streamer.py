@@ -42,6 +42,36 @@ from typing import Any, Mapping, Optional, Sequence
 # ---------- Constants & Regexes ----------
 
 _AGY_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>(.*?)</USER_REQUEST>", re.S)
+_AGY_ADDITIONAL_METADATA_RE = re.compile(r"<ADDITIONAL_METADATA>(.*?)</ADDITIONAL_METADATA>", re.S)
+_AGY_USER_SETTINGS_CHANGE_RE = re.compile(r"<USER_SETTINGS_CHANGE>(.*?)</USER_SETTINGS_CHANGE>", re.S)
+_AGY_SYSTEM_PREAMBLE_BLOCK_RE = re.compile(
+    r"(?:The following is a <SYSTEM_MESSAGE> not actually sent by the user[^\n]*\n*\s*)?"
+    r"<SYSTEM_MESSAGE>.*?</SYSTEM_MESSAGE>",
+    re.S,
+)
+_AGY_MODEL_SELECTION_RE = re.compile(
+    r"changed setting `Model Selection` from .*? to ([^.\n]+)\.",
+    re.I,
+)
+_AGY_UPLOADED_IMAGES_SECTION_RE = re.compile(
+    r"The user has uploaded \d+ image\(s\):\s*((?:[ \t]*-\s+\S[^\n]*\n?)+)",
+    re.I,
+)
+_AGY_SLUG_MODEL_RE = re.compile(
+    r"^gemini-\d+-(neon|carbon|helium|hydrogen)-(xhigh|high|medium|low)$",
+    re.I,
+)
+_AGY_SILENT_CMD_RE = re.compile(
+    r"(?:^|[\s/\"'&;|(])agentsec['\"]?\s+silent(?:\s|$|['\"&;|)])"
+)
+_AGY_WORKER_REPORT_RE = re.compile(
+    r"(?:worker\s+的汇报|汇报)「([^」]+)」"
+)
+_AGY_FORWARDED_MSG_RE = re.compile(
+    r"\[agentsec\]\s*(?:秘书转来的消息|(?:worker\s+\S+|\S+)\s*(?:的消息|委托给你的任务))"
+    r"(?:（不是用户在你窗口里打的字）)?[：:]?\s*(.*)",
+    re.S,
+)
 _ATX_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 _FENCE_OPEN_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
 _REPORT_HEADER_RE = re.compile(r"^===\s+(\S+)\s+(.+?)\s*$")
@@ -430,6 +460,151 @@ def _turn_fingerprint(turn: Mapping[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def format_agy_model_display(raw_model: str, display_hint: str = "") -> str:
+    """Convert internal agy model slugs (e.g. `gemini-4-carbon-high`) into
+    human-readable display names (`Gemini Carbon (High)`)."""
+    raw = str(raw_model or "").strip()
+    hint = str(display_hint or "").strip()
+    if raw:
+        m = _AGY_SLUG_MODEL_RE.match(raw)
+        if m:
+            family = m.group(1).capitalize()
+            tier_low = m.group(2).lower()
+            tier = "XHigh" if tier_low == "xhigh" else tier_low.capitalize()
+            return f"Gemini {family} ({tier})"
+    if hint:
+        return hint
+    return raw
+
+
+def _purify_agy_user_input(
+    raw_content: str,
+    media: Any = None,
+) -> tuple[str, list[str], str, bool]:
+    """Purify an agy `USER_INPUT` payload:
+    - Extracts ALL `<USER_REQUEST>...</USER_REQUEST>` segments (or strips `<SYSTEM_MESSAGE>`,
+      `<USER_SETTINGS_CHANGE>`, and `<ADDITIONAL_METADATA>` when tags are absent).
+    - Preserves uploaded image paths from `<ADDITIONAL_METADATA>` / `media` cleanly.
+    - Extracts any human-readable `Model Selection` change from `<USER_SETTINGS_CHANGE>`.
+    - Detects internal `[agentsec] 秘书会话启动 / 重启 / 恢复初始化` bootstrap prompts.
+    """
+    raw = str(raw_content or "")
+    model_display = ""
+    for usc in _AGY_USER_SETTINGS_CHANGE_RE.findall(raw):
+        mm = _AGY_MODEL_SELECTION_RE.search(usc)
+        if mm:
+            model_display = mm.group(1).strip()
+
+    img_paths: list[str] = []
+    for am in _AGY_ADDITIONAL_METADATA_RE.findall(raw):
+        im = _AGY_UPLOADED_IMAGES_SECTION_RE.search(am)
+        if im:
+            for ln in im.group(1).splitlines():
+                s = ln.strip()
+                if s.startswith("- "):
+                    p = s[2:].strip()
+                    if p and p not in img_paths:
+                        img_paths.append(p)
+    if isinstance(media, list):
+        for item in media:
+            if isinstance(item, Mapping):
+                uri = str(item.get("uri") or item.get("path") or "").strip()
+                if uri and uri not in img_paths:
+                    img_paths.append(uri)
+
+    ur_matches = _AGY_USER_REQUEST_RE.findall(raw)
+    if ur_matches:
+        parts = [seg.strip() for seg in ur_matches if seg.strip()]
+        clean_text = "\n\n".join(parts)
+    else:
+        stripped = _AGY_SYSTEM_PREAMBLE_BLOCK_RE.sub("", raw)
+        stripped = _AGY_USER_SETTINGS_CHANGE_RE.sub("", stripped)
+        stripped = _AGY_ADDITIONAL_METADATA_RE.sub("", stripped)
+        clean_text = stripped.strip()
+
+    is_bootstrap = clean_text.startswith("[agentsec] 秘书会话启动 / 重启 / 恢复初始化（不是用户说的话）")
+    if img_paths and not is_bootstrap:
+        att_md = "\n".join(f"- `{p}`" for p in img_paths)
+        clean_text = f"{clean_text}\n\n附图：\n{att_md}" if clean_text else f"附图：\n{att_md}"
+
+    return clean_text, img_paths, model_display, is_bootstrap
+
+
+def _extract_agy_system_inner(raw_content: str) -> str:
+    s = str(raw_content or "").strip()
+    s = re.sub(
+        r"^The following is a <SYSTEM_MESSAGE> not actually sent by the user[^\n]*\n*",
+        "",
+        s,
+    ).strip()
+    m = re.search(r"<SYSTEM_MESSAGE>(.*)</SYSTEM_MESSAGE>", s, re.S)
+    return (m.group(1) if m else s).strip()
+
+
+def _classify_agy_system_message(raw_content: str) -> tuple[str, str]:
+    """Classify an agy `SYSTEM_MESSAGE` into `("hook"|"forwarded"|"bg_event", compact_label)`.
+
+    Never returns raw multi-thousand-character hook manuals or task wrapper logs.
+    """
+    inner = _extract_agy_system_inner(raw_content)
+    if not inner:
+        return "hook", ""
+
+    # Strip trailing `Log: file:///...` lines from background task notifications
+    cleaned_inner = re.sub(r"\n+Log:\s*file://\S+\s*$", "", inner.replace("\r\n", "\n")).strip()
+
+    # 1. Forwarded message from secretary / delegating worker (`agentsec send`)
+    fm = _AGY_FORWARDED_MSG_RE.search(cleaned_inner)
+    if fm:
+        body = fm.group(1).strip()
+        if body:
+            return "forwarded", f"[秘书转达] {body}"
+
+    # 2. Worker report notification (`agentsec report` delivered via watch or PreInvocation rescue)
+    wm = _AGY_WORKER_REPORT_RE.search(cleaned_inner)
+    if wm:
+        wname = wm.group(1).strip()
+        tm = re.search(r"(?m)^TYPE:\s*([A-Z_]+)\b", cleaned_inner)
+        rtype = tm.group(1).upper() if tm else ""
+        suffix = f"（{wname} · {rtype}）" if rtype else f"（{wname}）"
+        return "bg_event", f"[后台事件] 收到 worker 汇报{suffix}"
+
+    # 3. Scheduled reminder fired
+    if "[agentsec 提醒]" in cleaned_inner or "定时提醒" in cleaned_inner:
+        return "bg_event", "[后台事件] 定时提醒触发"
+
+    # 4. SessionStart / PreInvocation / PostInvocation hook injections
+    if re.match(r"^The following system message was injected by a \w+ hook:", cleaned_inner):
+        return "hook", ""
+
+    # 5. Generic background task completion callback
+    if "Task id " in cleaned_inner and "finished with result:" in cleaned_inner:
+        return "bg_event", "[后台事件] 后台任务完成"
+
+    return "bg_event", "[后台事件] 系统后台唤醒"
+
+
+def _agy_tool_calls_have_silent(tool_calls: Any) -> bool:
+    if not isinstance(tool_calls, list):
+        return False
+    for tc in tool_calls:
+        if not isinstance(tc, Mapping):
+            continue
+        tname = str(tc.get("name") or "").lower()
+        if tname not in ("run_command", "bash", "shell", "exec_command"):
+            continue
+        args = tc.get("args")
+        if isinstance(args, Mapping):
+            cmd = str(
+                _unwrap_agy_arg(args.get("CommandLine"))
+                or _unwrap_agy_arg(args.get("command"))
+                or ""
+            )
+            if _AGY_SILENT_CMD_RE.search(cmd):
+                return True
+    return False
+
+
 # ---------- Agy Full Transcript Line Hydration ----------
 
 
@@ -534,6 +709,7 @@ class _StreamState:
     live_steps: list[dict[str, Any]] = field(default_factory=list)
     live_thinking: str = ""
     live_model: str = ""
+    live_model_display: str = ""
     live_actions: list[dict[str, Any]] = field(default_factory=list)
     # Claude message grouping
     last_claude_msg_id: Optional[str] = None
@@ -542,8 +718,17 @@ class _StreamState:
     # Report log active entry state
     report_open: Optional[dict[str, Any]] = None
     report_body_lines: list[str] = field(default_factory=list)
-    # Agy full transcript index
+    # Agy full transcript index & round purification state
     agy_full_index: Optional[_AgyFullTranscriptIndex] = None
+    agy_round_kind: str = ""
+    agy_user_round_done: bool = False
+    agy_bg_round_done: bool = False
+    agy_bg_promoted: bool = False
+    agy_bg_trigger_label: str = ""
+    agy_bg_trigger_ts: str = ""
+    agy_bg_step_key: Any = 0
+    agy_bg_pending_turn: Optional[dict[str, Any]] = None
+    agy_bg_pending_heading: str = ""
 
 
 # ---------- TranscriptStreamer ----------
@@ -781,14 +966,19 @@ class TranscriptStreamer:
             selected = all_turns
             if before_fps is not None:
                 selected = [t for t in selected if before_fps.get(t["turn_id"]) != _turn_fingerprint(t)]
+            is_incremental = bool(before_fps is not None)
             if since_turn_id:
                 found_idx = next((i for i, t in enumerate(selected) if t["turn_id"] == since_turn_id), None)
                 if found_idx is not None:
                     selected = selected[found_idx + 1:]
+                    is_incremental = True
 
             has_more = False
             if limit is not None and limit > 0 and len(selected) > limit:
-                selected = selected[-limit:]
+                if is_incremental:
+                    selected = selected[:limit]
+                else:
+                    selected = selected[-limit:]
                 has_more = True
 
             return {
@@ -801,6 +991,7 @@ class TranscriptStreamer:
                 "live_steps": list(state.live_steps),
                 "live_thinking": state.live_thinking,
                 "live_model": state.live_model,
+                "live_model_display": state.live_model_display or format_agy_model_display(state.live_model),
                 "live_actions": list(state.live_actions[-10:]),
             }
 
@@ -912,12 +1103,39 @@ class TranscriptStreamer:
 
         if etype == "USER_INPUT":
             raw_content = str(entry.get("content") or "")
-            m = _AGY_USER_REQUEST_RE.search(raw_content)
-            text = (m.group(1) if m else raw_content).strip()
+            text, _, model_disp, is_bootstrap = _purify_agy_user_input(
+                raw_content,
+                media=entry.get("media"),
+            )
+            if model_disp:
+                state.live_model_display = model_disp
+
+            # Reset any unpromoted background wakeup turn
+            state.agy_bg_pending_turn = None
+            state.agy_bg_promoted = False
+            state.agy_round_kind = "user"
+            state.agy_user_round_done = False
+
             if not text:
                 return
-            blocks, heading = split_markdown_blocks(text)
             turn_id = f"agy-step-{step_key}"
+            if is_bootstrap:
+                state.turns.append({
+                    "turn_id": turn_id,
+                    "role": "system",
+                    "timestamp": ts,
+                    "blocks": [{
+                        "block_index": 0,
+                        "type": "markdown",
+                        "section_heading": "",
+                        "raw_markdown": "[后台事件] 秘书会话启动初始化",
+                        "tool_calls": [],
+                    }],
+                })
+                state.heading_by_turn[turn_id] = ""
+                return
+
+            blocks, heading = split_markdown_blocks(text)
             state.turns.append({
                 "turn_id": turn_id,
                 "role": "user",
@@ -928,59 +1146,69 @@ class TranscriptStreamer:
             return
 
         if etype == "SYSTEM_MESSAGE":
-            text = str(entry.get("content") or "").strip()
-            if not text:
+            raw_content = str(entry.get("content") or "").strip()
+            if not raw_content:
                 return
-            blocks, heading = split_markdown_blocks(text)
-            turn_id = f"agy-step-{step_key}"
-            state.turns.append({
-                "turn_id": turn_id,
-                "role": "system",
-                "timestamp": ts,
-                "blocks": blocks,
-            })
-            state.heading_by_turn[turn_id] = heading
+
+            # Hook / subagent notifications injected during an active user turn: never dump into stream.
+            if state.agy_round_kind == "user" and not state.agy_user_round_done:
+                return
+
+            sm_kind, sm_label = _classify_agy_system_message(raw_content)
+            if state.agy_round_kind != "background" or state.agy_bg_round_done:
+                state.agy_round_kind = "background"
+                state.agy_bg_round_done = False
+                state.agy_bg_promoted = False
+                state.agy_bg_pending_turn = None
+                state.agy_bg_pending_heading = ""
+                state.agy_bg_trigger_label = sm_label
+                state.agy_bg_trigger_ts = ts
+                state.agy_bg_step_key = step_key
+            else:
+                if sm_label and (
+                    not state.agy_bg_trigger_label
+                    or state.agy_bg_trigger_label in ("[后台事件] 系统后台唤醒", "[后台事件] 后台任务完成")
+                ):
+                    state.agy_bg_trigger_label = sm_label
+                    if ts:
+                        state.agy_bg_trigger_ts = ts
+
+            if sm_kind == "forwarded" and sm_label:
+                blocks, _ = split_markdown_blocks(sm_label)
+                for blk in blocks:
+                    blk["section_heading"] = ""
+                turn_id = f"agy-step-{step_key}"
+                state.turns.append({
+                    "turn_id": turn_id,
+                    "role": "system",
+                    "timestamp": ts,
+                    "blocks": blocks,
+                })
+                state.heading_by_turn[turn_id] = ""
+                state.agy_bg_promoted = True
+                state.agy_bg_trigger_label = ""
             return
 
         if etype == "PLANNER_RESPONSE":
             if entry.get("model"):
-                state.live_model = str(entry["model"])
+                raw_m = str(entry["model"])
+                prev_m = state.live_model
+                state.live_model = raw_m
+                disp = format_agy_model_display(raw_m)
+                if disp != raw_m or prev_m != raw_m:
+                    state.live_model_display = disp
             th = " ".join(str(entry.get("thinking") or "").split())
             if th:
                 state.live_thinking = th[:240]
 
-            # Reuse current open assistant turn if immediately preceding turn is assistant
-            if state.turns and state.turns[-1]["role"] == "assistant":
-                turn = state.turns[-1]
-                turn_id = turn["turn_id"]
-                if ts:
-                    turn["timestamp"] = ts
-            else:
-                turn_id = f"agy-step-{step_key}"
-                turn = {
-                    "turn_id": turn_id,
-                    "role": "assistant",
-                    "timestamp": ts,
-                    "blocks": [],
-                }
-                state.turns.append(turn)
-                state.heading_by_turn[turn_id] = ""
-
-            cur_heading = state.heading_by_turn.get(turn_id, "")
-
-            # Text content (raw Markdown)
             text = str(entry.get("content") or entry.get("response") or entry.get("text") or "")
-            if text.strip():
-                new_blocks, cur_heading = split_markdown_blocks(
-                    text,
-                    initial_heading=cur_heading,
-                    start_index=len(turn["blocks"]),
-                )
-                turn["blocks"].extend(new_blocks)
-                state.heading_by_turn[turn_id] = cur_heading
+            raw_tcs = entry.get("tool_calls") or []
+            has_text = bool(text.strip())
+            has_silent = _agy_tool_calls_have_silent(raw_tcs)
 
-            # Tool calls & live update_steps
-            for tc_i, tc in enumerate(entry.get("tool_calls") or []):
+            # Always extract live update_steps & live_actions even in silent background rounds
+            parsed_calls: list[dict[str, Any]] = []
+            for tc_i, tc in enumerate(raw_tcs):
                 if not isinstance(tc, dict):
                     continue
                 tname = str(tc.get("name") or "")
@@ -1003,7 +1231,7 @@ class TranscriptStreamer:
 
                 detail = _summarize_tool_detail(tname, unwrapped_args)
                 status = str(entry.get("status") or "DONE").upper()
-                call_obj = {
+                parsed_calls.append({
                     "id": str(tc.get("id") or f"agy-tc-{step_key}-{tc_i}"),
                     "name": tname,
                     "args": unwrapped_args,
@@ -1011,24 +1239,126 @@ class TranscriptStreamer:
                     "status": status,
                     "result_preview": "",
                     "is_error": False,
-                }
-                _append_tool_call_to_turn(turn, call_obj, cur_heading)
+                })
                 if tname and tname != "update_steps":
                     state.live_actions.append({"tool": tname, "detail": detail, "status": status})
 
+            # Background wakeup round without user prompt: keep buffered until visible reply text exists.
+            if state.agy_round_kind == "background" and not state.agy_bg_promoted:
+                if not has_text:
+                    if state.agy_bg_pending_turn is None:
+                        state.agy_bg_pending_turn = {
+                            "turn_id": f"agy-step-{step_key}",
+                            "role": "assistant",
+                            "timestamp": ts,
+                            "blocks": [],
+                        }
+                        state.agy_bg_pending_heading = ""
+                    pending = state.agy_bg_pending_turn
+                    if ts:
+                        pending["timestamp"] = ts
+                    for call_obj in parsed_calls:
+                        _append_tool_call_to_turn(pending, call_obj, state.agy_bg_pending_heading)
+                    _reindex_turn_blocks(pending)
+                    if not raw_tcs or has_silent:
+                        state.agy_bg_round_done = True
+                        state.agy_bg_pending_turn = None
+                    return
+
+                # Background round produced a user-facing response (e.g. formal worker report summary):
+                if state.agy_bg_trigger_label:
+                    sys_tid = f"agy-step-{state.agy_bg_step_key}"
+                    state.turns.append({
+                        "turn_id": sys_tid,
+                        "role": "system",
+                        "timestamp": state.agy_bg_trigger_ts or ts,
+                        "blocks": [{
+                            "block_index": 0,
+                            "type": "markdown",
+                            "section_heading": "",
+                            "raw_markdown": state.agy_bg_trigger_label,
+                            "tool_calls": [],
+                        }],
+                    })
+                    state.heading_by_turn[sys_tid] = ""
+
+                if state.agy_bg_pending_turn is not None:
+                    turn = state.agy_bg_pending_turn
+                    turn_id = turn["turn_id"]
+                    if ts:
+                        turn["timestamp"] = ts
+                    state.turns.append(turn)
+                    state.heading_by_turn[turn_id] = state.agy_bg_pending_heading
+                    state.agy_bg_pending_turn = None
+                else:
+                    turn_id = f"agy-step-{step_key}"
+                    turn = {
+                        "turn_id": turn_id,
+                        "role": "assistant",
+                        "timestamp": ts,
+                        "blocks": [],
+                    }
+                    state.turns.append(turn)
+                    state.heading_by_turn[turn_id] = ""
+                state.agy_bg_promoted = True
+            else:
+                # Reuse current open assistant turn if immediately preceding turn is assistant
+                if state.turns and state.turns[-1]["role"] == "assistant":
+                    turn = state.turns[-1]
+                    turn_id = turn["turn_id"]
+                    if ts:
+                        turn["timestamp"] = ts
+                else:
+                    turn_id = f"agy-step-{step_key}"
+                    turn = {
+                        "turn_id": turn_id,
+                        "role": "assistant",
+                        "timestamp": ts,
+                        "blocks": [],
+                    }
+                    state.turns.append(turn)
+                    state.heading_by_turn[turn_id] = ""
+
+            cur_heading = state.heading_by_turn.get(turn_id, "")
+            if has_text:
+                new_blocks, cur_heading = split_markdown_blocks(
+                    text,
+                    initial_heading=cur_heading,
+                    start_index=len(turn["blocks"]),
+                )
+                turn["blocks"].extend(new_blocks)
+                state.heading_by_turn[turn_id] = cur_heading
+
+            for call_obj in parsed_calls:
+                _append_tool_call_to_turn(turn, call_obj, cur_heading)
+
             _reindex_turn_blocks(turn)
+
+            if state.agy_round_kind == "background":
+                if not raw_tcs or has_silent:
+                    state.agy_bg_round_done = True
+            else:
+                if not raw_tcs or has_silent:
+                    state.agy_user_round_done = True
             return
 
         if etype == "GENERIC":
             # Tool execution output corresponding to preceding PLANNER_RESPONSE tool call
-            if not state.turns or state.turns[-1]["role"] != "assistant":
+            if (
+                state.agy_round_kind == "background"
+                and not state.agy_bg_promoted
+                and state.agy_bg_pending_turn is not None
+            ):
+                target_turn = state.agy_bg_pending_turn
+            elif state.turns and state.turns[-1]["role"] == "assistant":
+                target_turn = state.turns[-1]
+            else:
                 return
-            turn = state.turns[-1]
             status = str(entry.get("status") or "DONE").upper()
             exit_code = entry.get("exit_code")
             is_error = status in ("ERROR", "FAILED") or (isinstance(exit_code, int) and exit_code != 0)
             _attach_tool_result_to_turn(
-                turn,
+                target_turn,
                 call_id=entry.get("tool_call_id"),
                 output=entry.get("content") or "",
                 status=status,

@@ -73,8 +73,14 @@ from core.sim_agents import (
     sanitize_sim_env,
 )
 from core.tmux_control import TmuxControlBridge, TmuxControlError, tmux_quote
-from core.transcript_streamer import PathAccessError, SessionInspector, TranscriptStreamer
-from core.tui_projector import TuiStateProjector, extract_clean_body_blocks
+from core.transcript_streamer import (
+    PathAccessError,
+    SessionInspector,
+    TranscriptStreamer,
+    format_agy_model_display,
+    validate_safe_file_path,
+)
+from core.tui_projector import TuiStateProjector, extract_clean_body_blocks, strip_ansi
 from core.umb_store import UmbSqliteStore
 from core.user_insights import UserInsightsAnalyzer
 
@@ -1006,7 +1012,80 @@ def _read_cost_and_quota(home: Path) -> dict[str, Any]:
     return summary
 
 
-def _read_worker_steps(home: Path, name: str) -> dict[str, Any]:
+_AGY_STATUSBAR_MODEL_RE = re.compile(
+    r"^\s*(?:(?:auto|plan|normal)\s*·\s*)?([^│\n]+?)\s*│\s*ctx\s+\d+%",
+    re.I,
+)
+_AGY_MODEL_CHANGE_TAIL_RE = re.compile(
+    r"changed setting `Model Selection` from .*? to ([^.\n<]+)\.",
+    re.I,
+)
+_AGY_JSON_MODEL_TAIL_RE = re.compile(r'"model"\s*:\s*"([^"]+)"')
+
+
+def extract_agy_statusbar_model(screen: str) -> str:
+    """Extract live human-readable model display name from an `agy` TUI status bar
+    (e.g. `Gemini Carbon (High) │ ctx 84% │ ...` -> `'Gemini Carbon (High)'`)."""
+    if not screen:
+        return ""
+    clean = strip_ansi(screen)
+    for line in reversed(clean.splitlines()[-14:]):
+        m = _AGY_STATUSBAR_MODEL_RE.match(line)
+        if not m:
+            continue
+        cand = m.group(1).strip()
+        if (
+            cand
+            and len(cand) <= 64
+            and not cand.startswith(("5h ", "7d ", "─", ">"))
+        ):
+            return cand
+    return ""
+
+
+def _extract_agy_transcript_tail_model(transcript_path: Path, max_tail_bytes: int = 65536) -> str:
+    """Fast O(1) tail scan of an `agy` `transcript.jsonl` to resolve the latest active model."""
+    if not transcript_path.is_file():
+        return ""
+    try:
+        with open(transcript_path, "rb") as fh:
+            size = fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, size - max_tail_bytes))
+            tail = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+    latest_raw = ""
+    latest_disp = ""
+    for line in tail.splitlines():
+        s = line.strip()
+        if not s.startswith("{"):
+            continue
+        mm = _AGY_MODEL_CHANGE_TAIL_RE.search(s)
+        if mm:
+            latest_disp = mm.group(1).strip()
+        jm = _AGY_JSON_MODEL_TAIL_RE.search(s)
+        if jm and '"PLANNER_RESPONSE"' in s:
+            latest_raw = jm.group(1).strip()
+            formatted = format_agy_model_display(latest_raw)
+            if formatted != latest_raw:
+                latest_disp = formatted
+
+    return format_agy_model_display(latest_raw, latest_disp)
+
+
+def _is_valid_agy_model_name(model_name: str) -> bool:
+    """Return False for leftover Claude/Ark/DeepSeek `secretary_model` entries in `config.json`."""
+    s = str(model_name or "").strip().lower()
+    if not s:
+        return False
+    non_agy_prefixes = ("deepseek", "claude", "doubao", "ark", "ep-", "qwen", "glm", "kimi", "gpt-", "o1", "o3", "o4")
+    if s.startswith(non_agy_prefixes):
+        return False
+    return True
+
+
+def _read_worker_steps(home: Path, name: str, *, allow_report_log: bool = True) -> dict[str, Any]:
     """Read live step/plan telemetry and recent report entries for a worker."""
     safe_name = _validate_worker_name(name)
     workers_root = (home / "workers").resolve()
@@ -1024,7 +1103,7 @@ def _read_worker_steps(home: Path, name: str) -> dict[str, Any]:
         steps = [s for s in raw_steps["steps"] if isinstance(s, dict)]
 
     # Check both legacy `workers/<name>/reports.log` and canonical `reports/<name>.log`
-    rep_candidates = [wdir / "reports.log", home / "reports" / f"{safe_name}.log"]
+    rep_candidates = [wdir / "reports.log", home / "reports" / f"{safe_name}.log"] if allow_report_log else []
     for rep_file in rep_candidates:
         if not rep_file.is_file():
             continue
@@ -1034,12 +1113,18 @@ def _read_worker_steps(home: Path, name: str) -> dict[str, Any]:
             c = chunk.strip()
             if not c:
                 continue
+            first_line = c.splitlines()[0].strip()
+            # Never treat secretary reminder / shelve audit headers (`=== <ts> reminder|shelved`) as worker step reports
+            if re.match(r"^===\s+\S+\s+(?:reminder|shelved)\b", first_line, re.I):
+                continue
             tm = re.search(r"TYPE:\s*(\w+)", c)
             dm = re.search(r"DID:\s*(.+)", c)
             nm = re.search(r"NEXT:\s*(.+)", c)
+            if not tm and not dm and safe_name == "secretary":
+                continue
             reports.append({
                 "type": tm.group(1) if tm else "LOG",
-                "did": dm.group(1).strip() if dm else c.splitlines()[0][:160],
+                "did": dm.group(1).strip() if dm else first_line[:160],
                 "next": nm.group(1).strip() if nm else "",
                 "raw": c[:1200],
             })
@@ -1550,6 +1635,7 @@ class AgentSecDaemon:
         self._stop_event = threading.Event()
         self._poller_thread: Optional[threading.Thread] = None
         self._last_tui_states: dict[str, dict[str, Any]] = {}
+        self._last_tui_models: dict[str, str] = {}
         self._seen_turn_ids: dict[str, set[str]] = {}
 
         self._httpd: Optional[ThreadingHTTPServer] = None
@@ -1746,31 +1832,193 @@ class AgentSecDaemon:
             for host, cnt in sorted(counts.items())
         ]
 
+    def _read_secretary_session_marker(self) -> str:
+        marker = self.home / "secretary.session"
+        if not marker.is_file():
+            return ""
+        with contextlib.suppress(OSError):
+            first = marker.read_text(encoding="utf-8", errors="replace").splitlines()
+            return first[0].strip() if first else ""
+        return ""
+
+    def _resolve_claude_transcript_for_cfg(self, session_id: str, cfg: Mapping[str, Any]) -> Optional[Path]:
+        resolved = self.transcripts.resolve_source_path("claude", session_id)
+        if resolved is not None and resolved.is_file():
+            return resolved
+        raw_cdir = str(cfg.get("claude_config_dir") or "").strip()
+        if not raw_cdir:
+            return None
+        cdir = Path(os.path.expanduser(raw_cdir))
+        projects = cdir / "projects"
+        if not projects.is_dir() or ".." in session_id or "/" in session_id or "\\" in session_id:
+            return None
+        for cand in sorted(projects.glob(f"*/{session_id}.jsonl")):
+            try:
+                return validate_safe_file_path(cand, [cdir])
+            except (PathAccessError, OSError):
+                continue
+        return None
+
+    def _resolve_secretary_meta(
+        self,
+        cfg: Mapping[str, Any],
+        sec_reg: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        engine = str(sec_reg.get("agent") or cfg.get("secretary_agent") or "claude").strip().lower()
+        agy_state_raw = _read_json_file(self.home / "agy-secretary-state.json", {})
+        agy_state = agy_state_raw if isinstance(agy_state_raw, dict) else {}
+        marker_sid = self._read_secretary_session_marker()
+
+        # 1. Active pane_id & running status
+        pane_id = str(sec_reg.get("pane_id") or sec_reg.get("pane") or "").strip()
+        agy_pid = agy_state.get("pid")
+        agy_alive = isinstance(agy_pid, int) and _pid_alive(agy_pid)
+        if not pane_id and engine == "agy":
+            cand_pane = str(agy_state.get("pane") or "").strip()
+            if cand_pane.startswith("%") and (agy_pid is None or agy_alive):
+                pane_id = cand_pane
+
+        status = "idle"
+        if self.secretary is not None:
+            status = "running" if self.secretary.status_snapshot().get("busy") else "idle"
+        elif engine == "agy" and (agy_pid is None or agy_alive):
+            raw_agy_st = str(agy_state.get("status") or "").strip().lower()
+            if raw_agy_st in ("working", "running", "busy", "starting"):
+                status = "running"
+
+        # 2. Active session_id & transcript_path
+        explicit_tpath = str(sec_reg.get("transcript_path") or "").strip()
+        resolved_tpath: Optional[Path] = None
+        if explicit_tpath and Path(explicit_tpath).is_file():
+            resolved_tpath = Path(explicit_tpath)
+
+        candidates: list[str] = []
+        if engine == "agy":
+            raw_cands = [
+                sec_reg.get("agy_conv_id"),
+                sec_reg.get("conv_id"),
+                sec_reg.get("session"),
+                sec_reg.get("session_id"),
+                agy_state.get("session_id"),
+                agy_state.get("last_user_conv"),
+                marker_sid,
+            ]
+        elif engine in ("claude", "ttadk"):
+            raw_cands = [
+                sec_reg.get("claude_session_id"),
+                sec_reg.get("session"),
+                sec_reg.get("session_id"),
+                marker_sid,
+            ]
+        else:
+            raw_cands = [
+                sec_reg.get("codex_session_id"),
+                sec_reg.get("session"),
+                sec_reg.get("session_id"),
+                sec_reg.get("conv_id"),
+                marker_sid,
+            ]
+
+        for rc in raw_cands:
+            s = str(rc or "").strip()
+            if s and s not in candidates:
+                candidates.append(s)
+
+        chosen_sid = candidates[0] if candidates else ""
+        if resolved_tpath is None:
+            for cid in candidates:
+                if engine == "agy":
+                    p = self.transcripts.resolve_source_path("agy", cid)
+                elif engine in ("claude", "ttadk"):
+                    p = self._resolve_claude_transcript_for_cfg(cid, cfg)
+                elif engine == "codex":
+                    p = self.transcripts.resolve_source_path("codex", cid)
+                else:
+                    p = None
+                if p is not None and p.is_file():
+                    resolved_tpath = p
+                    chosen_sid = cid
+                    break
+
+        # 3. Accurate live model resolution
+        model = ""
+        if self.secretary is not None:
+            snap = self.secretary.status_snapshot()
+            model = str(snap.get("model") or "").strip()
+
+        if not model:
+            if engine == "agy":
+                tui_m = self._last_tui_models.get("secretary") or ""
+                if not tui_m and self.tmux_bridge is not None and self.tmux_bridge.connected:
+                    target_pane = pane_id
+                    if target_pane:
+                        with contextlib.suppress(TmuxControlError, ValueError):
+                            scr = self.tmux_bridge.capture_pane(target_pane, join_wrapped=True, keep_ansi=True)
+                            tui_m = extract_agy_statusbar_model(scr)
+                            if tui_m:
+                                self._last_tui_models["secretary"] = tui_m
+                transcript_m = (
+                    _extract_agy_transcript_tail_model(resolved_tpath)
+                    if resolved_tpath is not None
+                    else ""
+                )
+                reg_m = str(sec_reg.get("model") or agy_state.get("model") or "").strip()
+                cfg_agy_m = str(cfg.get("agy_secretary_model") or "").strip()
+                cfg_sec_m = str(cfg.get("secretary_model") or "").strip()
+                if tui_m:
+                    model = tui_m
+                elif transcript_m:
+                    model = transcript_m
+                elif reg_m and _is_valid_agy_model_name(reg_m):
+                    model = format_agy_model_display(reg_m)
+                elif cfg_agy_m and _is_valid_agy_model_name(cfg_agy_m):
+                    model = format_agy_model_display(cfg_agy_m)
+                elif cfg_sec_m and _is_valid_agy_model_name(cfg_sec_m):
+                    model = format_agy_model_display(cfg_sec_m)
+                else:
+                    model = "default"
+            elif engine == "ttadk":
+                model = str(
+                    sec_reg.get("model")
+                    or cfg.get("ttadk_secretary_model")
+                    or cfg.get("secretary_model")
+                    or "gemini-4-neon"
+                ).strip()
+            else:
+                model = str(
+                    sec_reg.get("model")
+                    or self._last_tui_models.get("secretary")
+                    or cfg.get("secretary_model")
+                    or ""
+                ).strip()
+
+        out: dict[str, Any] = {
+            "name": "secretary",
+            "role": "secretary",
+            "agent": engine,
+            "engine": engine,
+            "model": model,
+            "dir": str(sec_reg.get("dir") or self.home),
+            "window": sec_reg.get("window") or "secretary",
+            "pane_id": pane_id,
+            "session": chosen_sid,
+            "transcript_path": str(resolved_tpath) if resolved_tpath is not None else explicit_tpath,
+            "host": "",
+            "status": status,
+        }
+        if engine == "agy" and chosen_sid:
+            out["agy_conv_id"] = chosen_sid
+        elif engine in ("claude", "ttadk") and chosen_sid:
+            out["claude_session_id"] = chosen_sid
+        return out
+
     def _session_meta(self, name: str) -> dict[str, Any]:
         cfg = self._read_config()
         reg = self._read_registry()
         sec_name = str(cfg.get("secretary_name") or "secretary")
         if name in ("secretary", sec_name):
             sec_reg = reg.get("secretary") if isinstance(reg.get("secretary"), dict) else {}
-            engine = str(sec_reg.get("agent") or cfg.get("secretary_agent") or "claude")
-            model = str(sec_reg.get("model") or cfg.get("secretary_model") or "")
-            if self.secretary is not None:
-                snap = self.secretary.status_snapshot()
-                model = str(snap.get("model") or model)
-            return {
-                "name": "secretary",
-                "role": "secretary",
-                "agent": engine,
-                "engine": engine,
-                "model": model,
-                "dir": str(sec_reg.get("dir") or self.home),
-                "window": sec_reg.get("window") or "secretary",
-                "pane_id": sec_reg.get("pane_id") or sec_reg.get("pane") or "",
-                "session": sec_reg.get("session") or sec_reg.get("session_id") or sec_reg.get("conv_id") or "",
-                "transcript_path": sec_reg.get("transcript_path") or "",
-                "host": "",
-                "status": "running" if (self.secretary and self.secretary.status_snapshot().get("busy")) else "idle",
-            }
+            return self._resolve_secretary_meta(cfg, sec_reg)
         workers = reg.get("workers") if isinstance(reg.get("workers"), dict) else {}
         meta = workers.get(name)
         if isinstance(meta, dict):
@@ -2408,11 +2656,18 @@ class AgentSecDaemon:
                     matches = sorted(c_sessions.rglob(f"*{conv_id}*.jsonl"))
                     if matches and matches[-1].is_file():
                         return "codex", matches[-1]
-            resolved = self.transcripts.resolve_source_path(src, conv_id)
+            if src == "claude":
+                resolved = self._resolve_claude_transcript_for_cfg(conv_id, self._read_config())
+            else:
+                resolved = self.transcripts.resolve_source_path(src, conv_id)
             if resolved is not None and resolved.is_file():
                 return src, resolved
 
-        # Fallback: agentsec canonical `reports/<name>.log`
+        # Never mix stale `reports/secretary.log` reminder entries into secretary conversation turns
+        if name == "secretary" or str(meta.get("role") or "") == "secretary":
+            return None, None
+
+        # Fallback for workers without JSONL transcripts: agentsec canonical `reports/<name>.log`
         rep = self.home / "reports" / f"{name}.log"
         if rep.is_file():
             return "agentsec", rep
@@ -2459,10 +2714,17 @@ class AgentSecDaemon:
             offset = int(res.get("offset") or 0)
             live_steps = list(res.get("live_steps") or [])
             live_thinking = str(res.get("live_thinking") or "")
-            if res.get("live_model"):
+            if engine == "agy" and res.get("live_model_display"):
+                live_model = str(res["live_model_display"])
+            elif res.get("live_model"):
                 live_model = str(res["live_model"])
 
         screen = self._capture_session_screen(safe_name)
+        if engine == "agy" and screen:
+            sb_model = extract_agy_statusbar_model(screen)
+            if sb_model:
+                self._last_tui_models[safe_name] = sb_model
+                live_model = sb_model
         raw_tui = self.tui_projector.project(screen, engine=engine)
         tui_state = _normalize_tui_state(raw_tui)
         self._last_tui_states[safe_name] = tui_state
@@ -2514,8 +2776,9 @@ class AgentSecDaemon:
                     if isinstance(s, dict)
                 ]
         if not live_steps:
+            is_sec = safe_name == "secretary" or str(meta.get("role") or "") == "secretary"
             with contextlib.suppress(Exception):
-                ws = _read_worker_steps(self.home, safe_name)
+                ws = _read_worker_steps(self.home, safe_name, allow_report_log=not is_sec)
                 live_steps = list(ws.get("steps") or [])
 
         # Children workers delegated by this session
