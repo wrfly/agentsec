@@ -1,14 +1,19 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   CheckCheck,
+  ChevronDown,
+  ChevronRight,
   Filter,
   FolderGit2,
   GitBranch,
+  PanelLeftClose,
   Search,
   Server,
   ShieldAlert,
+  X,
 } from 'lucide-react';
 import {
+  formatShortServerName,
   getAllVisibleSessions,
   isClosableDoneWorker,
   isSessionNeedsFocus,
@@ -18,7 +23,7 @@ import {
 } from '../store/workbenchStore';
 import type { SessionStatus, SessionSummary } from '../types/protocol';
 
-const STATUS_LABELS: Record<SessionStatus, string> = {
+export const STATUS_LABELS: Record<SessionStatus, string> = {
   needs_attention: '等你处理',
   waiting_permission: '等待审批',
   blocked: '阻塞中',
@@ -30,7 +35,7 @@ const STATUS_LABELS: Record<SessionStatus, string> = {
   exited: '已退出',
 };
 
-const STATUS_ORDER: SessionStatus[] = [
+export const STATUS_ORDER: SessionStatus[] = [
   'waiting_permission',
   'blocked',
   'needs_attention',
@@ -42,10 +47,83 @@ const STATUS_ORDER: SessionStatus[] = [
   'exited',
 ];
 
+export const COLLAPSED_STATUS_GROUPS_STORAGE_KEY =
+  'agentsec.desktop.collapsed_status_groups';
+
+export const DEFAULT_COLLAPSED_STATUS_GROUPS: SessionStatus[] = ['shelved'];
+
+export function loadCollapsedStatusGroups(): Set<string> {
+  try {
+    const raw = localStorage.getItem(COLLAPSED_STATUS_GROUPS_STORAGE_KEY);
+    if (raw === null) {
+      return new Set<string>(DEFAULT_COLLAPSED_STATUS_GROUPS);
+    }
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return new Set<string>(
+        parsed.filter((v): v is string => typeof v === 'string' && v.length > 0),
+      );
+    }
+  } catch {
+    // ignore storage errors and fall back to default
+  }
+  return new Set<string>(DEFAULT_COLLAPSED_STATUS_GROUPS);
+}
+
+export function saveCollapsedStatusGroups(collapsed: ReadonlySet<string>): void {
+  try {
+    localStorage.setItem(
+      COLLAPSED_STATUS_GROUPS_STORAGE_KEY,
+      JSON.stringify(Array.from(collapsed)),
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function statusPriorityIndex(status: string): number {
+  const idx = STATUS_ORDER.indexOf(status as SessionStatus);
+  return idx === -1 ? STATUS_ORDER.length : idx;
+}
+
 interface GroupedItem {
   serverId: string;
   serverName: string;
   session: SessionSummary;
+}
+
+export interface RenderedSessionGroup {
+  id: string;
+  label: string;
+  status?: SessionStatus;
+  items: GroupedItem[];
+  collapsed: boolean;
+  prefCollapsed: boolean;
+}
+
+function matchesSidebarQuery(item: GroupedItem, normalizedQuery: string): boolean {
+  if (!normalizedQuery) return true;
+  const s = item.session;
+  const statusLabel = STATUS_LABELS[s.status] || s.status;
+  const haystack = [
+    s.name,
+    s.summary || '',
+    s.repo_name || '',
+    s.worktree_name || '',
+    s.branch || '',
+    s.host || '',
+    s.engine || '',
+    item.serverName,
+    statusLabel,
+    s.status,
+  ]
+    .join(' ')
+    .toLowerCase();
+  return haystack.includes(normalizedQuery);
+}
+
+function isSecretarySession(session: SessionSummary): boolean {
+  return session.role === 'secretary' || session.name === 'secretary';
 }
 
 export const SessionSidebar: React.FC = () => {
@@ -61,6 +139,7 @@ export const SessionSidebar: React.FC = () => {
     turnsCache,
     setGroupBy,
     toggleFocusOnly,
+    toggleLeftSidebar,
     closeDoneWorkers,
     selectSession,
     setCommandPaletteOpen,
@@ -68,6 +147,26 @@ export const SessionSidebar: React.FC = () => {
 
   const [focusedIdx, setFocusedIdx] = useState<number>(-1);
   const [closingDone, setClosingDone] = useState(false);
+  const [filterQuery, setFilterQuery] = useState('');
+  const [collapsedStatusGroups, setCollapsedStatusGroups] = useState<Set<string>>(() =>
+    loadCollapsedStatusGroups(),
+  );
+
+  const normalizedQuery = filterQuery.trim().toLowerCase();
+  const hasActiveSearch = normalizedQuery.length > 0;
+
+  const toggleStatusGroup = useCallback((statusId: string) => {
+    setCollapsedStatusGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(statusId)) {
+        next.delete(statusId);
+      } else {
+        next.add(statusId);
+      }
+      saveCollapsedStatusGroups(next);
+      return next;
+    });
+  }, []);
 
   const allFlatSessions = useMemo(
     () => getAllVisibleSessions(servers, serverOrder, activeServerId),
@@ -97,16 +196,22 @@ export const SessionSidebar: React.FC = () => {
   }, [servers, serverOrder, activeServerId, turnsCache]);
 
   const flatSessions = useMemo(() => {
-    if (!focusOnly) return allFlatSessions;
-    return allFlatSessions.filter((item) => {
-      const key = sessionCacheKey(item.serverId, item.session.name);
-      return isSessionNeedsFocus(
-        item.session,
-        turnsCache[key],
-        servers[item.serverId]?.state,
-      );
-    });
-  }, [allFlatSessions, focusOnly, turnsCache, servers]);
+    let list = allFlatSessions;
+    if (focusOnly) {
+      list = list.filter((item) => {
+        const key = sessionCacheKey(item.serverId, item.session.name);
+        return isSessionNeedsFocus(
+          item.session,
+          turnsCache[key],
+          servers[item.serverId]?.state,
+        );
+      });
+    }
+    if (normalizedQuery) {
+      list = list.filter((item) => matchesSidebarQuery(item, normalizedQuery));
+    }
+    return list;
+  }, [allFlatSessions, focusOnly, normalizedQuery, turnsCache, servers]);
 
   const handleCloseDone = async () => {
     if (closingDone || closableDoneCount === 0) return;
@@ -120,9 +225,22 @@ export const SessionSidebar: React.FC = () => {
     }
   };
 
-  const groups = useMemo(() => {
-    const map = new Map<string, GroupedItem[]>();
+  const { pinnedSecretaries, workerSessions } = useMemo(() => {
+    const secretaries: GroupedItem[] = [];
+    const workers: GroupedItem[] = [];
     for (const item of flatSessions) {
+      if (isSecretarySession(item.session)) {
+        secretaries.push(item);
+      } else {
+        workers.push(item);
+      }
+    }
+    return { pinnedSecretaries: secretaries, workerSessions: workers };
+  }, [flatSessions]);
+
+  const groups = useMemo<RenderedSessionGroup[]>(() => {
+    const map = new Map<string, GroupedItem[]>();
+    for (const item of workerSessions) {
       let key = 'workspace';
       if (groupBy === 'project') {
         key = item.session.repo_name || 'workspace';
@@ -131,25 +249,68 @@ export const SessionSidebar: React.FC = () => {
           ? `${item.serverName} ▸ --host ${item.session.host}`
           : item.serverName;
       } else {
-        key = STATUS_LABELS[item.session.status] || item.session.status;
+        key = item.session.status;
       }
       const list = map.get(key) ?? [];
       list.push(item);
       map.set(key, list);
     }
 
-    const entries = Array.from(map.entries());
-    if (groupBy === 'status') {
-      entries.sort((a, b) => {
-        const idxA = STATUS_ORDER.findIndex((s) => STATUS_LABELS[s] === a[0]);
-        const idxB = STATUS_ORDER.findIndex((s) => STATUS_LABELS[s] === b[0]);
-        return (idxA === -1 ? 99 : idxA) - (idxB === -1 ? 99 : idxB);
-      });
+    if (groupBy !== 'status') {
+      return Array.from(map.entries()).map(([label, items]) => ({
+        id: label,
+        label,
+        items,
+        collapsed: false,
+        prefCollapsed: false,
+      }));
     }
-    return entries;
-  }, [flatSessions, groupBy]);
 
-  const orderedFlat = useMemo(() => groups.flatMap(([, items]) => items), [groups]);
+    const statusGroups: RenderedSessionGroup[] = Array.from(map.entries()).map(
+      ([statusKey, items]) => {
+        const prefCollapsed = collapsedStatusGroups.has(statusKey);
+        const collapsed = hasActiveSearch ? false : prefCollapsed;
+        return {
+          id: statusKey,
+          label: STATUS_LABELS[statusKey as SessionStatus] || statusKey,
+          status: statusKey as SessionStatus,
+          items,
+          collapsed,
+          prefCollapsed,
+        };
+      },
+    );
+
+    statusGroups.sort((a, b) => statusPriorityIndex(a.id) - statusPriorityIndex(b.id));
+
+    const expanded = statusGroups.filter((g) => !g.collapsed);
+    const collapsed = statusGroups.filter((g) => g.collapsed);
+    return [...expanded, ...collapsed];
+  }, [workerSessions, groupBy, collapsedStatusGroups, hasActiveSearch]);
+
+  const expandedGroups = useMemo(
+    () => (groupBy === 'status' ? groups.filter((g) => !g.collapsed) : groups),
+    [groups, groupBy],
+  );
+
+  const collapsedGroups = useMemo(
+    () => (groupBy === 'status' ? groups.filter((g) => g.collapsed) : []),
+    [groups, groupBy],
+  );
+
+  const orderedFlat = useMemo(
+    () => [
+      ...pinnedSecretaries,
+      ...groups.flatMap((g) => (g.collapsed ? [] : g.items)),
+    ],
+    [pinnedSecretaries, groups],
+  );
+
+  useEffect(() => {
+    setFocusedIdx((prev) =>
+      prev >= orderedFlat.length ? orderedFlat.length - 1 : prev,
+    );
+  }, [orderedFlat.length]);
 
   // j / k / Enter keyboard navigation when not typing in an input
   useEffect(() => {
@@ -181,6 +342,142 @@ export const SessionSidebar: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [focusedIdx, orderedFlat, selectSession]);
 
+  const renderSessionCard = (item: GroupedItem) => {
+    const isActive =
+      item.serverId === selectedServerId && item.session.name === activeSessionName;
+    const flatIndex = orderedFlat.indexOf(item);
+    const isKeyboardFocused = flatIndex === focusedIdx;
+
+    return (
+      <button
+        key={`${item.serverId}::${item.session.name}`}
+        type="button"
+        className={`session-item ${isActive ? 'active' : ''}`}
+        style={
+          isKeyboardFocused && !isActive
+            ? { borderColor: 'var(--accent)' }
+            : undefined
+        }
+        onClick={() =>
+          void selectSession(item.serverId, item.session.name, {
+            resetBreadcrumbs: true,
+          })
+        }
+      >
+        <div className="session-item-top">
+          <span className="session-name">
+            <span className={`status-dot ${item.session.status}`} />
+            <span>{item.session.name}</span>
+            {item.session.role === 'secretary' && <span className="tag">秘书</span>}
+          </span>
+          {item.session.pending_dialog ? (
+            <span className="tag warn" title="等待权限审批">
+              <ShieldAlert size={11} style={{ verticalAlign: -1 }} /> 审批
+            </span>
+          ) : item.session.status === 'done' ||
+            item.session.raw_state?.toUpperCase() === 'DONE' ? (
+            <span className="tag ok" title="已完结，可一键收起">
+              DONE
+            </span>
+          ) : null}
+        </div>
+
+        <div className="session-meta-row">
+          <span>{item.session.engine}</span>
+          {item.session.worktree_name && (
+            <span className="tag mono">
+              <GitBranch size={10} style={{ verticalAlign: -1, marginRight: 2 }} />
+              {item.session.worktree_name}
+            </span>
+          )}
+          {item.session.host && (
+            <span className="tag host">--host {item.session.host}</span>
+          )}
+          {activeServerId === 'all' && (
+            <span className="tag">{formatShortServerName(item.serverName)}</span>
+          )}
+        </div>
+
+        {item.session.summary && (
+          <div className="session-summary">{item.session.summary}</div>
+        )}
+      </button>
+    );
+  };
+
+  const renderGroup = (group: RenderedSessionGroup) => {
+    if (groupBy === 'status') {
+      return (
+        <div
+          key={group.id}
+          className={`sidebar-group ${group.collapsed ? 'collapsed' : 'expanded'}`}
+          data-status-group={group.id}
+          data-collapsed={group.collapsed ? 'true' : 'false'}
+        >
+          <button
+            type="button"
+            className={`group-heading group-heading-btn ${
+              group.collapsed ? 'collapsed' : 'expanded'
+            }`}
+            aria-expanded={!group.collapsed}
+            aria-label={`${group.label} ${group.items.length}`}
+            title={
+              group.collapsed
+                ? `展开「${group.label}」分组`
+                : `折叠「${group.label}」分组并放到底部`
+            }
+            onClick={() => toggleStatusGroup(group.id)}
+          >
+            <span className="group-heading-left">
+              {group.collapsed ? (
+                <ChevronRight
+                  size={12}
+                  className="group-chevron"
+                  aria-hidden="true"
+                />
+              ) : (
+                <ChevronDown
+                  size={12}
+                  className="group-chevron"
+                  aria-hidden="true"
+                />
+              )}
+              <span
+                className={`status-dot ${group.status || ''}`}
+                aria-hidden="true"
+              />
+              <span className="group-heading-label">{group.label}</span>
+              {hasActiveSearch && group.prefCollapsed && (
+                <span className="group-search-hint">搜索命中</span>
+              )}
+            </span>
+            <span className="group-count-badge">{group.items.length}</span>
+          </button>
+
+          {!group.collapsed && group.items.map(renderSessionCard)}
+        </div>
+      );
+    }
+
+    return (
+      <div key={group.id} className="sidebar-group">
+        <div className="group-heading">
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+            {groupBy === 'project' ? (
+              <FolderGit2 size={12} />
+            ) : (
+              <Server size={12} />
+            )}
+            <span>{group.label}</span>
+          </span>
+          <span>{group.items.length}</span>
+        </div>
+
+        {group.items.map(renderSessionCard)}
+      </div>
+    );
+  };
+
   return (
     <aside className="session-sidebar" aria-label="项目与会话列表">
       <div className="sidebar-header">
@@ -193,19 +490,55 @@ export const SessionSidebar: React.FC = () => {
             </span>
             {mode === 'demo' && <span className="demo-chip">DEMO</span>}
           </div>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm pane-collapse-btn"
+            aria-label="收起左侧会话栏"
+            title="收起左侧会话栏 (Ctrl/⌘ + B)"
+            onClick={toggleLeftSidebar}
+          >
+            <PanelLeftClose size={13} />
+          </button>
         </div>
 
-        <button
-          type="button"
-          className="sidebar-search-btn"
-          onClick={() => setCommandPaletteOpen(true)}
-        >
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <Search size={13} />
-            <span>快速跳转会话 / 命令...</span>
-          </span>
-          <span className="kbd">⌘K</span>
-        </button>
+        <div className="sidebar-search-row">
+          <Search size={13} className="sidebar-search-icon" aria-hidden="true" />
+          <input
+            type="search"
+            className="sidebar-filter-input"
+            aria-label="筛选会话"
+            placeholder="筛选会话 / Worker..."
+            value={filterQuery}
+            onChange={(e) => setFilterQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape' && filterQuery) {
+                e.stopPropagation();
+                setFilterQuery('');
+              }
+            }}
+          />
+          {filterQuery ? (
+            <button
+              type="button"
+              className="sidebar-filter-clear"
+              aria-label="清空筛选"
+              title="清空筛选"
+              onClick={() => setFilterQuery('')}
+            >
+              <X size={12} />
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="kbd sidebar-palette-trigger"
+              aria-label="打开全局命令面板"
+              title="打开全局命令面板 (Ctrl/⌘ + K)"
+              onClick={() => setCommandPaletteOpen(true)}
+            >
+              ⌘K
+            </button>
+          )}
+        </div>
 
         <div className="segmented" role="tablist" aria-label="分组维度">
           {(
@@ -256,99 +589,60 @@ export const SessionSidebar: React.FC = () => {
       </div>
 
       <div className="sidebar-list">
-        {groups.length === 0 && focusOnly && (
+        {pinnedSecretaries.length === 0 && groups.length === 0 && hasActiveSearch && (
           <div className="sidebar-empty-focus">
-            <div>✓ 当前无需要你介入的会话</div>
+            <div>未找到匹配「{filterQuery.trim()}」的会话</div>
             <button
               type="button"
               className="btn btn-sm btn-ghost"
-              onClick={toggleFocusOnly}
+              onClick={() => setFilterQuery('')}
             >
-              显示全部会话
+              清空筛选
             </button>
           </div>
         )}
-        {groups.map(([groupName, items]) => (
-          <div key={groupName}>
-            <div className="group-heading">
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                {groupBy === 'project' ? (
-                  <FolderGit2 size={12} />
-                ) : groupBy === 'server' ? (
-                  <Server size={12} />
-                ) : null}
-                <span>{groupName}</span>
-              </span>
-              <span>{items.length}</span>
+        {pinnedSecretaries.length === 0 &&
+          groups.length === 0 &&
+          !hasActiveSearch &&
+          focusOnly && (
+            <div className="sidebar-empty-focus">
+              <div>✓ 当前无需要你介入的会话</div>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={toggleFocusOnly}
+              >
+                显示全部会话
+              </button>
             </div>
+          )}
 
-            {items.map((item) => {
-              const isActive =
-                item.serverId === selectedServerId &&
-                item.session.name === activeSessionName;
-              const flatIndex = orderedFlat.indexOf(item);
-              const isKeyboardFocused = flatIndex === focusedIdx;
-
-              return (
-                <button
-                  key={`${item.serverId}::${item.session.name}`}
-                  type="button"
-                  className={`session-item ${isActive ? 'active' : ''}`}
-                  style={
-                    isKeyboardFocused && !isActive
-                      ? { borderColor: 'var(--accent)' }
-                      : undefined
-                  }
-                  onClick={() =>
-                    void selectSession(item.serverId, item.session.name, {
-                      resetBreadcrumbs: true,
-                    })
-                  }
-                >
-                  <div className="session-item-top">
-                    <span className="session-name">
-                      <span className={`status-dot ${item.session.status}`} />
-                      <span>{item.session.name}</span>
-                      {item.session.role === 'secretary' && (
-                        <span className="tag">秘书</span>
-                      )}
-                    </span>
-                    {item.session.pending_dialog ? (
-                      <span className="tag warn" title="等待权限审批">
-                        <ShieldAlert size={11} style={{ verticalAlign: -1 }} /> 审批
-                      </span>
-                    ) : item.session.status === 'done' ||
-                      item.session.raw_state?.toUpperCase() === 'DONE' ? (
-                      <span className="tag ok" title="已完结，可一键收起">
-                        DONE
-                      </span>
-                    ) : null}
-                  </div>
-
-                  <div className="session-meta-row">
-                    <span>{item.session.engine}</span>
-                    {item.session.worktree_name && (
-                      <span className="tag mono">
-                        <GitBranch size={10} style={{ verticalAlign: -1, marginRight: 2 }} />
-                        {item.session.worktree_name}
-                      </span>
-                    )}
-                    {item.session.host && (
-                      <span className="tag host">--host {item.session.host}</span>
-                    )}
-                    {activeServerId === 'all' && (
-                      <span className="tag">{item.serverName.split(' ')[0]}</span>
-                    )}
-                  </div>
-
-                  {item.session.summary && (
-                    <div className="session-summary">{item.session.summary}</div>
-                  )}
-                </button>
-              );
-            })}
+        {pinnedSecretaries.length > 0 && (
+          <div
+            className="sidebar-pinned-secretary"
+            aria-label="置顶秘书"
+            data-testid="pinned-secretary-section"
+          >
+            {pinnedSecretaries.map(renderSessionCard)}
           </div>
-        ))}
+        )}
+
+        {expandedGroups.length > 0 && (
+          <div className="sidebar-expanded-groups">
+            {expandedGroups.map(renderGroup)}
+          </div>
+        )}
+
+        {collapsedGroups.length > 0 && (
+          <div
+            className={`sidebar-collapsed-groups ${
+              expandedGroups.length > 0 ? 'has-divider' : ''
+            }`}
+            aria-label="已折叠状态分组"
+          >
+            {collapsedGroups.map(renderGroup)}
+          </div>
+        )}
       </div>
     </aside>
   );

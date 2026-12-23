@@ -412,15 +412,29 @@ describe('StreamView Auto-Scroll, Smart Outline & Modern Chrome-Style Settings U
     fireEvent.click(memoryBtn);
     expect(screen.queryByRole('dialog', { name: '记忆与洞察中心' })).not.toBeInTheDocument();
 
-    // Clicking Demo Mode sparkles button enters demo mode, and clicking again exits back to live Local Daemon!
-    const enterDemoBtn = within(rail).getByRole('button', { name: '开启离线演示模式' });
-    fireEvent.click(enterDemoBtn);
+    // Demo Mode button is removed from bottom-left ServerRail and lives inside Settings -> 服务器管理
+    expect(within(rail).queryByRole('button', { name: /离线演示模式/ })).not.toBeInTheDocument();
+
+    // Open Settings -> 服务器管理 -> toggle Demo Mode switch ON and OFF back to live Local Daemon!
+    fireEvent.click(settingsBtn);
+    const settingsDialog = await screen.findByRole('dialog', { name: '设置中心' });
+    fireEvent.click(within(settingsDialog).getByRole('tab', { name: '服务器管理' }));
+
+    const demoSwitch = within(settingsDialog).getByRole('switch', {
+      name: /离线演示模式/,
+    });
+    expect(demoSwitch).toHaveAttribute('aria-checked', 'false');
+    fireEvent.click(demoSwitch);
     await waitFor(() => {
       expect(useWorkbenchStore.getState().mode).toBe('demo');
     });
-    const exitDemoBtn = within(rail).getByRole('button', { name: '退出离线演示模式' });
-    expect(exitDemoBtn).toHaveAttribute('aria-pressed', 'true');
-    fireEvent.click(exitDemoBtn);
+    expect(
+      within(settingsDialog).getByRole('switch', { name: /离线演示模式/ }),
+    ).toHaveAttribute('aria-checked', 'true');
+
+    fireEvent.click(
+      within(settingsDialog).getByRole('switch', { name: /离线演示模式/ }),
+    );
     await waitFor(() => {
       expect(useWorkbenchStore.getState().mode).toBe('live');
     });
