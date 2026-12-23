@@ -187,17 +187,26 @@ INTERRUPTED_RE = re.compile(
 )
 
 DIALOG_FOOTER_RE = re.compile(
-    r"Enter to confirm|Esc to cancel|Esc to exit|trust this folder|Do you trust|Do you want to"
-    r"|Press enter to continue|Press enter to confirm|Tab to amend",
+    r"Enter to confirm|Enter to select|Esc to cancel|Esc to exit"
+    r"|trust this (?:folder|workspace|directory|project)|Do you trust|Do you want to"
+    r"|Press enter to continue|Press enter to confirm|Tab to amend"
+    r"|(?:Use\s+)?(?:↑/↓|↑|↓|arrows?)\s*(?:to\s+)?navigate"
+    r"|\bNavigate\b.*\b(?:Confirm|Select)\b"
+    r"|\b(?:Confirm|Select)\b.*\bNavigate\b",
     re.I,
 )
 DIALOG_STRONG_FOOTER_RE = re.compile(
-    r"Enter to confirm|Esc to exit|trust this folder|Do you trust|Do you want to"
-    r"|Press enter to continue|Press enter to confirm|Tab to amend",
+    r"Enter to confirm|Enter to select|Esc to exit"
+    r"|trust this (?:folder|workspace|directory|project)|Do you trust|Do you want to"
+    r"|Press enter to continue|Press enter to confirm|Tab to amend"
+    r"|\bNavigate\b.*\b(?:Confirm|Select)\b"
+    r"|\b(?:Confirm|Select)\b.*\bNavigate\b",
     re.I,
 )
 TRUST_DIALOG_RE = re.compile(
-    r"Do you trust|Trust this (?:folder|workspace|directory)|Hooks need review", re.I
+    r"^\s*Accessing workspace:(?:\s+\S.*)?$"
+    r"|Do you trust|Trust this (?:folder|workspace|directory|project)|Hooks need review",
+    re.I,
 )
 PERMISSION_DIALOG_RE = re.compile(
     r"Do you want to|Overwrite file|Allow\s+(?:once|all|this)|Always allow|"
@@ -656,6 +665,88 @@ def _extract_user_draft(
     return False, ""
 
 
+_AGY_DIALOG_STATUSLINE_SEG2_RE = (
+    r"(?:(?:5h|7d|(?:gemini|3p)-[a-z0-9_.-]+)\s+(?:[▰▱]+\s+)?\d+(?:\.\d+)?%(?:\s+⟳\d+[dhm](?:\d+[hm])*)?"
+    r"|↑\d+(?:\.\d+)?[kM]?\s+↓\d+(?:\.\d+)?[kM]?\s+⛁\d+(?:\.\d+)?[kM]?"
+    r"|\$\d+\.\d{2})"
+)
+_AGY_DIALOG_STATUSLINE_LINE2_RE = re.compile(
+    rf"^\s*{_AGY_DIALOG_STATUSLINE_SEG2_RE}(?:\s*│\s*{_AGY_DIALOG_STATUSLINE_SEG2_RE})*\s*$",
+    re.I,
+)
+_AGY_DIALOG_STATUSLINE_METRIC1_RE = re.compile(
+    r"^(?:ctx\s+\d+(?:\.\d+)?%|⛁\s+\d+(?:\.\d+)?%|⚠\d+(?:\.\d+)?[kM]?\s+/compact(?:·--new)?)$",
+    re.I,
+)
+_AGY_DIALOG_STATUSLINE_HEAD_RE = re.compile(
+    r"^(?:"
+    r"(?:(?:auto|plan|normal|ask|edit|yolo)\s*·\s*)?"
+    r"(?:(?:Gemini|Claude|Orchestrator|GPT|Gemma)\b[^│\n]{0,60}"
+    r"|(?:gemini|claude|gpt|gemma|orchestrator)-[a-z0-9._-]+)"
+    r"(?:\s*·\s*\d+\s+(?:sub|tasks?))*"
+    r"|(?:auto|plan|normal|ask|edit|yolo)(?:\s*·\s*[^│\n]{1,60})+"
+    r")$",
+    re.I,
+)
+_CURSOR_DIALOG_STATUSLINE_RE = re.compile(r"·\s*(?:MAX|\d+(?:\.\d+)?%)\s*$", re.I)
+
+
+def _is_dialog_statusline_line1(line: str, *, has_line2: bool = False, prev_line: str = "") -> bool:
+    s = line.strip()
+    if not s or len(s) > 120:
+        return False
+    if (
+        s.startswith((">", "❯", "›", "→"))
+        or re.search(r"\? for shortcuts|shift\+tab to cycle", s, re.I)
+        or re.match(r"^\s+\S.* · [~/]\S*\s*$", line)
+        or _CURSOR_DIALOG_STATUSLINE_RE.search(s)
+        or PROMPT_BUSY_FOOTER_RE.search(s)
+        or _is_spinner_line(line)
+        or PROMPT_RULE_RE.match(line)
+        or _NUMBERED_OPT_RE.match(line)
+        or _ARROW_OPT_RE.match(line)
+        or DIALOG_FOOTER_RE.search(line)
+        or TRUST_DIALOG_RE.search(line)
+        or s.endswith("?")
+    ):
+        return False
+    parts = [p.strip() for p in s.split("│")]
+    if any(not p for p in parts):
+        return False
+    if len(parts) > 1:
+        if all(_AGY_DIALOG_STATUSLINE_METRIC1_RE.match(p) for p in parts):
+            return True
+        return len(parts[0]) <= 80 and all(_AGY_DIALOG_STATUSLINE_METRIC1_RE.match(p) for p in parts[1:])
+    if _AGY_DIALOG_STATUSLINE_METRIC1_RE.match(s) or _AGY_DIALOG_STATUSLINE_HEAD_RE.match(s):
+        return True
+    if has_line2 and prev_line and len(s) <= 80 and not s.endswith("."):
+        if (
+            DIALOG_FOOTER_RE.search(prev_line)
+            or _NUMBERED_OPT_RE.match(prev_line)
+            or _ARROW_OPT_RE.match(prev_line)
+            or prev_line.startswith("  ")
+            or PROMPT_RULE_RE.match(prev_line)
+        ):
+            return True
+    return False
+
+
+def _strip_dialog_statusline(lines: Sequence[str]) -> list[str]:
+    """Peel at most 2 trailing `agentsec-agy-statusline` lines below a modal dialog."""
+    out = list(lines)
+    if not out:
+        return out
+    has_line2 = False
+    if _AGY_DIALOG_STATUSLINE_LINE2_RE.match(out[-1].strip()):
+        out.pop()
+        has_line2 = True
+    if out:
+        prev = out[-2] if len(out) >= 2 else ""
+        if _is_dialog_statusline_line1(out[-1], has_line2=has_line2, prev_line=prev):
+            out.pop()
+    return out
+
+
 def _detect_prompt_dialog(
     plain_lines: Sequence[str],
     box: Optional[tuple[int, list[str], str]],
@@ -664,8 +755,19 @@ def _detect_prompt_dialog(
     if not plain_lines:
         return None
 
-    tail4 = plain_lines[-4:]
-    tail12 = plain_lines[-12:]
+    work_lines = list(plain_lines)
+    if box is None:
+        stripped = _strip_dialog_statusline(work_lines)
+        if not stripped:
+            return None
+        # A lone bottom horizontal rule above statusLine means a multi-line `>` draft whose top
+        # rule scrolled off-screen — never a modal dialog.
+        if PROMPT_RULE_RE.match(stripped[-1]):
+            return None
+        work_lines = stripped
+
+    tail4 = work_lines[-4:]
+    tail12 = work_lines[-12:]
     has_footer = any(DIALOG_FOOTER_RE.search(l) for l in tail4)
     has_trust = any(TRUST_DIALOG_RE.search(l) for l in tail12)
 
@@ -676,16 +778,34 @@ def _detect_prompt_dialog(
     # quoted dialog text in scrollback above an idle or busy prompt box must NOT trigger.
     if box is not None:
         top_i, box_lines, footer = box
-        if not DIALOG_FOOTER_RE.search(footer):
-            return None
-        if (
-            not DIALOG_STRONG_FOOTER_RE.search(footer)
-            and box_lines
-            and box_lines[0].startswith(">")
-            and _busy_above(plain_lines, top_i)
-        ):
-            return None
-    elif plain_lines[-1].startswith(">") and _interrupted_above(plain_lines[:-1]):
+        is_input_box = bool(box_lines and box_lines[0].lstrip().startswith((">", "❯")))
+        if is_input_box:
+            if not DIALOG_FOOTER_RE.search(footer):
+                return None
+            if (
+                not DIALOG_STRONG_FOOTER_RE.search(footer)
+                and box_lines[0].startswith(">")
+                and _busy_above(plain_lines, top_i)
+            ):
+                return None
+        else:
+            if _busy_above(plain_lines, top_i):
+                return None
+            footer_non_empty = [l for l in footer.splitlines() if l.strip()]
+            clean_box_tail = _strip_dialog_statusline(list(box_lines) + footer_non_empty)[len(box_lines):]
+            if clean_box_tail and not any(DIALOG_FOOTER_RE.search(l) for l in clean_box_tail):
+                return None
+            if not any(DIALOG_FOOTER_RE.search(l) or TRUST_DIALOG_RE.search(l) for l in (*box_lines, *clean_box_tail)):
+                return None
+            work_lines = list(box_lines) + clean_box_tail
+    elif work_lines[-1].startswith(">") and _interrupted_above(work_lines[:-1]):
+        return None
+    elif (
+        (_busy_above(work_lines, len(work_lines)) or any(_is_spinner_line(l) for l in tail4))
+        and not any(DIALOG_STRONG_FOOTER_RE.search(l) and not PROMPT_BUSY_FOOTER_RE.search(l) for l in work_lines[-2:])
+    ):
+        return None
+    elif any(PROMPT_BUSY_FOOTER_RE.search(l) and not DIALOG_STRONG_FOOTER_RE.search(l) for l in work_lines[-2:]):
         return None
     elif has_trust and not has_footer:
         # Trust text without a dialog footer: reject if sitting above a Codex/Cursor idle prompt
@@ -693,7 +813,7 @@ def _detect_prompt_dialog(
             return None
 
     # Isolate dialog block lines (walk upward from bottom over up to 16 lines until a rule/blank gap).
-    window = list(plain_lines[-16:])
+    window = list(work_lines[-16:])
     # Trim trailing footer line(s) for option/title extraction while keeping full window for kind detection.
     footer_lines: list[str] = []
     body = list(window)

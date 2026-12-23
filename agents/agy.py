@@ -50,13 +50,109 @@ _AGY_LIVE_TUI_CHROME = re.compile(
     r"\? for shortcuts|shift\+tab to cycle|│\s*ctx\s+\d+%|\bauto\s*·\s*\S|[57][hd]\s+[▰▱]+",
     re.I,
 )
+_AGY_NON_TRUST_CHROME = re.compile(r"\? for shortcuts|shift\+tab to cycle", re.I)
+_AGY_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_AGY_STATUSLINE_SEG2_RE = (
+    r"(?:(?:5h|7d|(?:gemini|3p)-[a-z0-9_.-]+)\s+(?:[▰▱]+\s+)?\d+(?:\.\d+)?%(?:\s+⟳\d+[dhm](?:\d+[hm])*)?"
+    r"|↑\d+(?:\.\d+)?[kM]?\s+↓\d+(?:\.\d+)?[kM]?\s+⛁\d+(?:\.\d+)?[kM]?"
+    r"|\$\d+\.\d{2})"
+)
+_AGY_STATUSLINE_LINE2_RE = re.compile(
+    rf"^\s*{_AGY_STATUSLINE_SEG2_RE}(?:\s*│\s*{_AGY_STATUSLINE_SEG2_RE})*\s*$",
+    re.I,
+)
+_AGY_STATUSLINE_METRIC1_RE = re.compile(
+    r"^(?:ctx\s+\d+(?:\.\d+)?%|⛁\s+\d+(?:\.\d+)?%|⚠\d+(?:\.\d+)?[kM]?\s+/compact(?:·--new)?)$",
+    re.I,
+)
+_AGY_STATUSLINE_HEAD_RE = re.compile(
+    r"^(?:"
+    r"(?:(?:auto|plan|normal|ask|edit|yolo)\s*·\s*)?"
+    r"(?:(?:Gemini|Claude|Orchestrator|GPT|Gemma)\b[^│\n]{0,60}"
+    r"|(?:gemini|claude|gpt|gemma|orchestrator)-[a-z0-9._-]+)"
+    r"(?:\s*·\s*\d+\s+(?:sub|tasks?))*"
+    r"|(?:auto|plan|normal|ask|edit|yolo)(?:\s*·\s*[^│\n]{1,60})+"
+    r")$",
+    re.I,
+)
+_CURSOR_STATUSLINE_RE = re.compile(r"·\s*(?:MAX|\d+(?:\.\d+)?%)\s*$", re.I)
 _AGY_QUOTED_LINE_PREFIX = re.compile(r"^\s*[●⏺⎿└├•]")
 _CODEX_LIVE_FOOTER = re.compile(r"^\s+\S.* · [~/]\S*\s*$")
 
 
+def _clean_agy_line(line):
+    return _AGY_ANSI_ESCAPE_RE.sub("", line or "").rstrip()
+
+
+def _is_agy_statusline_line2(line):
+    s = _clean_agy_line(line).strip()
+    return bool(s and _AGY_STATUSLINE_LINE2_RE.match(s))
+
+
+def _is_agy_statusline_line1(line, *, has_line2=False, prev_line=""):
+    raw = _clean_agy_line(line)
+    s = raw.strip()
+    if not s or len(s) > 120:
+        return False
+    if (
+        s.startswith((">", "❯", "›", "→"))
+        or _AGY_NON_TRUST_CHROME.search(s)
+        or _CODEX_LIVE_FOOTER.match(raw)
+        or _CURSOR_STATUSLINE_RE.search(s)
+        or PROMPT_BUSY_FOOTER.search(s)
+        or PROMPT_SPINNER.match(raw)
+        or PROMPT_RULE.match(raw)
+        or _AGY_QUOTED_LINE_PREFIX.match(raw)
+        or AGY_TRUST_HEADER.search(raw)
+        or AGY_TRUST_OPT_YES.match(raw)
+        or AGY_TRUST_OPT_NO.match(raw)
+        or AGY_TRUST_FOOTER_LINE.search(raw)
+        or s.endswith("?")
+    ):
+        return False
+    parts = [p.strip() for p in s.split("│")]
+    if any(not p for p in parts):
+        return False
+    if len(parts) > 1:
+        if all(_AGY_STATUSLINE_METRIC1_RE.match(p) for p in parts):
+            return True
+        return len(parts[0]) <= 80 and all(_AGY_STATUSLINE_METRIC1_RE.match(p) for p in parts[1:])
+    if _AGY_STATUSLINE_METRIC1_RE.match(s) or _AGY_STATUSLINE_HEAD_RE.match(s):
+        return True
+    if has_line2 and prev_line and len(s) <= 80 and not s.endswith("."):
+        prev = _clean_agy_line(prev_line)
+        if (
+            AGY_TRUST_FOOTER_LINE.search(prev)
+            or AGY_TRUST_OPT_YES.match(prev)
+            or AGY_TRUST_OPT_NO.match(prev)
+            or PROMPT_RULE.match(prev)
+        ):
+            return True
+    return False
+
+
+def _strip_agy_statusline(lines):
+    """Return `lines` without at most 2 trailing `agentsec-agy-statusline` lines.
+    `agy` renders a configured `statusLine` even while its pre-session workspace-trust modal
+    is open; peeling those 1-2 lines lets dialog matchers inspect the actual bottom dialog."""
+    out = list(lines)
+    if not out:
+        return out
+    has_line2 = False
+    if _is_agy_statusline_line2(out[-1]):
+        out.pop()
+        has_line2 = True
+    if out:
+        prev = out[-2] if len(out) >= 2 else ""
+        if _is_agy_statusline_line1(out[-1], has_line2=has_line2, prev_line=prev):
+            out.pop()
+    return out
+
+
 def _agy_trust_no_selected(screen):
     lines = [l.rstrip() for l in (screen or "").splitlines() if l.strip()]
-    return bool(AGY_TRUST_NO_SELECTED.search("\n".join(lines[-12:])))
+    dialog_lines = _strip_agy_statusline(lines) or lines
+    return bool(AGY_TRUST_NO_SELECTED.search("\n".join(dialog_lines[-12:])))
 
 
 def _agy_has_trust_structure(cand):
@@ -103,19 +199,18 @@ def _agy_has_trust_structure(cand):
 def agy_trust_dialog(screen):
     """True when the bottom of `screen` shows agy's workspace-trust modal dialog (never scrollback,
     streaming/busy output quoting trust text, user drafts inside the `>` input box, or another
-    engine's live terminal)."""
+    engine's live terminal). Handles the 1-2 line `agentsec-agy-statusline` rendered beneath
+    the pre-session trust modal when `--settings` enables `statusLine`."""
     if not screen or not screen.strip():
         return False
-    lines = [l.rstrip() for l in screen.splitlines() if l.strip()]
+    lines = [c for c in (_clean_agy_line(l) for l in screen.splitlines()) if c.strip()]
     if not lines:
         return False
     tail4 = lines[-4:]
-    # Reject live TUI chrome or busy spinners/footers without explicit dialog confirmation hints.
-    if any(_AGY_LIVE_TUI_CHROME.search(l) for l in tail4):
+    # Reject chrome that never appears on agy's trust modal, or another CLI's live footer.
+    if any(_AGY_NON_TRUST_CHROME.search(l) for l in tail4):
         return False
     if _CODEX_LIVE_FOOTER.match(lines[-1]):
-        return False
-    if any(PROMPT_SPINNER.match(l) for l in tail4):
         return False
 
     box = _prompt_box(lines)
@@ -124,12 +219,14 @@ def agy_trust_dialog(screen):
         if _busy_above(lines, top_i):
             return False
         footer_lines = [l for l in footer.splitlines() if l.strip()]
-        if any(_AGY_LIVE_TUI_CHROME.search(l) for l in footer_lines):
-            return False
-        if PROMPT_BUSY_FOOTER.search(footer) and not AGY_TRUST_NAV_FOOTER.search(footer):
-            return False
         first = box_lines[0].lstrip()
         if first.startswith((">", "❯")):
+            if any(_AGY_LIVE_TUI_CHROME.search(l) for l in footer_lines):
+                return False
+            if PROMPT_BUSY_FOOTER.search(footer) and not AGY_TRUST_NAV_FOOTER.search(footer):
+                return False
+            if any(PROMPT_SPINNER.match(l) for l in footer_lines):
+                return False
             # Multi-line or non-empty `>` / `❯` box is a user input draft, never a trust dialog.
             if len(box_lines) != 1 or first[1:].strip() != "":
                 return False
@@ -141,23 +238,45 @@ def agy_trust_dialog(screen):
             if not above or any(_AGY_QUOTED_LINE_PREFIX.match(l) for l in above):
                 return False
             return any(AGY_TRUST_HEADER.search(l) for l in above)
-        # Rule-framed modal dialog box: header + interactive options inside the box (+ optional nav footer).
-        if footer_lines and any(not AGY_TRUST_FOOTER_LINE.search(l) for l in footer_lines):
+        # Rule-framed modal dialog box: header + interactive options inside the box (+ optional
+        # nav footer and/or trailing 1-2 line statusLine).
+        clean_footer_lines = _strip_agy_statusline(box_lines + footer_lines)[len(box_lines):]
+        if any(_AGY_LIVE_TUI_CHROME.search(l) for l in clean_footer_lines):
+            return False
+        if any(PROMPT_BUSY_FOOTER.search(l) and not AGY_TRUST_NAV_FOOTER.search(l) for l in clean_footer_lines):
+            return False
+        if any(PROMPT_SPINNER.match(l) for l in clean_footer_lines):
+            return False
+        if clean_footer_lines and any(not AGY_TRUST_FOOTER_LINE.search(l) for l in clean_footer_lines):
             return False
         above = lines[max(0, top_i - 6):top_i]
         if any(_AGY_QUOTED_LINE_PREFIX.match(l) for l in above):
             return False
-        return _agy_has_trust_structure(box_lines + footer_lines)
+        return _agy_has_trust_structure(box_lines + clean_footer_lines)
 
-    if _busy_above(lines, len(lines)):
+    dialog_lines = _strip_agy_statusline(lines)
+    if not dialog_lines:
         return False
-    if any(PROMPT_BUSY_FOOTER.search(l) and not AGY_TRUST_NAV_FOOTER.search(l) for l in tail4):
+    # A lone bottom horizontal rule above statusLine means a multi-line `>` input box whose top
+    # rule scrolled off-screen — never a trust modal.
+    if PROMPT_RULE.match(dialog_lines[-1]):
         return False
-    if lines[-1].lstrip().startswith((">", "❯", "›")) and not AGY_TRUST_OPT_SELECTED.match(lines[-1]):
+    dialog_tail4 = dialog_lines[-4:]
+    if any(_AGY_LIVE_TUI_CHROME.search(l) for l in dialog_tail4):
         return False
-    if lines[-1].startswith(">") and _agy_interrupted_above(lines[:-1]):
+    if _CODEX_LIVE_FOOTER.match(dialog_lines[-1]):
         return False
-    cand = [l for l in lines[-14:] if not PROMPT_RULE.match(l)]
+    if any(PROMPT_SPINNER.match(l) for l in dialog_tail4):
+        return False
+    if _busy_above(dialog_lines, len(dialog_lines)):
+        return False
+    if any(PROMPT_BUSY_FOOTER.search(l) and not AGY_TRUST_NAV_FOOTER.search(l) for l in dialog_tail4):
+        return False
+    if dialog_lines[-1].lstrip().startswith((">", "❯", "›")) and not AGY_TRUST_OPT_SELECTED.match(dialog_lines[-1]):
+        return False
+    if dialog_lines[-1].startswith(">") and _agy_interrupted_above(dialog_lines[:-1]):
+        return False
+    cand = [l for l in dialog_lines[-14:] if not PROMPT_RULE.match(l)]
     return _agy_has_trust_structure(cand)
 
 

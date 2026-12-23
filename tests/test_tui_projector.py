@@ -412,6 +412,89 @@ class TuiStateProjectorTests(unittest.TestCase):
         self.assertTrue(i1["llm_spinner"])
         self.assertEqual(i1["pane_tokens"], [73600])
 
+    def test_agy_trust_dialog_with_custom_statusline_and_anti_false_positives(self) -> None:
+        gvfs_trust = (
+            "Accessing workspace:\n"
+            "/home/mr/.agentsec/work/gvfs-gdrive-eval\n"
+            "Do you trust the contents of this project?\n"
+            "Antigravity CLI requires permission to read, edit, and execute files here.\n"
+            "> Yes, I trust this folder\n"
+            "  No, exit\n"
+            "  ↑/↓ Navigate · enter Confirm\n"
+            "Gemini Carbon (High)\n"
+            "5h ▰▰▰▰▰▰▰▱ 92% ⟳4h08m │ 7d ▰▰▰▰▰▰▰▰ 95% ⟳6d22h\n"
+        )
+        st = self.proj.project(gvfs_trust, engine="agy")
+        self.assertEqual(st["status"], "waiting_permission")
+        dlg = st["prompt_dialog"]
+        assert dlg is not None
+        self.assertEqual(dlg["kind"], "trust")
+        self.assertEqual(dlg["title"], "Do you trust the contents of this project?")
+        self.assertEqual(
+            dlg["options"],
+            [
+                {"label": "Yes, I trust this folder", "keys": "Enter"},
+                {"label": "No, exit", "keys": "Down Enter"},
+            ],
+        )
+
+        # Rule-framed trust dialog + 2-line statusline
+        framed_trust = (
+            "────────────────────────────────────────\n"
+            "Accessing workspace:\n"
+            "/home/mr/.agentsec/work/vultr-phase0\n"
+            "Do you trust the contents of this project?\n"
+            "> Yes, I trust this folder\n"
+            "  No, exit\n"
+            "  ↑/↓ Navigate · enter Confirm\n"
+            "────────────────────────────────────────\n"
+            "Gemini Carbon (High)\n"
+            "5h ▰▰▰▰▰▰▰▱ 92% ⟳4h08m │ 7d ▰▰▰▰▰▰▰▰ 95% ⟳6d22h\n"
+        )
+        st_framed = self.proj.project(framed_trust, engine="agy")
+        self.assertEqual(st_framed["status"], "waiting_permission")
+        assert st_framed["prompt_dialog"] is not None
+        self.assertEqual(st_framed["prompt_dialog"]["kind"], "trust")
+        self.assertEqual(len(st_framed["prompt_dialog"]["options"]), 2)
+
+        # Quoted trust dialog above idle `─── > ───` + 2-line statusline must NOT trigger dialog
+        quoted_idle = (
+            "● Assistant:\n"
+            + gvfs_trust[:gvfs_trust.index("Gemini Carbon")]
+            + "────────────────────────────────────────\n"
+            ">\n"
+            "────────────────────────────────────────\n"
+            "Gemini Carbon (High)\n"
+            "5h ▰▰▰▰▰▰▰▱ 92% ⟳4h08m │ 7d ▰▰▰▰▰▰▰▰ 95% ⟳6d22h\n"
+        )
+        st_idle = self.proj.project(quoted_idle, engine="agy")
+        self.assertEqual(st_idle["status"], "idle")
+        self.assertIsNone(st_idle["prompt_dialog"])
+
+        # Huge multi-line `>` draft whose top rule scrolled off-screen above bottom rule + statusline
+        scrolled_draft = (
+            "> Draft quoting dialog:\n"
+            + gvfs_trust[:gvfs_trust.index("Gemini Carbon")]
+            + "────────────────────────────────────────\n"
+            "Gemini Carbon (High)\n"
+            "5h ▰▰▰▰▰▰▰▱ 92% ⟳4h08m │ 7d ▰▰▰▰▰▰▰▰ 95% ⟳6d22h\n"
+        )
+        st_draft = self.proj.project(scrolled_draft, engine="agy")
+        self.assertIsNone(st_draft["prompt_dialog"])
+
+        # Non-input markdown rule-framed table below quoted trust scrollback + statusline
+        quoted_above_table = (
+            "● Assistant:\n"
+            + gvfs_trust[:gvfs_trust.index("Gemini Carbon")]
+            + "────────────────────────────────────────\n"
+            "  Summary row: all checks green\n"
+            "────────────────────────────────────────\n"
+            "Gemini Carbon (High)\n"
+            "5h ▰▰▰▰▰▰▰▱ 92% ⟳4h08m │ 7d ▰▰▰▰▰▰▰▰ 95% ⟳6d22h\n"
+        )
+        st_table = self.proj.project(quoted_above_table, engine="agy")
+        self.assertIsNone(st_table["prompt_dialog"])
+
 
 if __name__ == "__main__":
     unittest.main()

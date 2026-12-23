@@ -1051,6 +1051,121 @@ class StuckOnDialogAndNoWaitTests(AgyBase):
         finally:
             self.cs.time.sleep = orig_sleep
 
+    def test_cmd_spawn_default_work_dir_and_wake_auto_trust_with_statusline(self):
+        """End-to-end regression for `agentsec spawn vultr-phase0 --agent agy` (default
+        `~/.agentsec/work/<name>` workspace) and `confirm_resume` / remote `stuck_on_dialog`
+        when agy renders the 2-line `agentsec-agy-statusline` below the trust modal."""
+        expected_dir = self.home / "work" / "vultr-phase0"
+        trust_with_sl = (
+            "Accessing workspace:\n"
+            f"{expected_dir}\n"
+            "Do you trust the contents of this project?\n"
+            "Antigravity CLI requires permission to read, edit, and execute files here.\n"
+            "> Yes, I trust this folder\n"
+            "  No, exit\n"
+            "  ↑/↓ Navigate · enter Confirm\n"
+            "Gemini Carbon (High)\n"
+            "5h ▰▰▰▰▰▰▰▱ 92% ⟳4h08m │ 7d ▰▰▰▰▰▰▰▰ 95% ⟳6d22h\n"
+        )
+        ready_with_sl = (
+            "────────────────────────────────────────\n"
+            ">\n"
+            "────────────────────────────────────────\n"
+            "Gemini Carbon (High)\n"
+            "5h ▰▰▰▰▰▰▰▱ 92% ⟳4h08m │ 7d ▰▰▰▰▰▰▰▰ 95% ⟳6d22h\n"
+        )
+        screens = [trust_with_sl, ready_with_sl]
+        sent = []
+        spawned_cwds = []
+        self.cs.AGENTS["agy"].require = lambda what: None
+        self.cs.AGENTS["agy"].room = lambda what, **kw: None
+        self.cs.AGENTS["agy"].install = lambda: None
+        self.cs.arrange_worker_sidebar = lambda win, name: None
+        self.cs.resolve_worker_pane = lambda t: "%77" if t == "@77" else t
+        self.cs.pane_text = lambda t, suggestion="drop": screens.pop(0) if screens else ready_with_sl
+        self.cs.alive_windows = lambda: {"@77"}
+
+        class FakeHost:
+            backend = "tmux"
+
+            def spawn(self, name, cwd, cmd, env=None, *, target=None):
+                spawned_cwds.append(Path(cwd))
+                return SimpleNamespace(id="@77")
+
+            def send_key(self, target, key):
+                sent.append((target, key))
+
+        orig_session_host = self.cs.session_host
+        self.cs.session_host = lambda cfg=None: FakeHost()
+        orig_sleep = self.cs.time.sleep
+        self.cs.time.sleep = lambda s: None
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                self.cs.cmd_spawn(SimpleNamespace(
+                    name="vultr-phase0", dir=None, host=None, model="gemini-4-neon-high",
+                    discuss=False, agent="agy", for_worker=None, budget=None, effort=None,
+                    profile=None, task="verify vultr phase 0", no_wait=False,
+                ))
+            self.assertEqual(spawned_cwds, [expected_dir.resolve()])
+            self.assertEqual(sent, [("%77", "Enter")])
+            self.assertIn("spawned vultr-phase0", out.getvalue())
+            self.assertNotIn("STUCK ON A DIALOG", out.getvalue())
+
+            # Remote `stuck_on_dialog` with 2-line statusline auto-confirms cleanly.
+            (self.home / "registry.json").write_text(json.dumps({
+                "focus": "rem-sl",
+                "workers": {"rem-sl": {"status": "STARTING", "window": "@88", "session": None, "host": "dev@syd"}},
+            }))
+            rem_screens = [trust_with_sl, ready_with_sl]
+            rem_sent = []
+
+            class RemoteHostOk:
+                backend = "ssh-tmux"
+
+                def capture_screen(self, target, lines=0, suggestion="drop"):
+                    return rem_screens.pop(0) if rem_screens else ready_with_sl
+
+                def send_key(self, target, key):
+                    rem_sent.append((target, key))
+
+                def is_alive(self, target):
+                    return True
+
+            self.assertFalse(
+                self.cs.stuck_on_dialog("rem-sl", "@88", self.cs.AGENTS["agy"], wait=6, host=RemoteHostOk())
+            )
+            self.assertEqual(rem_sent, [("@88", "Enter")])
+
+            # Local `confirm_resume` (wake) with 2-line resumed statusline auto-confirms once.
+            self.cs.session_host = orig_session_host
+            resume_trust_sl = (
+                "Accessing workspace:\n"
+                f"{expected_dir}\n"
+                "Do you trust the contents of this project?\n"
+                "> Yes, I trust this folder\n"
+                "  No, exit\n"
+                "  ↑/↓ Navigate · enter Confirm\n"
+                "auto · Gemini 4 Neon (High) │ ctx 20% │ ⛁ 90%\n"
+                "5h ▰▰▰▰▰▱▱▱ 62% ⟳3h10m │ 7d ▰▰▰▰▰▰▱▱ 80% ⟳5d12h │ ↑133.9k ↓31.9k ⛁1.17M │ $0.19\n"
+            )
+            wake_screens = [resume_trust_sl, ready_with_sl]
+            wake_sent = []
+            d = self.home / "workers" / "w-wake-sl"
+            d.mkdir(parents=True, exist_ok=True)
+            self.cs.pane_text = lambda target, suggestion="drop": wake_screens.pop(0) if wake_screens else ready_with_sl
+            self.cs.tmux = lambda *a, **k: (
+                "0" if a and a[0] == "display"
+                else (wake_sent.append(a) or "") if a and a[0] == "send-keys"
+                else ""
+            )
+            verdict, _ = self.cs.AGENTS["agy"].confirm_resume("w-wake-sl", "%19", d, "conv-wake-1")
+            self.assertEqual(verdict, "ok")
+            self.assertEqual(len(wake_sent), 1)
+            self.assertEqual(wake_sent[0][-1], "Enter")
+        finally:
+            self.cs.time.sleep = orig_sleep
+
 
 if __name__ == "__main__":
     unittest.main()
