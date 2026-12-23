@@ -14321,11 +14321,16 @@ def screen_dialog(screen, agent=None):
     if not lines:
         return None
     if _is_agy_agent(agent) and agy_trust_dialog(screen):
-        return "\n".join(lines[-12:])
+        dialog_lines = _strip_agy_statusline(lines) or lines
+        return "\n".join(dialog_lines[-12:])
+    box = _prompt_box(lines)
+    if box is None and _is_agy_agent(agent):
+        stripped = _strip_agy_statusline(lines)
+        if stripped and not PROMPT_RULE.match(stripped[-1]):
+            lines = stripped
     tail = lines[-4:]
     if not any(DIALOG_FOOTER.search(l) for l in tail):
         return None
-    box = _prompt_box(lines)
     if box is not None:
         top_i, box_lines, footer = box
         if not DIALOG_HINT_FOOTER.search(footer):
@@ -14586,7 +14591,8 @@ def check_stuck(now_t=None):
 
         if not already_auto:
             remote_proxy = _WatchdogRemoteHost(h, REMOTE_WATCHDOG_TIMEOUT) if is_remote else None
-            answered = _call_answer_dialog(agent, name, target, screen, host=remote_proxy)
+            dialog_host = remote_proxy if is_remote else h
+            answered = _call_answer_dialog(agent, name, target, screen, host=dialog_host)
             if remote_proxy is not None and remote_proxy.failed:
                 failed_hosts.add(host_id)
                 _preserve_seen(name)
@@ -14613,6 +14619,8 @@ def check_stuck(now_t=None):
                         else:
                             _preserve_seen(name)
                         continue
+                elif h is not None:
+                    screen_after = h.capture_screen(target, lines=0, suggestion="drop")
                 else:
                     screen_after = pane_text(target, suggestion="drop")
                 if not screen_dialog(screen_after, agent=agent):

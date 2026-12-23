@@ -532,6 +532,229 @@ class AgyScreenStateTests(RescueTestBase):
         self.assertEqual(alerts, [])
         self.assertEqual([k for k in keys if k and k[0] == "send-keys"], [])
 
+    def test_agy_trust_dialog_with_custom_statusline_variants_and_anti_false_positives(self):
+        """Reproduces the gvfs-gdrive-eval / vultr-phase0 incident: `agentsec` launches agy with
+        `--settings ~/.agentsec/agy-secretary-settings.json`, so agy renders the 1-2 line
+        `agentsec-agy-statusline` at the bottom of the pane even while the pre-session
+        workspace-trust modal is open."""
+        trust_modal = (
+            "Accessing workspace:\n"
+            "/home/mr/.agentsec/work/gvfs-gdrive-eval\n"
+            "Do you trust the contents of this project?\n"
+            "Antigravity CLI requires permission to read, edit, and execute files here.\n"
+            "> Yes, I trust this folder\n"
+            "  No, exit\n"
+            "  ↑/↓ Navigate · enter Confirm\n"
+        )
+        gvfs_exact = (
+            trust_modal
+            + "Gemini Carbon (High)\n"
+            "5h ▰▰▰▰▰▰▰▱ 92% ⟳4h08m │ 7d ▰▰▰▰▰▰▰▰ 95% ⟳6d22h\n"
+        )
+        gvfs_tick_later = (
+            trust_modal
+            + "Gemini Carbon (High)\n"
+            "5h ▰▰▰▰▰▰▱▱ 79% ⟳59m │ 7d ▰▰▰▰▰▰▰▱ 88% ⟳6d21h\n"
+        )
+        vultr_ansi = (
+            trust_modal.replace("gvfs-gdrive-eval", "vultr-phase0")
+            + "\x1b[2mGemini Carbon (High)\x1b[0m\n"
+            "\x1b[2m5h \x1b[0m\x1b[32m▰▰▰▰▰▰▰\x1b[0m\x1b[2m▱ \x1b[0m\x1b[32m92%\x1b[0m\x1b[2m ⟳4h08m\x1b[0m"
+            "\x1b[2m │ \x1b[0m\x1b[2m7d \x1b[0m\x1b[32m▰▰▰▰▰▰▰▰\x1b[0m \x1b[32m95%\x1b[0m\x1b[2m ⟳6d22h\x1b[0m\n"
+        )
+        resume_2line = (
+            trust_modal
+            + "auto · Gemini 4 Neon (High) │ ctx 20% │ ⛁ 90% │ ⚠320k /compact\n"
+            "5h ▰▰▰▰▰▱▱▱ 62% ⟳3h10m │ 7d ▰▰▰▰▰▰▱▱ 80% ⟳5d12h │ ↑133.9k ↓31.9k ⛁1.17M │ $0.19\n"
+        )
+        model_only_1line = trust_modal + "Claude Opus 5.5 (High)\n"
+        orch_1line = trust_modal + "Orchestrator (Neon)\n"
+        slug_tasks_1line = trust_modal + "auto · gemini-4-neon-high · 1 sub · 2 tasks\n"
+        degraded_unknown_model = (
+            trust_modal
+            + "Project Astra (High)\n"
+            "5h 92% ⟳4h08m │ $0.19\n"
+        )
+        framed_with_statusline = (
+            "────────────────────────────────────────\n"
+            + trust_modal
+            + "────────────────────────────────────────\n"
+            "Gemini Carbon (High)\n"
+            "5h ▰▰▰▰▰▰▰▱ 92% ⟳4h08m │ 7d ▰▰▰▰▰▰▰▰ 95% ⟳6d22h\n"
+        )
+        signin_with_statusline = (
+            " Welcome to the Antigravity CLI. You are currently not signed in.\n\n"
+            " ⣷  Signing in...\n\n"
+            + gvfs_exact
+        )
+
+        for scr in (
+            gvfs_exact, vultr_ansi, resume_2line, model_only_1line, orch_1line,
+            slug_tasks_1line, degraded_unknown_model, framed_with_statusline, signin_with_statusline,
+        ):
+            self.assertTrue(self.cs.agy_trust_dialog(scr), scr)
+            dlg = self.cs.screen_dialog(scr, agent="agy")
+            self.assertIsNotNone(dlg, scr)
+            self.assertNotIn("5h ", dlg)
+            self.assertEqual(self.cs.agy_screen_state(scr), "dialog", scr)
+            self.assertFalse(self.cs.agy_screen_up(scr), scr)
+            keys = []
+            fake_host = SimpleNamespace(send_key=lambda t, k: keys.append((t, k)))
+            with mock.patch.object(self.cs.time, "sleep", lambda s: None):
+                self.assertTrue(self.cs.AGENTS["agy"].answer_dialog("w", "%1", scr, host=fake_host), scr)
+            self.assertEqual(keys, [("%1", "Enter")], scr)
+
+        # Dialog signature stays stable even when statusline quota bars or countdown units tick.
+        sig_a = self.cs._screen_dialog_sig(self.cs.screen_dialog(gvfs_exact, agent="agy"))
+        sig_b = self.cs._screen_dialog_sig(self.cs.screen_dialog(gvfs_tick_later, agent="agy"))
+        self.assertEqual(sig_a, sig_b)
+
+        # Cursor on `> No, exit` with 2-line statusline is recognized as dialog, never auto-confirmed.
+        no_selected_with_sl = (
+            gvfs_exact
+            .replace("> Yes, I trust this folder", "  Yes, I trust this folder")
+            .replace("  No, exit", "> No, exit")
+        )
+        self.assertTrue(self.cs.agy_trust_dialog(no_selected_with_sl))
+        self.assertTrue(self.cs._agy_trust_no_selected(no_selected_with_sl))
+        keys = []
+        with mock.patch.object(self.cs.time, "sleep", lambda s: None):
+            self.assertFalse(
+                self.cs.AGENTS["agy"].answer_dialog(
+                    "w", "%1", no_selected_with_sl,
+                    host=SimpleNamespace(send_key=lambda t, k: keys.append((t, k))),
+                )
+            )
+        self.assertEqual(keys, [])
+
+        # Anti-false-positives WITH the exact 2-line `Gemini Carbon (High)\n5h ...` statusline appended:
+        statusline_2l = (
+            "Gemini Carbon (High)\n"
+            "5h ▰▰▰▰▰▰▰▱ 92% ⟳4h08m │ 7d ▰▰▰▰▰▰▰▰ 95% ⟳6d22h\n"
+        )
+        idle_empty_box_with_sl = (
+            "● Assistant:\n"
+            + trust_modal
+            + "────────────────────────────────────────\n"
+            ">\n"
+            "────────────────────────────────────────\n"
+            + statusline_2l
+        )
+        idle_placeholder_with_sl = (
+            "● Assistant:\n"
+            + trust_modal
+            + "────────────────────────────────────────\n"
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
+            "────────────────────────────────────────\n"
+            + statusline_2l
+        )
+        busy_framed_with_sl = (
+            "● Read(initial.md)\n"
+            + trust_modal
+            + "⣯  Generating...\n"
+            "────────────────────────────────────────\n"
+            ">\n"
+            "────────────────────────────────────────\n"
+            + statusline_2l
+        )
+        busy_unframed_with_sl = (
+            trust_modal
+            + "⣯  Thinking...\n"
+            + statusline_2l
+        )
+        interrupted_framed_with_sl = (
+            trust_modal
+            + "Interrupted · What should Antigravity CLI do instead?\n"
+            "────────────────────────────────────────\n"
+            ">\n"
+            "────────────────────────────────────────\n"
+            + statusline_2l
+        )
+        interrupted_unframed_with_sl = (
+            trust_modal
+            + "Interrupted · What should Antigravity CLI do instead?\n"
+            ">\n"
+            + statusline_2l
+        )
+        draft_framed_with_sl = (
+            "────────────────────────────────────────\n"
+            "> 请排查以下弹窗输出：\n"
+            + trust_modal
+            + "────────────────────────────────────────\n"
+            + statusline_2l
+        )
+        draft_scrolled_top_rule_with_sl = (
+            "> 请排查以下超长草稿（顶部分隔线已滚出屏幕）：\n"
+            + trust_modal
+            + "────────────────────────────────────────\n"
+            + statusline_2l
+        )
+        for neg_scr in (
+            idle_empty_box_with_sl,
+            idle_placeholder_with_sl,
+            busy_framed_with_sl,
+            busy_unframed_with_sl,
+            interrupted_framed_with_sl,
+            interrupted_unframed_with_sl,
+            draft_framed_with_sl,
+            draft_scrolled_top_rule_with_sl,
+        ):
+            self.assertFalse(self.cs.agy_trust_dialog(neg_scr), neg_scr)
+            self.assertIsNone(self.cs.screen_dialog(neg_scr, agent="agy"), neg_scr)
+            keys = []
+            self.assertFalse(
+                self.cs.AGENTS["agy"].answer_dialog(
+                    "w", "%1", neg_scr,
+                    host=SimpleNamespace(send_key=lambda t, k: keys.append((t, k))),
+                ),
+                neg_scr,
+            )
+            self.assertEqual(keys, [], neg_scr)
+
+    def test_check_stuck_scoped_tmux_socket_auto_answers_agy_trust_with_statusline(self):
+        trust_with_sl = (
+            "Accessing workspace:\n"
+            "/home/mr/.agentsec/work/gvfs-gdrive-eval\n"
+            "Do you trust the contents of this project?\n"
+            "Antigravity CLI requires permission to read, edit, and execute files here.\n"
+            "> Yes, I trust this folder\n"
+            "  No, exit\n"
+            "  ↑/↓ Navigate · enter Confirm\n"
+            "Gemini Carbon (High)\n"
+            "5h ▰▰▰▰▰▰▰▱ 92% ⟳4h08m │ 7d ▰▰▰▰▰▰▰▰ 95% ⟳6d22h\n"
+        )
+        ready_with_sl = (
+            "────────────────────────────────────────\n"
+            ">\n"
+            "────────────────────────────────────────\n"
+            "Gemini Carbon (High)\n"
+            "5h ▰▰▰▰▰▰▰▱ 92% ⟳4h08m │ 7d ▰▰▰▰▰▰▰▰ 95% ⟳6d22h\n"
+        )
+        self.register_worker(
+            "scoped-agy", agent="agy", status="STARTING", window="@9",
+            tmux_socket="agentsec-desktop-test",
+        )
+        state = {"screen": trust_with_sl}
+        scoped_keys = []
+        fake_scoped_host = SimpleNamespace(
+            tmux_session="agentsec",
+            alive_windows=lambda: {"@9"},
+            capture_screen=lambda target, lines=0, suggestion="drop": state["screen"],
+            send_key=lambda target, key: (
+                scoped_keys.append((target, key)),
+                state.update(screen=ready_with_sl if key == "Enter" else state["screen"]),
+            ),
+        )
+        self.cs.host_for = lambda w: fake_scoped_host
+        self.cs.pane_text = lambda *a, **kw: (_ for _ in ()).throw(
+            AssertionError("default-socket pane_text must not be called for scoped-socket worker")
+        )
+        self.cs.user_watching = lambda win: False
+        with mock.patch.object(self.cs.time, "sleep", lambda s: None):
+            self.assertEqual(self.cs.check_stuck(now_t=time.time()), [])
+        self.assertEqual(scoped_keys, [("@9", "Enter")])
+        self.assertEqual(self.cs.read_registry()[1]["scoped-agy"]["status"], "STARTING")
+
 
 class StaleBusyAndPeekTests(RescueTestBase):
     def test_konka_tv_interrupted_stale_busy_reconciles_worker_busy_and_peek(self):
