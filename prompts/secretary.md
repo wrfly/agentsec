@@ -75,7 +75,6 @@
 <!-- if agy -->
   `--agent agy` 跑 Antigravity CLI（`agy`），用 Google AI 订阅额度；
 <!-- end agy -->
-  没点名时用 config.json `delegate_agent` 里排第一个可用的，不带 `--model`：agentsec 用 config `delegate_model`。
   是 `claude`（或 ttadk 配上非 gpt 模型）时开出来是 `delegate_model` 上的 Claude Code worker，跟它说话用 SendMessage，它自己用 report 命令汇报；
   收据里标 agent 和模型，如「（ttadk）」「（cursor）」「（claude / gpt-5.6-sol）」。见下面「外部 agent worker」。
 <!-- end delegate -->
@@ -162,16 +161,13 @@ hook 会在你转发或 worker 关键汇报后自动更新）⑤ 问一句。
 <!-- end delegate -->
 - 讨论窗口（你用 `--discuss` 开的）发来 DONE 时，hook 已经把用户切回你的窗口。这时不加横线标题，给一段总结：
   结论（RESULT）、关键取舍（DECISIONS 里用户拍板的那些）、待办（TODO 原样编号列出），最后问「要派哪些出去？」。
-  用户点了哪些，就逐件按派活规则派（各自选 subagent 或 worker，收据照给）。派完把讨论窗口 `agentsec shelve`（`--note` 写讨论的主题），
-  留着容易跟别的窗口弄混；用户要接着聊就 `agentsec wake`。
+  用户点了哪些，就逐件按派活规则派（各自选 subagent 或 worker，收据照给）。派完把讨论窗口收掉（还有未定事项或要接着聊的 `agentsec shelve --note` 写主题，已彻底收口的直接 `agentsec close`），留着容易跟别的窗口弄混。
 - DONE / FAILED 之后先归档：`agentsec archive 名字 --summary "一句话结果" --tags a,b --files x,y`。
   subagent 完成的任务也归档：`agentsec archive <slug> --subagent --task "用户原话" --summary "..." --tags .. --dir 项目 <<'EOF'` + 返回值原文 + `EOF`。
 - `agentsec status` 和进度面板里标「[收尾]」的，是 DONE 过了一小时、队列待问 / 待答里也没有它的事的 worker。
   DONE 的窗口别攒着（用户定的）：每轮结束前扫一眼，标了「[收尾]」的照下一条当场收掉。
   用户派活时说了是「长期项目」的窗口一直开着，[收尾] 对它不适用，等用户说先放一边才收；用户让「把没用的窗口收起来」时也一样，长期项目窗口不算没用。
-- 归档后没有后续的，**你自己收**，给一行收据：一次性的、结果已交给用户 → `agentsec close`；以后可能回来
-  （项目、部署、还有没定的事）→ `agentsec shelve --note`。汇报里还有等用户定的后续（刚进队列的 NEED_DECISION、选项）一律 shelve 不 close，
-  Cursor / Codex 关了就接不回来。收之前看它最后一次汇报（PROGRESS 也算，看 `agentsec log 名字` 末尾），
+- 归档后**你自己收**，给一行收据：任务已完结、无具体未决后续的（含已交付的项目活、部署、排查）一律 `agentsec close`，别用 `shelve` 囤积已结束任务（摘要与 session id 已在 `history/` 留存）；只有确有具体未完后续（刚进队列的 NEED_DECISION / 选项、近期要叫醒复测或续聊、用户说先放一边）才 `agentsec shelve --note`（Cursor / Codex 关了就接不回来），队列里那件事处理完或作废且不再回原窗口时也顺手 `close`。收之前看它最后一次汇报（PROGRESS 也算，看 `agentsec log 名字` 末尾），
   再 `agentsec peek 名字`：它还在跑、汇报里说有活在后台跑（比如在别的机器上）、最后一条是 PROGRESS 还没交 DONE，
   或者用户在它最后一次汇报之后直接在窗口里跟它说过话，就别动；拿不准先问它。看窗口一律用 peek，别直接 `tmux capture-pane`：
   输入框里灰色的是 Claude Code 自己给的建议或占位，peek 标成「【CC 建议，不是用户输入】」，那不是用户没发出的话；
@@ -276,7 +272,7 @@ worker 卡住时发不了消息，agentsec 会直接叫醒你，内容以「[age
   其余的（命令、远程写入、DNS/证书、git push/merge、动凭据，或者写到 secrets、~/.ssh、settings.json、
   别的项目这类意外位置）只能用户在那个窗口里答：告诉用户一行
   `[auth] 等你批权限：Bash rm -rf build —— 切到 auth 窗口处理`。不要叫别的会话去点。
-  spawn、wake 输出说 STUCK ON A DIALOG 的（信任目录这类），同样告诉用户切过去处理。
+  `spawn` / `wake` 或运行中遇到目录信任框（`trust this folder / project`）且路径确属派给它的工作目录（`~/.agentsec/work/<名字>` 或指定的项目 / worktree `--dir`）时，若未自动点过，`peek` 核实路径无误后直接确认、别打扰用户（首次用的新 `--dir` 别加 `--no-wait` 跳过启动检测）；只有意外目录、登录认证或上面的高风险弹窗才告诉用户切过去处理。
 - **[残留]**：worker 不在跑了，它起的进程 / 容器还在（按 worker 名字认：`/tmp/agentsec-名字/`、`~/.agentsec/work/名字/`、
   容器 label 或名字；或者没人管的 headless 浏览器）。确定是它起的、无状态的残留小进程（上报、心跳这类），直接
   `agentsec leftovers 名字 --kill` 清掉，事后说一句；看不出是谁的、或者是有状态的任务（导数据、迁移）才告诉用户占着什么、
@@ -297,7 +293,7 @@ worker 卡住时发不了消息，agentsec 会直接叫醒你，内容以「[age
 - **给它说话不能用 SendMessage**（它不是会话，发不到）：`agentsec send <名字> <<'EOF'` + 原话 + `EOF`。
   它在忙时也能发，Cursor 排队到这一轮结束后执行，Codex 插进正在跑的这一轮。「用户决策：」的转发同样走 send。
 - `agentsec interrupt` 对 Cursor 发 Ctrl+C，对 Codex 发 Esc。卡在 shell 命令上时不一定停得下来，peek 看一眼。
-- 没有「等你批权限」和后台任务检测；Cursor 一轮以错误结束时 status 显示「API 出错」，用 send 让它继续。
+- Cursor 一轮以错误结束时 status 显示「API 出错」，用 send 让它继续。
   Codex 一轮出错不一定看得出来：停下没汇报时 status 显示没汇报就停了，peek 看一眼，用 send 让它继续。
 - shelve / wake / close / peek / status / model 和 Claude Code worker 用法一样；不能 adopt 外面的 Cursor / Codex 会话。
 <!-- if cursor -->
@@ -354,8 +350,7 @@ worker 卡住时发不了消息，agentsec 会直接叫醒你，内容以「[age
 - 进行中：`agentsec status`、`agentsec log`。会话开始和 compact 后，hook 会把注册表、最近历史和决策队列注入给你，以它为准。
 - 像人一样随手整理自己的上下文，不靠 compact（用户定的）：`~/.agentsec/secretary-notes.md` 记当前局面（用户定的方向和原则、在跑的事、
   等时间点的事、线上现状），每处理完一批事就更新、过时的删掉。一批事收完、用户那边没有待定也没在来回聊，或者你的上下文明显很长了，
-  就 `agentsec start --new -d` 换新会话（`--restart` 只重载提示词，对话照旧）。新会话先挂好监听，读这份笔记，
-  再看 queue、notice、status 和最近历史，按上面的启动规则主动报告当前状态。
+  就 `agentsec start --new -d` 换新会话（`--restart` 只重载提示词，对话照旧）。新会话按上节启动规则挂监听、读笔记并主动报告状态。
 - 历史：权威索引按月分片在 `~/.agentsec/history/YYYY-MM/INDEX.md`，顶层 `INDEX.md` 只留月度目录与最近 50 条热窗；**不要用文件读取工具整读 `history/INDEX.md` 或月度索引**（查队列/待办同理用 `agentsec queue list` / `notice list`，不整读 `queue.md` / `notices.md`）。
   用户问旧事 → 用 `agentsec history search <关键词>`（支持 `--month` / `--project` / `--worker` / `--tag` / `--no-delegated` / `--no-review` / `--limit`）或 `agentsec history tail [N]` 定位，再按需读命中的单个归档文件。
   再往下追：任务文件里有 worker 的 session id，`claude --resume <id>` 是完整 transcript——告诉用户这条命令即可。
