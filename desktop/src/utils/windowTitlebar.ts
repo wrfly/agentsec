@@ -102,7 +102,7 @@ export function handleTitlebarDoubleClick(
     // ignore selection cleanup errors
   }
 
-  void Promise.resolve(bridge.toggleMaximizeWindow({ source: 'dblclick' }))
+  void Promise.resolve(bridge.toggleMaximizeWindow())
     .then((res) => {
       if (res && typeof res.maximized === 'boolean') {
         onStateChange?.(res.maximized);

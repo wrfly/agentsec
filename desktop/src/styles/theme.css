@@ -130,26 +130,10 @@ button {
   background: var(--bg-rail);
   border-bottom: 1px solid var(--border-subtle);
   user-select: none;
-  /* Leave a 3px top edge outside the drag region when unmaximized so Wayland/X11 edge resize remains easy to grab */
-  padding-top: 3px;
-}
-
-.window-titlebar.is-maximized,
-.app-frame.maximized .window-titlebar {
-  padding-top: 0;
 }
 
 .window-titlebar.platform-darwin {
   padding-left: 78px;
-}
-
-.window-titlebar-drag {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  padding: 0 12px;
-  -webkit-app-region: drag;
 }
 
 .window-titlebar-brand {
@@ -157,7 +141,18 @@ button {
   align-items: center;
   gap: 8px;
   min-width: 0;
+  max-width: 65%;
+  padding: 0 12px;
   overflow: hidden;
+  cursor: default;
+  -webkit-app-region: no-drag;
+}
+
+.window-titlebar-drag {
+  flex: 1;
+  min-width: 48px;
+  align-self: stretch;
+  -webkit-app-region: drag;
 }
 
 .window-titlebar-dot {
@@ -552,6 +547,7 @@ button {
   gap: 10px;
   flex-wrap: wrap;
   user-select: none;
+  -webkit-app-region: no-drag;
 }
 
 .topbar-left,

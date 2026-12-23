@@ -24,28 +24,18 @@ import type {
   PickedFileAttachment,
   ServerConnectionResult,
   ServerProfile,
-  WindowMaximizeOptions,
   WindowStateResult,
 } from './types';
 import {
-  appendFeatureFlags,
   buildMainWindowOptions,
-  LINUX_WAYLAND_FEATURES,
-  WindowMaximizeController,
+  toggleWindowMaximize,
 } from './windowControls';
 
-// Wayland zero-white-screen & cross-platform GPU switches (must run before app.whenReady)
+// Auto-select native Wayland on Linux Wayland sessions (Chromium 150 / Electron 43+
+// natively handles Wayland CSD shadows, rounded corners, and HTCAPTION drag-threshold double-click)
 app.commandLine.appendSwitch('ozone-platform-hint', 'auto');
-if (process.platform === 'linux') {
-  const existingFeatures = app.commandLine.getSwitchValue('enable-features');
-  app.commandLine.appendSwitch(
-    'enable-features',
-    appendFeatureFlags(existingFeatures, LINUX_WAYLAND_FEATURES),
-  );
-}
 
 const allowedLoopbackPorts = new LoopbackPortRegistry([17830]);
-const windowMaximizeController = new WindowMaximizeController();
 const tunnelManager = new SshTunnelManager({
   onTunnelClosed: (serverId) => {
     allowedLoopbackPorts.unregisterServer(serverId);
@@ -127,7 +117,6 @@ function createWindow(): BrowserWindow {
 
   const emitMaximizedState = () => {
     if (win.isDestroyed()) return;
-    windowMaximizeController.recordNativeStateChange(win);
     win.webContents.send('window:maximized-changed', win.isMaximized());
   };
 
@@ -334,7 +323,7 @@ function registerIpcHandlers(): void {
   const resolveSenderWindow = (
     event: Electron.IpcMainInvokeEvent,
   ): BrowserWindow | null => {
-    const win = BrowserWindow.fromWebContents(event.sender) ?? mainWindow;
+    const win = BrowserWindow.fromWebContents(event.sender);
     return win && !win.isDestroyed() ? win : null;
   };
 
@@ -349,9 +338,9 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     'window:toggleMaximize',
-    (event, options?: WindowMaximizeOptions): WindowStateResult => {
+    (event): WindowStateResult => {
       const win = resolveSenderWindow(event);
-      return windowMaximizeController.toggle(win, options);
+      return toggleWindowMaximize(win);
     },
   );
 

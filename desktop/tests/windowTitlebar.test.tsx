@@ -1,10 +1,10 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import {
-  appendFeatureFlags,
   buildMainWindowOptions,
-  LINUX_WAYLAND_FEATURES,
-  WindowMaximizeController,
+  toggleWindowMaximize,
   type ControllableWindow,
 } from '../electron/windowControls';
 import { App } from '../src/App';
@@ -22,9 +22,13 @@ interface MockBridgeHandles {
 
 function installElectronBridgeMock(
   platform: 'linux' | 'darwin' | 'win32' = 'linux',
-  initialMaximized = false,
+  options?: {
+    initialMaximized?: boolean;
+    syncPlatform?: boolean;
+    hangGetAppInfo?: boolean;
+  },
 ): MockBridgeHandles {
-  let currentMaximized = initialMaximized;
+  let currentMaximized = options?.initialMaximized ?? false;
   const listeners = new Set<(maximized: boolean) => void>();
 
   const minimizeWindow = vi.fn().mockResolvedValue({ ok: true });
@@ -35,13 +39,18 @@ function installElectronBridgeMock(
   const closeWindow = vi.fn().mockResolvedValue({ ok: true });
   const isWindowMaximized = vi.fn().mockImplementation(async () => currentMaximized);
 
+  const getAppInfo = options?.hangGetAppInfo
+    ? vi.fn(() => new Promise<{ platform: string; version: string; electronVersion: string }>(() => {}))
+    : vi.fn().mockResolvedValue({
+        platform,
+        version: '0.1.0',
+        electronVersion: '43.10.1',
+      });
+
   const bridge: DesktopBridge = {
     isElectron: true,
-    getAppInfo: vi.fn().mockResolvedValue({
-      platform,
-      version: '0.1.0',
-      electronVersion: '34.2.0',
-    }),
+    ...(options?.syncPlatform === false ? {} : { platform }),
+    getAppInfo,
     listServers: vi.fn().mockResolvedValue([]),
     saveServer: vi.fn().mockResolvedValue([]),
     removeServer: vi.fn().mockResolvedValue([]),
@@ -140,96 +149,82 @@ function createFakeBrowserWindow(initial?: {
   };
 }
 
-describe('Electron windowControls & Wayland titlebar configuration', () => {
-  it('explicitly enables resizable, maximizable, minimizable, and hidden titlebar across Linux/macOS/Windows', () => {
+describe('Electron windowControls, Electron 43+ Wayland CSD & frameless config', () => {
+  it('uses explicit frame:false on Linux/Windows and titleBarStyle:hidden + trafficLightPosition on macOS', () => {
     const linuxOpts = buildMainWindowOptions('linux', '/app/preload.cjs');
+    expect(linuxOpts.frame).toBe(false);
+    expect(linuxOpts.titleBarStyle).toBeUndefined();
+    expect(linuxOpts.trafficLightPosition).toBeUndefined();
     expect(linuxOpts.resizable).toBe(true);
     expect(linuxOpts.maximizable).toBe(true);
     expect(linuxOpts.minimizable).toBe(true);
     expect(linuxOpts.hasShadow).toBe(true);
+    expect(linuxOpts.roundedCorners).toBe(true);
     expect(linuxOpts.autoHideMenuBar).toBe(true);
-    expect(linuxOpts.titleBarStyle).toBe('hidden');
     expect(linuxOpts.maxWidth).toBeUndefined();
     expect(linuxOpts.maxHeight).toBeUndefined();
-    expect(linuxOpts.trafficLightPosition).toBeUndefined();
 
     const winOpts = buildMainWindowOptions('win32', '/app/preload.cjs');
+    expect(winOpts.frame).toBe(false);
+    expect(winOpts.titleBarStyle).toBeUndefined();
     expect(winOpts.resizable).toBe(true);
     expect(winOpts.maximizable).toBe(true);
-    expect(winOpts.titleBarStyle).toBe('hidden');
 
     const macOpts = buildMainWindowOptions('darwin', '/app/preload.cjs');
-    expect(macOpts.resizable).toBe(true);
-    expect(macOpts.maximizable).toBe(true);
+    expect(macOpts.frame).toBeUndefined();
     expect(macOpts.titleBarStyle).toBe('hidden');
     expect(macOpts.trafficLightPosition).toEqual({ x: 12, y: 10 });
+    expect(macOpts.resizable).toBe(true);
+    expect(macOpts.maximizable).toBe(true);
   });
 
-  it('merges Wayland feature flags without duplicates or clobbering user flags', () => {
-    expect(appendFeatureFlags('', LINUX_WAYLAND_FEATURES)).toBe(
-      'UseOzonePlatform,WaylandWindowDecorations',
-    );
-    expect(
-      appendFeatureFlags(
-        'VaapiVideoDecoder,WaylandWindowDecorations',
-        LINUX_WAYLAND_FEATURES,
-      ),
-    ).toBe('VaapiVideoDecoder,WaylandWindowDecorations,UseOzonePlatform');
+  it('pins Electron >= 43 in desktop/package.json for Chromium 146+ Wayland drag-threshold fix & frameless CSD shadows', () => {
+    const pkgPath = path.resolve(__dirname, '../package.json');
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as {
+      devDependencies?: Record<string, string>;
+    };
+    const electronRange = pkg.devDependencies?.electron ?? '';
+    const match = electronRange.match(/(\d+)\./);
+    expect(match).not.toBeNull();
+    expect(Number(match![1])).toBeGreaterThanOrEqual(43);
   });
 
-  it('toggles maximize/unmaximize cleanly and prevents native+DOM dblclick double-toggle race', () => {
-    let clock = 1_000;
-    const controller = new WindowMaximizeController({
-      now: () => clock,
-      dblclickGuardMs: 220,
-    });
+  it('enforces explicit CSS app-region split between no-drag interactive/dblclick zones and pure drag grip', () => {
+    const cssPath = path.resolve(__dirname, '../src/styles/theme.css');
+    const css = fs.readFileSync(cssPath, 'utf8');
+
+    const getRuleBody = (selector: string): string => {
+      const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const m = css.match(new RegExp(`${escaped}\\s*\\{([^}]*)\\}`));
+      return m ? m[1] : '';
+    };
+
+    expect(getRuleBody('.window-titlebar-brand')).toContain('-webkit-app-region: no-drag');
+    expect(getRuleBody('.window-titlebar-drag')).toContain('-webkit-app-region: drag');
+    expect(getRuleBody('.window-titlebar-controls')).toContain('-webkit-app-region: no-drag');
+    expect(getRuleBody('.topbar')).toContain('-webkit-app-region: no-drag');
+  });
+
+  it('toggles maximize/unmaximize and handles destroyed, non-maximizable, and fullscreen windows safely', () => {
     const win = createFakeBrowserWindow({ maximized: false });
-
-    // Normal toggle via dblclick: false -> true -> false
-    expect(controller.toggle(win, { source: 'dblclick' })).toEqual({ maximized: true });
+    expect(toggleWindowMaximize(win)).toEqual({ maximized: true });
     expect(win.maximize).toHaveBeenCalledTimes(1);
 
-    clock += 300;
-    expect(controller.toggle(win, { source: 'dblclick' })).toEqual({ maximized: false });
+    expect(toggleWindowMaximize(win)).toEqual({ maximized: false });
     expect(win.unmaximize).toHaveBeenCalledTimes(1);
 
-    // Simulate OS/WM natively maximizing on HTCAPTION double-click, followed 30ms later by DOM dblclick
-    clock += 500;
-    win.state.maximized = true;
-    controller.recordNativeStateChange(win);
-    clock += 30;
-    expect(controller.toggle(win, { source: 'dblclick' })).toEqual({ maximized: true });
-    // Should NOT undo the native maximize
-    expect(win.unmaximize).toHaveBeenCalledTimes(1);
-
-    // Explicit maximize/restore button click ALWAYS toggles immediately even within 30ms
-    expect(controller.toggle(win, { source: 'button' })).toEqual({ maximized: false });
-    expect(win.unmaximize).toHaveBeenCalledTimes(2);
-
-    // Async Wayland compositor confirmation arriving 40ms after our own IPC toggle
-    // should not block a subsequent quick dblclick restore
-    clock += 500;
-    expect(controller.toggle(win, { source: 'dblclick' })).toEqual({ maximized: true });
-    clock += 40;
-    controller.recordNativeStateChange(win);
-    clock += 100;
-    expect(controller.toggle(win, { source: 'dblclick' })).toEqual({ maximized: false });
-    expect(win.unmaximize).toHaveBeenCalledTimes(3);
-  });
-
-  it('handles destroyed, non-maximizable, and fullscreen windows safely', () => {
-    const controller = new WindowMaximizeController();
+    expect(toggleWindowMaximize(null)).toEqual({ maximized: false });
 
     const destroyedWin = createFakeBrowserWindow({ destroyed: true });
-    expect(controller.toggle(destroyedWin)).toEqual({ maximized: false });
+    expect(toggleWindowMaximize(destroyedWin)).toEqual({ maximized: false });
     expect(destroyedWin.maximize).not.toHaveBeenCalled();
 
     const lockedWin = createFakeBrowserWindow({ maximizable: false, maximized: false });
-    expect(controller.toggle(lockedWin)).toEqual({ maximized: false });
+    expect(toggleWindowMaximize(lockedWin)).toEqual({ maximized: false });
     expect(lockedWin.maximize).not.toHaveBeenCalled();
 
     const fsWin = createFakeBrowserWindow({ fullScreen: true, maximized: false });
-    expect(controller.toggle(fsWin)).toEqual({ maximized: false });
+    expect(toggleWindowMaximize(fsWin)).toEqual({ maximized: false });
     expect(fsWin.setFullScreen).toHaveBeenCalledWith(false);
   });
 });
@@ -246,7 +241,7 @@ describe('Titlebar & Topbar double-click maximize and Electron window controls',
   });
 
   it('triggers toggleMaximize on topbar blank area double-click and ignores child interactive buttons/tabs', async () => {
-    const mock = installElectronBridgeMock('linux', false);
+    const mock = installElectronBridgeMock('linux');
 
     render(<App />);
     await waitFor(() => {
@@ -259,7 +254,6 @@ describe('Titlebar & Topbar double-click maximize and Electron window controls',
     // Double-click blank area of topbar -> toggles maximize
     fireEvent.doubleClick(topbar, { button: 0 });
     expect(mock.toggleMaximizeWindow).toHaveBeenCalledTimes(1);
-    expect(mock.toggleMaximizeWindow).toHaveBeenLastCalledWith({ source: 'dblclick' });
 
     // Double-click right-side container blank space -> toggles maximize again (restore)
     const topbarRight = topbar.querySelector('.topbar-right') as HTMLElement;
@@ -289,34 +283,47 @@ describe('Titlebar & Topbar double-click maximize and Electron window controls',
     expect(mock.toggleMaximizeWindow).toHaveBeenCalledTimes(2);
   });
 
-  it('renders Linux/Windows window controls, handles double-click on titlebar drag area, and syncs live maximized state', async () => {
-    const mock = installElectronBridgeMock('linux', false);
+  it('triggers IPC maximize on non-drag brand region, keeps drag grip free of dead React dblclick, and syncs live state', async () => {
+    const mock = installElectronBridgeMock('linux');
 
     render(<App />);
     const titlebar = await screen.findByTestId('window-titlebar');
-    expect(titlebar).toBeInTheDocument();
+    const brandZone = screen.getByTestId('window-titlebar-brand');
+    const dragGrip = screen.getByTestId('window-titlebar-drag');
+
+    // Architectural invariant: pure `-webkit-app-region: drag` grip has NO dead React onDoubleClick
+    // (Chromium 150 handles HTCAPTION double-click natively; jsdom must not rely on drag dblclick).
+    expect(dragGrip.children.length).toBe(0);
+    fireEvent.doubleClick(dragGrip, { button: 0 });
+    expect(mock.toggleMaximizeWindow).not.toHaveBeenCalled();
+
+    // Non-drag brand/session title zone reliably triggers DOM dblclick -> IPC toggleMaximize
+    fireEvent.doubleClick(brandZone, { button: 0 });
+    await waitFor(() => {
+      expect(mock.toggleMaximizeWindow).toHaveBeenCalledTimes(1);
+    });
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '还原窗口' })).toBeInTheDocument();
+    });
+
+    // Double-clicking child title text inside brand zone also toggles maximize
+    const titleText = within(brandZone).getByText('AgentSec Workbench');
+    fireEvent.doubleClick(titleText, { button: 0 });
+    await waitFor(() => {
+      expect(mock.toggleMaximizeWindow).toHaveBeenCalledTimes(2);
+    });
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '最大化窗口' })).toBeInTheDocument();
+    });
 
     const minBtn = screen.getByRole('button', { name: '最小化窗口' });
     const maxBtn = screen.getByRole('button', { name: '最大化窗口' });
     const closeBtn = screen.getByRole('button', { name: '关闭窗口' });
 
-    // Double-click titlebar drag area -> triggers dblclick maximize
-    const dragRegion = titlebar.querySelector('.window-titlebar-drag') as HTMLElement;
-    fireEvent.doubleClick(dragRegion, { button: 0 });
-    await waitFor(() => {
-      expect(mock.toggleMaximizeWindow).toHaveBeenCalledWith({ source: 'dblclick' });
-    });
-
-    // Maximize button label updates to 还原窗口
-    await waitFor(() => {
-      expect(screen.getByRole('button', { name: '还原窗口' })).toBeInTheDocument();
-    });
-
     // Double-clicking minimize/close buttons must NOT invoke toggleMaximizeWindow
-    const callsBeforeCtrlDbl = mock.toggleMaximizeWindow.mock.calls.length;
     fireEvent.doubleClick(minBtn, { button: 0 });
     fireEvent.doubleClick(closeBtn, { button: 0 });
-    expect(mock.toggleMaximizeWindow).toHaveBeenCalledTimes(callsBeforeCtrlDbl);
+    expect(mock.toggleMaximizeWindow).toHaveBeenCalledTimes(2);
 
     // Clicking minimize / maximize-restore / close buttons invokes matching IPCs
     fireEvent.click(minBtn);
@@ -324,7 +331,7 @@ describe('Titlebar & Topbar double-click maximize and Electron window controls',
 
     fireEvent.click(maxBtn);
     await waitFor(() => {
-      expect(mock.toggleMaximizeWindow).toHaveBeenLastCalledWith({ source: 'button' });
+      expect(mock.toggleMaximizeWindow).toHaveBeenCalledTimes(3);
     });
 
     fireEvent.click(closeBtn);
@@ -344,21 +351,34 @@ describe('Titlebar & Topbar double-click maximize and Electron window controls',
     expect(titlebar.className).not.toContain('is-maximized');
   });
 
-  it('uses macOS traffic-light inset layout without duplicate right-side buttons on darwin', async () => {
-    const mock = installElectronBridgeMock('darwin', false);
-
-    render(<App />);
-    const titlebar = await screen.findByTestId('window-titlebar');
-    await waitFor(() => {
-      expect(titlebar.className).toContain('platform-darwin');
+  it('hides right-side window controls synchronously on macOS first render without waiting for async getAppInfo', async () => {
+    const mock = installElectronBridgeMock('darwin', {
+      syncPlatform: true,
+      hangGetAppInfo: true,
     });
 
+    render(<App />);
+    // Assert synchronously on initial paint (before any async effects resolve)
+    const titlebar = screen.getByTestId('window-titlebar');
+    expect(titlebar.className).toContain('platform-darwin');
     expect(screen.queryByRole('button', { name: '最小化窗口' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '最大化窗口' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '关闭窗口' })).not.toBeInTheDocument();
 
-    // Double-clicking titlebar still toggles maximize safely
-    fireEvent.doubleClick(titlebar.querySelector('.window-titlebar-drag')!, { button: 0 });
-    expect(mock.toggleMaximizeWindow).toHaveBeenCalledWith({ source: 'dblclick' });
+    // Non-drag brand area still toggles maximize via IPC on macOS
+    fireEvent.doubleClick(screen.getByTestId('window-titlebar-brand'), { button: 0 });
+    await waitFor(() => {
+      expect(mock.toggleMaximizeWindow).toHaveBeenCalledTimes(1);
+    });
+
+    // Drag grip does not rely on React dblclick
+    fireEvent.doubleClick(screen.getByTestId('window-titlebar-drag'), { button: 0 });
+    expect(mock.toggleMaximizeWindow).toHaveBeenCalledTimes(1);
+
+    // Let App bootstrap settle cleanly without React act() warnings
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: '并行战线总览' })).toBeInTheDocument();
+    });
   });
 
   it('does not render Electron window titlebar in pure browser mode', async () => {

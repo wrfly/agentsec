@@ -38,6 +38,7 @@ function createBrowserFallbackBridge(): DesktopBridge {
 
   return {
     isElectron: false,
+    platform: (typeof navigator !== 'undefined' && navigator.platform) || 'web',
     async getAppInfo() {
       return {
         platform: navigator.platform || 'web',

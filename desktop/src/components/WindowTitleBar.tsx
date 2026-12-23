@@ -30,7 +30,8 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
   const isElectron = bridge.isElectron;
   const { servers, selectedServerId, activeSessionName } = useWorkbenchStore();
 
-  const [platform, setPlatform] = useState<string>('');
+  // Synchronous platform from preload avoids flashing right-side window controls on macOS first paint.
+  const [platform, setPlatform] = useState<string>(() => bridge.platform ?? '');
   const [maximized, setMaximized] = useState<boolean>(false);
 
   const updateMaximized = (next: boolean) => {
@@ -42,7 +43,7 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
     if (!isElectron) return;
     let active = true;
 
-    if (typeof bridge.getAppInfo === 'function') {
+    if (!bridge.platform && typeof bridge.getAppInfo === 'function') {
       void Promise.resolve(bridge.getAppInfo())
         .then((info) => {
           if (active && info?.platform) {
@@ -98,7 +99,7 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
 
   const handleToggleMaximizeButton = () => {
     if (typeof bridge.toggleMaximizeWindow === 'function') {
-      void Promise.resolve(bridge.toggleMaximizeWindow({ source: 'button' }))
+      void Promise.resolve(bridge.toggleMaximizeWindow())
         .then((res) => {
           if (res && typeof res.maximized === 'boolean') {
             updateMaximized(res.maximized);
@@ -120,26 +121,37 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
       role="banner"
       aria-label="窗口标题栏"
       data-testid="window-titlebar"
-      onDoubleClick={(e) => handleTitlebarDoubleClick(e, updateMaximized)}
     >
-      <div className="window-titlebar-drag">
-        <div className="window-titlebar-brand">
-          <span className="window-titlebar-dot" aria-hidden="true" />
-          <span className="window-titlebar-title">AgentSec Workbench</span>
-          {serverLabel && (
-            <span className="window-titlebar-context mono">
-              {serverLabel}
-              {activeSessionName ? ` / ${activeSessionName}` : ''}
-            </span>
-          )}
-        </div>
+      {/* Non-drag brand & session context zone: reliably receives DOM dblclick -> IPC toggleMaximize */}
+      <div
+        className="window-titlebar-brand"
+        data-testid="window-titlebar-brand"
+        onDoubleClick={(e) => handleTitlebarDoubleClick(e, updateMaximized)}
+      >
+        <span className="window-titlebar-dot" aria-hidden="true" />
+        <span className="window-titlebar-title">AgentSec Workbench</span>
+        {serverLabel && (
+          <span className="window-titlebar-context mono">
+            {serverLabel}
+            {activeSessionName ? ` / ${activeSessionName}` : ''}
+          </span>
+        )}
       </div>
+
+      {/* Pure OS drag grip (-webkit-app-region: drag): Chromium 150+ (Electron 43+) natively handles
+          both Wayland xdg_toplevel_move (after drag threshold) and HTCAPTION double-click maximize.
+          Intentionally has NO React onDoubleClick handler because draggable regions intercept pointer
+          events in NativeWindowViews::ShouldDescendIntoChildForEventHandling. */}
+      <div
+        className="window-titlebar-drag"
+        data-testid="window-titlebar-drag"
+        aria-hidden="true"
+      />
 
       {!isMac && (
         <div
           className="window-titlebar-controls"
           data-no-window-dblclick="true"
-          onDoubleClick={(e) => e.stopPropagation()}
         >
           <button
             type="button"

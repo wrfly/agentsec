@@ -4,11 +4,11 @@ import type {
   NativeNotificationPayload,
   NavigatePayload,
   ServerProfile,
-  WindowMaximizeOptions,
 } from './types';
 
 const desktopBridge: DesktopBridge = {
   isElectron: true,
+  platform: process.platform,
   getAppInfo: () => ipcRenderer.invoke('app:info'),
   listServers: () => ipcRenderer.invoke('servers:list'),
   saveServer: (profile: ServerProfile) => ipcRenderer.invoke('servers:save', profile),
@@ -33,8 +33,7 @@ const desktopBridge: DesktopBridge = {
     };
   },
   minimizeWindow: () => ipcRenderer.invoke('window:minimize'),
-  toggleMaximizeWindow: (options?: WindowMaximizeOptions) =>
-    ipcRenderer.invoke('window:toggleMaximize', options),
+  toggleMaximizeWindow: () => ipcRenderer.invoke('window:toggleMaximize'),
   closeWindow: () => ipcRenderer.invoke('window:close'),
   isWindowMaximized: () => ipcRenderer.invoke('window:isMaximized'),
   onWindowMaximizedChange: (listener: (maximized: boolean) => void) => {

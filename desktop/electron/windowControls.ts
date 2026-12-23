@@ -1,14 +1,10 @@
 import type { BrowserWindowConstructorOptions } from 'electron';
-import type { WindowMaximizeOptions, WindowStateResult } from './types';
+import type { WindowStateResult } from './types';
 
 export const DEFAULT_WINDOW_WIDTH = 1480;
 export const DEFAULT_WINDOW_HEIGHT = 920;
 export const MIN_WINDOW_WIDTH = 1024;
 export const MIN_WINDOW_HEIGHT = 680;
-export const LINUX_WAYLAND_FEATURES = [
-  'UseOzonePlatform',
-  'WaylandWindowDecorations',
-] as const;
 
 export interface ControllableWindow {
   isDestroyed(): boolean;
@@ -21,41 +17,31 @@ export interface ControllableWindow {
 }
 
 /**
- * Merges required Chromium feature flags into an existing comma-separated
- * `--enable-features` value without duplicates or clobbering user flags.
- */
-export function appendFeatureFlags(
-  existing: string | undefined,
-  required: readonly string[],
-): string {
-  const seen = new Set<string>();
-  const merged: string[] = [];
-  for (const part of (existing ?? '').split(',')) {
-    const trimmed = part.trim();
-    if (trimmed && !seen.has(trimmed)) {
-      seen.add(trimmed);
-      merged.push(trimmed);
-    }
-  }
-  for (const flag of required) {
-    const trimmed = flag.trim();
-    if (trimmed && !seen.has(trimmed)) {
-      seen.add(trimmed);
-      merged.push(trimmed);
-    }
-  }
-  return merged.join(',');
-}
-
-/**
- * Builds cross-platform BrowserWindow options that guarantee smooth resize,
- * maximize/restore, Wayland CSD border/shadow compatibility, and a clean
- * integrated title bar on Linux (Wayland & X11), macOS, and Windows.
+ * Builds cross-platform BrowserWindow options:
+ * - macOS (`darwin`): `titleBarStyle: 'hidden'` + `trafficLightPosition` keeps native traffic lights.
+ * - Linux & Windows: explicit `frame: false` with `hasShadow: true` and `roundedCorners: true`.
+ *   On Electron 43+ (Chromium 150+), Linux frameless windows render native Wayland CSD drop
+ *   shadows, 4-corner rounded corners, and outer resize borders via `ElectronFrameViewLinux`,
+ *   while Chromium's `WindowEventFilterLinux` defers `xdg_toplevel_move` until the drag threshold
+ *   is crossed so native `HTCAPTION` double-click maximize works reliably on GNOME Wayland.
  */
 export function buildMainWindowOptions(
   platform: NodeJS.Platform,
   preloadPath: string,
 ): BrowserWindowConstructorOptions {
+  const frameOptions: Pick<
+    BrowserWindowConstructorOptions,
+    'frame' | 'titleBarStyle' | 'trafficLightPosition'
+  > =
+    platform === 'darwin'
+      ? {
+          titleBarStyle: 'hidden',
+          trafficLightPosition: { x: 12, y: 10 },
+        }
+      : {
+          frame: false,
+        };
+
   return {
     width: DEFAULT_WINDOW_WIDTH,
     height: DEFAULT_WINDOW_HEIGHT,
@@ -65,13 +51,11 @@ export function buildMainWindowOptions(
     maximizable: true,
     minimizable: true,
     hasShadow: true,
+    roundedCorners: true,
     autoHideMenuBar: true,
     title: 'AgentSec Workbench',
     backgroundColor: '#0c0e13',
-    titleBarStyle: 'hidden',
-    ...(platform === 'darwin'
-      ? { trafficLightPosition: { x: 12, y: 10 } }
-      : {}),
+    ...frameOptions,
     show: false,
     webPreferences: {
       preload: preloadPath,
@@ -83,71 +67,27 @@ export function buildMainWindowOptions(
 }
 
 /**
- * Coordinates programmatic maximize/unmaximize toggles with native WM events.
- * On platforms where both native HTCAPTION and DOM `dblclick` might fire in
- * quick succession, guards against an immediate double-toggle while always
- * honoring explicit button clicks.
+ * Toggles maximize/restore (or exits fullscreen) for the given BrowserWindow.
+ * Invoked only by explicit non-drag UI controls (brand/title area, topbar blank
+ * area, and the maximize/restore button) — never attached to `-webkit-app-region: drag`.
  */
-export class WindowMaximizeController {
-  private readonly externalChangeTimestamps = new WeakMap<ControllableWindow, number>();
-  private readonly lastIpcToggleTimestamps = new WeakMap<ControllableWindow, number>();
-  private readonly inIpcToggle = new WeakSet<ControllableWindow>();
-  private readonly now: () => number;
-  private readonly dblclickGuardMs: number;
-
-  constructor(options?: { now?: () => number; dblclickGuardMs?: number }) {
-    this.now = options?.now ?? (() => Date.now());
-    this.dblclickGuardMs = options?.dblclickGuardMs ?? 220;
+export function toggleWindowMaximize(
+  win: ControllableWindow | null | undefined,
+): WindowStateResult {
+  if (!win || win.isDestroyed()) {
+    return { maximized: false };
   }
-
-  /**
-   * Call from BrowserWindow `maximize` / `unmaximize` listeners.
-   */
-  recordNativeStateChange(win: ControllableWindow): void {
-    if (this.inIpcToggle.has(win)) return;
-    const lastIpc = this.lastIpcToggleTimestamps.get(win);
-    if (lastIpc !== undefined && this.now() - lastIpc <= this.dblclickGuardMs) {
-      return;
-    }
-    this.externalChangeTimestamps.set(win, this.now());
+  if (!win.isMaximizable()) {
+    return { maximized: win.isMaximized() };
   }
-
-  toggle(
-    win: ControllableWindow | null | undefined,
-    options?: WindowMaximizeOptions,
-  ): WindowStateResult {
-    if (!win || win.isDestroyed()) {
-      return { maximized: false };
-    }
-    if (!win.isMaximizable()) {
-      return { maximized: win.isMaximized() };
-    }
-
-    if (options?.source === 'dblclick') {
-      const lastExternal = this.externalChangeTimestamps.get(win);
-      if (
-        lastExternal !== undefined &&
-        this.now() - lastExternal <= this.dblclickGuardMs
-      ) {
-        return { maximized: win.isMaximized() };
-      }
-    }
-
-    this.inIpcToggle.add(win);
-    this.lastIpcToggleTimestamps.set(win, this.now());
-    try {
-      if (win.isFullScreen()) {
-        win.setFullScreen(false);
-        return { maximized: win.isMaximized() };
-      }
-      if (win.isMaximized()) {
-        win.unmaximize();
-        return { maximized: false };
-      }
-      win.maximize();
-      return { maximized: true };
-    } finally {
-      this.inIpcToggle.delete(win);
-    }
+  if (win.isFullScreen()) {
+    win.setFullScreen(false);
+    return { maximized: win.isMaximized() };
   }
+  if (win.isMaximized()) {
+    win.unmaximize();
+    return { maximized: false };
+  }
+  win.maximize();
+  return { maximized: true };
 }
