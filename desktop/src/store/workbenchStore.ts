@@ -52,6 +52,80 @@ export interface ToastMessage {
 
 const clientsRegistry = new Map<string, DaemonClient>();
 const wsUnsubs = new Map<string, () => void>();
+const attachmentPreviewRegistry = new Map<string, string>();
+let optimisticTurnCounter = 0;
+
+export const OPTIMISTIC_TURN_PREFIX = 'optimistic-user-';
+const OPTIMISTIC_TURN_TTL_MS = 20_000;
+
+export function registerAttachmentPreview(filePath: string, dataUrl?: string): void {
+  const p = String(filePath || '').trim();
+  const url = String(dataUrl || '').trim();
+  if (p && url) {
+    attachmentPreviewRegistry.set(p, url);
+  }
+}
+
+export function getCachedAttachmentPreview(filePath: string): string | undefined {
+  return attachmentPreviewRegistry.get(String(filePath || '').trim());
+}
+
+function normalizeTurnCoreText(turn: Turn): string {
+  const joined = (turn.blocks ?? [])
+    .map((b) => b.raw_markdown || '')
+    .join('\n')
+    .replace(/\n*(?:附图：|\[Attachments\])\s*(?:\n[ \t]*[-*]\s+[^\n]+)+/gi, '')
+    .replace(/\n*>\s*附件：[^\n]+/g, '');
+  return joined.replace(/\s+/g, ' ').trim();
+}
+
+export function reconcileOptimisticTurns(
+  serverTurns: Turn[],
+  prevTurns: Turn[],
+  nowMs = Date.now(),
+): Turn[] {
+  const pendingOptimistic = prevTurns.filter((t) =>
+    t.turn_id.startsWith(OPTIMISTIC_TURN_PREFIX),
+  );
+  if (pendingOptimistic.length === 0) {
+    return serverTurns;
+  }
+  const recentServerUsers = serverTurns
+    .filter((t) => t.role === 'user' && !t.turn_id.startsWith(OPTIMISTIC_TURN_PREFIX))
+    .slice(-10);
+  const consumedServerIds = new Set<string>();
+  const keptOptimistic: Turn[] = [];
+
+  for (const opt of pendingOptimistic) {
+    const parts = opt.turn_id.split('-');
+    const createdAtMs = Number.parseInt(parts[2] || '0', 10);
+    if (createdAtMs > 0 && nowMs - createdAtMs > OPTIMISTIC_TURN_TTL_MS) {
+      continue;
+    }
+    const optText = normalizeTurnCoreText(opt);
+    const matched = recentServerUsers.find((st) => {
+      if (consumedServerIds.has(st.turn_id)) return false;
+      const stText = normalizeTurnCoreText(st);
+      if (optText && stText && (stText === optText || stText.includes(optText))) {
+        return true;
+      }
+      if (!optText && !stText) {
+        const stTs = Date.parse(st.timestamp || '');
+        if (!Number.isNaN(stTs) && createdAtMs > 0 && stTs >= createdAtMs - 3000) {
+          return true;
+        }
+      }
+      return false;
+    });
+    if (matched) {
+      consumedServerIds.add(matched.turn_id);
+    } else {
+      keptOptimistic.push(opt);
+    }
+  }
+
+  return keptOptimistic.length > 0 ? [...serverTurns, ...keptOptimistic] : serverTurns;
+}
 
 interface LiveModeSnapshot {
   profiles: ServerProfile[];
@@ -300,7 +374,11 @@ interface WorkbenchState {
   clearToast: () => void;
 
   // Domain actions
-  sendMessage: (text: string, attachments?: UploadedAttachment[]) => Promise<void>;
+  sendMessage: (
+    text: string,
+    attachments?: UploadedAttachment[],
+    opts?: { force?: boolean },
+  ) => Promise<void>;
   sendTuiAction: (keys: string[]) => Promise<void>;
   sendTuiActionForSession: (
     serverId: string,
@@ -914,11 +992,18 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         client.getSessionInspector(sessionName),
       ]);
       const key = sessionCacheKey(serverId, sessionName);
-      set((state) => ({
-        turnsCache: { ...state.turnsCache, [key]: turns },
-        inspectorCache: { ...state.inspectorCache, [key]: inspector },
-        loadingSession: false,
-      }));
+      set((state) => {
+        const prevTurns = state.turnsCache[key]?.turns ?? [];
+        const mergedTurns = reconcileOptimisticTurns(turns.turns, prevTurns);
+        return {
+          turnsCache: {
+            ...state.turnsCache,
+            [key]: mergedTurns === turns.turns ? turns : { ...turns, turns: mergedTurns },
+          },
+          inspectorCache: { ...state.inspectorCache, [key]: inspector },
+          loadingSession: false,
+        };
+      });
       void useReviewStore.getState().hydrateFromServer(client, serverId, sessionName);
     } catch {
       set({ loadingSession: false });
@@ -1186,11 +1271,113 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     get().showToast('已刷新服务器与当前会话状态', 'info');
   },
 
-  async sendMessage(text, attachments) {
+  async sendMessage(text, attachments, opts) {
     const { selectedServerId, activeSessionName } = get();
     const client = clientsRegistry.get(selectedServerId);
-    if (!client || (!text.trim() && (!attachments || attachments.length === 0))) return;
-    await client.sendMessage(activeSessionName, { text: text.trim(), attachments });
+    const cleanText = text.trim();
+    const attList = attachments ?? [];
+    if (!client || (!cleanText && attList.length === 0)) return;
+
+    for (const att of attList) {
+      if (att.preview_data_url) {
+        if (att.path) registerAttachmentPreview(att.path, att.preview_data_url);
+        if (att.remote_path) registerAttachmentPreview(att.remote_path, att.preview_data_url);
+      }
+    }
+
+    const sendRes = await client.sendMessage(activeSessionName, {
+      text: cleanText,
+      attachments: attList.length > 0 ? attList : undefined,
+      force: opts?.force,
+    });
+
+    const resolvedFromServer = Array.isArray(sendRes?.attachments)
+      ? sendRes.attachments.filter(Boolean)
+      : [];
+    resolvedFromServer.forEach((p, idx) => {
+      const preview = attList[idx]?.preview_data_url;
+      if (preview) registerAttachmentPreview(p, preview);
+    });
+
+    const key = sessionCacheKey(selectedServerId, activeSessionName);
+    const attPaths =
+      resolvedFromServer.length > 0
+        ? resolvedFromServer
+        : attList
+            .map((a) => a.remote_path || a.path || a.preview_data_url || '')
+            .filter(Boolean);
+    const attBlock =
+      attPaths.length > 0
+        ? `${cleanText ? '\n\n' : ''}附图：\n${attPaths.map((p) => `- \`${p}\``).join('\n')}`
+        : '';
+    const optimisticMd = `${cleanText}${attBlock}`.trim();
+
+    if (optimisticMd) {
+      const nowMs = Date.now();
+      optimisticTurnCounter += 1;
+      const optTurn: Turn = {
+        turn_id: `${OPTIMISTIC_TURN_PREFIX}${nowMs}-${optimisticTurnCounter}`,
+        role: 'user',
+        timestamp: new Date(nowMs).toISOString(),
+        blocks: [
+          {
+            block_index: 0,
+            type: 'markdown',
+            section_heading: '',
+            raw_markdown: optimisticMd,
+          },
+        ],
+      };
+
+      set((s) => {
+        const existing = s.turnsCache[key];
+        const curTurns = existing?.turns ?? [];
+        const tail = curTurns[curTurns.length - 1];
+        if (
+          tail &&
+          tail.role === 'user' &&
+          !tail.turn_id.startsWith(OPTIMISTIC_TURN_PREFIX) &&
+          (!cleanText || normalizeTurnCoreText(tail) === cleanText.replace(/\s+/g, ' '))
+        ) {
+          return s;
+        }
+        const baseResp: SessionTurnsResponse = existing ?? {
+          session: activeSessionName,
+          engine: 'agy',
+          turns: [],
+          tui_state: { status: 'idle' },
+        };
+        return {
+          turnsCache: {
+            ...s.turnsCache,
+            [key]: {
+              ...baseResp,
+              turns: [...curTurns, optTurn],
+            },
+          },
+        };
+      });
+
+      setTimeout(() => {
+        const activeClient = clientsRegistry.get(selectedServerId);
+        if (!activeClient) return;
+        void activeClient
+          .getSessionTurns(activeSessionName)
+          .then((fresh) => {
+            set((s) => {
+              const prev = s.turnsCache[key]?.turns ?? [];
+              const merged = reconcileOptimisticTurns(fresh.turns, prev);
+              return {
+                turnsCache: {
+                  ...s.turnsCache,
+                  [key]: merged === fresh.turns ? fresh : { ...fresh, turns: merged },
+                },
+              };
+            });
+          })
+          .catch(() => {});
+      }, 650);
+    }
   },
 
   async sendTuiAction(keys) {
@@ -1642,13 +1829,31 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const turn = payload.turn as Turn;
       const key = sessionCacheKey(serverId, sessionName);
       set((s) => {
-        const existing = s.turnsCache[key];
-        if (!existing) return s;
-        const idx = existing.turns.findIndex((t) => t.turn_id === turn.turn_id);
+        const existing = s.turnsCache[key] ?? {
+          session: sessionName,
+          engine: 'agy',
+          turns: [],
+          tui_state: { status: 'idle' as const },
+        };
+        let baseTurns = existing.turns;
+        if (turn.role === 'user' && !turn.turn_id.startsWith(OPTIMISTIC_TURN_PREFIX)) {
+          const incomingCore = normalizeTurnCoreText(turn);
+          let removedOne = false;
+          baseTurns = baseTurns.filter((t) => {
+            if (removedOne || !t.turn_id.startsWith(OPTIMISTIC_TURN_PREFIX)) return true;
+            const optCore = normalizeTurnCoreText(t);
+            if (!incomingCore || !optCore || incomingCore === optCore || incomingCore.includes(optCore)) {
+              removedOne = true;
+              return false;
+            }
+            return true;
+          });
+        }
+        const idx = baseTurns.findIndex((t) => t.turn_id === turn.turn_id);
         const nextTurns =
           idx >= 0
-            ? existing.turns.map((t, i) => (i === idx ? turn : t))
-            : [...existing.turns, turn];
+            ? baseTurns.map((t, i) => (i === idx ? turn : t))
+            : [...baseTurns, turn];
         return {
           turnsCache: {
             ...s.turnsCache,

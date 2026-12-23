@@ -45,6 +45,16 @@ export interface PtyStreamHandle {
   close(): void;
   onOutput(listener: (chunk: string) => void): () => void;
   onClose(listener: () => void): () => void;
+  onOpen?(listener: () => void): () => void;
+}
+
+export function formatPtySnapshotChunk(raw: string): string {
+  const trimmed = String(raw ?? '').replace(/(?:\r?\n[ \t]*)+$/, '');
+  if (!trimmed) {
+    return '\x1b[2J\x1b[3J\x1b[H';
+  }
+  const normalized = trimmed.replace(/\r?\n/g, '\r\n');
+  return `\x1b[2J\x1b[3J\x1b[H${normalized}`;
 }
 
 export interface DaemonClient {
@@ -61,10 +71,11 @@ export interface DaemonClient {
   ): Promise<SessionTurnsResponse>;
   getSessionInspector(sessionName: string): Promise<SessionInspector>;
   getFileContent(filePath: string): Promise<FileContentResponse>;
+  getImagePreviewUrl?(filePath: string): string;
   sendMessage(
     sessionName: string,
-    payload: { text: string; attachments?: UploadedAttachment[] },
-  ): Promise<{ ok: boolean }>;
+    payload: { text: string; attachments?: UploadedAttachment[]; force?: boolean },
+  ): Promise<{ ok: boolean; via?: string; attachments?: string[] }>;
   sendTuiAction(sessionName: string, keys: string[]): Promise<{ ok: boolean }>;
   controlSession(
     sessionName: string,
@@ -272,11 +283,23 @@ export class HttpDaemonClient implements DaemonClient {
     );
   }
 
+  getImagePreviewUrl(filePath: string): string {
+    const clean = String(filePath || '').trim();
+    if (!clean) return '';
+    if (/^(?:data:image\/(?:png|jpe?g|webp|gif);|blob:)/i.test(clean)) return clean;
+    if (/^data:/i.test(clean)) return '';
+    const qs = new URLSearchParams({ path: clean });
+    if (this.token) {
+      qs.set('token', this.token);
+    }
+    return `${this.baseUrl}/api/files/image?${qs.toString()}`;
+  }
+
   async sendMessage(
     sessionName: string,
-    payload: { text: string; attachments?: UploadedAttachment[] },
-  ): Promise<{ ok: boolean }> {
-    return this.request<{ ok: boolean }>(
+    payload: { text: string; attachments?: UploadedAttachment[]; force?: boolean },
+  ): Promise<{ ok: boolean; via?: string; attachments?: string[] }> {
+    return this.request<{ ok: boolean; via?: string; attachments?: string[] }>(
       'POST',
       `/api/sessions/${encodeURIComponent(sessionName)}/send`,
       payload,
@@ -473,15 +496,27 @@ export class HttpDaemonClient implements DaemonClient {
 
     const outListeners = new Set<(chunk: string) => void>();
     const closeListeners = new Set<() => void>();
+    const openListeners = new Set<() => void>();
     const ws = new WebSocket(url);
+
+    ws.onopen = () => {
+      for (const l of openListeners) l();
+    };
 
     ws.onmessage = (ev) => {
       if (typeof ev.data === 'string') {
         try {
           const parsed = JSON.parse(ev.data) as { type?: string; data?: string };
-          if (parsed && typeof parsed.data === 'string' && (parsed.type === 'output' || parsed.type === 'snapshot')) {
-            for (const l of outListeners) l(parsed.data);
-            return;
+          if (parsed && typeof parsed.data === 'string') {
+            if (parsed.type === 'snapshot') {
+              const formatted = formatPtySnapshotChunk(parsed.data);
+              for (const l of outListeners) l(formatted);
+              return;
+            }
+            if (parsed.type === 'output') {
+              for (const l of outListeners) l(parsed.data);
+              return;
+            }
           }
         } catch {
           // raw text frame fallback
@@ -515,6 +550,13 @@ export class HttpDaemonClient implements DaemonClient {
       onClose(listener) {
         closeListeners.add(listener);
         return () => closeListeners.delete(listener);
+      },
+      onOpen(listener) {
+        openListeners.add(listener);
+        if (ws.readyState === WebSocket.OPEN) {
+          listener();
+        }
+        return () => openListeners.delete(listener);
       },
     };
   }

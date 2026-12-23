@@ -5,8 +5,10 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Image as ImageIcon,
   ListTree,
   Loader2,
+  Maximize2,
   Wrench,
   X,
   XCircle,
@@ -19,7 +21,11 @@ import {
   type ResolvedHighlightEntry,
 } from '../review/highlights';
 import { formatCircledNumber, makeDraftKey, useReviewStore } from '../review/reviewStore';
-import { getDaemonClient, useWorkbenchStore } from '../store/workbenchStore';
+import {
+  getCachedAttachmentPreview,
+  getDaemonClient,
+  useWorkbenchStore,
+} from '../store/workbenchStore';
 import type { Turn, TurnBlock } from '../types/protocol';
 import { HighlightedCodeBlock, MarkdownRenderer, parseFencedCodeBlock } from './MarkdownRenderer';
 import {
@@ -28,10 +34,157 @@ import {
 } from './SelectionAnnotationOverlay';
 
 const NEAR_BOTTOM_THRESHOLD_PX = 96;
+const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif)$/i;
+const RASTER_DATA_IMAGE_RE = /^data:image\/(?:png|jpe?g|webp|gif);/i;
+const BARE_TIME_RE = /^\d{1,2}:\d{2}(?::\d{2})?$/;
+const ATT_HEADER_RE = /^\s*(?:附图[：:]|\[Attachments\])\s*$/i;
+const ATT_BULLET_RE = /^\s*[-*]\s+(?:`([^`\n]+)`|(\S+))\s*$/;
+const STANDALONE_UPLOADED_IMG_RE =
+  /^\s*(?:[-*]\s+)?`?((?:\/|~\/)[^`\n]*\/(?:\.user_uploaded|attachments)\/[^`\n]+\.(?:png|jpe?g|webp|gif))`?\s*$/i;
 
 export interface OutlineHeadingItem {
   id: string;
   label: string;
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+/**
+ * Format an ISO UTC / offset timestamp into the user's local timezone:
+ * - Same local day as `now`: `HH:mm:ss` (e.g. `23:16:42`)
+ * - Same local year, different day: `MM-DD HH:mm` (e.g. `12-22 23:16`)
+ * - Different year: `YYYY-MM-DD HH:mm`
+ * Preserves bare `HH:mm(:ss)` strings (e.g. unit test fixtures) as-is.
+ */
+export function formatTurnLocalTime(
+  rawTimestamp: string,
+  now: Date = new Date(),
+): { display: string; full: string } {
+  const raw = String(rawTimestamp || '').trim();
+  if (!raw) return { display: '', full: '' };
+  if (BARE_TIME_RE.test(raw)) {
+    return { display: raw, full: raw };
+  }
+  const dt = new Date(raw);
+  if (Number.isNaN(dt.getTime())) {
+    return { display: raw, full: raw };
+  }
+
+  const y = dt.getFullYear();
+  const m = pad2(dt.getMonth() + 1);
+  const d = pad2(dt.getDate());
+  const hh = pad2(dt.getHours());
+  const mm = pad2(dt.getMinutes());
+  const ss = pad2(dt.getSeconds());
+  const full = `${y}-${m}-${d} ${hh}:${mm}:${ss}`;
+
+  const sameYear = y === now.getFullYear();
+  const sameDay =
+    sameYear &&
+    dt.getMonth() === now.getMonth() &&
+    dt.getDate() === now.getDate();
+
+  if (sameDay) {
+    return { display: `${hh}:${mm}:${ss}`, full };
+  }
+  if (sameYear) {
+    return { display: `${m}-${d} ${hh}:${mm}`, full };
+  }
+  return { display: `${y}-${m}-${d} ${hh}:${mm}`, full };
+}
+
+function isLocalOrDataImageRef(candidate: string): boolean {
+  const s = candidate.trim();
+  if (!s) return false;
+  if (RASTER_DATA_IMAGE_RE.test(s)) return true;
+  if ((s.startsWith('/') || s.startsWith('~/')) && IMAGE_EXT_RE.test(s)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Extract attached raster image file paths from a Markdown block (`附图：` / `[Attachments]`
+ * lists and standalone `.user_uploaded/` or `attachments/` image lines), returning cleaned
+ * Markdown without ugly raw filesystem path lists.
+ */
+export function extractBlockImages(rawMarkdown: string): {
+  cleanMarkdown: string;
+  imagePaths: string[];
+} {
+  const raw = String(rawMarkdown || '');
+  if (!raw.trim()) {
+    return { cleanMarkdown: '', imagePaths: [] };
+  }
+
+  const lines = raw.split('\n');
+  const imagePaths: string[] = [];
+  const keptLines: string[] = [];
+
+  const addImage = (p: string) => {
+    const clean = p.trim();
+    if (clean && !imagePaths.includes(clean)) {
+      imagePaths.push(clean);
+    }
+  };
+
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (ATT_HEADER_RE.test(line)) {
+      let j = i + 1;
+      const remainingBullets: string[] = [];
+      let sawAnyBullet = false;
+      while (j < lines.length) {
+        const nextLine = lines[j];
+        if (!nextLine.trim()) {
+          j += 1;
+          continue;
+        }
+        const bm = nextLine.match(ATT_BULLET_RE);
+        if (!bm) break;
+        sawAnyBullet = true;
+        const candidate = (bm[1] || bm[2] || '').trim();
+        if (isLocalOrDataImageRef(candidate)) {
+          addImage(candidate);
+        } else {
+          remainingBullets.push(nextLine);
+        }
+        j += 1;
+      }
+      if (sawAnyBullet) {
+        if (remainingBullets.length > 0) {
+          keptLines.push(line, ...remainingBullets);
+        }
+        i = j;
+        continue;
+      }
+    }
+
+    const sm = line.match(STANDALONE_UPLOADED_IMG_RE);
+    if (sm && sm[1]) {
+      addImage(sm[1]);
+      i += 1;
+      continue;
+    }
+
+    keptLines.push(line);
+    i += 1;
+  }
+
+  return {
+    cleanMarkdown: keptLines.join('\n').trim(),
+    imagePaths,
+  };
+}
+
+function getFileBasename(filePath: string): string {
+  if (/^data:image\//i.test(filePath)) return 'clipboard-image.png';
+  const clean = filePath.replace(/\/+$/, '');
+  const parts = clean.split('/');
+  return parts[parts.length - 1] || filePath;
 }
 
 /**
@@ -75,55 +228,127 @@ function hasActiveDomTextSelection(): boolean {
   return Boolean(sel && !sel.isCollapsed && sel.toString().trim().length > 0);
 }
 
+const ChatImageThumb: React.FC<{
+  serverId: string;
+  imagePath: string;
+  onPreview: (src: string, filename: string, rawPath: string) => void;
+}> = ({ serverId, imagePath, onPreview }) => {
+  const [failed, setFailed] = useState(false);
+  const filename = getFileBasename(imagePath);
+
+  const previewSrc = useMemo(() => {
+    if (RASTER_DATA_IMAGE_RE.test(imagePath) || /^blob:/i.test(imagePath)) return imagePath;
+    if (/^data:/i.test(imagePath)) return '';
+    const cached = getCachedAttachmentPreview(imagePath);
+    if (cached) return cached;
+    const client = getDaemonClient(serverId);
+    if (client && typeof client.getImagePreviewUrl === 'function') {
+      return client.getImagePreviewUrl(imagePath);
+    }
+    return '';
+  }, [serverId, imagePath]);
+
+  if (failed || !previewSrc) {
+    return (
+      <div
+        className="chat-image-fallback"
+        title={imagePath}
+        data-testid="chat-image-fallback"
+      >
+        <ImageIcon size={14} style={{ flexShrink: 0 }} />
+        <span className="mono">{filename}</span>
+      </div>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      className="chat-image-thumb-btn"
+      title={`点击放大预览：${filename}`}
+      aria-label={`预览附图 ${filename}`}
+      onClick={() => onPreview(previewSrc, filename, imagePath)}
+    >
+      <img
+        src={previewSrc}
+        alt={filename}
+        className="chat-image-thumb-img"
+        loading="lazy"
+        onError={() => setFailed(true)}
+      />
+      <span className="chat-image-thumb-overlay" aria-hidden="true">
+        <Maximize2 size={12} />
+      </span>
+    </button>
+  );
+};
+
 const ToolGroupBlock: React.FC<{ block: TurnBlock }> = ({ block }) => {
   const [expanded, setExpanded] = useState(false);
   const calls = block.tool_calls ?? [];
 
   return (
-    <div className="tool-group">
+    <div className="tool-group" data-testid="tool-group-block">
       <button
         type="button"
         className="tool-group-summary"
+        aria-expanded={expanded}
         onClick={() => setExpanded((v) => !v)}
       >
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+        <span className="tool-group-title">
           {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
           <Wrench size={13} />
-          <span>工具步骤（{calls.length} 项）</span>
+          <span>执行工具（{calls.length} 项）</span>
         </span>
-        <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+        <span className="mono tool-group-names">
           {calls.map((c) => c.name).slice(0, 3).join(' · ')}
         </span>
       </button>
 
       {expanded && (
         <div className="tool-group-list">
-          {calls.map((c, idx) => (
-            <div key={c.id || idx} className="tool-call-row">
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                {c.status === 'done' ? (
-                  <CheckCircle2 size={13} style={{ color: 'var(--green)' }} />
-                ) : c.status === 'error' ? (
-                  <XCircle size={13} style={{ color: 'var(--red)' }} />
-                ) : (
-                  <Loader2 size={13} style={{ color: 'var(--accent)' }} />
+          {calls.map((c, idx) => {
+            const preview = c.output_preview || '';
+            return (
+              <div key={c.id || idx} className="tool-call-item">
+                <div className="tool-call-row">
+                  <span className="tool-call-main">
+                    {c.status === 'done' ? (
+                      <CheckCircle2 size={13} style={{ color: 'var(--green)', flexShrink: 0 }} />
+                    ) : c.status === 'error' ? (
+                      <XCircle size={13} style={{ color: 'var(--red)', flexShrink: 0 }} />
+                    ) : (
+                      <Loader2 size={13} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                    )}
+                    <code className="mono">{c.name}</code>
+                    {c.summary && (
+                      <span className="tool-call-detail">{c.summary}</span>
+                    )}
+                  </span>
+                  {c.duration_ms !== undefined && (
+                    <span className="mono" style={{ color: 'var(--text-muted)', fontSize: 11, flexShrink: 0 }}>
+                      <Clock size={10} style={{ verticalAlign: -1, marginRight: 2 }} />
+                      {c.duration_ms}ms
+                    </span>
+                  )}
+                </div>
+                {preview && (
+                  <pre className="tool-call-output mono">{preview}</pre>
                 )}
-                <code className="mono">{c.name}</code>
-                <span style={{ color: 'var(--text-secondary)' }}>{c.summary}</span>
-              </span>
-              {c.duration_ms !== undefined && (
-                <span className="mono" style={{ color: 'var(--text-muted)', fontSize: 11 }}>
-                  <Clock size={10} style={{ verticalAlign: -1, marginRight: 2 }} />
-                  {c.duration_ms}ms
-                </span>
-              )}
-            </div>
-          ))}
+              </div>
+            );
+          })}
         </div>
       )}
     </div>
   );
 };
+
+interface LightboxState {
+  src: string;
+  filename: string;
+  rawPath: string;
+}
 
 interface StreamViewProps {
   serverId: string;
@@ -154,6 +379,7 @@ export const StreamView: React.FC<StreamViewProps> = ({
   const initialScrolledSessionRef = useRef<string | null>(null);
   const isNearBottomRef = useRef<boolean>(true);
   const [showJumpBottom, setShowJumpBottom] = useState(false);
+  const [lightbox, setLightbox] = useState<LightboxState | null>(null);
 
   const blockElsRef = useRef<Map<string, HTMLElement>>(new Map());
   const resolvedRef = useRef<Map<string, ResolvedHighlightEntry>>(new Map());
@@ -185,11 +411,26 @@ export const StreamView: React.FC<StreamViewProps> = ({
     }
   }, []);
 
+  // Close image lightbox on Escape (capture phase so breadcrumb Escape doesn't fire)
+  useEffect(() => {
+    if (!lightbox) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setLightbox(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [lightbox]);
+
   // Reset scroll tracking when switching sessions
   useEffect(() => {
     isNearBottomRef.current = true;
     setShowJumpBottom(false);
     setPendingSelection(null);
+    setLightbox(null);
     if (turns.length === 0) {
       initialScrolledSessionRef.current = null;
     }
@@ -304,7 +545,7 @@ export const StreamView: React.FC<StreamViewProps> = ({
     <div className="stream-with-toc">
       <div
         ref={scrollPaneRef}
-        className="scroll-pane"
+        className="scroll-pane chat-scroll-pane"
         data-testid="stream-scroll-pane"
         onScroll={handleScroll}
         onMouseUp={handleMouseUp}
@@ -314,85 +555,153 @@ export const StreamView: React.FC<StreamViewProps> = ({
             暂无结构化对话记录。可以直接在下方输入框发消息，或按 <span className="kbd">⌘J</span> 打开原生终端抽屉。
           </div>
         ) : (
-          turns.map((turn) => (
-            <article key={turn.turn_id} className={`turn-card ${turn.role}`}>
-              <div className="turn-header">
-                <span className="turn-author">
-                  {turn.role === 'user'
-                    ? 'You'
-                    : turn.role === 'system'
-                      ? 'System'
-                      : turn.author || sessionName}
-                </span>
-                <span className="mono">{turn.timestamp}</span>
-              </div>
+          turns.map((turn) => {
+            const localTime = formatTurnLocalTime(turn.timestamp);
+            const authorLabel =
+              turn.role === 'user'
+                ? 'You'
+                : turn.role === 'system'
+                  ? 'System'
+                  : turn.author || sessionName;
 
-              {turn.blocks.map((block) => {
-                const key = `${turn.turn_id}::${block.block_index}`;
-                const domId = `block-${turn.turn_id}-${block.block_index}`;
-                const blockAnnotations = streamItems.filter(
-                  (i) =>
-                    i.anchor.turn_id === turn.turn_id &&
-                    i.anchor.block_index === block.block_index,
-                );
+            return (
+              <div key={turn.turn_id} className={`turn-row ${turn.role}`}>
+                <article className={`turn-card ${turn.role}`}>
+                  <div className="turn-header">
+                    <span className="turn-author">{authorLabel}</span>
+                    {localTime.display && (
+                      <time
+                        className="mono turn-time"
+                        dateTime={turn.timestamp}
+                        title={localTime.full}
+                      >
+                        {localTime.display}
+                      </time>
+                    )}
+                  </div>
 
-                if (block.type === 'tool_group') {
-                  return <ToolGroupBlock key={key} block={block} />;
-                }
+                  {turn.blocks.map((block) => {
+                    const key = `${turn.turn_id}::${block.block_index}`;
+                    const domId = `block-${turn.turn_id}-${block.block_index}`;
+                    const blockAnnotations = streamItems.filter(
+                      (i) =>
+                        i.anchor.turn_id === turn.turn_id &&
+                        i.anchor.block_index === block.block_index,
+                    );
 
-                return (
-                  <div key={key} id={domId} className="block-wrapper">
-                    <div ref={(el) => setBlockRef(key, el)}>
-                      {block.type === 'code' ? (
-                        (() => {
-                          const parsed = parseFencedCodeBlock(
-                            block.raw_markdown,
-                            block.language,
-                          );
-                          return (
+                    if (block.type === 'tool_group') {
+                      return <ToolGroupBlock key={key} block={block} />;
+                    }
+
+                    if (block.type === 'code') {
+                      const parsed = parseFencedCodeBlock(
+                        block.raw_markdown,
+                        block.language,
+                      );
+                      return (
+                        <div key={key} id={domId} className="block-wrapper">
+                          <div ref={(el) => setBlockRef(key, el)}>
                             <HighlightedCodeBlock
                               language={parsed.language}
                               code={parsed.code}
                             />
-                          );
-                        })()
-                      ) : (
-                        <MarkdownRenderer markdown={block.raw_markdown} />
-                      )}
-                    </div>
+                          </div>
+                          {blockAnnotations.length > 0 && (
+                            <div className="block-badges">
+                              {blockAnnotations.map((ann) => (
+                                <button
+                                  key={ann.id}
+                                  type="button"
+                                  className={`annotation-badge-chip ${
+                                    focusedItemId === ann.id ? 'focused' : ''
+                                  }`}
+                                  onClick={() => setFocusedItemId(ann.id)}
+                                  title={ann.comment}
+                                >
+                                  <span>{formatCircledNumber(ann.index)}</span>
+                                  <span
+                                    style={{
+                                      maxWidth: 220,
+                                      overflow: 'hidden',
+                                      textOverflow: 'ellipsis',
+                                      whiteSpace: 'nowrap',
+                                    }}
+                                  >
+                                    {ann.comment}
+                                  </span>
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    }
 
-                    {blockAnnotations.length > 0 && (
-                      <div className="block-badges">
-                        {blockAnnotations.map((ann) => (
-                          <button
-                            key={ann.id}
-                            type="button"
-                            className={`annotation-badge-chip ${
-                              focusedItemId === ann.id ? 'focused' : ''
-                            }`}
-                            onClick={() => setFocusedItemId(ann.id)}
-                            title={ann.comment}
-                          >
-                            <span>{formatCircledNumber(ann.index)}</span>
-                            <span
-                              style={{
-                                maxWidth: 220,
-                                overflow: 'hidden',
-                                textOverflow: 'ellipsis',
-                                whiteSpace: 'nowrap',
-                              }}
-                            >
-                              {ann.comment}
-                            </span>
-                          </button>
-                        ))}
+                    const { cleanMarkdown, imagePaths } = extractBlockImages(
+                      block.raw_markdown,
+                    );
+
+                    if (!cleanMarkdown && imagePaths.length === 0 && blockAnnotations.length === 0) {
+                      return null;
+                    }
+
+                    return (
+                      <div key={key} id={domId} className="block-wrapper">
+                        {cleanMarkdown && (
+                          <div ref={(el) => setBlockRef(key, el)}>
+                            <MarkdownRenderer markdown={cleanMarkdown} />
+                          </div>
+                        )}
+
+                        {imagePaths.length > 0 && (
+                          <div className="chat-image-gallery" data-testid="chat-image-gallery">
+                            {imagePaths.map((imgPath) => (
+                              <ChatImageThumb
+                                key={imgPath}
+                                serverId={serverId}
+                                imagePath={imgPath}
+                                onPreview={(src, filename, rawPath) =>
+                                  setLightbox({ src, filename, rawPath })
+                                }
+                              />
+                            ))}
+                          </div>
+                        )}
+
+                        {blockAnnotations.length > 0 && (
+                          <div className="block-badges">
+                            {blockAnnotations.map((ann) => (
+                              <button
+                                key={ann.id}
+                                type="button"
+                                className={`annotation-badge-chip ${
+                                  focusedItemId === ann.id ? 'focused' : ''
+                                }`}
+                                onClick={() => setFocusedItemId(ann.id)}
+                                title={ann.comment}
+                              >
+                                <span>{formatCircledNumber(ann.index)}</span>
+                                <span
+                                  style={{
+                                    maxWidth: 220,
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis',
+                                    whiteSpace: 'nowrap',
+                                  }}
+                                >
+                                  {ann.comment}
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
                       </div>
-                    )}
-                  </div>
-                );
-              })}
-            </article>
-          ))
+                    );
+                  })}
+                </article>
+              </div>
+            );
+          })
         )}
       </div>
 
@@ -451,6 +760,41 @@ export const StreamView: React.FC<StreamViewProps> = ({
             </button>
           ))}
         </aside>
+      )}
+
+      {lightbox && (
+        <div
+          className="image-lightbox-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`图片预览 ${lightbox.filename}`}
+          onClick={() => setLightbox(null)}
+        >
+          <div
+            className="image-lightbox-content"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="image-lightbox-topbar">
+              <span className="mono image-lightbox-caption" title={lightbox.rawPath}>
+                {lightbox.filename}
+              </span>
+              <button
+                type="button"
+                className="btn btn-sm image-lightbox-close"
+                aria-label="关闭图片预览"
+                onClick={() => setLightbox(null)}
+              >
+                <X size={14} />
+                <span>关闭 (Esc)</span>
+              </button>
+            </div>
+            <img
+              src={lightbox.src}
+              alt={lightbox.filename}
+              className="image-lightbox-img"
+            />
+          </div>
+        </div>
       )}
 
       <SelectionAnnotationOverlay

@@ -1253,10 +1253,18 @@ export class MockServerAdapter implements DaemonClient {
     return { path: filePath, content, mtime: new Date().toISOString(), mime_type: 'text/markdown' };
   }
 
+  getImagePreviewUrl(filePath: string): string {
+    const clean = String(filePath || '').trim();
+    if (!clean) return '';
+    if (/^(?:data:image\/|blob:)/i.test(clean)) return clean;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180" viewBox="0 0 320 180"><rect width="320" height="180" rx="12" fill="#e0f2fe"/><text x="160" y="96" font-family="sans-serif" font-size="13" fill="#0369a1" text-anchor="middle">${clean.split('/').pop() || 'preview'}</text></svg>`;
+    return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+  }
+
   async sendMessage(
     sessionName: string,
-    payload: { text: string; attachments?: UploadedAttachment[] },
-  ): Promise<{ ok: boolean }> {
+    payload: { text: string; attachments?: UploadedAttachment[]; force?: boolean },
+  ): Promise<{ ok: boolean; via?: string }> {
     const target = this.data.turnsBySession[sessionName] ?? {
       session: sessionName,
       engine: 'claude',
@@ -1925,6 +1933,14 @@ export class MockServerAdapter implements DaemonClient {
       onClose(listener) {
         closeListeners.add(listener);
         return () => closeListeners.delete(listener);
+      },
+      onOpen(listener) {
+        if (!closed) {
+          setTimeout(() => {
+            if (!closed) listener();
+          }, 0);
+        }
+        return () => {};
       },
     };
   }
