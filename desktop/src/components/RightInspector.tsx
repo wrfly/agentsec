@@ -94,7 +94,7 @@ function formatEveryBadge(
 }
 
 export const RightInspector: React.FC = () => {
-  const { t, locale } = useI18n();
+  const { t } = useI18n();
   const {
     servers,
     serverOrder,
@@ -180,7 +180,7 @@ export const RightInspector: React.FC = () => {
       knownSessions: targetSessions,
       defaultTarget: 'secretary',
     });
-  }, [remInput, targetSessions, locale]);
+  }, [remInput, targetSessions, t]);
 
   const effectiveTarget = parsedReminder?.ok
     ? remTargetOverride.trim() || parsedReminder.target

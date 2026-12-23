@@ -253,8 +253,96 @@ class TestDaemonLocalesApi(unittest.TestCase):
             json_body={"messages": {"common.save": "overwrite"}},
         )
         self.assertEqual(code, 403)
+
+        code, _ = _http_req(
+            f"{self.base_url}/api/locales/sym",
+            method="DELETE",
+            token=self.token,
+        )
+        self.assertEqual(code, 403)
         # Outside file untouched
         self.assertEqual(json.loads(outside.read_text(encoding="utf-8"))["common.save"], "secret")
+
+        # Non-regular file (directory named `subdir.json`) must be rejected (403) and omitted from list
+        (locales_dir / "subdir.json").mkdir()
+        code, listing = _http_req(f"{self.base_url}/api/locales", token=self.token)
+        self.assertEqual(code, 200)
+        self.assertEqual(listing["locales"], [])
+        code, _ = _http_req(f"{self.base_url}/api/locales/subdir", token=self.token)
+        self.assertEqual(code, 403)
+        code, _ = _http_req(
+            f"{self.base_url}/api/locales/subdir",
+            method="PUT",
+            token=self.token,
+            json_body={"messages": {"common.save": "ok"}},
+        )
+        self.assertEqual(code, 403)
+        code, _ = _http_req(
+            f"{self.base_url}/api/locales/subdir",
+            method="DELETE",
+            token=self.token,
+        )
+        self.assertEqual(code, 403)
+
+    def test_symlink_locales_directory_rejected(self) -> None:
+        outside_dir = self.home / "outside-locales"
+        outside_dir.mkdir(parents=True, exist_ok=True)
+        (outside_dir / "ja.json").write_text(
+            json.dumps({"common.save": "保存"}), encoding="utf-8"
+        )
+        os.symlink(outside_dir, self.home / "locales")
+
+        code, _ = _http_req(f"{self.base_url}/api/locales", token=self.token)
+        self.assertEqual(code, 403)
+
+        code, _ = _http_req(f"{self.base_url}/api/locales/ja", token=self.token)
+        self.assertEqual(code, 403)
+
+        code, _ = _http_req(
+            f"{self.base_url}/api/locales/ja",
+            method="PUT",
+            token=self.token,
+            json_body={"messages": {"common.save": "overwrite"}},
+        )
+        self.assertEqual(code, 403)
+
+        code, _ = _http_req(
+            f"{self.base_url}/api/locales/ja",
+            method="DELETE",
+            token=self.token,
+        )
+        self.assertEqual(code, 403)
+        self.assertEqual(
+            json.loads((outside_dir / "ja.json").read_text(encoding="utf-8"))["common.save"],
+            "保存",
+        )
+
+    def test_forbidden_prototype_keys_and_ids_rejected(self) -> None:
+        for bad_id in ("constructor", "prototype", "__proto__"):
+            code, _ = _http_req(
+                f"{self.base_url}/api/locales/{bad_id}",
+                method="PUT",
+                token=self.token,
+                json_body={"messages": {"common.save": "ok"}},
+            )
+            self.assertEqual(code, 400, f"PUT should reject forbidden id {bad_id}")
+
+        bad_payloads = [
+            '{"messages": {"__proto__": "evil"}}',
+            '{"messages": {"constructor": "evil"}}',
+            '{"messages": {"prototype": "evil"}}',
+            '{"messages": {"a.__proto__.b": "evil"}}',
+            '{"__proto__": {"polluted": "yes"}}',
+            '{"constructor": {"prototype": {"polluted": "yes"}}}',
+        ]
+        for raw in bad_payloads:
+            code, _ = _http_req(
+                f"{self.base_url}/api/locales/ja",
+                method="PUT",
+                token=self.token,
+                raw_body=raw.encode("utf-8"),
+            )
+            self.assertEqual(code, 400, f"PUT should reject payload {raw}")
 
     def test_invalid_json_bad_types_and_oversized_payload_rejected(self) -> None:
         # Malformed JSON -> 400

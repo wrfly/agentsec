@@ -156,6 +156,34 @@ describe('i18n interpolation, fallback chain, and import/export helpers', () => 
     expect(isValidLocaleId('-leading')).toBe(false);
     expect(isValidLocaleId('has space')).toBe(false);
     expect(isValidLocaleId('')).toBe(false);
+    expect(isValidLocaleId('__proto__')).toBe(false);
+    expect(isValidLocaleId('constructor')).toBe(false);
+    expect(isValidLocaleId('prototype')).toBe(false);
+  });
+
+  it('blocks prototype pollution keys (__proto__, constructor, prototype) and prototype lookups', () => {
+    const payloads = [
+      '{"__proto__": {"polluted": "yes"}}',
+      '{"constructor": {"prototype": {"polluted": "yes"}}}',
+      '{"prototype": {"polluted": "yes"}}',
+      '{"messages": {"__proto__": "evil"}}',
+      '{"messages": {"constructor": "evil"}}',
+      '{"messages": {"prototype": "evil"}}',
+      '{"messages": {"a.__proto__.b": "evil"}}',
+      '{"messages": {"a.constructor.b": "evil"}}',
+    ];
+    for (const raw of payloads) {
+      const res = parseLocaleImportJson(raw, { localeIdOverride: 'ja' });
+      expect(res.ok, `should reject ${raw}`).toBe(false);
+    }
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+
+    // Prototype properties on Object.prototype must never leak into translation resolution
+    expect(resolveTranslation('toString', 'en')).toBe('toString');
+    expect(resolveTranslation('constructor', 'en')).toBe('constructor');
+    expect(resolveTranslation('common.save', 'constructor')).toBe(
+      BUILTIN_MESSAGES.en['common.save'],
+    );
   });
 
   it('parses envelope, flat, and nested JSON packs and rejects invalid or oversized payloads', () => {
@@ -312,5 +340,51 @@ describe('useI18nStore persistence, daemon sync, and offline fallback', () => {
     expect(syncRes).toEqual({ ok: false, count: 0 });
     // Local pack remains intact
     expect(useI18nStore.getState().customPacks.ja?.messages['composer.send']).toBe('送信');
+  });
+
+  it('rejects prototype-chain locale IDs in setLocale and strips forbidden keys during daemon hydration', async () => {
+    useI18nStore.getState().setLocale('constructor');
+    expect(useI18nStore.getState().locale).toBe('zh-CN');
+    useI18nStore.getState().setLocale('toString');
+    expect(useI18nStore.getState().locale).toBe('zh-CN');
+    useI18nStore.getState().setLocale('__proto__');
+    expect(useI18nStore.getState().locale).toBe('zh-CN');
+
+    const maliciousMessages = JSON.parse(
+      '{"composer.send": "送信", "__proto__": "bad", "constructor": "bad", "a.prototype.b": "bad"}',
+    ) as Record<string, string>;
+    const fakeClient = {
+      listLocales: vi.fn().mockResolvedValue({
+        ok: true,
+        locales_dir: '/home/dev/.agentsec/locales',
+        locales: [
+          {
+            id: 'constructor',
+            name: 'Evil',
+            baseLocale: 'en',
+            keyCount: 1,
+            updatedAt: '2026-12-23T12:00:00Z',
+            messages: { 'composer.send': 'bad' },
+          },
+          {
+            id: 'ja',
+            name: '日本語',
+            baseLocale: 'en',
+            keyCount: 4,
+            updatedAt: '2026-12-23T12:00:00Z',
+            messages: maliciousMessages,
+          },
+        ],
+      }),
+    } as unknown as DaemonClient;
+
+    await useI18nStore.getState().hydrateFromDaemon(fakeClient);
+    const packs = useI18nStore.getState().customPacks;
+    expect(Object.prototype.hasOwnProperty.call(packs, 'constructor')).toBe(false);
+    expect(packs.ja?.messages).toEqual({ 'composer.send': '送信' });
+    expect(Object.prototype.hasOwnProperty.call(packs.ja?.messages ?? {}, '__proto__')).toBe(
+      false,
+    );
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
   });
 });

@@ -2,10 +2,12 @@ import { create } from 'zustand';
 import type { DaemonClient } from '../api/client';
 import {
   DEFAULT_LOCALE,
+  hasOwn,
   isBuiltinLocale,
   isValidLocaleId,
   normalizeBaseLocale,
   resolveTranslation,
+  sanitizeLocaleMessages,
 } from './i18n';
 import type {
   BuiltinLocaleId,
@@ -68,12 +70,7 @@ export function loadStoredCustomPacks(): Record<string, CustomLocalePack> {
       if (!rawMsgs || typeof rawMsgs !== 'object' || Array.isArray(rawMsgs)) {
         continue;
       }
-      const messages: TranslationMessages = {};
-      for (const [mk, mv] of Object.entries(rawMsgs as Record<string, unknown>)) {
-        if (typeof mv === 'string') {
-          messages[mk] = mv;
-        }
-      }
+      const messages = sanitizeLocaleMessages(rawMsgs);
       result[id] = {
         id,
         name: typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : id,
@@ -135,7 +132,7 @@ interface I18nState {
 const initialCustomPacks = loadStoredCustomPacks();
 const rawInitialLocale = loadStoredLocale();
 const initialLocale =
-  isBuiltinLocale(rawInitialLocale) || Boolean(initialCustomPacks[rawInitialLocale])
+  isBuiltinLocale(rawInitialLocale) || hasOwn(initialCustomPacks, rawInitialLocale)
     ? rawInitialLocale
     : DEFAULT_LOCALE;
 
@@ -150,7 +147,7 @@ export const useI18nStore = create<I18nState>((set, get) => ({
   setLocale(localeId) {
     const clean = String(localeId || '').trim();
     if (!isValidLocaleId(clean)) return;
-    if (!isBuiltinLocale(clean) && !get().customPacks[clean]) return;
+    if (!isBuiltinLocale(clean) && !hasOwn(get().customPacks, clean)) return;
     saveStoredLocale(clean);
     syncDocumentLang(clean);
     set({ locale: clean });
@@ -162,11 +159,12 @@ export const useI18nStore = create<I18nState>((set, get) => ({
       throw new Error(`Invalid locale ID: ${input.id}`);
     }
     const now = new Date().toISOString();
+    const cleanMessages = sanitizeLocaleMessages(input.messages);
     const localPack: CustomLocalePack = {
       id: cleanId,
       name: input.name.trim() || cleanId,
       baseLocale: normalizeBaseLocale(input.baseLocale),
-      messages: { ...input.messages },
+      messages: cleanMessages,
       updatedAt: now,
       source: 'local',
     };
@@ -193,7 +191,9 @@ export const useI18nStore = create<I18nState>((set, get) => ({
           id: res.locale.id,
           name: res.locale.name || localPack.name,
           baseLocale: normalizeBaseLocale(res.locale.baseLocale),
-          messages: res.locale.messages || localPack.messages,
+          messages: res.locale.messages
+            ? sanitizeLocaleMessages(res.locale.messages)
+            : localPack.messages,
           updatedAt: res.locale.updatedAt || now,
           source: 'synced',
         };
@@ -215,7 +215,7 @@ export const useI18nStore = create<I18nState>((set, get) => ({
   async deleteCustomPack(localeId, opts) {
     const cleanId = localeId.trim();
     const curPacks = get().customPacks;
-    const removed = curPacks[cleanId];
+    const removed = hasOwn(curPacks, cleanId) ? curPacks[cleanId] : undefined;
     const nextPacks = { ...curPacks };
     delete nextPacks[cleanId];
     saveStoredCustomPacks(nextPacks);
@@ -258,30 +258,33 @@ export const useI18nStore = create<I18nState>((set, get) => ({
 
       // Keep local-only packs that were not previously daemon-owned
       for (const [id, pack] of Object.entries(prevPacks)) {
-        if (pack.source === 'local') {
+        if (isValidLocaleId(id) && pack.source === 'local') {
           merged[id] = pack;
         }
       }
 
       for (const item of resp.locales) {
         if (!item || !isValidLocaleId(item.id)) continue;
-        let messages = item.messages;
-        if (!messages && typeof client.getLocale === 'function') {
+        let rawMessages: unknown = item.messages;
+        if (!rawMessages && typeof client.getLocale === 'function') {
           try {
             const full = await client.getLocale(item.id);
-            messages = full.locale.messages;
+            rawMessages = full.locale.messages;
           } catch {
             continue;
           }
         }
-        if (!messages) continue;
+        if (!rawMessages || typeof rawMessages !== 'object' || Array.isArray(rawMessages)) {
+          continue;
+        }
+        const prevEntry = hasOwn(prevPacks, item.id) ? prevPacks[item.id] : undefined;
         merged[item.id] = {
           id: item.id,
           name: item.name || item.id,
           baseLocale: normalizeBaseLocale(item.baseLocale),
-          messages,
+          messages: sanitizeLocaleMessages(rawMessages),
           updatedAt: item.updatedAt || new Date().toISOString(),
-          source: prevPacks[item.id]?.source === 'local' ? 'synced' : 'daemon',
+          source: prevEntry?.source === 'local' ? 'synced' : 'daemon',
         };
       }
 
@@ -290,10 +293,10 @@ export const useI18nStore = create<I18nState>((set, get) => ({
       // If saved locale in localStorage was a daemon custom pack, restore it now
       const storedLocale = loadStoredLocale();
       let nextLocale = get().locale;
-      if (storedLocale !== nextLocale && merged[storedLocale]) {
+      if (storedLocale !== nextLocale && hasOwn(merged, storedLocale)) {
         nextLocale = storedLocale;
         syncDocumentLang(nextLocale);
-      } else if (!isBuiltinLocale(nextLocale) && !merged[nextLocale]) {
+      } else if (!isBuiltinLocale(nextLocale) && !hasOwn(merged, nextLocale)) {
         nextLocale = DEFAULT_LOCALE;
         saveStoredLocale(nextLocale);
         syncDocumentLang(nextLocale);

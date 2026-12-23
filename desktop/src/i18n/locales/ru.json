@@ -423,7 +423,7 @@
   "memory.briefLoading": "Подбор...",
   "memory.briefPreviewBtn": "Показать бриф",
   "memory.briefUnsupported": "Этот узел не поддерживает /api/memory/brief (HTTP 404).",
-  "memory.briefRecalled": "Подобрано релевантных записей: {count}:",
+  "memory.briefRecalled": "Подобрано релевантных записей ({count}):",
 
   "insights.unsupportedTitle": "Этот узел пока не поддерживает API аналитики",
   "insights.unsupportedDesc": "GET /api/insights вернул 404. Обновите серверную часть для просмотра статистики.",

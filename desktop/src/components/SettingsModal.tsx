@@ -252,9 +252,21 @@ export const SettingsModal: React.FC = () => {
       try {
         const parsed = JSON.parse(text) as Record<string, unknown>;
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          const metaId = typeof parsed.id === 'string' ? parsed.id.trim() : '';
-          const metaName = typeof parsed.name === 'string' ? parsed.name.trim() : '';
-          const metaBase = typeof parsed.baseLocale === 'string' ? parsed.baseLocale.trim() : '';
+          const metaId =
+            Object.prototype.hasOwnProperty.call(parsed, 'id') &&
+            typeof parsed.id === 'string'
+              ? parsed.id.trim()
+              : '';
+          const metaName =
+            Object.prototype.hasOwnProperty.call(parsed, 'name') &&
+            typeof parsed.name === 'string'
+              ? parsed.name.trim()
+              : '';
+          const metaBase =
+            Object.prototype.hasOwnProperty.call(parsed, 'baseLocale') &&
+            typeof parsed.baseLocale === 'string'
+              ? parsed.baseLocale.trim()
+              : '';
           if (!importLocaleId.trim() && (metaId || stem)) {
             setImportLocaleId(metaId || stem);
           }

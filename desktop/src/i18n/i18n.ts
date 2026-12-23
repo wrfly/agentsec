@@ -30,8 +30,45 @@ export const BUILTIN_MESSAGES: Record<BuiltinLocaleId, TranslationMessages> = {
 export type TranslationKey = keyof typeof zhCNMessages;
 
 export const LOCALE_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+export const FORBIDDEN_LOCALE_KEYS: ReadonlySet<string> = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+]);
 export const MAX_LOCALE_JSON_BYTES = 512 * 1024;
 export const MAX_LOCALE_KEYS = 5000;
+
+export function hasOwn(obj: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+export function hasForbiddenLocaleKey(key: string): boolean {
+  if (!key) return false;
+  if (FORBIDDEN_LOCALE_KEYS.has(key)) return true;
+  return key.split('.').some((seg) => FORBIDDEN_LOCALE_KEYS.has(seg.trim()));
+}
+
+export function sanitizeLocaleMessages(raw: unknown): TranslationMessages {
+  const out: TranslationMessages = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return out;
+  }
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const cleanKey = k.trim();
+    if (!cleanKey || hasForbiddenLocaleKey(cleanKey)) {
+      continue;
+    }
+    if (typeof v === 'string') {
+      Object.defineProperty(out, cleanKey, {
+        value: v,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    }
+  }
+  return out;
+}
 
 export function isBuiltinLocale(id: string): id is BuiltinLocaleId {
   return id === 'zh-CN' || id === 'en' || id === 'fr' || id === 'ru';
@@ -44,7 +81,8 @@ export function isValidLocaleId(id: string): boolean {
     clean.includes('/') ||
     clean.includes('\\') ||
     clean.includes('..') ||
-    clean.includes('\0')
+    clean.includes('\0') ||
+    FORBIDDEN_LOCALE_KEYS.has(clean)
   ) {
     return false;
   }
@@ -76,7 +114,7 @@ function pickNonEmpty(
   messages: TranslationMessages | undefined,
   key: string,
 ): string | undefined {
-  if (!messages) return undefined;
+  if (!messages || !hasOwn(messages, key)) return undefined;
   const val = messages[key];
   if (typeof val === 'string' && val.trim().length > 0) {
     return val;
@@ -98,7 +136,9 @@ export function resolveTranslation(
   customPacks: Record<string, CustomLocalePack> = {},
   params?: TranslationParams,
 ): string {
-  const custom = customPacks[activeLocale];
+  const custom = hasOwn(customPacks, activeLocale)
+    ? customPacks[activeLocale]
+    : undefined;
   let resolved = pickNonEmpty(custom?.messages, key);
 
   if (resolved === undefined && isBuiltinLocale(activeLocale)) {
@@ -126,14 +166,22 @@ export function getResolvedCatalog(
 ): TranslationMessages {
   const out: TranslationMessages = {};
   const allKeys = new Set<string>(Object.keys(BUILTIN_MESSAGES['zh-CN']));
-  const custom = customPacks[localeId];
+  const custom = hasOwn(customPacks, localeId) ? customPacks[localeId] : undefined;
   if (custom) {
     for (const k of Object.keys(custom.messages)) {
-      allKeys.add(k);
+      if (!hasForbiddenLocaleKey(k)) {
+        allKeys.add(k);
+      }
     }
   }
   for (const key of allKeys) {
-    out[key] = resolveTranslation(key, localeId, customPacks);
+    if (hasForbiddenLocaleKey(key)) continue;
+    Object.defineProperty(out, key, {
+      value: resolveTranslation(key, localeId, customPacks),
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
   }
   return out;
 }
@@ -148,7 +196,7 @@ export function buildLocaleExportDocument(
   updatedAt: string;
   messages: TranslationMessages;
 } {
-  const custom = customPacks[localeId];
+  const custom = hasOwn(customPacks, localeId) ? customPacks[localeId] : undefined;
   const builtin = BUILTIN_LOCALES.find((l) => l.id === localeId);
   const baseLocale: BuiltinLocaleId = custom?.baseLocale
     ? normalizeBaseLocale(custom.baseLocale)
@@ -185,11 +233,23 @@ export function flattenLocaleMessages(
     const cleanKey = k.trim();
     if (!cleanKey) continue;
     const fullKey = prefix ? `${prefix}.${cleanKey}` : cleanKey;
+    if (FORBIDDEN_LOCALE_KEYS.has(cleanKey) || hasForbiddenLocaleKey(fullKey)) {
+      return {
+        ok: false,
+        errorKey: 'language.errInvalidJson',
+        errorParams: { error: `Forbidden key "${fullKey}"` },
+      };
+    }
     if (typeof v === 'string') {
-      if (Object.keys(out).length >= MAX_LOCALE_KEYS && !(fullKey in out)) {
+      if (Object.keys(out).length >= MAX_LOCALE_KEYS && !hasOwn(out, fullKey)) {
         return { ok: false, errorKey: 'language.errTooLarge' };
       }
-      out[fullKey] = v;
+      Object.defineProperty(out, fullKey, {
+        value: v,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
     } else if (v && typeof v === 'object' && !Array.isArray(v)) {
       const nested = flattenLocaleMessages(
         v as Record<string, unknown>,
@@ -265,28 +325,47 @@ export function parseLocaleImportJson(
   let metaBase = '';
   let rawMessages: Record<string, unknown>;
 
-  if ('messages' in obj) {
+  if (hasOwn(obj, 'messages')) {
     const msgs = obj.messages;
     if (!msgs || typeof msgs !== 'object' || Array.isArray(msgs)) {
       return { ok: false, errorKey: 'language.errMustBeObject' };
     }
     rawMessages = msgs as Record<string, unknown>;
-    if (typeof obj.id === 'string') metaId = obj.id.trim();
-    if (typeof obj.name === 'string') metaName = obj.name.trim();
-    if (typeof obj.baseLocale === 'string') metaBase = obj.baseLocale.trim();
-    else if (typeof obj.base_locale === 'string') metaBase = obj.base_locale.trim();
+    if (hasOwn(obj, 'id') && typeof obj.id === 'string') metaId = obj.id.trim();
+    if (hasOwn(obj, 'name') && typeof obj.name === 'string') metaName = obj.name.trim();
+    if (hasOwn(obj, 'baseLocale') && typeof obj.baseLocale === 'string') {
+      metaBase = obj.baseLocale.trim();
+    } else if (hasOwn(obj, 'base_locale') && typeof obj.base_locale === 'string') {
+      metaBase = obj.base_locale.trim();
+    }
   } else {
-    const meta = obj._meta;
+    const meta = hasOwn(obj, '_meta') ? obj._meta : undefined;
     if (meta && typeof meta === 'object' && !Array.isArray(meta)) {
       const m = meta as Record<string, unknown>;
-      if (typeof m.id === 'string') metaId = m.id.trim();
-      if (typeof m.name === 'string') metaName = m.name.trim();
-      if (typeof m.baseLocale === 'string') metaBase = m.baseLocale.trim();
-      else if (typeof m.base_locale === 'string') metaBase = m.base_locale.trim();
+      if (hasOwn(m, 'id') && typeof m.id === 'string') metaId = m.id.trim();
+      if (hasOwn(m, 'name') && typeof m.name === 'string') metaName = m.name.trim();
+      if (hasOwn(m, 'baseLocale') && typeof m.baseLocale === 'string') {
+        metaBase = m.baseLocale.trim();
+      } else if (hasOwn(m, 'base_locale') && typeof m.base_locale === 'string') {
+        metaBase = m.base_locale.trim();
+      }
     }
-    rawMessages = {};
+    rawMessages = Object.create(null) as Record<string, unknown>;
     for (const [k, v] of Object.entries(obj)) {
-      if (k !== '_meta') rawMessages[k] = v;
+      if (k === '_meta') continue;
+      if (FORBIDDEN_LOCALE_KEYS.has(k.trim())) {
+        return {
+          ok: false,
+          errorKey: 'language.errInvalidJson',
+          errorParams: { error: `Forbidden key "${k.trim()}"` },
+        };
+      }
+      Object.defineProperty(rawMessages, k, {
+        value: v,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
     }
   }
 
@@ -326,7 +405,7 @@ export function buildLocaleOptions(
   customPacks: Record<string, CustomLocalePack>,
 ): LocaleOption[] {
   const options: LocaleOption[] = BUILTIN_LOCALES.map((b) => {
-    const override = customPacks[b.id];
+    const override = hasOwn(customPacks, b.id) ? customPacks[b.id] : undefined;
     return {
       id: b.id,
       name: override?.name || b.nativeName,

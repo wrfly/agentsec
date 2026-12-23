@@ -24,6 +24,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 from datetime import datetime, timezone
+import errno
 import fcntl
 import hashlib
 from http import HTTPStatus
@@ -123,6 +124,7 @@ class RegistryCorruptedError(RuntimeError):
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _WORKER_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _LOCALE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_FORBIDDEN_LOCALE_KEYS: frozenset[str] = frozenset({"__proto__", "constructor", "prototype"})
 _PANE_ID_RE = re.compile(r"^%\d+$")
 _REMINDER_ID_RE = re.compile(r"^r\d+$")
 _REMINDER_EVERY_RE = re.compile(r"^[1-9]\d*[mhd]$")
@@ -4716,6 +4718,7 @@ class AgentSecDaemon:
             or "\\" in raw
             or ".." in raw
             or "\x00" in raw
+            or raw in _FORBIDDEN_LOCALE_KEYS
             or not _LOCALE_ID_RE.fullmatch(raw)
         ):
             raise ValueError(
@@ -4744,6 +4747,8 @@ class AgentSecDaemon:
             full_key = f"{prefix}.{clean_key}" if prefix else clean_key
             if len(full_key) > 240:
                 raise ValueError(f"locale message key too long: {full_key!r}")
+            if any(seg in _FORBIDDEN_LOCALE_KEYS for seg in full_key.split(".")):
+                raise ValueError(f"forbidden locale message key: {full_key!r}")
             if isinstance(val, str):
                 if len(acc) >= MAX_LOCALE_KEYS and full_key not in acc:
                     raise ValueError(f"locale pack exceeds maximum key count ({MAX_LOCALE_KEYS})")
@@ -4821,9 +4826,19 @@ class AgentSecDaemon:
     def _locales_dir(self) -> Path:
         return self.home / "locales"
 
+    def _validated_locales_dir(self) -> Path:
+        locales_dir = self._locales_dir()
+        if locales_dir.is_symlink():
+            raise PathAccessError("locales directory must not be a symlink")
+        expected_dir = self.home.resolve() / "locales"
+        base_resolved = locales_dir.resolve()
+        if base_resolved != expected_dir:
+            raise PathAccessError("locales directory escapes daemon home")
+        return locales_dir
+
     def _locale_file_path(self, locale_id: str) -> Path:
         clean_id = self._validate_locale_id(locale_id)
-        locales_dir = self._locales_dir()
+        locales_dir = self._validated_locales_dir()
         base_resolved = locales_dir.resolve()
         candidate = locales_dir / f"{clean_id}.json"
         if candidate.is_symlink():
@@ -4834,21 +4849,44 @@ class AgentSecDaemon:
         return candidate
 
     def _read_locale_file(self, locale_id: str, path: Path) -> dict[str, Any]:
-        st = path.stat()
-        if st.st_size > MAX_LOCALE_JSON_BYTES:
-            raise OverflowError(
-                f"locale file too large ({st.st_size} > {MAX_LOCALE_JSON_BYTES} bytes)"
-            )
-        raw_text = path.read_text(encoding="utf-8")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
+            fd = os.open(str(path), flags)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise PathAccessError(f"symlink locale file is not allowed: {locale_id}") from exc
+            raise
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise PathAccessError(f"locale path must be a regular file: {locale_id}")
+            if st.st_size > MAX_LOCALE_JSON_BYTES:
+                raise OverflowError(
+                    f"locale file too large ({st.st_size} > {MAX_LOCALE_JSON_BYTES} bytes)"
+                )
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                raw_bytes = fh.read(MAX_LOCALE_JSON_BYTES + 1)
+        finally:
+            if fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+        if len(raw_bytes) > MAX_LOCALE_JSON_BYTES:
+            raise OverflowError(
+                f"locale file too large (>{MAX_LOCALE_JSON_BYTES} bytes)"
+            )
+        try:
+            raw_text = raw_bytes.decode("utf-8")
             parsed = json.loads(raw_text)
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"invalid UTF-8 in locale {locale_id!r}: {exc}") from exc
         except json.JSONDecodeError as exc:
             raise ValueError(f"invalid JSON in locale {locale_id!r}: {exc.msg}") from exc
         mtime_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(st.st_mtime))
         return self._normalize_locale_document(locale_id, parsed, updated_at=mtime_iso)
 
     def list_locales(self, *, include_messages: bool = False) -> dict[str, Any]:
-        locales_dir = self._locales_dir()
+        locales_dir = self._validated_locales_dir()
         items: list[dict[str, Any]] = []
         if locales_dir.is_dir():
             for entry in sorted(locales_dir.iterdir(), key=lambda p: p.name.lower()):
@@ -4883,13 +4921,20 @@ class AgentSecDaemon:
 
     def get_locale(self, locale_id: str) -> dict[str, Any]:
         safe_path = self._locale_file_path(locale_id)
-        if not safe_path.is_file():
-            raise FileNotFoundError(f"locale not found: {locale_id}")
         doc = self._read_locale_file(locale_id, safe_path)
         return {"ok": True, "locale": doc}
 
     def save_locale(self, locale_id: str, body: Any) -> dict[str, Any]:
         safe_path = self._locale_file_path(locale_id)
+        try:
+            st = safe_path.lstat()
+        except FileNotFoundError:
+            st = None
+        if st is not None:
+            if stat.S_ISLNK(st.st_mode):
+                raise PathAccessError(f"symlink locale file is not allowed: {locale_id}")
+            if not stat.S_ISREG(st.st_mode):
+                raise PathAccessError(f"locale path must be a regular file: {locale_id}")
         now_iso = _utc_now_iso()
         doc = self._normalize_locale_document(locale_id, body, updated_at=now_iso)
         persisted = {
@@ -4904,8 +4949,9 @@ class AgentSecDaemon:
             raise OverflowError(
                 f"locale payload too large ({len(payload_bytes)} > {MAX_LOCALE_JSON_BYTES} bytes)"
             )
-        locales_dir = self._locales_dir()
+        locales_dir = self._validated_locales_dir()
         locales_dir.mkdir(parents=True, exist_ok=True)
+        self._validated_locales_dir()
         tmp_path: Optional[Path] = None
         try:
             with tempfile.NamedTemporaryFile(
@@ -4932,8 +4978,14 @@ class AgentSecDaemon:
     def delete_locale(self, locale_id: str) -> dict[str, Any]:
         clean_id = self._validate_locale_id(locale_id)
         safe_path = self._locale_file_path(clean_id)
-        if not safe_path.is_file():
-            raise FileNotFoundError(f"locale not found: {clean_id}")
+        try:
+            st = safe_path.lstat()
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"locale not found: {clean_id}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise PathAccessError(f"symlink locale file is not allowed: {clean_id}")
+        if not stat.S_ISREG(st.st_mode):
+            raise PathAccessError(f"locale path must be a regular file: {clean_id}")
         safe_path.unlink()
         return {"ok": True, "id": clean_id}
 
