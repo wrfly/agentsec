@@ -1,10 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Check,
   Globe,
   Info,
   Keyboard,
   Monitor,
   Moon,
+  Pencil,
   Plus,
   RefreshCw,
   Server,
@@ -30,6 +32,8 @@ const SHORTCUT_GROUPS: Array<{
       { keys: 'Ctrl / ⌘ + ,', desc: '打开统一设置中心（外观、服务器、快捷键、关于）' },
       { keys: 'Ctrl / ⌘ + K', desc: '打开全局命令面板（快速搜索会话、切换模型与动作）' },
       { keys: 'Ctrl / ⌘ + J', desc: '打开 / 关闭原生 WebGL2 终端面板' },
+      { keys: 'Ctrl / ⌘ + B', desc: '收起 / 展开左侧项目与会话栏' },
+      { keys: 'Ctrl / ⌘ + Shift + B', desc: '收起 / 展开右侧信息检查器栏' },
       { keys: 'F1', desc: '直接打开快捷键帮助页' },
       { keys: '双击标题栏 / 顶栏空白处', desc: '最大化 / 还原桌面窗口' },
     ],
@@ -88,10 +92,10 @@ export const SettingsModal: React.FC = () => {
     setFocusOnly,
     setPreferredTerminalMode,
     selectServer,
+    renameServer,
     setAddServerModalOpen,
     refreshAllServers,
-    enterDemoMode,
-    exitDemoMode,
+    toggleDemoMode,
   } = useWorkbenchStore();
 
   const [appInfo, setAppInfo] = useState<{
@@ -99,6 +103,9 @@ export const SettingsModal: React.FC = () => {
     version: string;
     electronVersion: string;
   } | null>(null);
+  const [renamingServerId, setRenamingServerId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -123,7 +130,34 @@ export const SettingsModal: React.FC = () => {
     if (settingsModalOpen && contentRef.current) {
       contentRef.current.scrollTop = 0;
     }
+    if (!settingsModalOpen || settingsTab !== 'servers') {
+      setRenamingServerId(null);
+      setRenameDraft('');
+    }
   }, [settingsModalOpen, settingsTab]);
+
+  useEffect(() => {
+    if (renamingServerId) {
+      renameInputRef.current?.focus();
+      renameInputRef.current?.select();
+    }
+  }, [renamingServerId]);
+
+  const startRenameServer = (serverId: string, currentName: string) => {
+    setRenamingServerId(serverId);
+    setRenameDraft(currentName);
+  };
+
+  const cancelRenameServer = () => {
+    setRenamingServerId(null);
+    setRenameDraft('');
+  };
+
+  const commitRenameServer = async (serverId: string) => {
+    await renameServer(serverId, renameDraft);
+    setRenamingServerId(null);
+    setRenameDraft('');
+  };
 
   if (!settingsModalOpen) return null;
 
@@ -382,66 +416,164 @@ export const SettingsModal: React.FC = () => {
                       const entry = servers[sid];
                       if (!entry) return null;
                       const isCurrent = activeServerId === sid;
+                      const isEditing = renamingServerId === sid;
+
+                      if (isEditing) {
+                        return (
+                          <div
+                            key={sid}
+                            className={`settings-server-row editing ${
+                              isCurrent ? 'active' : ''
+                            }`}
+                          >
+                            <div className="settings-server-rename-form">
+                              <Server
+                                size={13}
+                                style={{ color: 'var(--text-muted)', flexShrink: 0 }}
+                              />
+                              <input
+                                ref={renameInputRef}
+                                className="input settings-server-rename-input"
+                                aria-label="编辑服务器名称"
+                                placeholder="输入新名称（留空恢复默认）"
+                                value={renameDraft}
+                                onChange={(e) => setRenameDraft(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    void commitRenameServer(sid);
+                                  } else if (e.key === 'Escape') {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    cancelRenameServer();
+                                  }
+                                }}
+                              />
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-primary"
+                                aria-label="保存服务器名称"
+                                title="保存 (Enter)"
+                                onClick={() => void commitRenameServer(sid)}
+                              >
+                                <Check size={12} />
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-ghost"
+                                aria-label="取消重命名"
+                                title="取消 (Esc)"
+                                onClick={cancelRenameServer}
+                              >
+                                <X size={12} />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      }
+
                       return (
-                        <button
+                        <div
                           key={sid}
-                          type="button"
                           className={`settings-server-row interactive ${
                             isCurrent ? 'active' : ''
                           }`}
-                          onClick={() => selectServer(sid)}
                         >
-                          <span
-                            style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}
+                          <button
+                            type="button"
+                            className="settings-server-select-btn"
+                            onClick={() => selectServer(sid)}
                           >
-                            <Server size={13} style={{ color: 'var(--text-muted)' }} />
-                            <strong>{entry.profile.name}</strong>
-                            <span className="tag mono">{entry.profile.kind}</span>
-                          </span>
-                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                            {isCurrent && <span className="tag ok">当前视图</span>}
                             <span
-                              className={`tag ${
-                                entry.connectionStatus === 'connected'
-                                  ? 'ok'
-                                  : entry.connectionStatus === 'error'
-                                    ? 'warn'
-                                    : ''
-                              }`}
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 7,
+                                minWidth: 0,
+                              }}
                             >
-                              {entry.connectionStatus}
+                              <Server
+                                size={13}
+                                style={{ color: 'var(--text-muted)', flexShrink: 0 }}
+                              />
+                              <strong className="settings-server-name">
+                                {entry.profile.name}
+                              </strong>
+                              <span className="tag mono">{entry.profile.kind}</span>
                             </span>
-                          </span>
-                        </button>
+                            <span
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 5,
+                                flexShrink: 0,
+                              }}
+                            >
+                              {isCurrent && <span className="tag ok">当前视图</span>}
+                              <span
+                                className={`tag ${
+                                  entry.connectionStatus === 'connected'
+                                    ? 'ok'
+                                    : entry.connectionStatus === 'error'
+                                      ? 'warn'
+                                      : ''
+                                }`}
+                              >
+                                {entry.connectionStatus}
+                              </span>
+                            </span>
+                          </button>
+
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm settings-server-rename-btn"
+                            aria-label={`重命名服务器 ${entry.profile.name}`}
+                            title="重命名服务器"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              startRenameServer(sid, entry.profile.name);
+                            }}
+                          >
+                            <Pencil size={12} />
+                          </button>
+                        </div>
                       );
                     })}
                   </div>
                 </section>
 
                 <section className="settings-section">
-                  <div className="sidebar-title-row">
+                  <div className="sidebar-title-row settings-demo-row">
                     <div>
-                      <div className="settings-section-title" style={{ marginBottom: 2 }}>
-                        离线演示工作台 (Demo Mode)
+                      <div
+                        className="settings-section-title"
+                        style={{
+                          marginBottom: 2,
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 6,
+                        }}
+                      >
+                        <Sparkles size={13} style={{ color: 'var(--purple)' }} />
+                        <span>离线演示模式 (Demo Mode)</span>
+                        {mode === 'demo' && <span className="demo-chip">已开启</span>}
                       </div>
                       <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                        无需本地 Daemon 即可预览多服务器聚合、权限审批与划词批注流程。
+                        无需本地 Daemon 即可预览多服务器聚合、权限审批与划词批注流程；关闭后恢复真实服务器连接。
                       </div>
                     </div>
                     <button
                       type="button"
-                      className="btn btn-sm"
-                      onClick={() => {
-                        if (mode === 'demo') {
-                          void exitDemoMode();
-                        } else {
-                          void enterDemoMode();
-                        }
-                        setSettingsModalOpen(false);
-                      }}
+                      role="switch"
+                      aria-checked={mode === 'demo'}
+                      aria-label={
+                        mode === 'demo' ? '关闭离线演示模式' : '开启离线演示模式'
+                      }
+                      className={`settings-switch ${mode === 'demo' ? 'checked' : ''}`}
+                      onClick={() => void toggleDemoMode()}
                     >
-                      <Sparkles size={12} />
-                      <span>{mode === 'demo' ? '退出演示模式' : '进入演示模式'}</span>
+                      <span className="settings-switch-thumb" />
                     </button>
                   </div>
                 </section>

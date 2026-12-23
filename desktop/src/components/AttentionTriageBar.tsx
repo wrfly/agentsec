@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { ChevronDown, ChevronUp, ShieldAlert } from 'lucide-react';
 import {
+  formatShortServerName,
   getSessionPromptDialog,
   isSessionBlockedOrPermission,
   sessionCacheKey,
@@ -43,7 +44,7 @@ export const AttentionTriageBar: React.FC = () => {
     for (const sid of connectedIds) {
       const entry = servers[sid];
       if (!entry?.state) continue;
-      const serverLabel = entry.profile.name.split(' ')[0] || sid;
+      const serverLabel = formatShortServerName(entry.profile.name) || sid;
       for (const sess of entry.state.sessions) {
         const key = sessionCacheKey(sid, sess.name);
         const turnsResp = turnsCache[key];

@@ -5,14 +5,12 @@ import {
   Moon,
   Plus,
   Settings,
-  Sparkles,
   Sun,
 } from 'lucide-react';
 import { useWorkbenchStore } from '../store/workbenchStore';
 
 export const ServerRail: React.FC = () => {
   const {
-    mode,
     servers,
     serverOrder,
     activeServerId,
@@ -25,7 +23,6 @@ export const ServerRail: React.FC = () => {
     setMemoryInsightsOpen,
     openSettingsModal,
     setSettingsModalOpen,
-    toggleDemoMode,
     toggleTheme,
   } = useWorkbenchStore();
 
@@ -113,21 +110,6 @@ export const ServerRail: React.FC = () => {
         }
       >
         <Brain size={17} />
-      </button>
-
-      <button
-        type="button"
-        className={`rail-btn ${mode === 'demo' ? 'active' : ''}`}
-        title={
-          mode === 'demo'
-            ? '退出离线演示模式（恢复真实服务器连接）'
-            : '开启离线演示模式 (Demo Mode)'
-        }
-        aria-label={mode === 'demo' ? '退出离线演示模式' : '开启离线演示模式'}
-        aria-pressed={mode === 'demo'}
-        onClick={() => void toggleDemoMode()}
-      >
-        <Sparkles size={17} />
       </button>
 
       <button

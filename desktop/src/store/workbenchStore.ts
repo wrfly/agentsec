@@ -84,6 +84,72 @@ export function modelCatalogCacheKey(serverId: string, engine?: string): string 
   return `${serverId}::${normalizeCatalogEngine(engine)}`;
 }
 
+export const SERVER_ALIASES_STORAGE_KEY = 'agentsec.desktop.server_aliases';
+
+export function loadServerAliases(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(SERVER_ALIASES_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const result: Record<string, string> = {};
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof v === 'string' && v.trim()) {
+          result[k] = v.trim();
+        }
+      }
+      return result;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return {};
+}
+
+export function saveServerAliases(aliases: Record<string, string>): void {
+  try {
+    localStorage.setItem(SERVER_ALIASES_STORAGE_KEY, JSON.stringify(aliases));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getDefaultServerName(profile: ServerProfile): string {
+  if (profile.kind === 'local') {
+    return 'Local Daemon';
+  }
+  if (profile.kind === 'demo') {
+    const demo = DEMO_SERVER_PROFILES.find((p) => p.id === profile.id);
+    if (demo) return demo.name;
+  }
+  if (profile.kind === 'ssh') {
+    const sshLabel = profile.ssh?.alias?.trim() || profile.ssh?.hostName?.trim();
+    if (sshLabel) return sshLabel;
+  }
+  if (profile.url?.trim()) {
+    return profile.url.trim();
+  }
+  return profile.id;
+}
+
+export function applyServerAlias(
+  profile: ServerProfile,
+  aliases?: Record<string, string>,
+): ServerProfile {
+  const map = aliases ?? loadServerAliases();
+  const alias = map[profile.id]?.trim();
+  if (alias && alias !== profile.name) {
+    return { ...profile, name: alias };
+  }
+  return profile;
+}
+
+export function formatShortServerName(name?: string): string {
+  const clean = (name || '').trim();
+  if (!clean) return '';
+  return clean.replace(/\s*\([^)]*\)\s*$/, '').trim() || clean;
+}
+
 function detectSystemTheme(): ThemeMode {
   try {
     if (
@@ -186,6 +252,7 @@ interface WorkbenchState {
   exitDemoMode: () => Promise<boolean>;
   toggleDemoMode: () => Promise<void>;
   addAndConnectServer: (profile: ServerProfile) => Promise<void>;
+  renameServer: (serverId: string, nextName: string) => Promise<void>;
   removeServer: (serverId: string) => Promise<void>;
   selectServer: (serverIdOrAll: string) => void;
   selectSession: (
@@ -409,8 +476,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     cleanupAllClients();
     const servers: Record<string, ServerRuntimeEntry> = {};
     const serverOrder: string[] = [];
+    const aliases = loadServerAliases();
 
-    for (const profile of DEMO_SERVER_PROFILES) {
+    for (const rawProfile of DEMO_SERVER_PROFILES) {
+      const profile = applyServerAlias(rawProfile, aliases);
       const adapter = new MockServerAdapter(profile.id);
       clientsRegistry.set(profile.id, adapter);
       const state = await adapter.getState();
@@ -498,8 +567,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const nextServers: Record<string, ServerRuntimeEntry> = {};
     const nextOrder: string[] = [];
     let anyConnected = false;
+    const aliases = loadServerAliases();
 
-    for (const p of profiles) {
+    for (const rawProfile of profiles) {
+      const p = applyServerAlias(rawProfile, aliases);
       try {
         const conn = await bridge.connectServer(p);
         if (!conn.connected) {
@@ -616,7 +687,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
   },
 
-  async addAndConnectServer(profile) {
+  async addAndConnectServer(rawProfile) {
+    const profile = applyServerAlias(rawProfile);
     const bridge = getDesktopBridge();
     if (get().mode === 'demo' && profile.kind !== 'demo') {
       cleanupAllClients();
@@ -717,6 +789,70 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       get().showToast(`连接 ${profile.name} 失败：${msg}`, 'error');
       throw err;
     }
+  },
+
+  async renameServer(serverId, nextName) {
+    const entry = get().servers[serverId];
+    if (!entry) return;
+
+    const trimmed = nextName.trim();
+    const aliases = loadServerAliases();
+    let resolvedName: string;
+    let restoredDefault = false;
+
+    if (!trimmed) {
+      delete aliases[serverId];
+      resolvedName = getDefaultServerName(entry.profile);
+      restoredDefault = true;
+    } else {
+      aliases[serverId] = trimmed;
+      resolvedName = trimmed;
+    }
+
+    saveServerAliases(aliases);
+
+    const updatedProfile: ServerProfile = {
+      ...entry.profile,
+      name: resolvedName,
+    };
+
+    set((state) => {
+      const cur = state.servers[serverId];
+      if (!cur) return state;
+      return {
+        servers: {
+          ...state.servers,
+          [serverId]: {
+            ...cur,
+            profile: updatedProfile,
+          },
+        },
+      };
+    });
+
+    if (previousLiveSnapshot) {
+      previousLiveSnapshot = {
+        ...previousLiveSnapshot,
+        profiles: previousLiveSnapshot.profiles.map((p) =>
+          p.id === serverId ? updatedProfile : p,
+        ),
+      };
+    }
+
+    if (updatedProfile.kind !== 'demo') {
+      try {
+        await getDesktopBridge().saveServer(updatedProfile);
+      } catch {
+        // localStorage alias is already persisted; keep UI responsive
+      }
+    }
+
+    get().showToast(
+      restoredDefault
+        ? `已恢复服务器默认名称：${resolvedName}`
+        : `已将服务器重命名为「${resolvedName}」`,
+      'success',
+    );
   },
 
   async removeServer(serverId) {

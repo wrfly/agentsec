@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -13,14 +13,37 @@ import {
   Plus,
   Repeat,
   Scale,
+  SlidersHorizontal,
   X,
 } from 'lucide-react';
 import { getDesktopBridge } from '../api/bridge';
 import {
+  formatShortServerName,
   sessionCacheKey,
   useWorkbenchStore,
 } from '../store/workbenchStore';
+import { parseNaturalReminder } from '../utils/naturalReminder';
 import { isSafeExternalHttpUrl } from '../utils/url';
+import type { SessionInspector, SessionSummary } from '../types/protocol';
+
+export function isSecretaryActiveSession(
+  activeSessionName: string,
+  sessionMeta?: SessionSummary,
+): boolean {
+  if (sessionMeta) {
+    return sessionMeta.role === 'secretary' || sessionMeta.name === 'secretary';
+  }
+  return activeSessionName === 'secretary';
+}
+
+export function hasWorkerInspectorDetails(inspector?: SessionInspector): boolean {
+  if (!inspector) return false;
+  return (
+    inspector.steps.length > 0 ||
+    inspector.children.length > 0 ||
+    inspector.leftovers.length > 0
+  );
+}
 
 function pad2(n: number): string {
   return String(n).padStart(2, '0');
@@ -83,10 +106,10 @@ export const RightInspector: React.FC = () => {
 
   const [customAnswers, setCustomAnswers] = useState<Record<string, string>>({});
   const [reminderFormOpen, setReminderFormOpen] = useState(false);
-  const [remWhen, setRemWhen] = useState('');
-  const [remTarget, setRemTarget] = useState('secretary');
-  const [remEvery, setRemEvery] = useState('');
-  const [remText, setRemText] = useState('');
+  const [remInput, setRemInput] = useState('');
+  const [remShowOverride, setRemShowOverride] = useState(false);
+  const [remTargetOverride, setRemTargetOverride] = useState('');
+  const [remEveryOverride, setRemEveryOverride] = useState('');
   const [remError, setRemError] = useState('');
   const [remSubmitting, setRemSubmitting] = useState(false);
 
@@ -98,7 +121,7 @@ export const RightInspector: React.FC = () => {
       .filter((d) => d.status === 'pending')
       .map((item) => ({
         serverId: sid,
-        serverName: servers[sid]?.profile.name.split(' ')[0] || sid,
+        serverName: formatShortServerName(servers[sid]?.profile.name) || sid,
         item,
       })),
   );
@@ -108,7 +131,7 @@ export const RightInspector: React.FC = () => {
       .filter((t) => t.status === 'open')
       .map((item) => ({
         serverId: sid,
-        serverName: servers[sid]?.profile.name.split(' ')[0] || sid,
+        serverName: formatShortServerName(servers[sid]?.profile.name) || sid,
         item,
       })),
   );
@@ -116,7 +139,7 @@ export const RightInspector: React.FC = () => {
   const reminders = visibleServerIds.flatMap((sid) =>
     (servers[sid]?.state?.reminders ?? []).map((item) => ({
       serverId: sid,
-      serverName: servers[sid]?.profile.name.split(' ')[0] || sid,
+      serverName: formatShortServerName(servers[sid]?.profile.name) || sid,
       item,
     })),
   );
@@ -127,24 +150,66 @@ export const RightInspector: React.FC = () => {
     (s) => s.name === activeSessionName,
   );
   const inspector = inspectorCache[sessionCacheKey(selectedServerId, activeSessionName)];
+  const isSecretaryWindow = isSecretaryActiveSession(
+    activeSessionName,
+    activeSessionMeta,
+  );
+  const hasWorkerDetails = hasWorkerInspectorDetails(inspector);
 
   const targetServerId =
     activeServerId === 'all' ? selectedServerId || serverOrder[0] || '' : activeServerId;
-  const targetSessions = Array.from(
-    new Set([
-      'secretary',
-      ...(servers[targetServerId]?.state?.sessions ?? []).map((s) => s.name),
-    ]),
+  const targetSessions = useMemo(
+    () =>
+      Array.from(
+        new Set([
+          'secretary',
+          ...(servers[targetServerId]?.state?.sessions ?? []).map((s) => s.name),
+        ]),
+      ),
+    [servers, targetServerId],
+  );
+
+  const parsedReminder = useMemo(() => {
+    if (!remInput.trim()) return null;
+    return parseNaturalReminder(remInput, {
+      knownSessions: targetSessions,
+      defaultTarget: 'secretary',
+    });
+  }, [remInput, targetSessions]);
+
+  const effectiveTarget = parsedReminder?.ok
+    ? remTargetOverride.trim() || parsedReminder.target
+    : remTargetOverride.trim() || 'secretary';
+
+  const effectiveEvery = parsedReminder?.ok
+    ? remEveryOverride.trim() || parsedReminder.every || ''
+    : remEveryOverride.trim();
+
+  const effectiveEveryValid =
+    !effectiveEvery || /^\d+[mhd]$/.test(effectiveEvery);
+
+  const effectivePreview = useMemo(() => {
+    if (!parsedReminder?.ok) return '';
+    const repeatLabel = remEveryOverride.trim()
+      ? effectiveEveryValid
+        ? formatEveryBadge(remEveryOverride.trim())
+        : `周期无效 (${remEveryOverride.trim()})`
+      : parsedReminder.repeatDisplay;
+    return `解析结果：${parsedReminder.timeDisplay} · ${repeatLabel} · 提醒 ${effectiveTarget}：${parsedReminder.text}`;
+  }, [parsedReminder, remEveryOverride, effectiveEveryValid, effectiveTarget]);
+
+  const canSubmitReminder = Boolean(
+    parsedReminder?.ok && effectiveEveryValid && !remSubmitting,
   );
 
   const handleCreateReminder = async (e: React.FormEvent) => {
     e.preventDefault();
-    const when = remWhen.trim();
-    const target = remTarget.trim() || 'secretary';
-    const text = remText.trim();
-    const every = remEvery.trim();
-    if (!when || !text) {
-      setRemError('请填写触发时间与提醒内容');
+    if (!parsedReminder || !parsedReminder.ok) {
+      setRemError(parsedReminder?.reason || '请输入自然语言提醒描述');
+      return;
+    }
+    if (!effectiveEveryValid) {
+      setRemError('重复周期格式无效，请使用如 30m、12h、1d、7d');
       return;
     }
     if (!targetServerId) {
@@ -155,15 +220,15 @@ export const RightInspector: React.FC = () => {
     setRemSubmitting(true);
     try {
       await createReminder(targetServerId, {
-        when,
-        target,
-        text,
-        ...(every ? { every } : {}),
+        when: parsedReminder.when,
+        target: effectiveTarget,
+        text: parsedReminder.text,
+        ...(effectiveEvery ? { every: effectiveEvery } : {}),
       });
-      setRemWhen('');
-      setRemTarget('secretary');
-      setRemEvery('');
-      setRemText('');
+      setRemInput('');
+      setRemTargetOverride('');
+      setRemEveryOverride('');
+      setRemShowOverride(false);
       setReminderFormOpen(false);
     } catch (err) {
       setRemError(err instanceof Error ? err.message : String(err));
@@ -187,92 +252,101 @@ export const RightInspector: React.FC = () => {
     }
   };
 
+  if (!isSecretaryWindow && !hasWorkerDetails) {
+    return null;
+  }
+
   return (
-    <aside className="right-inspector" aria-label="秘书与下钻工作台">
-      {/* Decision Queue */}
-      <section className="inspector-section">
-        <div className="inspector-heading">
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-            <Scale size={13} style={{ color: 'var(--amber)' }} />
-            <span>决策队列</span>
-          </span>
-          <span className={decisions.length > 0 ? 'tag warn' : 'tag'}>
-            {decisions.length}
-          </span>
-        </div>
-
-        {decisions.length === 0 ? (
-          <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-            暂无待拍板决策。
+    <aside
+      className="right-inspector"
+      aria-label={isSecretaryWindow ? '秘书与下钻工作台' : 'Worker 检查器'}
+    >
+      {/* Decision Queue (Secretary only) */}
+      {isSecretaryWindow && (
+        <section className="inspector-section">
+          <div className="inspector-heading">
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+              <Scale size={13} style={{ color: 'var(--amber)' }} />
+              <span>决策队列</span>
+            </span>
+            <span className={decisions.length > 0 ? 'tag warn' : 'tag'}>
+              {decisions.length}
+            </span>
           </div>
-        ) : (
-          decisions.map(({ serverId, serverName, item }) => {
-            const key = `${serverId}::${item.number}`;
-            return (
-              <div key={key} className="decision-card">
-                <div className="sidebar-title-row" style={{ fontSize: 11.5 }}>
-                  <span className="mono" style={{ fontWeight: 700, color: 'var(--amber)' }}>
-                    #{item.number}
-                  </span>
-                  <div style={{ display: 'inline-flex', gap: 4 }}>
-                    {item.worker && <span className="tag">{item.worker}</span>}
-                    {activeServerId === 'all' && <span className="tag">{serverName}</span>}
+
+          {decisions.length === 0 ? (
+            <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+              暂无待拍板决策。
+            </div>
+          ) : (
+            decisions.map(({ serverId, serverName, item }) => {
+              const key = `${serverId}::${item.number}`;
+              return (
+                <div key={key} className="decision-card">
+                  <div className="sidebar-title-row" style={{ fontSize: 11.5 }}>
+                    <span className="mono" style={{ fontWeight: 700, color: 'var(--amber)' }}>
+                      #{item.number}
+                    </span>
+                    <div style={{ display: 'inline-flex', gap: 4 }}>
+                      {item.worker && <span className="tag">{item.worker}</span>}
+                      {activeServerId === 'all' && <span className="tag">{serverName}</span>}
+                    </div>
                   </div>
-                </div>
 
-                <div style={{ fontSize: 12.5, fontWeight: 600 }}>{item.question}</div>
+                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>{item.question}</div>
 
-                {item.options.length > 0 && (
-                  <div className="decision-options">
-                    {item.options.map((opt) => (
-                      <button
-                        key={opt.label}
-                        type="button"
-                        className={`decision-opt-btn ${opt.recommended ? 'recommended' : ''}`}
-                        onClick={() =>
-                          void decideQueueItem(
-                            serverId,
-                            item.number,
-                            `${opt.label}. ${opt.description}`,
-                          ).catch(() => {})
-                        }
-                      >
-                        <strong>{opt.label}.</strong> {opt.description}
-                      </button>
-                    ))}
-                  </div>
-                )}
+                  {item.options.length > 0 && (
+                    <div className="decision-options">
+                      {item.options.map((opt) => (
+                        <button
+                          key={opt.label}
+                          type="button"
+                          className={`decision-opt-btn ${opt.recommended ? 'recommended' : ''}`}
+                          onClick={() =>
+                            void decideQueueItem(
+                              serverId,
+                              item.number,
+                              `${opt.label}. ${opt.description}`,
+                            ).catch(() => {})
+                          }
+                        >
+                          <strong>{opt.label}.</strong> {opt.description}
+                        </button>
+                      ))}
+                    </div>
+                  )}
 
-                <div style={{ display: 'flex', gap: 5 }}>
-                  <input
-                    className="input"
-                    style={{ fontSize: 12, padding: '4px 7px' }}
-                    placeholder="自定义决策意见..."
-                    value={customAnswers[key] || ''}
-                    onChange={(e) =>
-                      setCustomAnswers((prev) => ({ ...prev, [key]: e.target.value }))
-                    }
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        void handleCustomDecide(serverId, item.number, key).catch(() => {});
+                  <div style={{ display: 'flex', gap: 5 }}>
+                    <input
+                      className="input"
+                      style={{ fontSize: 12, padding: '4px 7px' }}
+                      placeholder="自定义决策意见..."
+                      value={customAnswers[key] || ''}
+                      onChange={(e) =>
+                        setCustomAnswers((prev) => ({ ...prev, [key]: e.target.value }))
                       }
-                    }}
-                  />
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-primary"
-                    onClick={() =>
-                      void handleCustomDecide(serverId, item.number, key).catch(() => {})
-                    }
-                  >
-                    拍板
-                  </button>
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          void handleCustomDecide(serverId, item.number, key).catch(() => {});
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      onClick={() =>
+                        void handleCustomDecide(serverId, item.number, key).catch(() => {})
+                      }
+                    >
+                      拍板
+                    </button>
+                  </div>
                 </div>
-              </div>
-            );
-          })
-        )}
-      </section>
+              );
+            })
+          )}
+        </section>
+      )}
 
       {/* Dive into Workers: Steps & Sub-Worker Tree */}
       {inspector && (
@@ -400,72 +474,75 @@ export const RightInspector: React.FC = () => {
         </section>
       )}
 
-      {/* To-Do Notices */}
-      <section className="inspector-section">
-        <div className="inspector-heading">
-          <span>待办事项</span>
-          <span className="tag">{todos.length}</span>
-        </div>
-
-        {todos.length === 0 ? (
-          <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-            所有待办均已完成。
+      {/* To-Do Notices (Secretary only) */}
+      {isSecretaryWindow && (
+        <section className="inspector-section">
+          <div className="inspector-heading">
+            <span>待办事项</span>
+            <span className="tag">{todos.length}</span>
           </div>
-        ) : (
-          todos.map(({ serverId, item }) => (
-            <div
-              key={`${serverId}::${item.number}`}
-              style={{
-                display: 'flex',
-                alignItems: 'flex-start',
-                justifyContent: 'space-between',
-                gap: 8,
-                fontSize: 12.2,
-                padding: '4px 0',
-                borderBottom: '1px solid var(--border-subtle)',
-              }}
-            >
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-                <span>
-                  <strong className="mono" style={{ color: 'var(--text-muted)', marginRight: 4 }}>
-                    #{item.number}
-                  </strong>
-                  {item.text}
-                </span>
-                {isSafeExternalHttpUrl(item.url) && (
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm"
-                    style={{ alignSelf: 'flex-start', padding: '1px 4px', color: 'var(--accent)' }}
-                    onClick={() => {
-                      if (item.url && isSafeExternalHttpUrl(item.url)) {
-                        void getDesktopBridge()
-                          .openExternal(item.url.trim())
-                          .catch(() => {});
-                      }
-                    }}
-                  >
-                    <ExternalLink size={11} />
-                    <span>打开外链</span>
-                  </button>
-                )}
-              </div>
 
-              <button
-                type="button"
-                className="btn btn-sm"
-                aria-label={`完成待办 #${item.number}`}
-                onClick={() => void completeNotice(serverId, item.number).catch(() => {})}
-              >
-                <Check size={12} />
-              </button>
+          {todos.length === 0 ? (
+            <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+              所有待办均已完成。
             </div>
-          ))
-        )}
-      </section>
+          ) : (
+            todos.map(({ serverId, item }) => (
+              <div
+                key={`${serverId}::${item.number}`}
+                style={{
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  fontSize: 12.2,
+                  padding: '4px 0',
+                  borderBottom: '1px solid var(--border-subtle)',
+                }}
+              >
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                  <span>
+                    <strong className="mono" style={{ color: 'var(--text-muted)', marginRight: 4 }}>
+                      #{item.number}
+                    </strong>
+                    {item.text}
+                  </span>
+                  {isSafeExternalHttpUrl(item.url) && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      style={{ alignSelf: 'flex-start', padding: '1px 4px', color: 'var(--accent)' }}
+                      onClick={() => {
+                        if (item.url && isSafeExternalHttpUrl(item.url)) {
+                          void getDesktopBridge()
+                            .openExternal(item.url.trim())
+                            .catch(() => {});
+                        }
+                      }}
+                    >
+                      <ExternalLink size={11} />
+                      <span>打开外链</span>
+                    </button>
+                  )}
+                </div>
 
-      {/* Scheduled Reminders */}
-      <section className="inspector-section" aria-label="定时任务">
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  aria-label={`完成待办 #${item.number}`}
+                  onClick={() => void completeNotice(serverId, item.number).catch(() => {})}
+                >
+                  <Check size={12} />
+                </button>
+              </div>
+            ))
+          )}
+        </section>
+      )}
+
+      {/* Scheduled Reminders (Secretary only) */}
+      {isSecretaryWindow && (
+        <section className="inspector-section" aria-label="定时任务">
         <div className="inspector-heading">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
             <Clock size={13} style={{ color: 'var(--accent)' }} />
@@ -488,73 +565,106 @@ export const RightInspector: React.FC = () => {
 
         {reminderFormOpen && (
           <form className="reminder-form" onSubmit={(e) => void handleCreateReminder(e)}>
-            <div className="reminder-form-row">
-              <input
-                className="input"
-                style={{ fontSize: 12, padding: '4px 7px' }}
-                aria-label="触发时间"
-                placeholder="+30m / 17:00"
-                value={remWhen}
-                onChange={(e) => setRemWhen(e.target.value)}
-              />
-              <input
-                className="input"
-                style={{ fontSize: 12, padding: '4px 7px' }}
-                aria-label="重复周期"
-                placeholder="周期（可选 如 1d）"
-                value={remEvery}
-                onChange={(e) => setRemEvery(e.target.value)}
-              />
-            </div>
-
-            <div>
-              <input
-                className="input"
-                style={{ fontSize: 12, padding: '4px 7px' }}
-                list="reminder-target-sessions"
-                aria-label="目标会话"
-                placeholder="目标会话（如 secretary）"
-                value={remTarget}
-                onChange={(e) => setRemTarget(e.target.value)}
-              />
-              <datalist id="reminder-target-sessions">
-                {targetSessions.map((sname) => (
-                  <option key={sname} value={sname} />
-                ))}
-              </datalist>
-            </div>
-
             <input
               className="input"
-              style={{ fontSize: 12, padding: '4px 7px' }}
-              aria-label="提醒内容"
-              placeholder="提醒内容..."
-              value={remText}
-              onChange={(e) => setRemText(e.target.value)}
+              style={{ fontSize: 12, padding: '6px 8px' }}
+              aria-label="自然语言提醒"
+              placeholder="如：明早9点半提醒我给支付宝打电话 / 30分钟后喝水"
+              value={remInput}
+              onChange={(e) => {
+                setRemInput(e.target.value);
+                if (remError) setRemError('');
+              }}
+              autoFocus
             />
+
+            {!remInput.trim() ? (
+              <div className="reminder-parse-hint">
+                支持自然语言：「30分钟后提醒我喝水」「每天下午5点看报表」「下周一10点叫 auth 跑回归」或简写「+30m / 17:00」
+              </div>
+            ) : parsedReminder?.ok ? (
+              <div
+                className="reminder-parse-preview ok"
+                data-testid="reminder-parse-preview"
+              >
+                {effectivePreview}
+              </div>
+            ) : (
+              <div
+                className="reminder-parse-preview error"
+                data-testid="reminder-parse-error"
+              >
+                <div>{parsedReminder?.reason}</div>
+                <div className="reminder-parse-examples">
+                  示例：「30分钟后提醒我喝水」「明早9点半给支付宝打电话」「每天下午5点看报表」
+                </div>
+              </div>
+            )}
+
+            {remShowOverride && (
+              <div className="reminder-form-row">
+                <div>
+                  <input
+                    className="input"
+                    style={{ fontSize: 11.5, padding: '4px 7px' }}
+                    list="reminder-target-sessions"
+                    aria-label="目标会话微调"
+                    placeholder={`对象（默认 ${parsedReminder?.ok ? parsedReminder.target : 'secretary'}）`}
+                    value={remTargetOverride}
+                    onChange={(e) => setRemTargetOverride(e.target.value)}
+                  />
+                  <datalist id="reminder-target-sessions">
+                    {targetSessions.map((sname) => (
+                      <option key={sname} value={sname} />
+                    ))}
+                  </datalist>
+                </div>
+                <input
+                  className="input"
+                  style={{ fontSize: 11.5, padding: '4px 7px' }}
+                  aria-label="重复周期微调"
+                  placeholder="周期覆盖（如 1d / 12h）"
+                  value={remEveryOverride}
+                  onChange={(e) => setRemEveryOverride(e.target.value)}
+                />
+              </div>
+            )}
 
             {remError && (
               <div style={{ fontSize: 11.5, color: 'var(--red)' }}>{remError}</div>
             )}
 
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+            <div className="sidebar-title-row">
               <button
                 type="button"
-                className="btn btn-sm"
-                onClick={() => {
-                  setReminderFormOpen(false);
-                  setRemError('');
-                }}
+                className="btn btn-sm btn-ghost"
+                aria-expanded={remShowOverride}
+                onClick={() => setRemShowOverride((v) => !v)}
+                style={{ padding: '2px 5px', fontSize: 11 }}
               >
-                取消
+                <SlidersHorizontal size={11} />
+                <span>{remShowOverride ? '收起微调' : '微调对象/周期'}</span>
               </button>
-              <button
-                type="submit"
-                className="btn btn-sm btn-primary"
-                disabled={remSubmitting}
-              >
-                {remSubmitting ? '创建中...' : '创建提醒'}
-              </button>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => {
+                    setReminderFormOpen(false);
+                    setRemError('');
+                  }}
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  className="btn btn-sm btn-primary"
+                  disabled={!canSubmitReminder}
+                >
+                  {remSubmitting ? '创建中...' : '创建提醒'}
+                </button>
+              </div>
             </div>
           </form>
         )}
@@ -598,10 +708,11 @@ export const RightInspector: React.FC = () => {
             ))}
           </div>
         )}
-      </section>
+        </section>
+      )}
 
-      {/* Cost & agy 5h/7d Quota */}
-      {cost && (
+      {/* Cost & agy 5h/7d Quota (Secretary only) */}
+      {isSecretaryWindow && cost && (
         <section className="inspector-section">
           <div className="inspector-heading">
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>

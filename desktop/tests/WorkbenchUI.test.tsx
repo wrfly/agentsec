@@ -149,13 +149,20 @@ describe('AgentSec Desktop Workbench UI', () => {
     // Legacy single-line duplicate summary in Cost card is removed
     expect(screen.queryByText(/下次定时：/)).not.toBeInTheDocument();
 
-    // Expand "+ 新建提醒" collapsible form and create a reminder
+    // Expand "+ 新建提醒" collapsible natural-language form and create a reminder
     fireEvent.click(screen.getByRole('button', { name: '新建提醒' }));
-    fireEvent.change(screen.getByLabelText('触发时间'), { target: { value: '+30m' } });
-    fireEvent.change(screen.getByLabelText('重复周期'), { target: { value: '12h' } });
-    fireEvent.change(screen.getByLabelText('目标会话'), { target: { value: 'as-tmux-core' } });
-    fireEvent.change(screen.getByLabelText('提醒内容'), { target: { value: '核对回归测试日志' } });
-    fireEvent.click(screen.getByRole('button', { name: '创建提醒' }));
+    const nlInput = screen.getByLabelText('自然语言提醒');
+    const createBtn = screen.getByRole('button', { name: '创建提醒' });
+    expect(createBtn).toBeDisabled();
+
+    fireEvent.change(nlInput, {
+      target: { value: '+30m every 12h as-tmux-core 核对回归测试日志' },
+    });
+    expect(screen.getByTestId('reminder-parse-preview')).toHaveTextContent(
+      /解析结果：30分钟后.*每 12 小时.*提醒 as-tmux-core：核对回归测试日志/,
+    );
+    expect(createBtn).toBeEnabled();
+    fireEvent.click(createBtn);
 
     await waitFor(() => {
       expect(screen.getByText('r149')).toBeInTheDocument();
@@ -164,7 +171,7 @@ describe('AgentSec Desktop Workbench UI', () => {
     expect(screen.getByText('核对回归测试日志')).toBeInTheDocument();
 
     // Form collapses automatically after creation
-    expect(screen.queryByLabelText('触发时间')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('自然语言提醒')).not.toBeInTheDocument();
 
     // One-click cancel removes r147 from the list
     fireEvent.click(screen.getByRole('button', { name: '取消定时任务 r147' }));

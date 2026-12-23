@@ -15,6 +15,10 @@ import {
   Loader2,
   MessageSquare,
   MoreVertical,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
   PauseCircle,
   PlayCircle,
   RefreshCw,
@@ -25,6 +29,7 @@ import {
 } from 'lucide-react';
 import { getDesktopBridge } from '../api/bridge';
 import {
+  formatShortServerName,
   modelCatalogCacheKey,
   normalizeCatalogEngine,
   sessionCacheKey,
@@ -39,6 +44,10 @@ import { ComposerBar } from './ComposerBar';
 import { GitDiffView } from './GitDiffView';
 import { PermissionBanner } from './PermissionBanner';
 import { ReportView } from './ReportView';
+import {
+  hasWorkerInspectorDetails,
+  isSecretaryActiveSession,
+} from './RightInspector';
 import { ReviewDraftTray } from './ReviewDraftTray';
 import { StreamView } from './StreamView';
 import { TerminalDrawer } from './TerminalDrawer';
@@ -117,6 +126,8 @@ export const MainWorkspace: React.FC = () => {
     terminalMode,
     themePreference,
     outlineOpen,
+    leftSidebarOpen,
+    rightInspectorOpen,
     focusOnly,
     modelPickerOpen,
     turnsCache,
@@ -128,6 +139,8 @@ export const MainWorkspace: React.FC = () => {
     setViewTab,
     setTerminalMode,
     toggleTerminalDrawer,
+    toggleLeftSidebar,
+    toggleRightInspector,
     setThemePreference,
     toggleOutline,
     toggleFocusOnly,
@@ -202,9 +215,12 @@ export const MainWorkspace: React.FC = () => {
   const tui = turnsResp?.tui_state;
 
   const isDrilledIn = navStack.length > 1;
+  const canShowRightInspector =
+    isSecretaryActiveSession(activeSessionName, sessionMeta) ||
+    hasWorkerInspectorDetails(inspector);
   const serverLabel =
+    formatShortServerName(serverEntry?.profile.name) ||
     serverEntry?.state?.server.ssh_host_label ||
-    serverEntry?.profile.name.split(' ')[0] ||
     selectedServerId;
 
   const sshAttachCmd =
@@ -308,6 +324,25 @@ export const MainWorkspace: React.FC = () => {
         onDoubleClick={(e) => handleTitlebarDoubleClick(e)}
       >
         <div className="topbar-left">
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost icon-only-btn"
+            aria-label={leftSidebarOpen ? '收起左侧会话栏' : '展开左侧会话栏'}
+            aria-pressed={leftSidebarOpen}
+            title={
+              leftSidebarOpen
+                ? '收起左侧会话栏 (Ctrl/⌘ + B)'
+                : '展开左侧会话栏 (Ctrl/⌘ + B)'
+            }
+            onClick={toggleLeftSidebar}
+          >
+            {leftSidebarOpen ? (
+              <PanelLeftClose size={14} />
+            ) : (
+              <PanelLeftOpen size={14} />
+            )}
+          </button>
+
           {isDrilledIn && (
             <button
               type="button"
@@ -548,6 +583,27 @@ export const MainWorkspace: React.FC = () => {
           >
             <Terminal size={14} />
           </button>
+
+          {canShowRightInspector && (
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost icon-only-btn"
+              aria-label={rightInspectorOpen ? '收起右侧信息栏' : '展开右侧信息栏'}
+              aria-pressed={rightInspectorOpen}
+              title={
+                rightInspectorOpen
+                  ? '收起右侧信息栏 (Ctrl/⌘ + Shift + B)'
+                  : '展开右侧信息栏 (Ctrl/⌘ + Shift + B)'
+              }
+              onClick={toggleRightInspector}
+            >
+              {rightInspectorOpen ? (
+                <PanelRightClose size={14} />
+              ) : (
+                <PanelRightOpen size={14} />
+              )}
+            </button>
+          )}
 
           {/* Chrome-style single compact "⋮" session action menu */}
           <div
