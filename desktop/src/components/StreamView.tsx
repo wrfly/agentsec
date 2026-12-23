@@ -35,6 +35,7 @@ import {
 
 const NEAR_BOTTOM_THRESHOLD_PX = 96;
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif)$/i;
+const RASTER_DATA_IMAGE_RE = /^data:image\/(?:png|jpe?g|webp|gif);/i;
 const BARE_TIME_RE = /^\d{1,2}:\d{2}(?::\d{2})?$/;
 const ATT_HEADER_RE = /^\s*(?:附图[：:]|\[Attachments\])\s*$/i;
 const ATT_BULLET_RE = /^\s*[-*]\s+(?:`([^`\n]+)`|(\S+))\s*$/;
@@ -97,7 +98,7 @@ export function formatTurnLocalTime(
 function isLocalOrDataImageRef(candidate: string): boolean {
   const s = candidate.trim();
   if (!s) return false;
-  if (/^data:image\//i.test(s)) return true;
+  if (RASTER_DATA_IMAGE_RE.test(s)) return true;
   if ((s.startsWith('/') || s.startsWith('~/')) && IMAGE_EXT_RE.test(s)) {
     return true;
   }
@@ -236,7 +237,8 @@ const ChatImageThumb: React.FC<{
   const filename = getFileBasename(imagePath);
 
   const previewSrc = useMemo(() => {
-    if (/^(?:data:image\/|blob:)/i.test(imagePath)) return imagePath;
+    if (RASTER_DATA_IMAGE_RE.test(imagePath) || /^blob:/i.test(imagePath)) return imagePath;
+    if (/^data:/i.test(imagePath)) return '';
     const cached = getCachedAttachmentPreview(imagePath);
     if (cached) return cached;
     const client = getDaemonClient(serverId);

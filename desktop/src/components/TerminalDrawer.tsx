@@ -56,6 +56,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   const { setTerminalMode } = useWorkbenchStore();
   const mountRef = useRef<HTMLDivElement>(null);
   const fitRef = useRef<(() => void) | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
   // Default to standard Canvas/DOM renderer to prevent Wayland/GPU WebGL2 black-screen quads;
   // allow 1-click opt-in toggle to WebGL2 in header.
   const [preferWebgl, setPreferWebgl] = useState(false);
@@ -230,9 +231,18 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
     return () => clearTimeout(timer);
   }, [mode, drawerHeight, triggerFit]);
 
+  // Clean up any active window resize-drag listeners on unmount
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
+
   const handleResizeMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     if (mode !== 'bottom') return;
     e.preventDefault();
+    dragCleanupRef.current?.();
     const startY = e.clientY;
     const startH = drawerHeight;
 
@@ -246,12 +256,20 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
       }
     };
 
-    const onMouseUp = () => {
+    const cleanupDrag = () => {
       window.removeEventListener('mousemove', onMouseMove);
       window.removeEventListener('mouseup', onMouseUp);
+      if (dragCleanupRef.current === cleanupDrag) {
+        dragCleanupRef.current = null;
+      }
+    };
+
+    const onMouseUp = () => {
+      cleanupDrag();
       triggerFit();
     };
 
+    dragCleanupRef.current = cleanupDrag;
     window.addEventListener('mousemove', onMouseMove);
     window.addEventListener('mouseup', onMouseUp);
   };

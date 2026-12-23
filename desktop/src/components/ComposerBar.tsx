@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { AlertTriangle, ImagePlus, Paperclip, Send, X } from 'lucide-react';
 import { getDesktopBridge } from '../api/bridge';
 import { DaemonHttpError } from '../api/client';
@@ -20,6 +20,10 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
   const [sending, setSending] = useState(false);
   const [draftConflict, setDraftConflict] = useState(false);
+
+  useEffect(() => {
+    setDraftConflict(false);
+  }, [sessionName]);
 
   const handleSend = async (force = false) => {
     if (sending || (!text.trim() && attachments.length === 0)) return;

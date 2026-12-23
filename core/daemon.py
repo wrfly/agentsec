@@ -421,7 +421,7 @@ def _pick_agent_pane(
     for pid, wid, prole in parsed:
         if prole not in _AUXILIARY_PANE_ROLES:
             return pid, wid
-    return parsed[0][0], parsed[0][1]
+    return None, ""
 
 
 def _validate_worker_name(name: str) -> str:
@@ -2978,7 +2978,14 @@ class AgentSecDaemon:
                 parts = first.split("\t", 5)
                 if len(parts) >= 3 and parts[1].strip() == direct_pane:
                     sess_name = parts[0].strip()
-                    if not has_explicit_sess or sess_name == tmux_sess:
+                    pane_role = parts[3].strip().lower() if len(parts) > 3 else ""
+                    sess_ok = (
+                        sess_name == tmux_sess
+                        if (sock is None and not name.startswith("%"))
+                        else (not has_explicit_sess or sess_name == tmux_sess)
+                    )
+                    role_ok = name.startswith("%") or pane_role not in _AUXILIARY_PANE_ROLES
+                    if sess_ok and role_ok:
                         reordered = "\t".join(parts[1:])
                         if sock is not None or self._default_tmux_matches_home(sess_name or tmux_sess, [reordered]):
                             return direct_pane, parts[2].strip() or win_id, sock
@@ -3003,7 +3010,7 @@ class AgentSecDaemon:
             candidates.append(f"={tmux_sess}:{name}@{host_alias}")
         candidates.append(f"={tmux_sess}:{name}")
 
-        pane_fmt = "#{pane_id}\t#{window_id}\t#{@agentsec-role}\t#{pane_current_path}\t#{pane_start_command}"
+        pane_fmt = "#{session_name}\t#{pane_id}\t#{window_id}\t#{@agentsec-role}\t#{pane_current_path}\t#{pane_start_command}"
         seen_cands: set[str] = set()
         for cand in candidates:
             if not cand or cand in seen_cands:
@@ -3012,10 +3019,25 @@ class AgentSecDaemon:
             probe = _tmux_cli_run(sock, "list-panes", "-t", cand, "-F", pane_fmt, timeout=2.0)
             if probe.returncode != 0 or not probe.stdout.strip():
                 continue
-            lines = [ln for ln in probe.stdout.splitlines() if ln.strip()]
-            if sock is None and not self._default_tmux_matches_home(tmux_sess, lines):
+            filtered_lines: list[str] = []
+            for raw_ln in probe.stdout.splitlines():
+                ln = raw_ln.strip()
+                if not ln:
+                    continue
+                if "\t" in ln:
+                    lparts = ln.split("\t", 5)
+                    if not lparts[0].strip().startswith("%"):
+                        cand_sess = lparts[0].strip()
+                        if (sock is None or has_explicit_sess) and cand_sess != tmux_sess:
+                            continue
+                        filtered_lines.append("\t".join(lparts[1:]))
+                        continue
+                filtered_lines.append(ln)
+            if not filtered_lines:
                 continue
-            pid, wid = _pick_agent_pane(lines, role_hint=role_hint, fallback_win_id=win_id)
+            if sock is None and not self._default_tmux_matches_home(tmux_sess, filtered_lines):
+                continue
+            pid, wid = _pick_agent_pane(filtered_lines, role_hint=role_hint, fallback_win_id=win_id)
             if pid:
                 return pid, wid, sock
         return None, "", sock
@@ -3462,6 +3484,46 @@ class AgentSecDaemon:
                         conn.close()
         return ev
 
+    def _has_active_agy_watch(
+        self,
+        session_name: str,
+        meta: Optional[Mapping[str, Any]] = None,
+    ) -> bool:
+        """Return True iff an active `agentsec watch` process holds `events-watch.lock` for
+        `session_name` (matching the active conversation ID when recorded)."""
+        ev_home = self.home if session_name == "secretary" else (self.home / "workers" / session_name)
+        lock_path = ev_home / "events-watch.lock"
+        if not lock_path.exists():
+            return False
+        try:
+            with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+                try:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    want_conv = str(
+                        (meta or {}).get("agy_conv_id")
+                        or (meta or {}).get("session")
+                        or ""
+                    ).strip()
+                    if want_conv:
+                        with contextlib.suppress(OSError, ValueError, TypeError):
+                            lock_fh.seek(0)
+                            raw = lock_fh.read().strip()
+                            if raw:
+                                lmeta = json.loads(raw)
+                                if isinstance(lmeta, dict):
+                                    holder_conv = str(
+                                        lmeta.get("conv") or lmeta.get("conversation_id") or ""
+                                    ).strip()
+                                    if holder_conv and holder_conv != want_conv:
+                                        return False
+                    return True
+                with contextlib.suppress(OSError):
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            return False
+        return False
+
     def _deliver_text(
         self,
         session_name: str,
@@ -3502,7 +3564,12 @@ class AgentSecDaemon:
                     check_draft_fn=None if force else _check_draft,
                 )
                 if not res.get("ok"):
-                    if res.get("reason") == "user_draft_present" and engine == "agy" and not force:
+                    if (
+                        res.get("reason") == "user_draft_present"
+                        and engine == "agy"
+                        and not force
+                        and self._has_active_agy_watch(safe_name, meta)
+                    ):
                         ev = self._enqueue_watch_event(safe_name, text, source=source, kind=kind, meta=meta)
                         return {"ok": True, "via": "watch_queue", "session": safe_name, "event": ev}
                     return {
@@ -3521,7 +3588,7 @@ class AgentSecDaemon:
                     if cap.returncode == 0:
                         proj = self.tui_projector.project(cap.stdout, engine=engine)
                         if isinstance(proj, dict) and proj.get("has_user_draft"):
-                            if engine == "agy":
+                            if engine == "agy" and self._has_active_agy_watch(safe_name, meta):
                                 ev = self._enqueue_watch_event(safe_name, text, source=source, kind=kind, meta=meta)
                                 return {"ok": True, "via": "watch_queue", "session": safe_name, "event": ev}
                             return {
@@ -5406,13 +5473,23 @@ class AgentSecDaemon:
                 with daemon._ws_lock:
                     daemon._pty_clients.append(ws)
 
+                remote_target = ""
+                if rhost_pair is not None:
+                    remote_target = rhost_pair[1]
+                    with contextlib.suppress(Exception):
+                        resolved = rhost_pair[0].resolve_worker_pane(rhost_pair[1], timeout=4.0)
+                        if resolved:
+                            remote_target = resolved
+
                 def _capture_live_snap() -> str:
                     if cli_pane:
                         cap = _tmux_cli_run(cli_sock, "capture-pane", "-p", "-e", "-t", cli_pane, timeout=3.0)
                         return cap.stdout if cap.returncode == 0 else ""
                     if rhost_pair is not None:
                         with contextlib.suppress(Exception):
-                            return rhost_pair[0]._tmux("capture-pane", "-p", "-e", "-t", rhost_pair[1], check=False, timeout=4.0)
+                            return rhost_pair[0]._remote_tmux(
+                                "capture-pane", "-p", "-e", "-t", remote_target, check=False, timeout=4.0
+                            )
                     return ""
 
                 def _forward_live_input(data_str: str) -> None:
@@ -5421,18 +5498,18 @@ class AgentSecDaemon:
                     if cli_pane:
                         daemon._send_cli_tmux_pty_input(cli_sock, cli_pane, data_str)
                     elif rhost_pair is not None:
-                        rhost, rwin = rhost_pair
+                        rhost, _ = rhost_pair
                         with contextlib.suppress(Exception):
                             if data_str in ("\r", "\n"):
-                                rhost.send_key(rwin, "Enter")
+                                rhost.send_key(remote_target, "Enter")
                             elif data_str == "\x1b":
-                                rhost.send_key(rwin, "Escape")
+                                rhost.send_key(remote_target, "Escape")
                             elif data_str == "\x03":
-                                rhost.send_key(rwin, "C-c")
+                                rhost.send_key(remote_target, "C-c")
                             else:
                                 sub = data_str.endswith(("\r", "\n"))
                                 body_s = data_str.rstrip("\r\n") if sub else data_str
-                                rhost.send_input(rwin, body_s, bracketed_paste=True, submit=sub, submit_delay=0.05)
+                                rhost.send_input(remote_target, body_s, bracketed_paste=True, submit=sub, submit_delay=0.05)
 
                 try:
                     last_snap = _capture_live_snap()
@@ -5440,7 +5517,7 @@ class AgentSecDaemon:
                         "type": "snapshot",
                         "session": {
                             "name": session_ref,
-                            "pane_id": cli_pane or (rhost_pair[1] if rhost_pair else ""),
+                            "pane_id": cli_pane or remote_target,
                             "window_id": cli_win or (rhost_pair[1] if rhost_pair else ""),
                         },
                         "data": last_snap,
@@ -5472,7 +5549,7 @@ class AgentSecDaemon:
                                                 _tmux_cli_run(cli_sock, "send-keys", "-t", cli_pane, k, timeout=3.0)
                                             elif rhost_pair is not None:
                                                 with contextlib.suppress(Exception):
-                                                    rhost_pair[0].send_key(rhost_pair[1], k)
+                                                    rhost_pair[0].send_key(remote_target, k)
                                             next_poll = 0.0
                         if time.monotonic() >= next_poll:
                             cur_snap = _capture_live_snap()

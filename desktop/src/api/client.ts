@@ -286,7 +286,8 @@ export class HttpDaemonClient implements DaemonClient {
   getImagePreviewUrl(filePath: string): string {
     const clean = String(filePath || '').trim();
     if (!clean) return '';
-    if (/^(?:data:image\/|blob:)/i.test(clean)) return clean;
+    if (/^(?:data:image\/(?:png|jpe?g|webp|gif);|blob:)/i.test(clean)) return clean;
+    if (/^data:/i.test(clean)) return '';
     const qs = new URLSearchParams({ path: clean });
     if (this.token) {
       qs.set('token', this.token);

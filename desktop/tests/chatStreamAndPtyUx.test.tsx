@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import {
   DaemonHttpError,
+  HttpDaemonClient,
   formatPtySnapshotChunk,
   type DaemonClient,
 } from '../src/api/client';
@@ -112,6 +113,21 @@ describe('Secretary Chat Persistence, Local Time, Image Lightbox, 3-Role Bubbles
     ]);
     expect(parsedMixed.cleanMarkdown).toContain('spec.pdf');
     expect(parsedMixed.cleanMarkdown).not.toContain('shot.webp');
+
+    // Non-raster data:image/svg+xml must be rejected in both extractor and HttpDaemonClient
+    const svgMd =
+      '附图：\n- `data:image/svg+xml;utf8,<svg onload=alert(1)></svg>`\n- `data:image/png;base64,iVBORw0KGgo=`';
+    const parsedSvg = extractBlockImages(svgMd);
+    expect(parsedSvg.imagePaths).toEqual(['data:image/png;base64,iVBORw0KGgo=']);
+    const httpClient = new HttpDaemonClient({
+      serverId: 's1',
+      baseUrl: 'http://127.0.0.1:17830',
+      token: 'tok',
+    });
+    expect(httpClient.getImagePreviewUrl('data:image/svg+xml;utf8,<svg/>')).toBe('');
+    expect(httpClient.getImagePreviewUrl('data:image/png;base64,iVBORw0KGgo=')).toBe(
+      'data:image/png;base64,iVBORw0KGgo=',
+    );
   });
 
   it('renders chat-style bubbles (user right, assistant left, tool group distinct), image thumbnails, lightbox & error fallback', async () => {
@@ -279,7 +295,7 @@ describe('Secretary Chat Persistence, Local Time, Image Lightbox, 3-Role Bubbles
         }
       });
 
-    render(<ComposerBar sessionName="secretary" />);
+    const { rerender } = render(<ComposerBar sessionName="secretary" />);
     const textarea = screen.getByPlaceholderText(/发消息给 secretary/) as HTMLTextAreaElement;
     fireEvent.change(textarea, { target: { value: '请汇总当前进展' } });
     fireEvent.click(screen.getByRole('button', { name: /发送/ }));
@@ -291,7 +307,16 @@ describe('Secretary Chat Persistence, Local Time, Image Lightbox, 3-Role Bubbles
     expect(textarea.value).toBe('请汇总当前进展');
     expect(calls).toBe(1);
 
-    // Click "强制发送" -> sends with force: true and clears composer
+    // Switching sessions resets draftConflict banner
+    rerender(<ComposerBar sessionName="rv-al802" />);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    // Switch back, re-trigger conflict, and click "强制发送" -> sends with force: true and clears composer
+    rerender(<ComposerBar sessionName="secretary" />);
+    fireEvent.click(screen.getByRole('button', { name: /发送/ }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/未发送的草稿/);
+    });
     fireEvent.click(screen.getByRole('button', { name: '强制发送' }));
     await waitFor(() => {
       expect(textarea.value).toBe('');

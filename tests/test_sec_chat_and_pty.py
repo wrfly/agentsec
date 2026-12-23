@@ -3,6 +3,7 @@ and `/ws/pty/<name>` local & remote `--host` mirror streaming without `tmux_brid
 from __future__ import annotations
 
 import base64
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -224,8 +225,8 @@ class TestSecretaryChatAndPtyFixes(unittest.TestCase):
                 return subprocess.CompletedProcess(["tmux", *args], 0, out, "")
             if cmd == "list-panes":
                 out = (
-                    f"%1\t@0\tnotices\t{self.home}\tAGENTSEC_HOME={self.home} agentsec dashboard\n"
-                    f"%0\t@0\tsecretary\t{self.home}\tAGENTSEC_HOME={self.home} agentsec run\n"
+                    f"agentsec\t%1\t@0\tnotices\t{self.home}\tAGENTSEC_HOME={self.home} agentsec dashboard\n"
+                    f"agentsec\t%0\t@0\tsecretary\t{self.home}\tAGENTSEC_HOME={self.home} agentsec run\n"
                 )
                 return subprocess.CompletedProcess(["tmux", *args], 0, out, "")
             if cmd == "capture-pane":
@@ -284,15 +285,24 @@ class TestSecretaryChatAndPtyFixes(unittest.TestCase):
                 raise AssertionError(f"must never overwrite terminal draft via {cmd}")
             return subprocess.CompletedProcess(["tmux", *args], 0, "", "")
 
-        with mock.patch("core.daemon.shutil.which", return_value="/usr/bin/tmux"), mock.patch(
-            "core.daemon._tmux_cli_run", side_effect=_fake_tmux_with_draft
-        ):
-            code, sent = _http_json(
-                f"{self.base}/api/sessions/secretary/send",
-                method="POST",
-                token=self.token,
-                body={"text": "秘书永远放在最上面"},
-            )
+        # Simulate an active `agentsec watch` holding `events-watch.lock` for this conversation
+        watch_lock_path = self.home / "events-watch.lock"
+        with open(watch_lock_path, "w", encoding="utf-8") as watch_fh:
+            watch_fh.write(json.dumps({"pid": os.getpid(), "conv": self.conv_id}) + "\n")
+            watch_fh.flush()
+            fcntl.flock(watch_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                with mock.patch("core.daemon.shutil.which", return_value="/usr/bin/tmux"), mock.patch(
+                    "core.daemon._tmux_cli_run", side_effect=_fake_tmux_with_draft
+                ):
+                    code, sent = _http_json(
+                        f"{self.base}/api/sessions/secretary/send",
+                        method="POST",
+                        token=self.token,
+                        body={"text": "秘书永远放在最上面"},
+                    )
+            finally:
+                fcntl.flock(watch_fh.fileno(), fcntl.LOCK_UN)
 
         self.assertEqual(code, 200)
         self.assertTrue(sent["ok"])
@@ -345,6 +355,105 @@ class TestSecretaryChatAndPtyFixes(unittest.TestCase):
         self.assertEqual(turns_resp["turns"][0]["blocks"][0]["raw_markdown"], "秘书永远放在最上面")
         self.assertEqual(turns_resp["turns"][1]["role"], "assistant")
         self.assertIn("已将秘书固定", turns_resp["turns"][1]["blocks"][0]["raw_markdown"])
+
+    def test_agy_without_active_watch_preserves_409_draft_conflict(self) -> None:
+        # Even if a stale unlocked events-watch.lock exists, without an active flock holder
+        # draft guard MUST return 409 user_draft_present and not enqueue silently.
+        (self.home / "events-watch.lock").write_text(json.dumps({"pid": 999999, "conv": self.conv_id}), encoding="utf-8")
+
+        def _fake_tmux_with_draft(sock: Optional[str], *args: str, timeout: float = 5.0, input_text: Optional[str] = None):
+            cmd = args[0] if args else ""
+            if cmd == "display-message":
+                out = f"agentsec\t%0\t@0\tsecretary\t{self.home}\tAGENTSEC_HOME={self.home} agentsec run\n"
+                return subprocess.CompletedProcess(["tmux", *args], 0, out, "")
+            if cmd == "capture-pane":
+                return subprocess.CompletedProcess(
+                    ["tmux", *args],
+                    0,
+                    "────────────────────\n> 正在编辑中的草稿\n────────────────────\n",
+                    "",
+                )
+            if cmd in ("load-buffer", "paste-buffer"):
+                raise AssertionError(f"must never overwrite terminal draft via {cmd}")
+            return subprocess.CompletedProcess(["tmux", *args], 0, "", "")
+
+        with mock.patch("core.daemon.shutil.which", return_value="/usr/bin/tmux"), mock.patch(
+            "core.daemon._tmux_cli_run", side_effect=_fake_tmux_with_draft
+        ):
+            code, blocked = _http_json(
+                f"{self.base}/api/sessions/secretary/send",
+                method="POST",
+                token=self.token,
+                body={"text": "不应静默吞掉"},
+            )
+
+        self.assertEqual(code, 409)
+        self.assertFalse(blocked.get("ok", True))
+        self.assertEqual(blocked.get("reason"), "user_draft_present")
+        self.assertFalse((self.home / "events" / "000001.json").exists())
+
+    def test_cross_session_and_auxiliary_direct_pane_rejected_on_default_socket(self) -> None:
+        # 1. Stale direct_pane %0 and stale window @171 belonging to an unrelated tmux session "work"
+        # must NEVER be targeted even when daemon home matches default ~/.agentsec!
+        def _unrelated_session_tmux(sock: Optional[str], *args: str, timeout: float = 5.0, input_text: Optional[str] = None):
+            cmd = args[0] if args else ""
+            if cmd == "display-message":
+                return subprocess.CompletedProcess(["tmux", *args], 0, "work\t%0\t@0\t\t/home/user\t-bash\n", "")
+            if cmd == "list-panes":
+                target = args[args.index("-t") + 1] if "-t" in args else ""
+                if target == "@171":
+                    return subprocess.CompletedProcess(["tmux", *args], 0, "work\t%9\t@171\t\t/home/user\t-bash\n", "")
+                return subprocess.CompletedProcess(["tmux", *args], 1, "", "can't find session")
+            if cmd in ("load-buffer", "paste-buffer"):
+                raise AssertionError(f"must never inject into foreign tmux session via {cmd}")
+            return subprocess.CompletedProcess(["tmux", *args], 0, "", "")
+
+        with mock.patch("core.daemon.shutil.which", return_value="/usr/bin/tmux"), mock.patch(
+            "core.daemon._tmux_cli_run", side_effect=_unrelated_session_tmux
+        ), mock.patch.object(self.daemon, "_default_tmux_matches_home", return_value=True):
+            # Even when `_default_tmux_matches_home` returns True (as for real ~/.agentsec),
+            # foreign tmux session "work" MUST be rejected for both direct_pane and window candidates.
+            pane_sec, _, _ = self.daemon._resolve_cli_tmux_target("secretary", self.daemon._session_meta("secretary"))
+            pane_w, _, _ = self.daemon._resolve_cli_tmux_target("my-agy-worker", self.daemon._session_meta("my-agy-worker"))
+        self.assertIsNone(pane_sec)
+        self.assertIsNone(pane_w)
+
+        # 2. Stale direct_pane pointing to auxiliary dashboard/notices pane in "agentsec" falls through
+        # to list-panes + _pick_agent_pane and picks the real secretary pane (%5), never %0 (notices).
+        def _aux_direct_pane_tmux(sock: Optional[str], *args: str, timeout: float = 5.0, input_text: Optional[str] = None):
+            cmd = args[0] if args else ""
+            if cmd == "display-message":
+                out = f"agentsec\t%0\t@0\tnotices\t{self.home}\tAGENTSEC_HOME={self.home} agentsec dashboard\n"
+                return subprocess.CompletedProcess(["tmux", *args], 0, out, "")
+            if cmd == "list-panes":
+                out = (
+                    f"agentsec\t%0\t@0\tnotices\t{self.home}\tAGENTSEC_HOME={self.home} agentsec dashboard\n"
+                    f"agentsec\t%5\t@0\tsecretary\t{self.home}\tAGENTSEC_HOME={self.home} agentsec run\n"
+                )
+                return subprocess.CompletedProcess(["tmux", *args], 0, out, "")
+            return subprocess.CompletedProcess(["tmux", *args], 0, "", "")
+
+        with mock.patch("core.daemon.shutil.which", return_value="/usr/bin/tmux"), mock.patch(
+            "core.daemon._tmux_cli_run", side_effect=_aux_direct_pane_tmux
+        ):
+            pane_id, _, _ = self.daemon._resolve_cli_tmux_target("secretary", self.daemon._session_meta("secretary"))
+        self.assertEqual(pane_id, "%5")
+
+        # 3. Window containing ONLY auxiliary panes returns None (never injects into sidebar/dashboard)
+        def _only_aux_tmux(sock: Optional[str], *args: str, timeout: float = 5.0, input_text: Optional[str] = None):
+            cmd = args[0] if args else ""
+            if cmd == "list-panes":
+                out = f"agentsec\t%8\t@171\tworker-sidebar\t{self.home}\tAGENTSEC_HOME={self.home} sidebar\n"
+                return subprocess.CompletedProcess(["tmux", *args], 0, out, "")
+            return subprocess.CompletedProcess(["tmux", *args], 1, "", "")
+
+        with mock.patch("core.daemon.shutil.which", return_value="/usr/bin/tmux"), mock.patch(
+            "core.daemon._tmux_cli_run", side_effect=_only_aux_tmux
+        ):
+            pane_only_aux, _, _ = self.daemon._resolve_cli_tmux_target(
+                "my-agy-worker", self.daemon._session_meta("my-agy-worker")
+            )
+        self.assertIsNone(pane_only_aux)
 
     def test_foreign_default_tmux_session_is_never_touched_by_isolated_home_daemon(self) -> None:
         def _foreign_tmux(sock: Optional[str], *args: str, timeout: float = 5.0, input_text: Optional[str] = None):
@@ -436,8 +545,8 @@ class TestSecretaryChatAndPtyFixes(unittest.TestCase):
                 target = args[args.index("-t") + 1] if "-t" in args else ""
                 if "@169" in target or "rv-al802@syd" in target:
                     out = (
-                        f"%338\t@169\tworker-sidebar\t{self.home}\tAGENTSEC_HOME={self.home} sidebar\n"
-                        f"%337\t@169\tworker\t{self.home}\tAGENTSEC_HOME={self.home} agentsec remote-view rv-al802\n"
+                        f"agentsec\t%338\t@169\tworker-sidebar\t{self.home}\tAGENTSEC_HOME={self.home} sidebar\n"
+                        f"agentsec\t%337\t@169\tworker\t{self.home}\tAGENTSEC_HOME={self.home} agentsec remote-view rv-al802\n"
                     )
                     return subprocess.CompletedProcess(["tmux", *args], 0, out, "")
                 return subprocess.CompletedProcess(["tmux", *args], 1, "", "can't find window")
@@ -464,6 +573,49 @@ class TestSecretaryChatAndPtyFixes(unittest.TestCase):
                 self.assertEqual(updated["type"], "snapshot")
                 self.assertIn("echo ok", updated["data"])
                 self.assertTrue(any("%337" in call for call in received_inputs))
+            finally:
+                ws.close()
+
+    def test_ws_pty_falls_back_to_remote_session_host_capture_and_input(self) -> None:
+        from core.host import RemoteSessionHost
+
+        remote_state = {"screen": "\x1b[32mremote-worker-live\x1b[0m\n> \n"}
+        captured_targets: list[tuple[str, ...]] = []
+        sent_inputs: list[tuple[str, str, bool]] = []
+
+        rhost = RemoteSessionHost("dev@51.161.160.169", remote_session="agentsec-remote", control_dir=self.home / "ssh")
+
+        def _fake_remote_tmux(*args: str, check: bool = True, timeout: Optional[float] = None, **kwargs: Any) -> str:
+            captured_targets.append(args)
+            if args and args[0] == "capture-pane":
+                return remote_state["screen"]
+            return ""
+
+        def _fake_send_input(handle: Any, text: str, bracketed_paste: bool = True, submit: bool = True, submit_delay: float = 0.5) -> None:
+            sent_inputs.append((str(handle), text, submit))
+            remote_state["screen"] += f"ran:{text}\n"
+
+        with mock.patch("core.daemon.shutil.which", side_effect=lambda b: "/usr/bin/ssh" if b == "ssh" else None), mock.patch.object(
+            self.daemon, "_build_remote_host", return_value=(rhost, "@69")
+        ), mock.patch.object(rhost, "is_alive", return_value=True), mock.patch.object(
+            rhost, "resolve_worker_pane", return_value="%99"
+        ), mock.patch.object(rhost, "_remote_tmux", side_effect=_fake_remote_tmux), mock.patch.object(
+            rhost, "send_input", side_effect=_fake_send_input
+        ):
+            ws = _MiniWs("127.0.0.1", self.daemon.port, f"/ws/pty/rv-al802?cols=110&rows=24&token={self.token}")
+            try:
+                snap = ws.recv_json(timeout=3.0)
+                self.assertEqual(snap["type"], "snapshot")
+                self.assertEqual(snap["session"]["pane_id"], "%99")
+                self.assertEqual(snap["session"]["window_id"], "@69")
+                self.assertIn("remote-worker-live", snap["data"])
+                self.assertTrue(any("capture-pane" in c and "%99" in c for c in captured_targets))
+
+                ws.send_json({"type": "input", "data": "pwd\r"})
+                updated = ws.recv_json(timeout=3.0)
+                self.assertEqual(updated["type"], "snapshot")
+                self.assertIn("ran:pwd", updated["data"])
+                self.assertEqual(sent_inputs, [("%99", "pwd", True)])
             finally:
                 ws.close()
 
