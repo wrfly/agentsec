@@ -5371,7 +5371,7 @@ def answer_agy_secretary_dialogs(pane, stop_event):
     while not stop_event.is_set() and time.time() < deadline:
         time.sleep(1)
         screen = pane_text(pane, suggestion="drop")
-        if agy_trust_dialog(screen):
+        if agy_trust_dialog(screen) and not _agy_trust_no_selected(screen):
             tmux("send-keys", "-t", pane, "Enter", check=False)
             return
         if agy_screen_up(screen):
@@ -6742,16 +6742,32 @@ class Agent:
         """Woken and up? An external agent's resumed conversation may report no session at start,
         so the screen tells: screen_up on it, and no question left."""
         screen = ""
+        answered_sigs = set()
+        agy_trust_answered = False
         for i in range(30):
             time.sleep(1)
             screen = pane_text(pane, suggestion="drop")
             if (d / "exit").exists() or tmux("display", "-p", "-t", pane, "#{pane_dead}", check=False).strip() != "0":
                 return "agent exited", screen
-            if self.answer_dialog(name, pane, screen):
+            is_agy_trust = bool(self.protocol == "agy" and agy_trust_dialog(screen))
+            dlg = screen_dialog(screen, agent=self)
+            sig_key = _screen_dialog_sig(dlg) if dlg else (
+                _screen_dialog_sig("\n".join([l for l in screen.splitlines() if l.strip()][-12:]))
+                if screen.strip() else None
+            )
+            already_answered = (
+                (is_agy_trust and agy_trust_answered)
+                or (sig_key is not None and sig_key in answered_sigs)
+            )
+            if not already_answered and self.answer_dialog(name, pane, screen):
+                if is_agy_trust:
+                    agy_trust_answered = True
+                if sig_key is not None:
+                    answered_sigs.add(sig_key)
                 continue
-            if self.dialog_hint(screen):
+            if self.dialog_hint(screen) or is_agy_trust:
                 return "dialog", screen
-            if i >= self.up_after and self.screen_up(screen) and not screen_dialog(screen, agent=self):
+            if i >= self.up_after and self.screen_up(screen) and not dlg:
                 return "ok", screen
         return "agent did not come up within 30s", screen
 
@@ -7347,8 +7363,11 @@ def worker_busy(name, w):
 
 def stuck_on_dialog(name, target, agent, wait=8, host=None):
     """Catch dialogs that would stall a window nobody is looking at.
+    Auto-answers agent startup dialogs (such as agy's workspace-trust prompt) at most once per
+    dialog, then re-captures the screen to verify it dismissed and entered a ready state.
     Returns early once the worker has confirmed startup (SessionStart recorded or agent TUI
-    ready with no dialog), and caps total wall-clock wait at `wait` seconds."""
+    ready with no dialog), and caps total wall-clock wait at `wait` seconds (plus one verification
+    poll if an auto-answer fired right at the deadline)."""
     if wait <= 0:
         return False
     init_w = read_registry()[1].get(name) or {}
@@ -7357,11 +7376,22 @@ def stuck_on_dialog(name, target, agent, wait=8, host=None):
     started = time.monotonic()
     deadline = started + wait
     up_after = getattr(agent, "up_after", 2)
-    for i in range(wait):
+    answered_sigs = set()
+    agy_trust_answered = False
+    need_verify = False
+    partial_trust_waited = False
+    max_polls = wait
+    i = 0
+    while i < max_polls:
         rem = deadline - time.monotonic()
-        if i > 0 and rem <= 0:
+        if i > 0 and rem <= 0 and not need_verify:
             break
-        time.sleep(min(1.0, max(0.0, rem)) if i > 0 else 1.0)
+        if i == 0:
+            time.sleep(1.0)
+        elif need_verify:
+            time.sleep(min(1.0, max(0.0, rem)) if rem > 0 else 0.5)
+        else:
+            time.sleep(min(1.0, max(0.0, rem)))
         if host is not None:
             # Remote tmux windows have no remote sidebar; capture the window directly to save an
             # extra SSH `list-panes` round-trip on every poll.
@@ -7377,18 +7407,53 @@ def stuck_on_dialog(name, target, agent, wait=8, host=None):
             if w is None or w["status"] in TERMINAL:  # a quick job: done already, archived and closed
                 return False
             sys.exit(f"worker {name}: {target} exited right away")
-        answered = _call_answer_dialog(agent, name, pane_target, pane, host=host)
+        is_agy_trust = bool(agent.protocol == "agy" and agy_trust_dialog(pane))
+        dlg = screen_dialog(pane, agent=agent)
+        sig_key = _screen_dialog_sig(dlg) if dlg else (
+            _screen_dialog_sig("\n".join([l for l in pane.splitlines() if l.strip()][-12:]))
+            if pane.strip() else None
+        )
+        already_answered = (
+            (is_agy_trust and agy_trust_answered)
+            or (sig_key is not None and sig_key in answered_sigs)
+        )
+        answered = False
+        if not already_answered:
+            answered = _call_answer_dialog(agent, name, pane_target, pane, host=host)
         if answered:
+            if is_agy_trust:
+                agy_trust_answered = True
+            if sig_key is not None:
+                answered_sigs.add(sig_key)
+            need_verify = True
+            i += 1
+            if i >= max_polls:
+                max_polls = i + 1
             continue
+        need_verify = False
         hint = agent.dialog_hint(pane)
-        if hint or (agent.protocol == "agy" and agy_trust_dialog(pane)) or re.search(
-                r"trust this (?:folder|workspace|directory|project)|Do you trust|Enter to confirm|Enter to select|Do you want to",
-                pane, re.I):
+        generic_dialog = bool(re.search(
+            r"trust this (?:folder|workspace|directory|project)|Do you trust|Enter to confirm|Enter to select|Do you want to",
+            pane, re.I,
+        ))
+        if generic_dialog and agent.protocol == "agy" and not is_agy_trust:
+            if agy_screen_up(pane):
+                generic_dialog = False
+            elif (
+                not partial_trust_waited
+                and any(AGY_TRUST_HEADER.search(l) for l in pane.splitlines())
+                and i + 1 < max_polls
+                and time.monotonic() < deadline
+            ):
+                partial_trust_waited = True
+                i += 1
+                continue
+        if hint or is_agy_trust or generic_dialog:
             tail = "\n".join(l for l in pane.splitlines() if l.strip())[-1200:]
             print(f"{name} started in {target}, but it is STUCK ON A DIALOG — tell the user to "
                   f"switch to window '{name}' and answer it:\n{tail}" + (f"\n{hint}" if hint else ""))
             return True
-        if not screen_dialog(pane, agent=agent):
+        if not dlg:
             w = read_registry()[1].get(name)
             if w is not None:
                 cur_session = w.get("session")
@@ -7400,6 +7465,7 @@ def stuck_on_dialog(name, target, agent, wait=8, host=None):
             elapsed = time.monotonic() - started
             if (i + 1 >= up_after or elapsed >= up_after) and agent.screen_up(pane):
                 return False
+        i += 1
         if time.monotonic() >= deadline:
             break
     return False

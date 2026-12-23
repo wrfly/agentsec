@@ -9,7 +9,7 @@ AGY_TRUST = re.compile(
     re.I,
 )
 AGY_TRUST_HEADER = re.compile(
-    r"^\s*Accessing workspace:\s*$"
+    r"^\s*Accessing workspace:(?:\s+\S.*)?$"
     r"|Do you trust(?:\s+the\s+contents\s+of\s+this\s+(?:project|folder|workspace|directory)"
     r"|\s+this\s+(?:folder|workspace|directory|project)"
     r"|\s+the\s+files\s+in\s+this\s+(?:folder|workspace|directory|project))"
@@ -66,8 +66,8 @@ def _agy_has_trust_structure(cand):
     with only optional dialog footer lines trailing after the options."""
     if not cand:
         return False
-    # Reject active conversation/tool output or spinners anywhere in the dialog candidate.
-    if any(_AGY_QUOTED_LINE_PREFIX.match(l) or PROMPT_SPINNER.match(l) for l in cand):
+    # Reject active conversation/tool output anywhere in the dialog candidate.
+    if any(_AGY_QUOTED_LINE_PREFIX.match(l) for l in cand):
         return False
     h_idx = None
     for i, l in enumerate(cand):
@@ -77,13 +77,17 @@ def _agy_has_trust_structure(cand):
             h_idx = i
     if h_idx is None:
         return False
+    # Reject active spinners inside or below the trust dialog (a startup `Signing in...`
+    # spinner above `Accessing workspace:` is allowed).
+    if any(PROMPT_SPINNER.match(l) for l in cand[h_idx:]):
+        return False
     after = cand[h_idx + 1:]
-    if not after or len(after) > 10:
+    if not after or len(after) > 12:
         return False
     yes_idxs = [i for i, l in enumerate(after) if AGY_TRUST_OPT_YES.match(l)]
     no_idxs = [i for i, l in enumerate(after) if AGY_TRUST_OPT_NO.match(l)]
     opt_idxs = sorted(set(yes_idxs + no_idxs))
-    if not opt_idxs or opt_idxs[0] > 4:
+    if not opt_idxs or opt_idxs[0] > 6:
         return False
     trailing = after[opt_idxs[-1] + 1:]
     if len(trailing) > 3:
@@ -111,7 +115,7 @@ def agy_trust_dialog(screen):
         return False
     if _CODEX_LIVE_FOOTER.match(lines[-1]):
         return False
-    if any(PROMPT_SPINNER.match(l) for l in lines[-8:]):
+    if any(PROMPT_SPINNER.match(l) for l in tail4):
         return False
 
     box = _prompt_box(lines)

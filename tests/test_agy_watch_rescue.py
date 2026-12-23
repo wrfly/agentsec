@@ -359,7 +359,29 @@ class AgyScreenStateTests(RescueTestBase):
             new_agy_trust
             + "↑/↓ Navigate · Enter Confirm\n"
         )
-        for trust_scr in (DIALOG_SCREEN, new_agy_trust, framed_agy_trust, trailing_footer_trust, nav_confirm_trust):
+        signin_spinner_above_trust = (
+            " Welcome to the Antigravity CLI. You are currently not signed in.\n"
+            "\n"
+            " ⣷  Signing in...\n"
+            "\n"
+            + new_agy_trust
+            + "  ↑/↓ Navigate · enter Confirm\n"
+        )
+        narrow_wrapped_trust = (
+            "Accessing workspace: /home/dev/.agentsec/work/gnome-topbar-mon\n"
+            "Do you trust the contents of this\n"
+            "project?\n"
+            "Antigravity CLI requires permission\n"
+            "to read, edit, and execute files\n"
+            "here.\n"
+            "> Yes, I trust this folder\n"
+            "  No, exit\n"
+            "  ↑/↓ Navigate · enter Confirm\n"
+        )
+        for trust_scr in (
+            DIALOG_SCREEN, new_agy_trust, framed_agy_trust, trailing_footer_trust,
+            nav_confirm_trust, signin_spinner_above_trust, narrow_wrapped_trust,
+        ):
             self.assertTrue(self.cs.agy_trust_dialog(trust_scr), trust_scr)
             self.assertIsNotNone(self.cs.screen_dialog(trust_scr, agent="agy"), trust_scr)
             self.assertEqual(self.cs.agy_screen_state(trust_scr), "dialog", trust_scr)
