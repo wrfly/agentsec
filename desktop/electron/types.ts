@@ -89,6 +89,16 @@ export interface LocalDaemonInfo {
   pid?: number;
 }
 
+export type WindowMaximizeToggleSource = 'dblclick' | 'button';
+
+export interface WindowMaximizeOptions {
+  source?: WindowMaximizeToggleSource;
+}
+
+export interface WindowStateResult {
+  maximized: boolean;
+}
+
 export interface DesktopBridge {
   isElectron: boolean;
   getAppInfo(): Promise<{ platform: string; version: string; electronVersion: string }>;
@@ -105,4 +115,9 @@ export interface DesktopBridge {
   showNotification(payload: NativeNotificationPayload): Promise<{ ok: boolean }>;
   openExternal(url: string): Promise<{ ok: boolean }>;
   onNavigate(listener: (payload: NavigatePayload) => void): () => void;
+  minimizeWindow(): Promise<{ ok: boolean }>;
+  toggleMaximizeWindow(options?: WindowMaximizeOptions): Promise<WindowStateResult>;
+  closeWindow(): Promise<{ ok: boolean }>;
+  isWindowMaximized(): Promise<boolean>;
+  onWindowMaximizedChange(listener: (maximized: boolean) => void): () => void;
 }

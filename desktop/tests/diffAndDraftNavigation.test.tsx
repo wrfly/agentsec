@@ -275,6 +275,11 @@ describe('GitDiffView duplicate lines, data-line anchoring, scroll focus, DraftT
       showNotification: vi.fn(),
       openExternal,
       onNavigate: vi.fn(() => () => {}),
+      minimizeWindow: vi.fn().mockResolvedValue({ ok: true }),
+      toggleMaximizeWindow: vi.fn().mockResolvedValue({ maximized: false }),
+      closeWindow: vi.fn().mockResolvedValue({ ok: true }),
+      isWindowMaximized: vi.fn().mockResolvedValue(false),
+      onWindowMaximizedChange: vi.fn(() => () => {}),
     };
 
     render(<TerminalDrawer serverId="demo-syd" sessionName="secretary" mode="bottom" />);

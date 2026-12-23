@@ -24,18 +24,28 @@ import type {
   PickedFileAttachment,
   ServerConnectionResult,
   ServerProfile,
+  WindowMaximizeOptions,
+  WindowStateResult,
 } from './types';
+import {
+  appendFeatureFlags,
+  buildMainWindowOptions,
+  LINUX_WAYLAND_FEATURES,
+  WindowMaximizeController,
+} from './windowControls';
 
 // Wayland zero-white-screen & cross-platform GPU switches (must run before app.whenReady)
 app.commandLine.appendSwitch('ozone-platform-hint', 'auto');
 if (process.platform === 'linux') {
+  const existingFeatures = app.commandLine.getSwitchValue('enable-features');
   app.commandLine.appendSwitch(
     'enable-features',
-    'UseOzonePlatform,WaylandWindowDecorations',
+    appendFeatureFlags(existingFeatures, LINUX_WAYLAND_FEATURES),
   );
 }
 
 const allowedLoopbackPorts = new LoopbackPortRegistry([17830]);
+const windowMaximizeController = new WindowMaximizeController();
 const tunnelManager = new SshTunnelManager({
   onTunnelClosed: (serverId) => {
     allowedLoopbackPorts.unregisterServer(serverId);
@@ -111,20 +121,25 @@ function setupLoopbackOriginRewrite(): void {
 }
 
 function createWindow(): BrowserWindow {
-  const win = new BrowserWindow({
-    width: 1480,
-    height: 920,
-    minWidth: 1024,
-    minHeight: 680,
-    title: 'AgentSec Workbench',
-    backgroundColor: '#0c0e13',
-    show: false,
-    webPreferences: {
-      preload: path.join(__dirname, 'preload.cjs'),
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
-    },
+  const win = new BrowserWindow(
+    buildMainWindowOptions(process.platform, path.join(__dirname, 'preload.cjs')),
+  );
+
+  const emitMaximizedState = () => {
+    if (win.isDestroyed()) return;
+    windowMaximizeController.recordNativeStateChange(win);
+    win.webContents.send('window:maximized-changed', win.isMaximized());
+  };
+
+  win.on('maximize', emitMaximizedState);
+  win.on('unmaximize', emitMaximizedState);
+  win.on('enter-full-screen', emitMaximizedState);
+  win.on('leave-full-screen', emitMaximizedState);
+
+  win.on('closed', () => {
+    if (mainWindow === win) {
+      mainWindow = null;
+    }
   });
 
   win.once('ready-to-show', () => {
@@ -314,6 +329,44 @@ function registerIpcHandlers(): void {
     }
     await shell.openExternal(url);
     return { ok: true };
+  });
+
+  const resolveSenderWindow = (
+    event: Electron.IpcMainInvokeEvent,
+  ): BrowserWindow | null => {
+    const win = BrowserWindow.fromWebContents(event.sender) ?? mainWindow;
+    return win && !win.isDestroyed() ? win : null;
+  };
+
+  ipcMain.handle('window:minimize', (event) => {
+    const win = resolveSenderWindow(event);
+    if (!win || !win.isMinimizable()) {
+      return { ok: false };
+    }
+    win.minimize();
+    return { ok: true };
+  });
+
+  ipcMain.handle(
+    'window:toggleMaximize',
+    (event, options?: WindowMaximizeOptions): WindowStateResult => {
+      const win = resolveSenderWindow(event);
+      return windowMaximizeController.toggle(win, options);
+    },
+  );
+
+  ipcMain.handle('window:close', (event) => {
+    const win = resolveSenderWindow(event);
+    if (!win) {
+      return { ok: false };
+    }
+    win.close();
+    return { ok: true };
+  });
+
+  ipcMain.handle('window:isMaximized', (event): boolean => {
+    const win = resolveSenderWindow(event);
+    return Boolean(win?.isMaximized());
   });
 }
 

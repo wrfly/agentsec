@@ -135,6 +135,21 @@ function createBrowserFallbackBridge(): DesktopBridge {
         listeners.delete(listener);
       };
     },
+    async minimizeWindow() {
+      return { ok: false };
+    },
+    async toggleMaximizeWindow() {
+      return { maximized: false };
+    },
+    async closeWindow() {
+      return { ok: false };
+    },
+    async isWindowMaximized() {
+      return false;
+    },
+    onWindowMaximizedChange() {
+      return () => {};
+    },
   };
 }
 
