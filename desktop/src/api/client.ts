@@ -10,6 +10,7 @@ import type {
   MemoryItemContentResponse,
   MemoryListResponse,
   MemoryQueryParams,
+  ModelsCatalogResponse,
   ReminderItem,
   ReviewDraft,
   ReviewSubmitPayload,
@@ -50,6 +51,10 @@ export interface DaemonClient {
   readonly serverId: string;
   getServerInfo(): Promise<ServerInfo>;
   getState(): Promise<DaemonState>;
+  getModels(opts?: {
+    engine?: string;
+    refresh?: boolean;
+  }): Promise<ModelsCatalogResponse>;
   getSessionTurns(
     sessionName: string,
     opts?: { after?: string; limit?: number },
@@ -226,6 +231,17 @@ export class HttpDaemonClient implements DaemonClient {
   async getState(): Promise<DaemonState> {
     const raw = await this.request<Record<string, unknown>>('GET', '/api/state');
     return normalizeDaemonState(raw, this.serverId);
+  }
+
+  async getModels(opts?: {
+    engine?: string;
+    refresh?: boolean;
+  }): Promise<ModelsCatalogResponse> {
+    const qs = new URLSearchParams();
+    if (opts?.engine) qs.set('engine', opts.engine);
+    if (opts?.refresh) qs.set('refresh', '1');
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.request<ModelsCatalogResponse>('GET', `/api/models${suffix}`);
   }
 
   async getSessionTurns(

@@ -386,6 +386,30 @@ export type WorkerControlAction =
   | 'close'
   | 'model';
 
+export interface ModelCatalogItem {
+  id: string;
+  label: string;
+  is_default?: boolean;
+}
+
+export interface EngineModelCatalog {
+  engine: string;
+  installed: boolean;
+  source: string;
+  default_model: string;
+  models: ModelCatalogItem[];
+}
+
+export interface ModelsCatalogResponse {
+  ok: boolean;
+  engines: Record<string, EngineModelCatalog>;
+  engine?: string;
+  installed?: boolean;
+  source?: string;
+  default_model?: string;
+  models?: ModelCatalogItem[];
+}
+
 // ---------- WebSocket Events ----------
 
 export type WsEventType =

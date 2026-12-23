@@ -7,6 +7,7 @@ import type {
   AttachmentUploadRequest,
   CreateReminderRequest,
   DaemonState,
+  EngineModelCatalog,
   FileContentResponse,
   InsightsResponse,
   MemoryBriefRequest,
@@ -67,6 +68,20 @@ export function getDaemonClient(serverId: string): DaemonClient | undefined {
 
 export function sessionCacheKey(serverId: string, sessionName: string): string {
   return `${serverId}::${sessionName}`;
+}
+
+export function normalizeCatalogEngine(
+  engine?: string,
+): 'agy' | 'claude' | 'codex' | 'cursor' {
+  const key = (engine || 'claude').trim().toLowerCase();
+  if (key === 'agy') return 'agy';
+  if (key === 'codex') return 'codex';
+  if (key === 'cursor') return 'cursor';
+  return 'claude';
+}
+
+export function modelCatalogCacheKey(serverId: string, engine?: string): string {
+  return `${serverId}::${normalizeCatalogEngine(engine)}`;
 }
 
 function detectSystemTheme(): ThemeMode {
@@ -161,6 +176,8 @@ interface WorkbenchState {
   turnsCache: Record<string, SessionTurnsResponse>;
   inspectorCache: Record<string, SessionInspector>;
   fileCache: Record<string, FileContentResponse>;
+  modelsCatalogCache: Record<string, EngineModelCatalog>;
+  loadingModels: boolean;
   loadingSession: boolean;
   toast: ToastMessage | null;
 
@@ -228,6 +245,11 @@ interface WorkbenchState {
     extra?: { model?: string; force?: boolean; note?: string },
   ) => Promise<void>;
   switchSessionModel: (model: string) => Promise<void>;
+  fetchEngineModels: (
+    serverId: string,
+    engine?: string,
+    opts?: { refresh?: boolean },
+  ) => Promise<EngineModelCatalog | null>;
   closeDoneWorkers: () => Promise<number>;
   spawnSession: (req: SpawnSessionRequest) => Promise<void>;
   decideQueueItem: (serverId: string, num: number, answer: string) => Promise<void>;
@@ -292,6 +314,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   turnsCache: {},
   inspectorCache: {},
   fileCache: {},
+  modelsCatalogCache: {},
+  loadingModels: false,
   loadingSession: false,
   toast: null,
 
@@ -417,6 +441,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       turnsCache: {},
       inspectorCache: {},
       fileCache: {},
+      modelsCatalogCache: {},
     });
 
     await get().selectSession(firstServerId, 'secretary', { resetBreadcrumbs: true });
@@ -573,6 +598,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       turnsCache: {},
       inspectorCache: {},
       fileCache: {},
+      modelsCatalogCache: {},
     });
 
     await get().selectSession(firstConnectedId, targetSessionName, {
@@ -929,7 +955,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   openMemoryInsights(tab = 'memory') {
-    set({ memoryInsightsOpen: true, memoryInsightsTab: tab });
+    set({
+      memoryInsightsOpen: true,
+      memoryInsightsTab: tab,
+      settingsModalOpen: false,
+      commandPaletteOpen: false,
+    });
   },
 
   setMemoryInsightsOpen(open) {
@@ -961,7 +992,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   openSettingsModal(tab = 'appearance') {
-    set({ settingsModalOpen: true, settingsTab: tab });
+    set({
+      settingsModalOpen: true,
+      settingsTab: tab,
+      memoryInsightsOpen: false,
+      commandPaletteOpen: false,
+    });
   },
 
   setSettingsModalOpen(open) {
@@ -1124,6 +1160,53 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const msg = err instanceof Error ? err.message : String(err);
       get().showToast(`切换模型失败：${msg}`, 'error');
       throw err;
+    }
+  },
+
+  async fetchEngineModels(serverId, engine, opts) {
+    if (!serverId) return null;
+    const normEngine = normalizeCatalogEngine(engine);
+    const cacheKey = modelCatalogCacheKey(serverId, normEngine);
+    const cached = get().modelsCatalogCache[cacheKey];
+    if (cached && !opts?.refresh) {
+      return cached;
+    }
+    const client = clientsRegistry.get(serverId);
+    if (!client || typeof client.getModels !== 'function') {
+      return cached ?? null;
+    }
+    set({ loadingModels: true });
+    try {
+      const resp = await client.getModels({
+        engine: normEngine,
+        refresh: opts?.refresh,
+      });
+      const entry =
+        resp.engines?.[normEngine] ??
+        (Array.isArray(resp.models)
+          ? {
+              engine: normEngine,
+              installed: Boolean(resp.installed),
+              source: String(resp.source || 'api'),
+              default_model: String(resp.default_model || 'default'),
+              models: resp.models,
+            }
+          : null);
+      if (entry) {
+        set((s) => ({
+          modelsCatalogCache: {
+            ...s.modelsCatalogCache,
+            [cacheKey]: entry,
+          },
+          loadingModels: false,
+        }));
+        return entry;
+      }
+      set({ loadingModels: false });
+      return cached ?? null;
+    } catch {
+      set({ loadingModels: false });
+      return cached ?? null;
     }
   },
 

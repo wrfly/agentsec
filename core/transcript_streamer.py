@@ -58,7 +58,11 @@ _AGY_UPLOADED_IMAGES_SECTION_RE = re.compile(
     re.I,
 )
 _AGY_SLUG_MODEL_RE = re.compile(
-    r"^gemini-\d+-(neon|carbon|helium|hydrogen)-(xhigh|high|medium|low)$",
+    r"^gemini-(?:\d+-)?(neon|carbon|helium|hydrogen|argon)-(xhigh|high|medium|low|minimal)$",
+    re.I,
+)
+_AGY_CLAUDE_SLUG_RE = re.compile(
+    r"^claude-(opus|sonnet|haiku)-(\d+)-(\d+)-(xhigh|high|medium|low)$",
     re.I,
 )
 _AGY_SILENT_CMD_RE = re.compile(
@@ -466,12 +470,23 @@ def format_agy_model_display(raw_model: str, display_hint: str = "") -> str:
     raw = str(raw_model or "").strip()
     hint = str(display_hint or "").strip()
     if raw:
+        low = raw.lower()
+        if low == "gemini-pro-orchestrator-neon":
+            return "Orchestrator (Neon)"
+        if low == "gemini-pro-orchestrator":
+            return "Orchestrator (Carbon)"
         m = _AGY_SLUG_MODEL_RE.match(raw)
         if m:
             family = m.group(1).capitalize()
             tier_low = m.group(2).lower()
             tier = "XHigh" if tier_low == "xhigh" else tier_low.capitalize()
             return f"Gemini {family} ({tier})"
+        mc = _AGY_CLAUDE_SLUG_RE.match(raw)
+        if mc:
+            family = mc.group(1).capitalize()
+            tier_low = mc.group(4).lower()
+            tier = "XHigh" if tier_low == "xhigh" else tier_low.capitalize()
+            return f"Claude {family} {mc.group(2)}.{mc.group(3)} ({tier})"
     if hint:
         return hint
     return raw

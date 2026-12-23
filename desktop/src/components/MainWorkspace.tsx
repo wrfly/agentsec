@@ -12,10 +12,12 @@ import {
   FileText,
   Info,
   Keyboard,
+  Loader2,
   MessageSquare,
   MoreVertical,
   PauseCircle,
   PlayCircle,
+  RefreshCw,
   Search,
   Settings,
   Square,
@@ -23,11 +25,14 @@ import {
 } from 'lucide-react';
 import { getDesktopBridge } from '../api/bridge';
 import {
+  modelCatalogCacheKey,
+  normalizeCatalogEngine,
   sessionCacheKey,
   useWorkbenchStore,
   type ThemePreference,
   type ViewTab,
 } from '../store/workbenchStore';
+import type { ModelCatalogItem } from '../types/protocol';
 import { handleTitlebarDoubleClick } from '../utils/windowTitlebar';
 import { AttentionTriageBar } from './AttentionTriageBar';
 import { ComposerBar } from './ComposerBar';
@@ -38,54 +43,46 @@ import { ReviewDraftTray } from './ReviewDraftTray';
 import { StreamView } from './StreamView';
 import { TerminalDrawer } from './TerminalDrawer';
 
-interface ModelPreset {
-  value: string;
-  label: string;
-}
-
-const ENGINE_MODEL_PRESETS: Record<string, ModelPreset[]> = {
+const LEGACY_FALLBACK_MODELS: Record<string, ModelCatalogItem[]> = {
   agy: [
-    { value: 'gemini-4-carbon-high', label: 'Gemini Carbon (High)' },
-    { value: 'gemini-4-neon-high', label: 'Gemini Neon (High)' },
-    { value: 'gemini-4-carbon-medium', label: 'Gemini Carbon (Medium)' },
-    { value: 'gemini-4-hydrogen-high', label: 'Gemini Hydrogen (High)' },
-    { value: 'claude-sonnet-4-6', label: 'Claude Sonnet' },
-    { value: 'default', label: '默认 (default)' },
+    { id: 'gemini-4-neon-high', label: 'Gemini Neon (High)' },
+    { id: 'gemini-4-carbon-high', label: 'Gemini Carbon (High)' },
+    { id: 'gemini-4-hydrogen-high', label: 'Gemini Hydrogen (High)' },
+    { id: 'default', label: '默认 (default)' },
   ],
   claude: [
-    { value: 'opus', label: 'Claude Opus' },
-    { value: 'sonnet', label: 'Claude Sonnet' },
-    { value: 'haiku', label: 'Claude Haiku' },
-    { value: 'default', label: '默认 (default)' },
+    { id: 'opus', label: 'Claude Opus' },
+    { id: 'sonnet', label: 'Claude Sonnet' },
+    { id: 'haiku', label: 'Claude Haiku' },
+    { id: 'default', label: '默认 (default)' },
   ],
   codex: [
-    { value: 'gpt-5.4', label: 'GPT-5.4' },
-    { value: 'o3', label: 'o3' },
-    { value: 'default', label: '默认 (default)' },
+    { id: 'gpt-5.3-codex', label: 'GPT-5.3 Codex' },
+    { id: 'gpt-5.4', label: 'GPT-5.4' },
+    { id: 'default', label: '默认 (default)' },
   ],
   cursor: [
-    { value: 'gemini-4-neon[context=1m,reasoning_effort=high]', label: 'Gemini 4 Neon (High)' },
-    { value: 'claude-4-sonnet', label: 'Claude 4 Sonnet' },
-    { value: 'default', label: '默认 (default)' },
+    { id: 'auto', label: 'Auto (default)' },
+    {
+      id: 'gemini-4-neon[context=1m,reasoning_effort=high]',
+      label: 'Gemini 4 Neon (1M High)',
+    },
+    { id: 'gpt-5.6-sol-high', label: 'GPT-5.6 Sol 1M High' },
+    { id: 'default', label: '默认 (default)' },
   ],
 };
-
-function getPresetsForEngine(engine: string): ModelPreset[] {
-  const key = (engine || 'claude').toLowerCase();
-  if (key === 'agy') return ENGINE_MODEL_PRESETS.agy;
-  if (key === 'codex') return ENGINE_MODEL_PRESETS.codex;
-  if (key === 'cursor') return ENGINE_MODEL_PRESETS.cursor;
-  return ENGINE_MODEL_PRESETS.claude;
-}
 
 export function formatCompactModelChip(rawModel?: string): string {
   const m = (rawModel || '').trim();
   if (!m) return 'default';
+  const low = m.toLowerCase();
+  if (low === 'gemini-pro-orchestrator-neon') return 'Orchestrator (Neon)';
+  if (low === 'gemini-pro-orchestrator') return 'Orchestrator (Carbon)';
   const gemMatch = m.match(/^Gemini(?:\s+\d+)?\s+([A-Za-z]+)(?:\s*\(([^)]+)\))?$/i);
   if (gemMatch) {
     return gemMatch[2] ? `${gemMatch[1]} (${gemMatch[2]})` : gemMatch[1];
   }
-  const slugMatch = m.match(/^gemini-\d+-([a-z]+)-([a-z]+)$/i);
+  const slugMatch = m.match(/^gemini-(?:\d+-)?([a-z]+)-([a-z]+)$/i);
   if (slugMatch) {
     const fam = slugMatch[1][0].toUpperCase() + slugMatch[1].slice(1).toLowerCase();
     const tier =
@@ -93,6 +90,19 @@ export function formatCompactModelChip(rawModel?: string): string {
         ? 'XHigh'
         : slugMatch[2][0].toUpperCase() + slugMatch[2].slice(1).toLowerCase();
     return `${fam} (${tier})`;
+  }
+  const agyClaudeMatch = m.match(
+    /^claude-(opus|sonnet|haiku)-(\d+)-(\d+)-(xhigh|high|medium|low)$/i,
+  );
+  if (agyClaudeMatch) {
+    const fam =
+      agyClaudeMatch[1][0].toUpperCase() + agyClaudeMatch[1].slice(1).toLowerCase();
+    const tier =
+      agyClaudeMatch[4].toLowerCase() === 'xhigh'
+        ? 'XHigh'
+        : agyClaudeMatch[4][0].toUpperCase() +
+          agyClaudeMatch[4].slice(1).toLowerCase();
+    return `${fam} ${agyClaudeMatch[2]}.${agyClaudeMatch[3]} (${tier})`;
   }
   return m;
 }
@@ -111,6 +121,8 @@ export const MainWorkspace: React.FC = () => {
     modelPickerOpen,
     turnsCache,
     inspectorCache,
+    modelsCatalogCache,
+    loadingModels,
     popBreadcrumb,
     jumpBreadcrumb,
     setViewTab,
@@ -126,6 +138,7 @@ export const MainWorkspace: React.FC = () => {
     sendTuiAction,
     controlSession,
     switchSessionModel,
+    fetchEngineModels,
     closeDoneWorkers,
     showToast,
   } = useWorkbenchStore();
@@ -227,9 +240,29 @@ export const MainWorkspace: React.FC = () => {
   const diffCount = inspector?.git_diff?.files?.length ?? 0;
   const reportCount = inspector?.reports?.length ?? 0;
   const activeEngine = sessionMeta?.engine || turnsResp?.engine || 'claude';
+  const normCatalogEngine = normalizeCatalogEngine(activeEngine);
   const activeModel = turnsResp?.live_model || sessionMeta?.model || '';
   const modelChipText = formatCompactModelChip(activeModel);
-  const modelPresets = getPresetsForEngine(activeEngine);
+  const catalogKey = modelCatalogCacheKey(selectedServerId, normCatalogEngine);
+  const dynamicCatalog = modelsCatalogCache[catalogKey];
+  const allEngineModels: ModelCatalogItem[] =
+    dynamicCatalog?.models && dynamicCatalog.models.length > 0
+      ? dynamicCatalog.models
+      : LEGACY_FALLBACK_MODELS[normCatalogEngine];
+
+  const filterNeedle = customModelInput.trim().toLowerCase();
+  const visibleModels = filterNeedle
+    ? allEngineModels.filter(
+        (m) =>
+          m.id.toLowerCase().includes(filterNeedle) ||
+          m.label.toLowerCase().includes(filterNeedle),
+      )
+    : allEngineModels;
+
+  useEffect(() => {
+    if (!modelPickerOpen || !selectedServerId) return;
+    void fetchEngineModels(selectedServerId, normCatalogEngine);
+  }, [modelPickerOpen, selectedServerId, normCatalogEngine, fetchEngineModels]);
 
   const handleSelectModel = async (targetModel: string) => {
     const clean = targetModel.trim();
@@ -399,33 +432,79 @@ export const MainWorkspace: React.FC = () => {
               >
                 <div className="model-picker-header">
                   <span>切换模型</span>
-                  <span className="tag mono">{activeEngine}</span>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    <span className="tag mono">{activeEngine}</span>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      style={{ padding: '2px 4px' }}
+                      aria-label="刷新模型列表"
+                      title="重新探测服务器引擎模型列表"
+                      disabled={loadingModels}
+                      onClick={() =>
+                        void fetchEngineModels(selectedServerId, normCatalogEngine, {
+                          refresh: true,
+                        })
+                      }
+                    >
+                      <RefreshCw size={11} />
+                    </button>
+                  </span>
                 </div>
 
-                {modelPresets.map((preset) => {
-                  const isCurrent =
-                    activeModel.toLowerCase() === preset.value.toLowerCase() ||
-                    activeModel.toLowerCase() === preset.label.toLowerCase() ||
-                    (!activeModel && preset.value === 'default');
-                  return (
-                    <button
-                      key={preset.value}
-                      type="button"
-                      role="menuitem"
-                      className="chrome-menu-item"
-                      disabled={switchingModel}
-                      onClick={() => void handleSelectModel(preset.value)}
-                    >
-                      <span className="chrome-menu-left">
-                        <Cpu size={12} style={{ opacity: 0.75, flexShrink: 0 }} />
-                        <span>{preset.label}</span>
-                      </span>
-                      {isCurrent && (
-                        <Check size={13} style={{ color: 'var(--accent)', flexShrink: 0 }} />
-                      )}
-                    </button>
-                  );
-                })}
+                {loadingModels && !dynamicCatalog && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      padding: '6px 8px',
+                      fontSize: 11.5,
+                      color: 'var(--text-muted)',
+                    }}
+                  >
+                    <Loader2 size={12} />
+                    <span>正在加载 {activeEngine} 模型列表...</span>
+                  </div>
+                )}
+
+                <div className="model-picker-list">
+                  {visibleModels.map((preset) => {
+                    const isCurrent =
+                      activeModel.toLowerCase() === preset.id.toLowerCase() ||
+                      activeModel.toLowerCase() === preset.label.toLowerCase() ||
+                      (!activeModel && preset.id === 'default');
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        role="menuitem"
+                        className="chrome-menu-item"
+                        disabled={switchingModel}
+                        title={preset.id}
+                        onClick={() => void handleSelectModel(preset.id)}
+                      >
+                        <span className="chrome-menu-left">
+                          <Cpu size={12} style={{ opacity: 0.75, flexShrink: 0 }} />
+                          <span className="model-picker-item-label">{preset.label}</span>
+                        </span>
+                        <span className="chrome-menu-right">
+                          {preset.is_default && !isCurrent && (
+                            <span className="tag" style={{ fontSize: 10 }}>
+                              默认
+                            </span>
+                          )}
+                          {isCurrent && (
+                            <Check
+                              size={13}
+                              style={{ color: 'var(--accent)', flexShrink: 0 }}
+                            />
+                          )}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
 
                 <div className="chrome-menu-divider" />
 
@@ -440,7 +519,7 @@ export const MainWorkspace: React.FC = () => {
                     className="input"
                     style={{ fontSize: 12, padding: '4px 7px' }}
                     aria-label="自定义模型名"
-                    placeholder="输入自定义模型名..."
+                    placeholder="筛选或输入自定义模型名..."
                     value={customModelInput}
                     disabled={switchingModel}
                     onChange={(e) => setCustomModelInput(e.target.value)}

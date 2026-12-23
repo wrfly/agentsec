@@ -28,9 +28,10 @@ const SHORTCUT_GROUPS: Array<{
     title: '全局与界面控制',
     items: [
       { keys: 'Ctrl / ⌘ + ,', desc: '打开统一设置中心（外观、服务器、快捷键、关于）' },
-      { keys: 'Ctrl / ⌘ + K', desc: '打开全局命令面板（快速搜索会话、服务器与动作）' },
+      { keys: 'Ctrl / ⌘ + K', desc: '打开全局命令面板（快速搜索会话、切换模型与动作）' },
       { keys: 'Ctrl / ⌘ + J', desc: '打开 / 关闭原生 WebGL2 终端面板' },
       { keys: 'F1', desc: '直接打开快捷键帮助页' },
+      { keys: '双击标题栏 / 顶栏空白处', desc: '最大化 / 还原桌面窗口' },
     ],
   },
   {
@@ -39,14 +40,24 @@ const SHORTCUT_GROUPS: Array<{
       { keys: 'j / k', desc: '在左侧会话列表中上下移动焦点' },
       { keys: 'Enter', desc: '进入当前高亮选中的会话' },
       { keys: 'Esc', desc: '关闭当前菜单/弹窗，或从子 Worker 返回上一级面包屑' },
+      { keys: '↑ / ↓ + Enter', desc: '在全局命令面板中上下选择并立即执行' },
     ],
   },
   {
     title: '对话输入与划词批注',
     items: [
       { keys: '选中任意文本', desc: '唤起浮层，一键「批注」加入草稿箱（快捷键 C）' },
+      { keys: 'C', desc: '选中文字后直接打开内联批注编辑框' },
       { keys: 'Ctrl / ⌘ + V', desc: '在输入框或批注框内直接粘贴剪贴板截图上传' },
-      { keys: 'Ctrl / ⌘ + Enter', desc: '发送输入框消息至当前活跃会话' },
+      { keys: '拖拽图片 / 文件', desc: '拖入输入框或批注框直接上传多模态附件' },
+      { keys: 'Ctrl / ⌘ + Enter', desc: '保存内联批注或发送输入框消息至当前活跃会话' },
+    ],
+  },
+  {
+    title: '原生终端与注意力审批',
+    items: [
+      { keys: '点击终端内 URL', desc: '经安全协议白名单校验后在系统浏览器打开外链' },
+      { keys: '顶部注意力焦点栏', desc: '阻塞审批会话出现时支持「批准」一键放行或「跳转」定位' },
     ],
   },
 ];

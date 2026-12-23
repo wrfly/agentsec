@@ -465,6 +465,11 @@ describe('StreamView Auto-Scroll, Smart Outline & Modern Chrome-Style Settings U
     expect(modelBtnRule).toContain('max-width: 112px');
     expect(modelBtnRule).toContain('white-space: nowrap');
     expect(modelBtnRule).toContain('flex-shrink: 0');
+
+    // ServerRail must stack above modal/drawer backdrops so bottom-left toggle icons remain clickable in real browsers
+    const railRule = getRuleBody('.server-rail');
+    expect(railRule).toContain('position: relative');
+    expect(railRule).toContain('z-index: 115');
   });
 
   it('formats agy quota UTC ISO reset_time into readable local time without raw Z suffix', () => {
@@ -532,5 +537,210 @@ describe('StreamView Auto-Scroll, Smart Outline & Modern Chrome-Style Settings U
     expect(onDismiss).not.toHaveBeenCalled();
 
     document.body.removeChild(scrollTarget);
+  });
+
+  it('dynamically loads engine model catalog from GET /api/models, supports live filter & refresh, and switches session model', async () => {
+    const requestedUrls: string[] = [];
+    let controlBody: Record<string, unknown> | null = null;
+    let refreshCount = 0;
+
+    const fetchMock = vi.fn().mockImplementation(async (input: string, init?: RequestInit) => {
+      const url = String(input);
+      requestedUrls.push(url);
+
+      if (url.endsWith('/api/state')) {
+        return {
+          ok: true,
+          json: async () => ({
+            server: { hostname: 'live-agy-host', version: 'v1' },
+            sessions: [
+              {
+                name: 'secretary',
+                role: 'secretary',
+                engine: 'agy',
+                model: 'Gemini Neon (High)',
+                status: 'idle',
+                dir: '/home/mr/.agentsec',
+              },
+            ],
+            decisions: [],
+            todos: [],
+            reminders: [],
+          }),
+        };
+      }
+      if (url.includes('/api/models')) {
+        if (url.includes('refresh=1')) {
+          refreshCount += 1;
+        }
+        const models = [
+          { id: 'gemini-4-neon-high', label: 'Gemini Neon (High)', is_default: true },
+          { id: 'gemini-helium-xhigh', label: 'Gemini Helium (XHigh)', is_default: false },
+          {
+            id: 'gemini-pro-orchestrator-neon',
+            label: 'Orchestrator (Neon)',
+            is_default: false,
+          },
+          ...(refreshCount > 0
+            ? [
+                {
+                  id: 'claude-sonnet-5-5-high',
+                  label: 'Claude Sonnet 5.5 (High)',
+                  is_default: false,
+                },
+              ]
+            : []),
+          { id: 'default', label: '默认 (default)', is_default: false },
+        ];
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            engine: 'agy',
+            installed: true,
+            source: 'cli',
+            default_model: 'gemini-4-neon-high',
+            models,
+            engines: {
+              agy: {
+                engine: 'agy',
+                installed: true,
+                source: 'cli',
+                default_model: 'gemini-4-neon-high',
+                models,
+              },
+            },
+          }),
+        };
+      }
+      if (url.endsWith('/api/sessions/secretary/control')) {
+        controlBody = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            session: 'secretary',
+            action: 'model',
+            model: 'Gemini Helium (XHigh)',
+            raw_model: controlBody?.model,
+          }),
+        };
+      }
+      if (url.includes('/turns')) {
+        return {
+          ok: true,
+          json: async () => ({
+            session: 'secretary',
+            engine: 'agy',
+            turns: [],
+            live_model: controlBody ? 'Gemini Helium (XHigh)' : 'Gemini Neon (High)',
+            tui_state: { status: 'idle', prompt_dialog: null },
+          }),
+        };
+      }
+      if (url.includes('/inspector')) {
+        return {
+          ok: true,
+          json: async () => ({
+            session: 'secretary',
+            worker_meta: {},
+            steps: [],
+            children: [],
+            leftovers: [],
+            reports: [],
+            git_diff: { repo_dir: '/home/mr/.agentsec', branch: 'main', files: [] },
+          }),
+        };
+      }
+      return { ok: true, json: async () => ({ items: [] }) };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    window.desktopBridge = {
+      isElectron: true,
+      platform: 'linux',
+      getAppInfo: vi.fn().mockResolvedValue({
+        platform: 'linux',
+        version: '0.1.0',
+        electronVersion: '43.10.1',
+      }),
+      listServers: vi.fn().mockResolvedValue([]),
+      saveServer: vi.fn().mockResolvedValue([]),
+      removeServer: vi.fn().mockResolvedValue([]),
+      detectLocalDaemon: vi.fn().mockResolvedValue({
+        found: true,
+        url: 'http://127.0.0.1:17830',
+        port: 17830,
+        token: 'tok-local',
+      }),
+      importSshConfig: vi.fn().mockResolvedValue([]),
+      connectServer: vi.fn().mockResolvedValue({
+        serverId: 'local',
+        connected: true,
+        localUrl: 'http://127.0.0.1:17830',
+        wsBaseUrl: 'ws://127.0.0.1:17830',
+        token: 'tok-local',
+      }),
+      disconnectServer: vi.fn().mockResolvedValue({ ok: true }),
+      readClipboardImage: vi.fn().mockResolvedValue(null),
+      writeClipboardText: vi.fn().mockResolvedValue({ ok: true }),
+      pickFiles: vi.fn().mockResolvedValue([]),
+      showNotification: vi.fn().mockResolvedValue({ ok: true }),
+      openExternal: vi.fn().mockResolvedValue({ ok: true }),
+      onNavigate: vi.fn(() => () => {}),
+      minimizeWindow: vi.fn().mockResolvedValue({ ok: true }),
+      toggleMaximizeWindow: vi.fn().mockResolvedValue({ maximized: false }),
+      closeWindow: vi.fn().mockResolvedValue({ ok: true }),
+      isWindowMaximized: vi.fn().mockResolvedValue(false),
+      onWindowMaximizedChange: vi.fn(() => () => {}),
+    };
+
+    render(<App />);
+    await waitFor(() => {
+      expect(useWorkbenchStore.getState().mode).toBe('live');
+    });
+
+    const topbar = document.querySelector('header.topbar') as HTMLElement;
+    fireEvent.click(within(topbar).getByRole('button', { name: '切换模型' }));
+
+    const menu = await screen.findByRole('menu', { name: '切换模型菜单' });
+    await waitFor(() => {
+      expect(
+        within(menu).getByRole('menuitem', { name: /Orchestrator \(Neon\)/ }),
+      ).toBeInTheDocument();
+    });
+    expect(requestedUrls.some((u) => u.endsWith('/api/models?engine=agy'))).toBe(true);
+
+    // Click refresh button -> triggers GET /api/models?engine=agy&refresh=1 and shows newly discovered model
+    fireEvent.click(within(menu).getByRole('button', { name: '刷新模型列表' }));
+    await waitFor(() => {
+      expect(
+        within(menu).getByRole('menuitem', { name: /Claude Sonnet 5\.5 \(High\)/ }),
+      ).toBeInTheDocument();
+    });
+    expect(
+      requestedUrls.some((u) => u.endsWith('/api/models?engine=agy&refresh=1')),
+    ).toBe(true);
+
+    // Live filter via input -> select Gemini Helium (XHigh)
+    fireEvent.change(within(menu).getByLabelText('自定义模型名'), {
+      target: { value: 'Helium' },
+    });
+    expect(
+      within(menu).queryByRole('menuitem', { name: /Orchestrator \(Neon\)/ }),
+    ).not.toBeInTheDocument();
+    fireEvent.click(
+      within(menu).getByRole('menuitem', { name: /Gemini Helium \(XHigh\)/ }),
+    );
+
+    await waitFor(() => {
+      expect(controlBody).toEqual({
+        action: 'model',
+        model: 'gemini-helium-xhigh',
+      });
+      expect(within(topbar).getByRole('button', { name: '切换模型' })).toHaveTextContent(
+        'Helium (XHigh)',
+      );
+    });
   });
 });
