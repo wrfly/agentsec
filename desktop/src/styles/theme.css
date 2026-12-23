@@ -112,11 +112,109 @@ button {
   cursor: pointer;
 }
 
+/* Desktop Frame & Integrated Window Titlebar */
+.app-frame {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  overflow: hidden;
+  background: var(--bg-canvas);
+}
+
+.window-titlebar {
+  height: 36px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: stretch;
+  justify-content: space-between;
+  background: var(--bg-rail);
+  border-bottom: 1px solid var(--border-subtle);
+  user-select: none;
+}
+
+.window-titlebar.platform-darwin {
+  padding-left: 78px;
+}
+
+.window-titlebar-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 65%;
+  padding: 0 12px;
+  overflow: hidden;
+  cursor: default;
+  -webkit-app-region: no-drag;
+}
+
+.window-titlebar-drag {
+  flex: 1;
+  min-width: 48px;
+  align-self: stretch;
+  -webkit-app-region: drag;
+}
+
+.window-titlebar-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+
+.window-titlebar-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+
+.window-titlebar-context {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.window-titlebar-controls {
+  display: inline-flex;
+  align-items: stretch;
+  flex-shrink: 0;
+  -webkit-app-region: no-drag;
+}
+
+.window-ctrl-btn {
+  width: 42px;
+  height: 100%;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 100ms ease, color 100ms ease;
+  -webkit-app-region: no-drag;
+}
+
+.window-ctrl-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.window-ctrl-btn.close:hover {
+  background: var(--red);
+  color: #fff;
+}
+
 /* Main 4-pane workbench grid */
 .workbench-shell {
+  flex: 1;
+  min-height: 0;
   display: grid;
   grid-template-columns: 56px 264px minmax(0, 1fr) 316px;
-  height: 100vh;
   overflow: hidden;
   background: var(--bg-canvas);
 }
@@ -448,6 +546,8 @@ button {
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
+  user-select: none;
+  -webkit-app-region: no-drag;
 }
 
 .topbar-left,

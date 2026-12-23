@@ -8,6 +8,7 @@ import type {
 
 const desktopBridge: DesktopBridge = {
   isElectron: true,
+  platform: process.platform,
   getAppInfo: () => ipcRenderer.invoke('app:info'),
   listServers: () => ipcRenderer.invoke('servers:list'),
   saveServer: (profile: ServerProfile) => ipcRenderer.invoke('servers:save', profile),
@@ -29,6 +30,19 @@ const desktopBridge: DesktopBridge = {
     ipcRenderer.on('desktop:navigate', handler);
     return () => {
       ipcRenderer.removeListener('desktop:navigate', handler);
+    };
+  },
+  minimizeWindow: () => ipcRenderer.invoke('window:minimize'),
+  toggleMaximizeWindow: () => ipcRenderer.invoke('window:toggleMaximize'),
+  closeWindow: () => ipcRenderer.invoke('window:close'),
+  isWindowMaximized: () => ipcRenderer.invoke('window:isMaximized'),
+  onWindowMaximizedChange: (listener: (maximized: boolean) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, maximized: boolean) => {
+      listener(Boolean(maximized));
+    };
+    ipcRenderer.on('window:maximized-changed', handler);
+    return () => {
+      ipcRenderer.removeListener('window:maximized-changed', handler);
     };
   },
 };

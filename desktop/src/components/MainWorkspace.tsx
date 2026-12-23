@@ -23,6 +23,7 @@ import {
   useWorkbenchStore,
   type ViewTab,
 } from '../store/workbenchStore';
+import { handleTitlebarDoubleClick } from '../utils/windowTitlebar';
 import { AttentionTriageBar } from './AttentionTriageBar';
 import { ComposerBar } from './ComposerBar';
 import { GitDiffView } from './GitDiffView';
@@ -97,7 +98,10 @@ export const MainWorkspace: React.FC = () => {
   return (
     <main className="main-workspace" aria-label="主工作区">
       {/* Top Bar */}
-      <header className="topbar">
+      <header
+        className="topbar"
+        onDoubleClick={(e) => handleTitlebarDoubleClick(e)}
+      >
         <div className="topbar-left">
           {isDrilledIn && (
             <button

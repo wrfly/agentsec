@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import { AddServerModal } from './components/AddServerModal';
 import { CommandPalette } from './components/CommandPalette';
 import { MainWorkspace } from './components/MainWorkspace';
@@ -8,9 +8,11 @@ import { ServerRail } from './components/ServerRail';
 import { SessionSidebar } from './components/SessionSidebar';
 import { SimSandboxModal } from './components/SimSandboxModal';
 import { SpawnWorkerModal } from './components/SpawnWorkerModal';
+import { WindowTitleBar } from './components/WindowTitleBar';
 import { useWorkbenchStore } from './store/workbenchStore';
 
 export const App: React.FC = () => {
+  const [windowMaximized, setWindowMaximized] = useState(false);
   const {
     theme,
     toast,
@@ -82,23 +84,29 @@ export const App: React.FC = () => {
   ]);
 
   return (
-    <div className="workbench-shell" data-theme={theme}>
-      <ServerRail />
-      <SessionSidebar />
-      <MainWorkspace />
-      <RightInspector />
+    <div
+      className={`app-frame ${windowMaximized ? 'maximized' : ''}`}
+      data-theme={theme}
+    >
+      <WindowTitleBar onMaximizedChange={setWindowMaximized} />
+      <div className="workbench-shell" data-theme={theme}>
+        <ServerRail />
+        <SessionSidebar />
+        <MainWorkspace />
+        <RightInspector />
 
-      <CommandPalette />
-      <AddServerModal />
-      <SpawnWorkerModal />
-      <MemoryInsightsDrawer />
-      <SimSandboxModal />
+        <CommandPalette />
+        <AddServerModal />
+        <SpawnWorkerModal />
+        <MemoryInsightsDrawer />
+        <SimSandboxModal />
 
-      {toast && (
-        <div className={`toast ${toast.kind}`} role="status">
-          {toast.message}
-        </div>
-      )}
+        {toast && (
+          <div className={`toast ${toast.kind}`} role="status">
+            {toast.message}
+          </div>
+        )}
+      </div>
     </div>
   );
 };

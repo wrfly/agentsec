@@ -15,6 +15,7 @@ export type {
   ServerProfile,
   SshHostEntry,
   SshJumpHop,
+  WindowStateResult,
 } from '../../electron/types';
 
 declare global {

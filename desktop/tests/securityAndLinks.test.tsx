@@ -114,6 +114,11 @@ describe('MarkdownRenderer link interception & fenced code block parsing', () =>
       showNotification: vi.fn(),
       openExternal,
       onNavigate: vi.fn(() => () => {}),
+      minimizeWindow: vi.fn().mockResolvedValue({ ok: true }),
+      toggleMaximizeWindow: vi.fn().mockResolvedValue({ maximized: false }),
+      closeWindow: vi.fn().mockResolvedValue({ ok: true }),
+      isWindowMaximized: vi.fn().mockResolvedValue(false),
+      onWindowMaximizedChange: vi.fn(() => () => {}),
     };
 
     const md = [

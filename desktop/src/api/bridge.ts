@@ -38,6 +38,7 @@ function createBrowserFallbackBridge(): DesktopBridge {
 
   return {
     isElectron: false,
+    platform: (typeof navigator !== 'undefined' && navigator.platform) || 'web',
     async getAppInfo() {
       return {
         platform: navigator.platform || 'web',
@@ -134,6 +135,21 @@ function createBrowserFallbackBridge(): DesktopBridge {
       return () => {
         listeners.delete(listener);
       };
+    },
+    async minimizeWindow() {
+      return { ok: false };
+    },
+    async toggleMaximizeWindow() {
+      return { maximized: false };
+    },
+    async closeWindow() {
+      return { ok: false };
+    },
+    async isWindowMaximized() {
+      return false;
+    },
+    onWindowMaximizedChange() {
+      return () => {};
     },
   };
 }

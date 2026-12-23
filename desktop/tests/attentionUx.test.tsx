@@ -672,6 +672,11 @@ describe('Attention UX, Memory v2, Insights & Zero-Sub Sim Sandbox', () => {
       showNotification: vi.fn(),
       openExternal,
       onNavigate: vi.fn(() => () => {}),
+      minimizeWindow: vi.fn().mockResolvedValue({ ok: true }),
+      toggleMaximizeWindow: vi.fn().mockResolvedValue({ maximized: false }),
+      closeWindow: vi.fn().mockResolvedValue({ ok: true }),
+      isWindowMaximized: vi.fn().mockResolvedValue(false),
+      onWindowMaximizedChange: vi.fn(() => () => {}),
     };
 
     try {
