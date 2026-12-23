@@ -12,6 +12,7 @@ import {
   ShieldAlert,
   X,
 } from 'lucide-react';
+import { useI18n } from '../i18n';
 import {
   formatShortServerName,
   getAllVisibleSessions,
@@ -101,10 +102,14 @@ export interface RenderedSessionGroup {
   prefCollapsed: boolean;
 }
 
-function matchesSidebarQuery(item: GroupedItem, normalizedQuery: string): boolean {
+function matchesSidebarQuery(
+  item: GroupedItem,
+  normalizedQuery: string,
+  translate: (key: string) => string,
+): boolean {
   if (!normalizedQuery) return true;
   const s = item.session;
-  const statusLabel = STATUS_LABELS[s.status] || s.status;
+  const statusLabel = translate(`status.${s.status}`) || STATUS_LABELS[s.status] || s.status;
   const haystack = [
     s.name,
     s.summary || '',
@@ -115,6 +120,7 @@ function matchesSidebarQuery(item: GroupedItem, normalizedQuery: string): boolea
     s.engine || '',
     item.serverName,
     statusLabel,
+    STATUS_LABELS[s.status] || '',
     s.status,
   ]
     .join(' ')
@@ -127,6 +133,7 @@ function isSecretarySession(session: SessionSummary): boolean {
 }
 
 export const SessionSidebar: React.FC = () => {
+  const { t } = useI18n();
   const {
     mode,
     servers,
@@ -208,10 +215,10 @@ export const SessionSidebar: React.FC = () => {
       });
     }
     if (normalizedQuery) {
-      list = list.filter((item) => matchesSidebarQuery(item, normalizedQuery));
+      list = list.filter((item) => matchesSidebarQuery(item, normalizedQuery, t));
     }
     return list;
-  }, [allFlatSessions, focusOnly, normalizedQuery, turnsCache, servers]);
+  }, [allFlatSessions, focusOnly, normalizedQuery, turnsCache, servers, t]);
 
   const handleCloseDone = async () => {
     if (closingDone || closableDoneCount === 0) return;
@@ -270,9 +277,11 @@ export const SessionSidebar: React.FC = () => {
       ([statusKey, items]) => {
         const prefCollapsed = collapsedStatusGroups.has(statusKey);
         const collapsed = hasActiveSearch ? false : prefCollapsed;
+        const statusLabel =
+          statusKey in STATUS_LABELS ? t(`status.${statusKey}`) : statusKey;
         return {
           id: statusKey,
-          label: STATUS_LABELS[statusKey as SessionStatus] || statusKey,
+          label: statusLabel,
           status: statusKey as SessionStatus,
           items,
           collapsed,
@@ -286,7 +295,7 @@ export const SessionSidebar: React.FC = () => {
     const expanded = statusGroups.filter((g) => !g.collapsed);
     const collapsed = statusGroups.filter((g) => g.collapsed);
     return [...expanded, ...collapsed];
-  }, [workerSessions, groupBy, collapsedStatusGroups, hasActiveSearch]);
+  }, [workerSessions, groupBy, collapsedStatusGroups, hasActiveSearch, t]);
 
   const expandedGroups = useMemo(
     () => (groupBy === 'status' ? groups.filter((g) => !g.collapsed) : groups),
@@ -368,15 +377,17 @@ export const SessionSidebar: React.FC = () => {
           <span className="session-name">
             <span className={`status-dot ${item.session.status}`} />
             <span>{item.session.name}</span>
-            {item.session.role === 'secretary' && <span className="tag">秘书</span>}
+            {item.session.role === 'secretary' && (
+              <span className="tag">{t('sidebar.secretaryTag')}</span>
+            )}
           </span>
           {item.session.pending_dialog ? (
-            <span className="tag warn" title="等待权限审批">
-              <ShieldAlert size={11} style={{ verticalAlign: -1 }} /> 审批
+            <span className="tag warn" title={t('sidebar.approvalTitle')}>
+              <ShieldAlert size={11} style={{ verticalAlign: -1 }} /> {t('sidebar.approvalTag')}
             </span>
           ) : item.session.status === 'done' ||
             item.session.raw_state?.toUpperCase() === 'DONE' ? (
-            <span className="tag ok" title="已完结，可一键收起">
+            <span className="tag ok" title={t('sidebar.doneTitle')}>
               DONE
             </span>
           ) : null}
@@ -423,8 +434,8 @@ export const SessionSidebar: React.FC = () => {
             aria-label={`${group.label} ${group.items.length}`}
             title={
               group.collapsed
-                ? `展开「${group.label}」分组`
-                : `折叠「${group.label}」分组并放到底部`
+                ? t('sidebar.groupExpandTitle', { label: group.label })
+                : t('sidebar.groupCollapseTitle', { label: group.label })
             }
             onClick={() => toggleStatusGroup(group.id)}
           >
@@ -448,7 +459,7 @@ export const SessionSidebar: React.FC = () => {
               />
               <span className="group-heading-label">{group.label}</span>
               {hasActiveSearch && group.prefCollapsed && (
-                <span className="group-search-hint">搜索命中</span>
+                <span className="group-search-hint">{t('sidebar.searchHit')}</span>
               )}
             </span>
             <span className="group-count-badge">{group.items.length}</span>
@@ -479,22 +490,22 @@ export const SessionSidebar: React.FC = () => {
   };
 
   return (
-    <aside className="session-sidebar" aria-label="项目与会话列表">
+    <aside className="session-sidebar" aria-label={t('sidebar.ariaLabel')}>
       <div className="sidebar-header">
         <div className="sidebar-title-row">
           <div className="sidebar-title">
             <span>
               {activeServerId === 'all'
-                ? 'All Servers'
-                : servers[activeServerId]?.profile.name || 'Workspace'}
+                ? t('common.allServers')
+                : servers[activeServerId]?.profile.name || t('common.workspace')}
             </span>
-            {mode === 'demo' && <span className="demo-chip">DEMO</span>}
+            {mode === 'demo' && <span className="demo-chip">{t('common.demo')}</span>}
           </div>
           <button
             type="button"
             className="btn btn-ghost btn-sm pane-collapse-btn"
-            aria-label="收起左侧会话栏"
-            title="收起左侧会话栏 (Ctrl/⌘ + B)"
+            aria-label={t('sidebar.collapseAria')}
+            title={t('sidebar.collapseTitle')}
             onClick={toggleLeftSidebar}
           >
             <PanelLeftClose size={13} />
@@ -506,8 +517,8 @@ export const SessionSidebar: React.FC = () => {
           <input
             type="search"
             className="sidebar-filter-input"
-            aria-label="筛选会话"
-            placeholder="筛选会话 / Worker..."
+            aria-label={t('sidebar.filterAria')}
+            placeholder={t('sidebar.filterPlaceholder')}
             value={filterQuery}
             onChange={(e) => setFilterQuery(e.target.value)}
             onKeyDown={(e) => {
@@ -521,8 +532,8 @@ export const SessionSidebar: React.FC = () => {
             <button
               type="button"
               className="sidebar-filter-clear"
-              aria-label="清空筛选"
-              title="清空筛选"
+              aria-label={t('sidebar.clearFilterAria')}
+              title={t('sidebar.clearFilter')}
               onClick={() => setFilterQuery('')}
             >
               <X size={12} />
@@ -531,8 +542,8 @@ export const SessionSidebar: React.FC = () => {
             <button
               type="button"
               className="kbd sidebar-palette-trigger"
-              aria-label="打开全局命令面板"
-              title="打开全局命令面板 (Ctrl/⌘ + K)"
+              aria-label={t('sidebar.openPaletteAria')}
+              title={t('sidebar.openPaletteTitle')}
               onClick={() => setCommandPaletteOpen(true)}
             >
               ⌘K
@@ -540,12 +551,12 @@ export const SessionSidebar: React.FC = () => {
           )}
         </div>
 
-        <div className="segmented" role="tablist" aria-label="分组维度">
+        <div className="segmented" role="tablist" aria-label={t('sidebar.groupByAria')}>
           {(
             [
-              ['project', '项目仓库'],
-              ['server', '服务器'],
-              ['status', '状态'],
+              ['project', t('sidebar.groupProject')],
+              ['server', t('sidebar.groupServer')],
+              ['status', t('sidebar.groupStatus')],
             ] as Array<[GroupByMode, string]>
           ).map(([val, label]) => (
             <button
@@ -567,10 +578,10 @@ export const SessionSidebar: React.FC = () => {
             className={`btn btn-sm focus-toggle-btn ${focusOnly ? 'active' : ''}`}
             aria-pressed={focusOnly}
             onClick={toggleFocusOnly}
-            title="仅显示等待审批、阻塞或有待拍板决策的会话"
+            title={t('sidebar.focusOnlyTitle')}
           >
             <Filter size={12} />
-            <span>仅看需我介入 (Focus)</span>
+            <span>{t('sidebar.focusOnly')}</span>
           </button>
 
           <button
@@ -578,11 +589,13 @@ export const SessionSidebar: React.FC = () => {
             className="btn btn-sm close-done-btn"
             disabled={closableDoneCount === 0 || closingDone}
             onClick={() => void handleCloseDone()}
-            title="一键批量关闭所有已完成无子任务的 DONE Worker"
+            title={t('sidebar.closeDoneTitle')}
           >
             <CheckCheck size={12} />
             <span>
-              收起已完结{closableDoneCount > 0 ? ` (${closableDoneCount})` : ''}
+              {closableDoneCount > 0
+                ? t('sidebar.closeDoneCount', { count: closableDoneCount })
+                : t('sidebar.closeDone')}
             </span>
           </button>
         </div>
@@ -591,13 +604,13 @@ export const SessionSidebar: React.FC = () => {
       <div className="sidebar-list">
         {pinnedSecretaries.length === 0 && groups.length === 0 && hasActiveSearch && (
           <div className="sidebar-empty-focus">
-            <div>未找到匹配「{filterQuery.trim()}」的会话</div>
+            <div>{t('sidebar.emptySearch', { query: filterQuery.trim() })}</div>
             <button
               type="button"
               className="btn btn-sm btn-ghost"
               onClick={() => setFilterQuery('')}
             >
-              清空筛选
+              {t('sidebar.clearFilter')}
             </button>
           </div>
         )}
@@ -606,13 +619,13 @@ export const SessionSidebar: React.FC = () => {
           !hasActiveSearch &&
           focusOnly && (
             <div className="sidebar-empty-focus">
-              <div>✓ 当前无需要你介入的会话</div>
+              <div>{t('sidebar.emptyFocus')}</div>
               <button
                 type="button"
                 className="btn btn-sm btn-ghost"
                 onClick={toggleFocusOnly}
               >
-                显示全部会话
+                {t('sidebar.showAllSessions')}
               </button>
             </div>
           )}
@@ -620,7 +633,7 @@ export const SessionSidebar: React.FC = () => {
         {pinnedSecretaries.length > 0 && (
           <div
             className="sidebar-pinned-secretary"
-            aria-label="置顶秘书"
+            aria-label={t('sidebar.pinnedSecretaryAria')}
             data-testid="pinned-secretary-section"
           >
             {pinnedSecretaries.map(renderSessionCard)}
@@ -638,7 +651,7 @@ export const SessionSidebar: React.FC = () => {
             className={`sidebar-collapsed-groups ${
               expandedGroups.length > 0 ? 'has-divider' : ''
             }`}
-            aria-label="已折叠状态分组"
+            aria-label={t('sidebar.collapsedGroupsAria')}
           >
             {collapsedGroups.map(renderGroup)}
           </div>

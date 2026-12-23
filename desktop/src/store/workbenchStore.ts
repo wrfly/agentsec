@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { getDesktopBridge } from '../api/bridge';
 import { HttpDaemonClient, type DaemonClient } from '../api/client';
 import { DEMO_SERVER_PROFILES, MockServerAdapter } from '../api/mockAdapter';
+import { t, useI18nStore } from '../i18n';
 import { useReviewStore } from '../review/reviewStore';
 import type {
   AttachmentUploadRequest,
@@ -634,10 +635,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
 
     if (profiles.length === 0) {
-      get().showToast(
-        '未检测到本地 Daemon 或已保存的真实服务器，无法退出离线演示模式',
-        'info',
-      );
+      get().showToast(t('toast.exitDemoNoServer'), 'info');
       return false;
     }
 
@@ -684,7 +682,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
 
     if (!anyConnected) {
-      get().showToast('恢复真实服务器连接失败，仍保持离线演示模式', 'error');
+      get().showToast(t('toast.exitDemoFailed'), 'error');
       return false;
     }
 
@@ -753,7 +751,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     await get().selectSession(firstConnectedId, targetSessionName, {
       resetBreadcrumbs: true,
     });
-    get().showToast('已退出离线演示模式，恢复真实服务器连接', 'success');
+    const firstClient = clientsRegistry.get(firstConnectedId);
+    if (firstClient) {
+      void useI18nStore.getState().hydrateFromDaemon(firstClient);
+    }
+    get().showToast(t('toast.exitDemoSuccess'), 'success');
     return true;
   },
 
@@ -851,7 +853,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
       const defaultSess = daemonState.sessions[0]?.name || 'secretary';
       await get().selectSession(profile.id, defaultSess, { resetBreadcrumbs: true });
-      get().showToast(`已连接服务器 ${profile.name}`, 'success');
+      void useI18nStore.getState().hydrateFromDaemon(client);
+      get().showToast(t('toast.serverConnected', { name: profile.name }), 'success');
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       set((state) => ({
@@ -864,7 +867,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           },
         },
       }));
-      get().showToast(`连接 ${profile.name} 失败：${msg}`, 'error');
+      get().showToast(
+        t('toast.serverConnectFailed', { name: profile.name, error: msg }),
+        'error',
+      );
       throw err;
     }
   },
@@ -927,8 +933,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
     get().showToast(
       restoredDefault
-        ? `已恢复服务器默认名称：${resolvedName}`
-        : `已将服务器重命名为「${resolvedName}」`,
+        ? t('toast.serverRenameRestored', { name: resolvedName })
+        : t('toast.serverRenamed', { name: resolvedName }),
       'success',
     );
   },
@@ -1074,7 +1080,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       }));
     } catch (err) {
       get().showToast(
-        `读取报告失败：${err instanceof Error ? err.message : String(err)}`,
+        t('toast.reportLoadFailed', {
+          error: err instanceof Error ? err.message : String(err),
+        }),
         'error',
       );
     }
@@ -1268,7 +1276,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       }),
     );
     await get().refreshActiveSession();
-    get().showToast('已刷新服务器与当前会话状态', 'info');
+    get().showToast(t('toast.refreshedAll'), 'info');
   },
 
   async sendMessage(text, attachments, opts) {
@@ -1404,10 +1412,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           };
         });
       }
-      get().showToast(`已向 ${sessionName} 发送交互按键: ${keys.join(' ')}`, 'success');
+      get().showToast(
+        t('toast.tuiActionSent', { session: sessionName, keys: keys.join(' ') }),
+        'success',
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      get().showToast(`发送交互按键失败：${msg}`, 'error');
+      get().showToast(t('toast.tuiActionFailed', { error: msg }), 'error');
       throw err;
     }
   },
@@ -1417,7 +1428,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const client = clientsRegistry.get(selectedServerId);
     if (!client) return;
     await client.controlSession(activeSessionName, action, extra);
-    get().showToast(`已执行控制指令: ${action}`, 'info');
+    get().showToast(t('toast.controlExecuted', { action }), 'info');
   },
 
   async switchSessionModel(model) {
@@ -1431,7 +1442,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         model: cleanModel,
       });
       if (!res.ok) {
-        throw new Error('模型切换请求未生效');
+        throw new Error(t('toast.modelSwitchNoEffect'));
       }
       const resolvedModel = (res.model || cleanModel).trim();
       const key = sessionCacheKey(selectedServerId, activeSessionName);
@@ -1478,10 +1489,16 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           };
         });
       }
-      get().showToast(`已切换 ${activeSessionName} 模型为 ${resolvedModel}`, 'success');
+      get().showToast(
+        t('toast.modelSwitched', {
+          session: activeSessionName,
+          model: resolvedModel,
+        }),
+        'success',
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      get().showToast(`切换模型失败：${msg}`, 'error');
+      get().showToast(t('toast.modelSwitchFailed', { error: msg }), 'error');
       throw err;
     }
   },
@@ -1563,7 +1580,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
 
     if (targets.length === 0) {
-      get().showToast('当前没有可收起的已完结 (DONE) Worker', 'info');
+      get().showToast(t('toast.closeDoneNone'), 'info');
       return 0;
     }
 
@@ -1609,9 +1626,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
 
     if (closedCount > 0) {
-      get().showToast(`已收起清理 ${closedCount} 个已完结 Worker`, 'success');
+      get().showToast(t('toast.closeDoneSuccess', { count: closedCount }), 'success');
     } else {
-      get().showToast('收起已完结 Worker 失败，请检查后端连接', 'error');
+      get().showToast(t('toast.closeDoneFailed'), 'error');
     }
     return closedCount;
   },
@@ -1622,7 +1639,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     if (!client) return;
     const res = await client.spawnSession(req);
     if (res.ok) {
-      get().showToast(`已派发新 Worker: ${req.name}`, 'success');
+      get().showToast(t('toast.spawnedWorker', { name: req.name }), 'success');
       if (res.session) {
         await get().diveIntoWorker(selectedServerId, res.session);
       }
@@ -1634,10 +1651,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     if (!client) return;
     try {
       await client.decideQueueItem(num, answer);
-      get().showToast(`已拍板决策 #${num}`, 'success');
+      get().showToast(t('toast.decisionSubmitted', { num }), 'success');
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      get().showToast(`拍板决策 #${num} 失败：${msg}`, 'error');
+      get().showToast(t('toast.decisionFailed', { num, error: msg }), 'error');
       throw err;
     }
   },
@@ -1647,10 +1664,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     if (!client) return;
     try {
       await client.completeNotice(num);
-      get().showToast(`已完成待办 #${num}`, 'success');
+      get().showToast(t('toast.todoCompleted', { num }), 'success');
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      get().showToast(`完成待办 #${num} 失败：${msg}`, 'error');
+      get().showToast(t('toast.todoFailed', { num, error: msg }), 'error');
       throw err;
     }
   },
@@ -1671,13 +1688,15 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           },
         };
       });
-      get().showToast(
-        `已创建定时任务${res.id ? ` ${res.id}` : res.reminder?.id ? ` ${res.reminder.id}` : ''}`,
-        'success',
-      );
+      const idSuffix = res.id
+        ? ` ${res.id}`
+        : res.reminder?.id
+          ? ` ${res.reminder.id}`
+          : '';
+      get().showToast(t('toast.reminderCreated', { idSuffix }), 'success');
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      get().showToast(`创建定时任务失败：${msg}`, 'error');
+      get().showToast(t('toast.reminderCreateFailed', { error: msg }), 'error');
       throw err;
     }
   },
@@ -1698,10 +1717,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           },
         };
       });
-      get().showToast(`已取消定时任务 ${rid}`, 'success');
+      get().showToast(t('toast.reminderCancelled', { id: rid }), 'success');
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      get().showToast(`取消定时任务失败：${msg}`, 'error');
+      get().showToast(t('toast.reminderCancelFailed', { error: msg }), 'error');
       throw err;
     }
   },
@@ -1710,7 +1729,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const { selectedServerId } = get();
     const client = clientsRegistry.get(selectedServerId);
     if (!client) {
-      throw new Error('No active server client');
+      throw new Error(t('toast.noServerConnected'));
     }
     return client.uploadAttachment(req);
   },
@@ -1718,7 +1737,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   async fetchMemory(serverId, params) {
     const client = clientsRegistry.get(serverId);
     if (!client) {
-      throw new Error('当前未连接到可用服务器');
+      throw new Error(t('toast.noServerConnected'));
     }
     return client.getMemory(params);
   },
@@ -1726,7 +1745,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   async fetchMemoryBrief(serverId, req) {
     const client = clientsRegistry.get(serverId);
     if (!client) {
-      throw new Error('当前未连接到可用服务器');
+      throw new Error(t('toast.noServerConnected'));
     }
     return client.getMemoryBrief(req);
   },
@@ -1734,7 +1753,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   async fetchInsights(serverId) {
     const client = clientsRegistry.get(serverId);
     if (!client) {
-      throw new Error('当前未连接到可用服务器');
+      throw new Error(t('toast.noServerConnected'));
     }
     return client.getInsights();
   },
@@ -1742,7 +1761,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   async runSimulation(serverId, req) {
     const client = clientsRegistry.get(serverId);
     if (!client) {
-      throw new Error('当前未连接到可用服务器');
+      throw new Error(t('toast.noServerConnected'));
     }
     try {
       const res = await client.runSimulation(req);
@@ -1760,7 +1779,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         });
       }
       get().showToast(
-        `已启动零订阅模拟会话：${res.session} (${res.engine} · ${res.scenario})`,
+        t('toast.simStarted', {
+          session: res.session,
+          engine: res.engine,
+          scenario: res.scenario,
+        }),
         'success',
       );
       if (res.session) {
@@ -1769,7 +1792,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       return res;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      get().showToast(`启动模拟演练失败：${msg}`, 'error');
+      get().showToast(t('toast.simFailed', { error: msg }), 'error');
       throw err;
     }
   },
@@ -1920,7 +1943,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       });
       if (event.type === 'tui.dialog' && dialog) {
         void getDesktopBridge().showNotification({
-          title: `需要审批：${sessionName}`,
+          title: t('notify.approvalTitle', { session: sessionName }),
           body: dialog.command_or_detail || dialog.title,
           serverId,
           sessionName,
@@ -1932,7 +1955,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     if (event.type === 'review.submitted') {
       const routedTo = String(payload.routed_to || sessionName || 'agent');
       const count = Number(payload.count || 0);
-      get().showToast(`已打包发送 ${count} 条批注至 ${routedTo}`, 'success');
+      get().showToast(
+        t('toast.reviewSubmitted', { count, target: routedTo }),
+        'success',
+      );
     }
   },
 }));

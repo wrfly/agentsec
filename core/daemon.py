@@ -45,6 +45,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -94,6 +95,8 @@ DEFAULT_DAEMON_PORT = 17830
 MAX_WS_MESSAGE_BYTES = 1024 * 1024  # 1 MiB cap per frame and reassembled WS message
 MAX_JSON_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB default JSON body cap
 MAX_ATTACHMENT_BODY_BYTES = 36 * 1024 * 1024  # 36 MiB cap for base64 attachment uploads
+MAX_LOCALE_JSON_BYTES = 512 * 1024  # 512 KiB cap per custom locale JSON file
+MAX_LOCALE_KEYS = 5000
 DAEMON_API_VERSION = "v1"
 DAEMON_CAPABILITIES: tuple[str, ...] = (
     "tmux_cc",
@@ -119,6 +122,7 @@ class RegistryCorruptedError(RuntimeError):
     """Raised when `registry.json` exists and is non-empty but cannot be parsed as a valid registry."""
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _WORKER_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_LOCALE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _PANE_ID_RE = re.compile(r"^%\d+$")
 _REMINDER_ID_RE = re.compile(r"^r\d+$")
 _REMINDER_EVERY_RE = re.compile(r"^[1-9]\d*[mhd]$")
@@ -4701,6 +4705,238 @@ class AgentSecDaemon:
 
         raise ValueError(f"invalid reminder id: {rid!r} (expected r<number>)")
 
+    # ---------- Custom Desktop Locale Packs (`~/.agentsec/locales/*.json`) ----------
+
+    @staticmethod
+    def _validate_locale_id(locale_id: str) -> str:
+        raw = str(locale_id or "").strip()
+        if (
+            not raw
+            or "/" in raw
+            or "\\" in raw
+            or ".." in raw
+            or "\x00" in raw
+            or not _LOCALE_ID_RE.fullmatch(raw)
+        ):
+            raise ValueError(
+                f"invalid locale id: {locale_id!r} (allowed: ^[A-Za-z0-9][A-Za-z0-9_-]{{0,63}}$)"
+            )
+        return raw
+
+    @classmethod
+    def _flatten_locale_messages(
+        cls,
+        raw: Mapping[str, Any],
+        *,
+        prefix: str = "",
+        depth: int = 0,
+        out: Optional[dict[str, str]] = None,
+    ) -> dict[str, str]:
+        if depth > 8:
+            raise ValueError("locale JSON nesting depth exceeds maximum (8)")
+        acc = out if out is not None else {}
+        for key, val in raw.items():
+            if not isinstance(key, str):
+                raise ValueError("locale message keys must be strings")
+            clean_key = key.strip()
+            if not clean_key or len(clean_key) > 200 or "\x00" in clean_key:
+                raise ValueError(f"invalid locale message key: {key!r}")
+            full_key = f"{prefix}.{clean_key}" if prefix else clean_key
+            if len(full_key) > 240:
+                raise ValueError(f"locale message key too long: {full_key!r}")
+            if isinstance(val, str):
+                if len(acc) >= MAX_LOCALE_KEYS and full_key not in acc:
+                    raise ValueError(f"locale pack exceeds maximum key count ({MAX_LOCALE_KEYS})")
+                acc[full_key] = val
+            elif isinstance(val, Mapping):
+                cls._flatten_locale_messages(val, prefix=full_key, depth=depth + 1, out=acc)
+            else:
+                raise ValueError(
+                    f"locale value for key {full_key!r} must be a string (got {type(val).__name__})"
+                )
+        return acc
+
+    @classmethod
+    def _normalize_locale_document(
+        cls,
+        locale_id: str,
+        raw_obj: Any,
+        *,
+        updated_at: Optional[str] = None,
+    ) -> dict[str, Any]:
+        clean_id = cls._validate_locale_id(locale_id)
+        if not isinstance(raw_obj, Mapping):
+            raise ValueError("locale payload must be a JSON object")
+
+        name = ""
+        base_locale = ""
+        raw_messages: Mapping[str, Any]
+
+        if "messages" in raw_obj:
+            maybe_messages = raw_obj.get("messages")
+            if not isinstance(maybe_messages, Mapping):
+                raise ValueError("locale 'messages' field must be a JSON object")
+            raw_messages = maybe_messages
+            if raw_obj.get("name") is not None:
+                if not isinstance(raw_obj.get("name"), str):
+                    raise ValueError("locale 'name' field must be a string")
+                name = str(raw_obj.get("name") or "").strip()
+            raw_base = raw_obj.get("baseLocale") if "baseLocale" in raw_obj else raw_obj.get("base_locale")
+            if raw_base is not None:
+                if not isinstance(raw_base, str):
+                    raise ValueError("locale 'baseLocale' field must be a string")
+                base_locale = raw_base.strip()
+        else:
+            meta = raw_obj.get("_meta")
+            if meta is not None:
+                if not isinstance(meta, Mapping):
+                    raise ValueError("locale '_meta' field must be a JSON object")
+                if meta.get("name") is not None:
+                    if not isinstance(meta.get("name"), str):
+                        raise ValueError("locale '_meta.name' must be a string")
+                    name = str(meta.get("name") or "").strip()
+                raw_base = meta.get("baseLocale") if "baseLocale" in meta else meta.get("base_locale")
+                if raw_base is not None:
+                    if not isinstance(raw_base, str):
+                        raise ValueError("locale '_meta.baseLocale' must be a string")
+                    base_locale = raw_base.strip()
+            raw_messages = {k: v for k, v in raw_obj.items() if k != "_meta"}
+
+        if len(name) > 80:
+            raise ValueError("locale 'name' exceeds maximum length (80)")
+        if base_locale:
+            base_locale = cls._validate_locale_id(base_locale)
+
+        messages = cls._flatten_locale_messages(raw_messages)
+        resolved_updated = updated_at or str(raw_obj.get("updatedAt") or "") or _utc_now_iso()
+        return {
+            "id": clean_id,
+            "name": name or clean_id,
+            "baseLocale": base_locale or "zh-CN",
+            "messages": messages,
+            "keyCount": len(messages),
+            "updatedAt": resolved_updated,
+        }
+
+    def _locales_dir(self) -> Path:
+        return self.home / "locales"
+
+    def _locale_file_path(self, locale_id: str) -> Path:
+        clean_id = self._validate_locale_id(locale_id)
+        locales_dir = self._locales_dir()
+        base_resolved = locales_dir.resolve()
+        candidate = locales_dir / f"{clean_id}.json"
+        if candidate.is_symlink():
+            raise PathAccessError(f"symlink locale file is not allowed: {clean_id}")
+        resolved = candidate.resolve()
+        if resolved.parent != base_resolved or resolved.name != f"{clean_id}.json":
+            raise PathAccessError(f"locale path escapes locales directory: {locale_id!r}")
+        return candidate
+
+    def _read_locale_file(self, locale_id: str, path: Path) -> dict[str, Any]:
+        st = path.stat()
+        if st.st_size > MAX_LOCALE_JSON_BYTES:
+            raise OverflowError(
+                f"locale file too large ({st.st_size} > {MAX_LOCALE_JSON_BYTES} bytes)"
+            )
+        raw_text = path.read_text(encoding="utf-8")
+        try:
+            parsed = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid JSON in locale {locale_id!r}: {exc.msg}") from exc
+        mtime_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(st.st_mtime))
+        return self._normalize_locale_document(locale_id, parsed, updated_at=mtime_iso)
+
+    def list_locales(self, *, include_messages: bool = False) -> dict[str, Any]:
+        locales_dir = self._locales_dir()
+        items: list[dict[str, Any]] = []
+        if locales_dir.is_dir():
+            for entry in sorted(locales_dir.iterdir(), key=lambda p: p.name.lower()):
+                if entry.name.startswith(".") or entry.suffix.lower() != ".json":
+                    continue
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+                locale_id = entry.stem
+                try:
+                    self._validate_locale_id(locale_id)
+                    safe_path = self._locale_file_path(locale_id)
+                    doc = self._read_locale_file(locale_id, safe_path)
+                except (ValueError, OverflowError, PathAccessError, OSError):
+                    continue
+                if include_messages:
+                    items.append(doc)
+                else:
+                    items.append(
+                        {
+                            "id": doc["id"],
+                            "name": doc["name"],
+                            "baseLocale": doc["baseLocale"],
+                            "keyCount": doc["keyCount"],
+                            "updatedAt": doc["updatedAt"],
+                        }
+                    )
+        return {
+            "ok": True,
+            "locales_dir": str(locales_dir),
+            "locales": items,
+        }
+
+    def get_locale(self, locale_id: str) -> dict[str, Any]:
+        safe_path = self._locale_file_path(locale_id)
+        if not safe_path.is_file():
+            raise FileNotFoundError(f"locale not found: {locale_id}")
+        doc = self._read_locale_file(locale_id, safe_path)
+        return {"ok": True, "locale": doc}
+
+    def save_locale(self, locale_id: str, body: Any) -> dict[str, Any]:
+        safe_path = self._locale_file_path(locale_id)
+        now_iso = _utc_now_iso()
+        doc = self._normalize_locale_document(locale_id, body, updated_at=now_iso)
+        persisted = {
+            "id": doc["id"],
+            "name": doc["name"],
+            "baseLocale": doc["baseLocale"],
+            "updatedAt": doc["updatedAt"],
+            "messages": doc["messages"],
+        }
+        payload_bytes = (json.dumps(persisted, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        if len(payload_bytes) > MAX_LOCALE_JSON_BYTES:
+            raise OverflowError(
+                f"locale payload too large ({len(payload_bytes)} > {MAX_LOCALE_JSON_BYTES} bytes)"
+            )
+        locales_dir = self._locales_dir()
+        locales_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=str(locales_dir),
+                prefix=f".{doc['id']}.",
+                suffix=".tmp",
+                delete=False,
+            ) as fh:
+                tmp_path = Path(fh.name)
+                fh.write(payload_bytes)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(str(tmp_path), str(safe_path))
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return {"ok": True, "locale": doc}
+
+    def delete_locale(self, locale_id: str) -> dict[str, Any]:
+        clean_id = self._validate_locale_id(locale_id)
+        safe_path = self._locale_file_path(clean_id)
+        if not safe_path.is_file():
+            raise FileNotFoundError(f"locale not found: {clean_id}")
+        safe_path.unlink()
+        return {"ok": True, "id": clean_id}
+
     # ---------- Review Drafts & Batch Submit ----------
 
     def _enrich_review_draft(self, target: str, raw: Mapping[str, Any]) -> dict[str, Any]:
@@ -5199,6 +5435,21 @@ class AgentSecDaemon:
                 except ValueError:
                     return {}
 
+            def _read_strict_json_body(self, *, max_bytes: int = MAX_JSON_BODY_BYTES) -> dict[str, Any]:
+                length = self._parse_content_length()
+                if length <= 0:
+                    raise ValueError("empty JSON body")
+                if length > max_bytes:
+                    raise OverflowError(f"request body too large ({length} > {max_bytes} bytes)")
+                raw = self.rfile.read(length)
+                try:
+                    obj = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise ValueError(f"invalid JSON body: {exc}") from exc
+                if not isinstance(obj, dict):
+                    raise ValueError("JSON body must be an object")
+                return obj
+
             def _send_json(self, obj: Any, status: int = HTTPStatus.OK) -> None:
                 body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
                 self.send_response(int(status))
@@ -5619,6 +5870,19 @@ class AgentSecDaemon:
                         force_refresh = ref_raw in ("1", "true", "yes")
                         self._send_json(daemon.get_models(engine=eng_val or None, refresh=force_refresh))
                         return
+                    if path == "/api/locales":
+                        if not self._require_auth(query, allow_query=False):
+                            return
+                        inc_raw = (query.get("include_messages") or [""])[0].strip().lower()
+                        include_messages = inc_raw in ("1", "true", "yes")
+                        self._send_json(daemon.list_locales(include_messages=include_messages))
+                        return
+                    if path.startswith("/api/locales/"):
+                        if not self._require_auth(query, allow_query=False):
+                            return
+                        lid = urllib.parse.unquote(path[len("/api/locales/"):])
+                        self._send_json(daemon.get_locale(lid))
+                        return
                     if path == "/api/files/content":
                         fpath = (query.get("path") or [""])[0]
                         self._send_json(daemon.read_safe_file(fpath))
@@ -5724,6 +5988,8 @@ class AgentSecDaemon:
                     self._send_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
                 except PathAccessError as exc:
                     self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
+                except OverflowError as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
                 except FileNotFoundError as exc:
                     self._send_json({"error": str(exc)}, status=HTTPStatus.NOT_FOUND)
                 except (ValueError, PermissionError) as exc:
@@ -5741,6 +6007,10 @@ class AgentSecDaemon:
                     return
                 try:
                     self._parse_content_length()
+                    if path.startswith("/api/locales/"):
+                        lid = urllib.parse.unquote(path[len("/api/locales/"):])
+                        self._send_json(daemon.delete_locale(lid))
+                        return
                     m_rem = re.match(r"^/api/reminders/([^/]+)$", path)
                     if m_rem:
                         rid = urllib.parse.unquote(m_rem.group(1))
@@ -5748,6 +6018,8 @@ class AgentSecDaemon:
                         self._send_json(res)
                         return
                     self._send_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
+                except PathAccessError as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
                 except (KeyError, FileNotFoundError) as exc:
                     self._send_json({"error": str(exc)}, status=HTTPStatus.NOT_FOUND)
                 except (ValueError, PermissionError) as exc:
@@ -5774,6 +6046,11 @@ class AgentSecDaemon:
                     return
 
                 try:
+                    if path.startswith("/api/locales/"):
+                        lid = urllib.parse.unquote(path[len("/api/locales/"):])
+                        body = self._read_strict_json_body(max_bytes=MAX_LOCALE_JSON_BYTES)
+                        self._send_json(daemon.save_locale(lid, body))
+                        return
                     body = self._read_json_body()
                     m_draft = re.match(r"^/api/reviews/drafts/([^/]+)$", path)
                     if m_draft:
@@ -5781,6 +6058,8 @@ class AgentSecDaemon:
                         self._send_json(daemon.save_review_draft(target, body))
                         return
                     self._send_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
+                except PathAccessError as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
                 except SessionConflictError as exc:
                     self._send_json({"error": str(exc)}, status=HTTPStatus.CONFLICT)
                 except OverflowError as exc:

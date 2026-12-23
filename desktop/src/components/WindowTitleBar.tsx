@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Minus, Square, X } from 'lucide-react';
 import { getDesktopBridge } from '../api/bridge';
+import { useI18n } from '../i18n';
 import { formatShortServerName, useWorkbenchStore } from '../store/workbenchStore';
 import { handleTitlebarDoubleClick } from '../utils/windowTitlebar';
 
@@ -28,6 +29,7 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
 }) => {
   const bridge = getDesktopBridge();
   const isElectron = bridge.isElectron;
+  const { t } = useI18n();
   const { servers, selectedServerId, activeSessionName } = useWorkbenchStore();
 
   // Synchronous platform from preload avoids flashing right-side window controls on macOS first paint.
@@ -119,7 +121,7 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
     <div
       className={`window-titlebar ${isMac ? 'platform-darwin' : ''} ${maximized ? 'is-maximized' : ''}`}
       role="banner"
-      aria-label="窗口标题栏"
+      aria-label={t('titlebar.ariaLabel')}
       data-testid="window-titlebar"
     >
       {/* Non-drag brand & session context zone: reliably receives DOM dblclick -> IPC toggleMaximize */}
@@ -129,7 +131,7 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
         onDoubleClick={(e) => handleTitlebarDoubleClick(e, updateMaximized)}
       >
         <span className="window-titlebar-dot" aria-hidden="true" />
-        <span className="window-titlebar-title">AgentSec Workbench</span>
+        <span className="window-titlebar-title">{t('titlebar.brand')}</span>
         {serverLabel && (
           <span className="window-titlebar-context mono">
             {serverLabel}
@@ -156,8 +158,8 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
           <button
             type="button"
             className="window-ctrl-btn"
-            aria-label="最小化窗口"
-            title="最小化"
+            aria-label={t('titlebar.minimizeAria')}
+            title={t('titlebar.minimize')}
             onClick={handleMinimize}
           >
             <Minus size={13} />
@@ -165,8 +167,8 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
           <button
             type="button"
             className="window-ctrl-btn"
-            aria-label={maximized ? '还原窗口' : '最大化窗口'}
-            title={maximized ? '还原' : '最大化'}
+            aria-label={maximized ? t('titlebar.restoreAria') : t('titlebar.maximizeAria')}
+            title={maximized ? t('titlebar.restore') : t('titlebar.maximize')}
             onClick={handleToggleMaximizeButton}
           >
             {maximized ? <RestoreIcon /> : <Square size={11} />}
@@ -174,8 +176,8 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
           <button
             type="button"
             className="window-ctrl-btn close"
-            aria-label="关闭窗口"
-            title="关闭"
+            aria-label={t('titlebar.closeAria')}
+            title={t('titlebar.close')}
             onClick={handleClose}
           >
             <X size={13} />

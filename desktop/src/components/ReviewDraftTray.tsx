@@ -8,6 +8,7 @@ import {
   Share2,
   Trash2,
 } from 'lucide-react';
+import { useI18n } from '../i18n';
 import {
   formatCircledNumber,
   makeDraftKey,
@@ -27,6 +28,7 @@ export const ReviewDraftTray: React.FC<ReviewDraftTrayProps> = ({
   sessionName,
   onSubmitted,
 }) => {
+  const { t } = useI18n();
   const { setViewTab, selectReport } = useWorkbenchStore();
   const key = makeDraftKey(serverId, sessionName);
   const draft = useReviewStore((s) => s.drafts[key]);
@@ -76,12 +78,12 @@ export const ReviewDraftTray: React.FC<ReviewDraftTrayProps> = ({
   };
 
   return (
-    <section className="draft-tray" aria-label="批注草稿箱">
+    <section className="draft-tray" aria-label={t('review.trayAria')}>
       <div className="draft-tray-header">
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontSize: 12.5, fontWeight: 600 }}>
           <MessageSquareText size={14} style={{ color: 'var(--amber)' }} />
-          <span>批注草稿箱（已攒 {draft.items.length} 条）</span>
-          <span className="tag">自动持久化</span>
+          <span>{t('review.trayHeader', { count: draft.items.length })}</span>
+          <span className="tag">{t('review.autoPersistTag')}</span>
         </div>
 
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
@@ -90,12 +92,12 @@ export const ReviewDraftTray: React.FC<ReviewDraftTrayProps> = ({
             className="btn btn-ghost btn-sm"
             onClick={() => clearDraft(serverId, sessionName, client)}
           >
-            清空
+            {t('common.clear')}
           </button>
           <button
             type="button"
             className="btn btn-ghost btn-sm"
-            aria-label={collapsed ? '展开草稿箱' : '收起草稿箱'}
+            aria-label={collapsed ? t('review.expandAria') : t('review.collapseAria')}
             onClick={() => setCollapsed((v) => !v)}
           >
             {collapsed ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
@@ -112,7 +114,7 @@ export const ReviewDraftTray: React.FC<ReviewDraftTrayProps> = ({
                 item.anchor.file_path ||
                 item.anchor.section_heading ||
                 item.anchor.turn_id ||
-                '选区';
+                t('review.defaultLocation');
 
               return (
                 <div
@@ -127,7 +129,7 @@ export const ReviewDraftTray: React.FC<ReviewDraftTrayProps> = ({
                       className="btn btn-ghost btn-sm"
                       style={{ padding: '1px 5px', fontWeight: 700 }}
                       onClick={() => handleFocusItem(item)}
-                      title="点击双向滚动定位到原文高亮"
+                      title={t('review.jumpTitle')}
                     >
                       <span>{formatCircledNumber(item.index)}</span>
                       <span className="tag">
@@ -146,7 +148,7 @@ export const ReviewDraftTray: React.FC<ReviewDraftTrayProps> = ({
                       <button
                         type="button"
                         className="btn btn-ghost btn-sm"
-                        aria-label={`编辑批注 ${item.index}`}
+                        aria-label={t('review.editAria', { index: item.index })}
                         onClick={() => {
                           setEditingId(item.id);
                           setEditingText(item.comment);
@@ -157,7 +159,7 @@ export const ReviewDraftTray: React.FC<ReviewDraftTrayProps> = ({
                       <button
                         type="button"
                         className="btn btn-ghost btn-sm"
-                        aria-label={`删除批注 ${item.index}`}
+                        aria-label={t('review.deleteAria', { index: item.index })}
                         onClick={() => removeItem(serverId, sessionName, item.id, client)}
                       >
                         <Trash2 size={12} />
@@ -188,7 +190,7 @@ export const ReviewDraftTray: React.FC<ReviewDraftTrayProps> = ({
                           setEditingId(null);
                         }}
                       >
-                        保存
+                        {t('common.save')}
                       </button>
                     </div>
                   ) : (
@@ -203,7 +205,7 @@ export const ReviewDraftTray: React.FC<ReviewDraftTrayProps> = ({
             <input
               className="input"
               style={{ flex: '1 1 220px', minWidth: 180 }}
-              placeholder="总体补充意见（可选，Cmd/Ctrl+Enter 一次性打包发回）..."
+              placeholder={t('review.summaryPlaceholder')}
               value={draft.summary_note}
               onChange={(e) => setSummaryNote(serverId, sessionName, e.target.value, client)}
               onKeyDown={(e) => {
@@ -215,13 +217,13 @@ export const ReviewDraftTray: React.FC<ReviewDraftTrayProps> = ({
             />
 
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-              <div className="view-tabs" role="group" aria-label="批注发送目标">
+              <div className="view-tabs" role="group" aria-label={t('review.routeGroupAria')}>
                 <button
                   type="button"
                   className={draft.route_mode === 'direct' ? 'active' : ''}
                   onClick={() => setRouteMode(serverId, sessionName, 'direct', client)}
                 >
-                  发回当前 Agent
+                  {t('review.routeDirect')}
                 </button>
                 <button
                   type="button"
@@ -229,7 +231,7 @@ export const ReviewDraftTray: React.FC<ReviewDraftTrayProps> = ({
                   onClick={() => setRouteMode(serverId, sessionName, 'via_secretary', client)}
                 >
                   <Share2 size={11} />
-                  <span>转交秘书统筹</span>
+                  <span>{t('review.routeSecretary')}</span>
                 </button>
               </div>
 
@@ -242,10 +244,10 @@ export const ReviewDraftTray: React.FC<ReviewDraftTrayProps> = ({
                 <Send size={12} />
                 <span>
                   {isSubmitting
-                    ? '提交中...'
+                    ? t('review.submitting')
                     : draft.route_mode === 'via_secretary'
-                      ? `打包转交秘书 (${draft.items.length})`
-                      : `打包发回 (${draft.items.length})`}
+                      ? t('review.submitSecretary', { count: draft.items.length })
+                      : t('review.submitDirect', { count: draft.items.length })}
                 </span>
               </button>
             </div>

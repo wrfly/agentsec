@@ -4,6 +4,7 @@ import { Check, Copy } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { getDesktopBridge } from '../api/bridge';
+import { useI18n } from '../i18n';
 import { isSafeExternalHttpUrl } from '../utils/url';
 
 interface CodeBlockProps {
@@ -61,6 +62,7 @@ export function parseFencedCodeBlock(
 }
 
 export const HighlightedCodeBlock: React.FC<CodeBlockProps> = ({ language, code }) => {
+  const { t } = useI18n();
   const [copied, setCopied] = useState(false);
 
   const highlightedHtml = useMemo(() => {
@@ -88,10 +90,10 @@ export const HighlightedCodeBlock: React.FC<CodeBlockProps> = ({ language, code 
           type="button"
           className="btn btn-ghost btn-sm"
           onClick={() => void handleCopy()}
-          aria-label="复制代码"
+          aria-label={t('markdown.copyCodeAria')}
         >
           {copied ? <Check size={13} /> : <Copy size={13} />}
-          <span>{copied ? '已复制' : '复制'}</span>
+          <span>{copied ? t('common.copied') : t('common.copy')}</span>
         </button>
       </div>
       <pre>

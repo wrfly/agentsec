@@ -13,6 +13,7 @@ import { SessionSidebar } from './components/SessionSidebar';
 import { SettingsModal } from './components/SettingsModal';
 import { SimSandboxModal } from './components/SimSandboxModal';
 import { WindowTitleBar } from './components/WindowTitleBar';
+import { useI18nStore } from './i18n';
 import { sessionCacheKey, useWorkbenchStore } from './store/workbenchStore';
 
 export const App: React.FC = () => {
@@ -44,6 +45,8 @@ export const App: React.FC = () => {
     popBreadcrumb,
   } = useWorkbenchStore();
 
+  const locale = useI18nStore((s) => s.locale);
+
   useEffect(() => {
     void bootstrap();
   }, [bootstrap]);
@@ -51,6 +54,10 @@ export const App: React.FC = () => {
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
+
+  useEffect(() => {
+    document.documentElement.lang = locale;
+  }, [locale]);
 
   useEffect(() => {
     if (

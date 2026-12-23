@@ -28,6 +28,7 @@ import {
   Terminal,
 } from 'lucide-react';
 import { getDesktopBridge } from '../api/bridge';
+import { useI18n } from '../i18n';
 import {
   formatShortServerName,
   modelCatalogCacheKey,
@@ -117,6 +118,7 @@ export function formatCompactModelChip(rawModel?: string): string {
 }
 
 export const MainWorkspace: React.FC = () => {
+  const { t } = useI18n();
   const {
     servers,
     selectedServerId,
@@ -230,25 +232,25 @@ export const MainWorkspace: React.FC = () => {
 
   const handleCopyAttach = async () => {
     await getDesktopBridge().writeClipboardText(sshAttachCmd);
-    showToast(`已复制连接命令：${sshAttachCmd}`, 'success');
+    showToast(t('toast.copiedAttachCmd', { cmd: sshAttachCmd }), 'success');
   };
 
   const tuiStatusLabel = (() => {
-    if (!tui) return '待命';
-    if (tui.status === 'waiting_permission') return '待审批';
-    if (tui.status === 'thinking') return '思考中';
-    if (tui.status === 'tool') return '工具中';
-    if (tui.status === 'streaming') return '生成中';
-    if (tui.status === 'error') return '异常';
-    return '待命';
+    if (!tui) return t('topbar.tuiIdle');
+    if (tui.status === 'waiting_permission') return t('topbar.tuiWaitingPermission');
+    if (tui.status === 'thinking') return t('topbar.tuiThinking');
+    if (tui.status === 'tool') return t('topbar.tuiTool');
+    if (tui.status === 'streaming') return t('topbar.tuiStreaming');
+    if (tui.status === 'error') return t('topbar.tuiError');
+    return t('topbar.tuiIdle');
   })();
 
   const tuiTooltip = (() => {
     const parts: string[] = [tuiStatusLabel];
-    if (tui?.active_tool) parts.push(`工具: ${tui.active_tool}`);
+    if (tui?.active_tool) parts.push(t('topbar.tuiToolDetail', { tool: tui.active_tool }));
     if (tui?.spinner_text) parts.push(tui.spinner_text);
     if (tui?.stream_tokens !== undefined && tui.stream_tokens > 0) {
-      parts.push(`${tui.stream_tokens.toLocaleString()} tok`);
+      parts.push(t('topbar.tuiTokens', { tokens: tui.stream_tokens.toLocaleString() }));
     }
     return parts.join(' · ');
   })();
@@ -264,7 +266,9 @@ export const MainWorkspace: React.FC = () => {
   const allEngineModels: ModelCatalogItem[] =
     dynamicCatalog?.models && dynamicCatalog.models.length > 0
       ? dynamicCatalog.models
-      : LEGACY_FALLBACK_MODELS[normCatalogEngine];
+      : LEGACY_FALLBACK_MODELS[normCatalogEngine].map((m) =>
+          m.id === 'default' ? { ...m, label: t('topbar.modelDefaultOption') } : m,
+        );
 
   const filterNeedle = customModelInput.trim().toLowerCase();
   const visibleModels = filterNeedle
@@ -317,7 +321,7 @@ export const MainWorkspace: React.FC = () => {
   };
 
   return (
-    <main className="main-workspace" aria-label="主工作区">
+    <main className="main-workspace" aria-label={t('topbar.workspaceAria')}>
       {/* Slim Modern Single-Row Top Bar (fixed 48px, zero wrap, zero overlap) */}
       <header
         className="topbar"
@@ -327,13 +331,9 @@ export const MainWorkspace: React.FC = () => {
           <button
             type="button"
             className="btn btn-sm btn-ghost icon-only-btn"
-            aria-label={leftSidebarOpen ? '收起左侧会话栏' : '展开左侧会话栏'}
+            aria-label={leftSidebarOpen ? t('sidebar.collapseAria') : t('sidebar.expandAria')}
             aria-pressed={leftSidebarOpen}
-            title={
-              leftSidebarOpen
-                ? '收起左侧会话栏 (Ctrl/⌘ + B)'
-                : '展开左侧会话栏 (Ctrl/⌘ + B)'
-            }
+            title={leftSidebarOpen ? t('sidebar.collapseTitle') : t('sidebar.expandTitle')}
             onClick={toggleLeftSidebar}
           >
             {leftSidebarOpen ? (
@@ -348,16 +348,16 @@ export const MainWorkspace: React.FC = () => {
               type="button"
               className="btn btn-sm topbar-back-btn"
               onClick={() => void popBreadcrumb()}
-              title="返回上一级 (Esc)"
+              title={t('topbar.backTitle')}
             >
               <ArrowLeft size={13} />
-              <span>返回</span>
+              <span>{t('common.back')}</span>
             </button>
           )}
 
           <nav
             className="breadcrumbs"
-            aria-label="面包屑导航"
+            aria-label={t('topbar.breadcrumbsAria')}
             title={sessionDetailsTooltip}
           >
             {isDrilledIn && parentCrumb && currentCrumb ? (
@@ -412,12 +412,12 @@ export const MainWorkspace: React.FC = () => {
         </div>
 
         <div className="topbar-right">
-          <div className="view-tabs" role="tablist" aria-label="主视图模式">
+          <div className="view-tabs" role="tablist" aria-label={t('topbar.viewTabsAria')}>
             {(
               [
-                ['stream', '对话', MessageSquare, null],
-                ['report', '报告', FileText, reportCount],
-                ['diff', 'Diff', FileCode2, diffCount],
+                ['stream', t('topbar.tabStream'), MessageSquare, null],
+                ['report', t('topbar.tabReport'), FileText, reportCount],
+                ['diff', t('topbar.tabDiff'), FileCode2, diffCount],
               ] as Array<[ViewTab, string, typeof MessageSquare, number | null]>
             ).map(([tab, label, Icon, count]) => (
               <button
@@ -446,10 +446,13 @@ export const MainWorkspace: React.FC = () => {
             <button
               type="button"
               className={`btn btn-sm topbar-model-btn ${modelPickerOpen ? 'active' : ''}`}
-              aria-label="切换模型"
+              aria-label={t('topbar.modelSwitchAria')}
               aria-haspopup="menu"
               aria-expanded={modelPickerOpen}
-              title={`当前模型：${activeModel || 'default'}（${activeEngine} · 点击切换）`}
+              title={t('topbar.modelSwitchTitle', {
+                model: activeModel || 'default',
+                engine: activeEngine,
+              })}
               onClick={() => {
                 setMoreOpen(false);
                 setModelPickerOpen(!modelPickerOpen);
@@ -463,18 +466,18 @@ export const MainWorkspace: React.FC = () => {
               <div
                 className="chrome-more-popover model-picker-popover"
                 role="menu"
-                aria-label="切换模型菜单"
+                aria-label={t('topbar.modelMenuAria')}
               >
                 <div className="model-picker-header">
-                  <span>切换模型</span>
+                  <span>{t('topbar.modelMenuTitle')}</span>
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                     <span className="tag mono">{activeEngine}</span>
                     <button
                       type="button"
                       className="btn btn-ghost btn-sm"
                       style={{ padding: '2px 4px' }}
-                      aria-label="刷新模型列表"
-                      title="重新探测服务器引擎模型列表"
+                      aria-label={t('topbar.modelRefreshAria')}
+                      title={t('topbar.modelRefreshTitle')}
                       disabled={loadingModels}
                       onClick={() =>
                         void fetchEngineModels(selectedServerId, normCatalogEngine, {
@@ -499,7 +502,7 @@ export const MainWorkspace: React.FC = () => {
                     }}
                   >
                     <Loader2 size={12} />
-                    <span>正在加载 {activeEngine} 模型列表...</span>
+                    <span>{t('topbar.modelLoading', { engine: activeEngine })}</span>
                   </div>
                 )}
 
@@ -526,7 +529,7 @@ export const MainWorkspace: React.FC = () => {
                         <span className="chrome-menu-right">
                           {preset.is_default && !isCurrent && (
                             <span className="tag" style={{ fontSize: 10 }}>
-                              默认
+                              {t('common.default')}
                             </span>
                           )}
                           {isCurrent && (
@@ -553,8 +556,8 @@ export const MainWorkspace: React.FC = () => {
                   <input
                     className="input"
                     style={{ fontSize: 12, padding: '4px 7px' }}
-                    aria-label="自定义模型名"
-                    placeholder="筛选或输入自定义模型名..."
+                    aria-label={t('topbar.modelCustomAria')}
+                    placeholder={t('topbar.modelCustomPlaceholder')}
                     value={customModelInput}
                     disabled={switchingModel}
                     onChange={(e) => setCustomModelInput(e.target.value)}
@@ -564,7 +567,7 @@ export const MainWorkspace: React.FC = () => {
                     className="btn btn-sm btn-primary"
                     disabled={switchingModel || !customModelInput.trim()}
                   >
-                    切换
+                    {t('common.switch')}
                   </button>
                 </form>
               </div>
@@ -577,8 +580,8 @@ export const MainWorkspace: React.FC = () => {
             className={`btn btn-sm icon-only-btn ${
               terminalMode !== 'closed' ? 'btn-primary' : 'btn-ghost'
             }`}
-            aria-label="切换终端面板"
-            title="打开/关闭原生终端面板 (Ctrl/⌘ + J)"
+            aria-label={t('topbar.terminalToggleAria')}
+            title={t('topbar.terminalToggleTitle')}
             onClick={toggleTerminalDrawer}
           >
             <Terminal size={14} />
@@ -588,12 +591,16 @@ export const MainWorkspace: React.FC = () => {
             <button
               type="button"
               className="btn btn-sm btn-ghost icon-only-btn"
-              aria-label={rightInspectorOpen ? '收起右侧信息栏' : '展开右侧信息栏'}
+              aria-label={
+                rightInspectorOpen
+                  ? t('topbar.rightCollapseAria')
+                  : t('topbar.rightExpandAria')
+              }
               aria-pressed={rightInspectorOpen}
               title={
                 rightInspectorOpen
-                  ? '收起右侧信息栏 (Ctrl/⌘ + Shift + B)'
-                  : '展开右侧信息栏 (Ctrl/⌘ + Shift + B)'
+                  ? t('topbar.rightCollapseTitle')
+                  : t('topbar.rightExpandTitle')
               }
               onClick={toggleRightInspector}
             >
@@ -614,10 +621,10 @@ export const MainWorkspace: React.FC = () => {
             <button
               type="button"
               className={`btn btn-sm icon-only-btn ${moreOpen ? '' : 'btn-ghost'}`}
-              aria-label="更多与设置"
+              aria-label={t('topbar.moreAria')}
               aria-haspopup="menu"
               aria-expanded={moreOpen}
-              title="会话动作与更多操作"
+              title={t('topbar.moreTitle')}
               onClick={() => setMoreOpen((v) => !v)}
             >
               <MoreVertical size={15} />
@@ -627,17 +634,19 @@ export const MainWorkspace: React.FC = () => {
               <div
                 className="chrome-more-popover"
                 role="menu"
-                aria-label="更多操作与设置菜单"
+                aria-label={t('topbar.moreMenuAria')}
               >
                 {/* Quick inline theme switcher */}
                 <div className="chrome-menu-theme-row">
-                  <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>外观</span>
+                  <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                    {t('topbar.menuAppearance')}
+                  </span>
                   <div className="chrome-theme-pills">
                     {(
                       [
-                        ['dark', '深色'],
-                        ['light', '浅色'],
-                        ['system', '自动'],
+                        ['dark', t('topbar.themeDarkShort')],
+                        ['light', t('topbar.themeLightShort')],
+                        ['system', t('topbar.themeSystemShort')],
                       ] as Array<[ThemePreference, string]>
                     ).map(([pref, label]) => (
                       <button
@@ -666,7 +675,7 @@ export const MainWorkspace: React.FC = () => {
                 >
                   <span className="chrome-menu-left">
                     <Terminal size={13} />
-                    <span>底部终端抽屉</span>
+                    <span>{t('topbar.menuBottomTerminal')}</span>
                   </span>
                   <span className="chrome-menu-right">
                     {terminalMode === 'bottom' && <Check size={13} />}
@@ -686,7 +695,7 @@ export const MainWorkspace: React.FC = () => {
                 >
                   <span className="chrome-menu-left">
                     <Columns2 size={13} />
-                    <span>左右并排终端分屏</span>
+                    <span>{t('topbar.menuSplitTerminal')}</span>
                   </span>
                   {terminalMode === 'split' && <Check size={13} />}
                 </button>
@@ -699,7 +708,7 @@ export const MainWorkspace: React.FC = () => {
                 >
                   <span className="chrome-menu-left">
                     <Activity size={13} />
-                    <span>仅看需我介入 (Focus)</span>
+                    <span>{t('topbar.menuFocusOnly')}</span>
                   </span>
                   {focusOnly && <Check size={13} />}
                 </button>
@@ -712,7 +721,7 @@ export const MainWorkspace: React.FC = () => {
                 >
                   <span className="chrome-menu-left">
                     <FileText size={13} />
-                    <span>长文自动显示章节目录</span>
+                    <span>{t('topbar.menuOutline')}</span>
                   </span>
                   {outlineOpen && <Check size={13} />}
                 </button>
@@ -727,7 +736,7 @@ export const MainWorkspace: React.FC = () => {
                 >
                   <span className="chrome-menu-left">
                     <Cpu size={13} />
-                    <span>切换模型...</span>
+                    <span>{t('topbar.menuSwitchModel')}</span>
                   </span>
                 </button>
 
@@ -745,7 +754,11 @@ export const MainWorkspace: React.FC = () => {
                 >
                   <span className="chrome-menu-left">
                     <MessageSquare size={13} />
-                    <span>{sessionMeta?.discuss ? '退出讨论模式' : '切换讨论模式'}</span>
+                    <span>
+                      {sessionMeta?.discuss
+                        ? t('topbar.menuDiscussOff')
+                        : t('topbar.menuDiscussOn')}
+                    </span>
                   </span>
                 </button>
 
@@ -767,7 +780,11 @@ export const MainWorkspace: React.FC = () => {
                     ) : (
                       <PauseCircle size={13} />
                     )}
-                    <span>{sessionMeta?.status === 'shelved' ? '唤醒会话' : '搁置会话'}</span>
+                    <span>
+                      {sessionMeta?.status === 'shelved'
+                        ? t('topbar.menuWake')
+                        : t('topbar.menuShelve')}
+                    </span>
                   </span>
                 </button>
 
@@ -779,7 +796,7 @@ export const MainWorkspace: React.FC = () => {
                 >
                   <span className="chrome-menu-left">
                     <Square size={13} />
-                    <span>中断当前会话</span>
+                    <span>{t('topbar.menuInterrupt')}</span>
                   </span>
                 </button>
 
@@ -791,7 +808,7 @@ export const MainWorkspace: React.FC = () => {
                 >
                   <span className="chrome-menu-left">
                     <Check size={13} />
-                    <span>收起全部已完结 (DONE)</span>
+                    <span>{t('topbar.menuCloseDone')}</span>
                   </span>
                 </button>
 
@@ -803,7 +820,7 @@ export const MainWorkspace: React.FC = () => {
                 >
                   <span className="chrome-menu-left">
                     <Copy size={13} />
-                    <span>复制 ssh + tmux 命令</span>
+                    <span>{t('topbar.menuCopyAttach')}</span>
                   </span>
                 </button>
 
@@ -817,7 +834,7 @@ export const MainWorkspace: React.FC = () => {
                 >
                   <span className="chrome-menu-left">
                     <Brain size={13} />
-                    <span>记忆库 v2 & 沟通洞察...</span>
+                    <span>{t('topbar.menuMemoryInsights')}</span>
                   </span>
                 </button>
 
@@ -829,7 +846,7 @@ export const MainWorkspace: React.FC = () => {
                 >
                   <span className="chrome-menu-left">
                     <Search size={13} />
-                    <span>全局命令面板...</span>
+                    <span>{t('topbar.menuCommandPalette')}</span>
                   </span>
                   <span className="kbd">⌘K</span>
                 </button>
@@ -844,7 +861,7 @@ export const MainWorkspace: React.FC = () => {
                 >
                   <span className="chrome-menu-left">
                     <Settings size={13} />
-                    <span>设置...</span>
+                    <span>{t('topbar.menuSettings')}</span>
                   </span>
                   <span className="kbd">Ctrl+,</span>
                 </button>
@@ -857,7 +874,7 @@ export const MainWorkspace: React.FC = () => {
                 >
                   <span className="chrome-menu-left">
                     <Keyboard size={13} />
-                    <span>快捷键...</span>
+                    <span>{t('topbar.menuShortcuts')}</span>
                   </span>
                   <span className="kbd">F1</span>
                 </button>
@@ -870,7 +887,7 @@ export const MainWorkspace: React.FC = () => {
                 >
                   <span className="chrome-menu-left">
                     <Info size={13} />
-                    <span>关于...</span>
+                    <span>{t('topbar.menuAbout')}</span>
                   </span>
                 </button>
               </div>

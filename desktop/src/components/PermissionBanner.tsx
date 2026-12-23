@@ -1,5 +1,6 @@
 import React from 'react';
 import { ShieldAlert } from 'lucide-react';
+import { useI18n } from '../i18n';
 import type { TuiPromptDialog } from '../types/protocol';
 
 interface PermissionBannerProps {
@@ -11,8 +12,9 @@ export const PermissionBanner: React.FC<PermissionBannerProps> = ({
   dialog,
   onAction,
 }) => {
+  const { t } = useI18n();
   return (
-    <div className="permission-banner" role="alert" aria-label="权限审批横幅">
+    <div className="permission-banner" role="alert" aria-label={t('permission.bannerAria')}>
       <div className="permission-top">
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontWeight: 600 }}>
           <ShieldAlert size={16} style={{ color: 'var(--amber)' }} />

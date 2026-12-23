@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { FlaskConical, Play, X } from 'lucide-react';
 import { DaemonHttpError } from '../api/client';
+import { useI18n } from '../i18n';
 import { useWorkbenchStore } from '../store/workbenchStore';
 import type { SimEngine, SimScenario } from '../types/protocol';
 
@@ -11,45 +12,46 @@ const SIM_ENGINES: Array<{ id: SimEngine; label: string; desc: string }> = [
   { id: 'cursor', label: 'cursor', desc: 'Cursor Agent' },
 ];
 
-const SIM_SCENARIOS: Array<{
+const SIM_SCENARIO_KEYS: Array<{
   id: SimScenario;
-  title: string;
-  desc: string;
-  badge: string;
+  titleKey: string;
+  descKey: string;
+  badgeKey: string;
 }> = [
   {
     id: 'claude_permission_gui_approve',
-    title: '权限审批一键放行',
-    desc: '触发 Bash 权限弹窗，测试注意力焦点栏 / 横幅零切换点击批准。',
-    badge: '权限闭环',
+    titleKey: 'sim.scPermTitle',
+    descKey: 'sim.scPermDesc',
+    badgeKey: 'sim.scPermBadge',
   },
   {
     id: 'agy_trust_dialog',
-    title: 'AGY 工作区信任弹窗',
-    desc: '复现工作区 Trust 确认对话框，验证按键放行与状态自动恢复。',
-    badge: '信任弹窗',
+    titleKey: 'sim.scTrustTitle',
+    descKey: 'sim.scTrustDesc',
+    badgeKey: 'sim.scTrustBadge',
   },
   {
     id: 'inline_batch_review_roundtrip',
-    title: '多处划词批注闭环',
-    desc: '生成带 Markdown 与实时 Git Diff 的模拟会话，零成本验证批量批注回传。',
-    badge: '划词批注',
+    titleKey: 'sim.scReviewTitle',
+    descKey: 'sim.scReviewDesc',
+    badgeKey: 'sim.scReviewBadge',
   },
   {
     id: 'normal_lifecycle',
-    title: '标准全生命周期 (DONE)',
-    desc: '模拟完整派单 → 执行 → 完结 DONE，可直接体验一键收起已完结。',
-    badge: '全闭环',
+    titleKey: 'sim.scLifecycleTitle',
+    descKey: 'sim.scLifecycleDesc',
+    badgeKey: 'sim.scLifecycleBadge',
   },
   {
     id: 'api_retry_recovery',
-    title: 'API 限流退避自愈',
-    desc: '模拟 429 速率限制与静默退避重试恢复，验证零打扰巡航体验。',
-    badge: '容错自愈',
+    titleKey: 'sim.scRetryTitle',
+    descKey: 'sim.scRetryDesc',
+    badgeKey: 'sim.scRetryBadge',
   },
 ];
 
 export const SimSandboxModal: React.FC = () => {
+  const { t } = useI18n();
   const {
     simModalOpen,
     setSimModalOpen,
@@ -86,7 +88,7 @@ export const SimSandboxModal: React.FC = () => {
   const handleRun = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!targetServerId) {
-      setErrorMsg('当前没有可用服务器连接');
+      setErrorMsg(t('sim.noServerError'));
       return;
     }
     setSubmitting(true);
@@ -101,9 +103,7 @@ export const SimSandboxModal: React.FC = () => {
       setSimModalOpen(false);
     } catch (err) {
       if (err instanceof DaemonHttpError && (err.status === 404 || err.status === 501)) {
-        setErrorMsg(
-          '当前节点后端尚未开启 /api/sim/run 零订阅模拟沙箱接口（HTTP 404），升级后端或切到演示模式即可立即演练。',
-        );
+        setErrorMsg(t('sim.unsupportedError'));
       } else {
         setErrorMsg(err instanceof Error ? err.message : String(err));
       }
@@ -117,20 +117,20 @@ export const SimSandboxModal: React.FC = () => {
       className="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="零订阅模拟演练"
+      aria-label={t('sim.dialogAria')}
       onClick={() => setSimModalOpen(false)}
     >
       <div className="modal-card" style={{ width: 600 }} onClick={(e) => e.stopPropagation()}>
         <div className="sidebar-title-row">
           <div className="sidebar-title" style={{ fontSize: 15 }}>
             <FlaskConical size={16} style={{ color: 'var(--green)' }} />
-            <span>🧪 零订阅全保真模拟沙箱</span>
-            <span className="tag ok">$0 额度消耗</span>
+            <span>{t('sim.title')}</span>
+            <span className="tag ok">{t('sim.badgeZeroCost')}</span>
           </div>
           <button
             type="button"
             className="btn btn-ghost btn-sm"
-            aria-label="关闭模拟演练弹窗"
+            aria-label={t('sim.closeAria')}
             onClick={() => setSimModalOpen(false)}
           >
             <X size={15} />
@@ -138,13 +138,13 @@ export const SimSandboxModal: React.FC = () => {
         </div>
 
         <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-          在 <strong>{serverName}</strong> 上零成本发起高保真模拟会话（<code>POST /api/sim/run</code>），随时演练权限放行与多处划词批注闭环。
+          {t('sim.intro', { server: serverName })}
         </div>
 
         <form onSubmit={(e) => void handleRun(e)} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           <div className="field-label">
-            <span>选择模拟引擎</span>
-            <div className="sim-engine-grid" role="group" aria-label="模拟引擎">
+            <span>{t('sim.engineLabel')}</span>
+            <div className="sim-engine-grid" role="group" aria-label={t('sim.engineGroupAria')}>
               {SIM_ENGINES.map((eng) => (
                 <button
                   key={eng.id}
@@ -161,9 +161,9 @@ export const SimSandboxModal: React.FC = () => {
           </div>
 
           <div className="field-label">
-            <span>选择标准演练剧本</span>
-            <div className="sim-scenario-list" role="radiogroup" aria-label="标准演练剧本">
-              {SIM_SCENARIOS.map((sc) => (
+            <span>{t('sim.scenarioLabel')}</span>
+            <div className="sim-scenario-list" role="radiogroup" aria-label={t('sim.scenarioGroupAria')}>
+              {SIM_SCENARIO_KEYS.map((sc) => (
                 <button
                   key={sc.id}
                   type="button"
@@ -173,14 +173,14 @@ export const SimSandboxModal: React.FC = () => {
                   onClick={() => setScenario(sc.id)}
                 >
                   <div className="sidebar-title-row">
-                    <span style={{ fontWeight: 600, fontSize: 12.8 }}>{sc.title}</span>
+                    <span style={{ fontWeight: 600, fontSize: 12.8 }}>{t(sc.titleKey)}</span>
                     <div style={{ display: 'inline-flex', gap: 5 }}>
-                      <span className="tag">{sc.badge}</span>
+                      <span className="tag">{t(sc.badgeKey)}</span>
                       <span className="tag mono">{sc.id}</span>
                     </div>
                   </div>
                   <div style={{ fontSize: 11.8, color: 'var(--text-secondary)', textAlign: 'left' }}>
-                    {sc.desc}
+                    {t(sc.descKey)}
                   </div>
                 </button>
               ))}
@@ -188,7 +188,7 @@ export const SimSandboxModal: React.FC = () => {
           </div>
 
           <label className="field-label">
-            <span>自定义模拟会话名（可选，留空自动生成）</span>
+            <span>{t('sim.customNameLabel')}</span>
             <input
               className="input mono"
               placeholder="sim-perm-check"
@@ -209,7 +209,7 @@ export const SimSandboxModal: React.FC = () => {
               className="btn"
               onClick={() => setSimModalOpen(false)}
             >
-              取消
+              {t('common.cancel')}
             </button>
             <button
               type="submit"
@@ -217,7 +217,7 @@ export const SimSandboxModal: React.FC = () => {
               disabled={submitting}
             >
               <Play size={13} />
-              <span>{submitting ? '启动演练中...' : '启动零订阅演练'}</span>
+              <span>{submitting ? t('sim.running') : t('sim.start')}</span>
             </button>
           </div>
         </form>

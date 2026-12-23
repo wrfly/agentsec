@@ -1,4 +1,8 @@
 import type {
+  DaemonLocaleItemResponse,
+  DaemonLocaleListResponse,
+} from '../i18n/types';
+import type {
   AttachmentUploadRequest,
   CreateReminderRequest,
   DaemonState,
@@ -98,6 +102,17 @@ export interface DaemonClient {
   getMemoryBrief(req: MemoryBriefRequest): Promise<MemoryBriefResponse>;
   getInsights(): Promise<InsightsResponse>;
   runSimulation(req: SimRunRequest): Promise<SimRunResponse>;
+  listLocales?(opts?: { includeMessages?: boolean }): Promise<DaemonLocaleListResponse>;
+  getLocale?(localeId: string): Promise<DaemonLocaleItemResponse>;
+  saveLocale?(
+    localeId: string,
+    payload: {
+      name?: string;
+      baseLocale?: string;
+      messages: Record<string, string>;
+    },
+  ): Promise<DaemonLocaleItemResponse>;
+  deleteLocale?(localeId: string): Promise<{ ok: boolean; id: string }>;
   subscribeEvents(
     onEvent: (event: WsEventMessage) => void,
     onStatusChange?: (connected: boolean) => void,
@@ -416,6 +431,42 @@ export class HttpDaemonClient implements DaemonClient {
 
   async runSimulation(req: SimRunRequest): Promise<SimRunResponse> {
     return this.request<SimRunResponse>('POST', '/api/sim/run', req);
+  }
+
+  async listLocales(opts?: {
+    includeMessages?: boolean;
+  }): Promise<DaemonLocaleListResponse> {
+    const suffix = opts?.includeMessages ? '?include_messages=1' : '';
+    return this.request<DaemonLocaleListResponse>('GET', `/api/locales${suffix}`);
+  }
+
+  async getLocale(localeId: string): Promise<DaemonLocaleItemResponse> {
+    return this.request<DaemonLocaleItemResponse>(
+      'GET',
+      `/api/locales/${encodeURIComponent(localeId)}`,
+    );
+  }
+
+  async saveLocale(
+    localeId: string,
+    payload: {
+      name?: string;
+      baseLocale?: string;
+      messages: Record<string, string>;
+    },
+  ): Promise<DaemonLocaleItemResponse> {
+    return this.request<DaemonLocaleItemResponse>(
+      'PUT',
+      `/api/locales/${encodeURIComponent(localeId)}`,
+      payload,
+    );
+  }
+
+  async deleteLocale(localeId: string): Promise<{ ok: boolean; id: string }> {
+    return this.request<{ ok: boolean; id: string }>(
+      'DELETE',
+      `/api/locales/${encodeURIComponent(localeId)}`,
+    );
   }
 
   subscribeEvents(

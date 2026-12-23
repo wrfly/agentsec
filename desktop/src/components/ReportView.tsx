@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FileText, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
+import { useI18n } from '../i18n';
 import { buildCommentAnchor, getDomRangeTextOffsets } from '../review/anchoring';
 import {
   applyCssReviewHighlights,
@@ -69,6 +70,7 @@ export const ReportView: React.FC<ReportViewProps> = ({
   sessionName,
   reports,
 }) => {
+  const { t } = useI18n();
   const {
     selectedReportPath,
     selectReport,
@@ -164,7 +166,7 @@ export const ReportView: React.FC<ReportViewProps> = ({
   if (reports.length === 0) {
     return (
       <div className="scroll-pane" style={{ color: 'var(--text-muted)', textAlign: 'center' }}>
-        当前会话暂无关联 `.md` 报告文件。
+        {t('report.empty')}
       </div>
     );
   }
@@ -172,14 +174,14 @@ export const ReportView: React.FC<ReportViewProps> = ({
   return (
     <div className={`diff-layout ${reportListOpen ? '' : 'report-list-collapsed'}`}>
       {reportListOpen && (
-        <div className="diff-file-list" aria-label="关联报告列表">
+        <div className="diff-file-list" aria-label={t('report.listAria')}>
           <div className="group-heading report-list-heading">
-            <span>关联报告 (.md)</span>
+            <span>{t('report.listTitle')}</span>
             <button
               type="button"
               className="btn btn-ghost btn-sm pane-collapse-btn"
-              aria-label="收起关联报告栏"
-              title="收起关联报告栏"
+              aria-label={t('report.collapseAria')}
+              title={t('report.collapseAria')}
               onClick={toggleReportList}
             >
               <PanelLeftClose size={13} />
@@ -214,12 +216,12 @@ export const ReportView: React.FC<ReportViewProps> = ({
             <button
               type="button"
               className="btn btn-ghost btn-sm report-expand-btn"
-              aria-label="展开关联报告栏"
-              title="展开关联报告栏"
+              aria-label={t('report.expandAria')}
+              title={t('report.expandAria')}
               onClick={toggleReportList}
             >
               <PanelLeftOpen size={13} />
-              <span>关联报告 ({reports.length})</span>
+              <span>{t('report.expandLabel', { count: reports.length })}</span>
             </button>
           )}
           <span className="mono report-header-path" title={activePath}>
@@ -228,7 +230,7 @@ export const ReportView: React.FC<ReportViewProps> = ({
         </div>
 
         <div ref={contentRef} style={{ maxWidth: reportListOpen ? 820 : 1040 }}>
-          <MarkdownRenderer markdown={contentObj?.content ?? '加载报告中...'} />
+          <MarkdownRenderer markdown={contentObj?.content ?? t('report.loading')} />
         </div>
 
         {reportItems.length > 0 && (
@@ -268,7 +270,10 @@ export const ReportView: React.FC<ReportViewProps> = ({
         }}
         onAskImmediately={(anchor) => {
           void sendMessage(
-            `关于报告 \`${activePath}\` 中的「${anchor.quote.exact}」，请补充说明：`,
+            t('report.askImmediatelyPrompt', {
+              path: activePath,
+              quote: anchor.quote.exact,
+            }),
           );
         }}
         onUploadAttachment={(req) => uploadAttachment(req)}

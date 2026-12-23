@@ -13,6 +13,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
+import { useI18n } from '../i18n';
 import { buildCommentAnchor, getDomRangeTextOffsets } from '../review/anchoring';
 import {
   applyCssReviewHighlights,
@@ -233,6 +234,7 @@ const ChatImageThumb: React.FC<{
   imagePath: string;
   onPreview: (src: string, filename: string, rawPath: string) => void;
 }> = ({ serverId, imagePath, onPreview }) => {
+  const { t } = useI18n();
   const [failed, setFailed] = useState(false);
   const filename = getFileBasename(imagePath);
 
@@ -265,8 +267,8 @@ const ChatImageThumb: React.FC<{
     <button
       type="button"
       className="chat-image-thumb-btn"
-      title={`点击放大预览：${filename}`}
-      aria-label={`预览附图 ${filename}`}
+      title={t('stream.imagePreviewTitle', { filename })}
+      aria-label={t('stream.imagePreviewAria', { filename })}
       onClick={() => onPreview(previewSrc, filename, imagePath)}
     >
       <img
@@ -284,6 +286,7 @@ const ChatImageThumb: React.FC<{
 };
 
 const ToolGroupBlock: React.FC<{ block: TurnBlock }> = ({ block }) => {
+  const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const calls = block.tool_calls ?? [];
 
@@ -298,7 +301,7 @@ const ToolGroupBlock: React.FC<{ block: TurnBlock }> = ({ block }) => {
         <span className="tool-group-title">
           {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
           <Wrench size={13} />
-          <span>执行工具（{calls.length} 项）</span>
+          <span>{t('stream.toolGroupTitle', { count: calls.length })}</span>
         </span>
         <span className="mono tool-group-names">
           {calls.map((c) => c.name).slice(0, 3).join(' · ')}
@@ -361,6 +364,7 @@ export const StreamView: React.FC<StreamViewProps> = ({
   sessionName,
   turns,
 }) => {
+  const { t } = useI18n();
   const { outlineOpen, toggleOutline, sendMessage, uploadAttachment } =
     useWorkbenchStore();
   const drafts = useReviewStore((s) => s.drafts);
@@ -552,16 +556,16 @@ export const StreamView: React.FC<StreamViewProps> = ({
       >
         {turns.length === 0 ? (
           <div style={{ color: 'var(--text-muted)', padding: '32px 0', textAlign: 'center' }}>
-            暂无结构化对话记录。可以直接在下方输入框发消息，或按 <span className="kbd">⌘J</span> 打开原生终端抽屉。
+            {t('stream.emptyBeforeKbd')} <span className="kbd">⌘J</span> {t('stream.emptyAfterKbd')}
           </div>
         ) : (
           turns.map((turn) => {
             const localTime = formatTurnLocalTime(turn.timestamp);
             const authorLabel =
               turn.role === 'user'
-                ? 'You'
+                ? t('stream.authorYou')
                 : turn.role === 'system'
-                  ? 'System'
+                  ? t('stream.authorSystem')
                   : turn.author || sessionName;
 
             return (
@@ -712,7 +716,7 @@ export const StreamView: React.FC<StreamViewProps> = ({
           onClick={scrollToBottom}
         >
           <ArrowDown size={12} />
-          <span>最新消息</span>
+          <span>{t('stream.jumpBottom')}</span>
         </button>
       )}
 
@@ -720,26 +724,26 @@ export const StreamView: React.FC<StreamViewProps> = ({
         <button
           type="button"
           className="btn btn-sm toc-expand-pill"
-          aria-label="展开章节目录"
-          title="展开章节目录"
+          aria-label={t('stream.tocExpandAria')}
+          title={t('stream.tocExpandAria')}
           onClick={toggleOutline}
         >
           <ListTree size={12} />
-          <span>目录 ({outlineHeadings.length})</span>
+          <span>{t('stream.tocExpandLabel', { count: outlineHeadings.length })}</span>
         </button>
       )}
 
       {outlineOpen && hasMeaningfulOutline && (
-        <aside className="toc-sidebar" aria-label="章节大纲">
+        <aside className="toc-sidebar" aria-label={t('stream.tocAria')}>
           <div className="toc-header-row">
             <span className="toc-title" style={{ marginBottom: 0 }}>
-              章节目录
+              {t('stream.tocTitle')}
             </span>
             <button
               type="button"
               className="btn btn-ghost btn-sm icon-only-btn"
-              aria-label="收起章节目录"
-              title="收起目录"
+              aria-label={t('stream.tocCollapseAria')}
+              title={t('stream.tocCollapseTitle')}
               onClick={toggleOutline}
             >
               <X size={12} />
@@ -767,7 +771,7 @@ export const StreamView: React.FC<StreamViewProps> = ({
           className="image-lightbox-backdrop"
           role="dialog"
           aria-modal="true"
-          aria-label={`图片预览 ${lightbox.filename}`}
+          aria-label={t('stream.lightboxAria', { filename: lightbox.filename })}
           onClick={() => setLightbox(null)}
         >
           <div
@@ -781,11 +785,11 @@ export const StreamView: React.FC<StreamViewProps> = ({
               <button
                 type="button"
                 className="btn btn-sm image-lightbox-close"
-                aria-label="关闭图片预览"
+                aria-label={t('stream.lightboxCloseAria')}
                 onClick={() => setLightbox(null)}
               >
                 <X size={14} />
-                <span>关闭 (Esc)</span>
+                <span>{t('stream.lightboxClose')}</span>
               </button>
             </div>
             <img
@@ -814,7 +818,7 @@ export const StreamView: React.FC<StreamViewProps> = ({
           );
         }}
         onAskImmediately={(anchor) => {
-          void sendMessage(`针对引用「${anchor.quote.exact}」，请进一步说明：`);
+          void sendMessage(t('stream.askImmediatelyPrompt', { quote: anchor.quote.exact }));
         }}
         onUploadAttachment={(req) => uploadAttachment(req)}
       />

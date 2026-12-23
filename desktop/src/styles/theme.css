@@ -3260,6 +3260,60 @@ button {
   flex-wrap: wrap;
 }
 
+.settings-lang-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-lang-select {
+  width: 100%;
+  font-size: 12.5px;
+  padding: 6px 9px;
+}
+
+.settings-lang-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.settings-lang-import-form {
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  border-radius: 8px;
+  padding: 10px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.settings-lang-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.settings-lang-textarea {
+  font-size: 11.5px;
+  line-height: 1.45;
+  resize: vertical;
+  min-height: 86px;
+}
+
+.settings-lang-custom-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.settings-lang-custom-heading {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
 .shortcut-table {
   display: flex;
   flex-direction: column;
