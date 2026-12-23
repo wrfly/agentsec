@@ -31,6 +31,7 @@ import {
 import {
   getDaemonClient,
   useWorkbenchStore,
+  type SendShortcutMode,
   type SettingsTab,
   type ThemePreference,
 } from '../store/workbenchStore';
@@ -87,6 +88,7 @@ export const SettingsModal: React.FC = () => {
     outlineOpen,
     focusOnly,
     preferredTerminalMode,
+    sendShortcut,
     servers,
     serverOrder,
     activeServerId,
@@ -100,6 +102,7 @@ export const SettingsModal: React.FC = () => {
     setOutlineOpen,
     setFocusOnly,
     setPreferredTerminalMode,
+    setSendShortcut,
     selectServer,
     renameServer,
     setAddServerModalOpen,
@@ -159,7 +162,14 @@ export const SettingsModal: React.FC = () => {
           { keys: 'C', desc: t('shortcuts.composeC') },
           { keys: 'Ctrl / ⌘ + V', desc: t('shortcuts.composePaste') },
           { keys: t('shortcuts.composeDropKey'), desc: t('shortcuts.composeDrop') },
-          { keys: 'Ctrl / ⌘ + Enter', desc: t('shortcuts.composeSend') },
+          {
+            keys: sendShortcut === 'enter' ? 'Enter' : 'Ctrl / ⌘ + Enter',
+            desc: t('shortcuts.composeSend'),
+          },
+          {
+            keys: sendShortcut === 'enter' ? 'Shift + Enter' : 'Enter',
+            desc: t('shortcuts.composeNewline'),
+          },
         ],
       },
       {
@@ -170,7 +180,7 @@ export const SettingsModal: React.FC = () => {
         ],
       },
     ],
-    [t],
+    [t, sendShortcut],
   );
 
   useEffect(() => {
@@ -865,6 +875,40 @@ export const SettingsModal: React.FC = () => {
                     </button>
                   </div>
                 </section>
+
+                <section
+                  className="settings-section"
+                  data-testid="settings-send-shortcut-section"
+                >
+                  <div className="settings-section-title">
+                    {t('settings.sendShortcutTitle')}
+                  </div>
+                  <div
+                    className="segmented"
+                    style={{ gridTemplateColumns: 'repeat(2, 1fr)' }}
+                    role="radiogroup"
+                    aria-label={t('settings.sendShortcutGroupAria')}
+                  >
+                    {(
+                      [
+                        ['enter', t('settings.sendShortcutEnter')],
+                        ['mod_enter', t('settings.sendShortcutModEnter')],
+                      ] as Array<[SendShortcutMode, string]>
+                    ).map(([val, label]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        role="radio"
+                        aria-checked={sendShortcut === val}
+                        className={sendShortcut === val ? 'active' : ''}
+                        onClick={() => setSendShortcut(val)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="settings-lang-hint">{t('settings.sendShortcutHint')}</div>
+                </section>
               </div>
             )}
 
@@ -1095,12 +1139,46 @@ export const SettingsModal: React.FC = () => {
 
             {settingsTab === 'shortcuts' && (
               <div className="settings-pane-stack">
+                <section
+                  className="settings-section"
+                  data-testid="settings-send-shortcut-section"
+                >
+                  <div className="settings-section-title">
+                    {t('settings.sendShortcutTitle')}
+                  </div>
+                  <div
+                    className="segmented"
+                    style={{ gridTemplateColumns: 'repeat(2, 1fr)' }}
+                    role="radiogroup"
+                    aria-label={t('settings.sendShortcutGroupAria')}
+                  >
+                    {(
+                      [
+                        ['enter', t('settings.sendShortcutEnter')],
+                        ['mod_enter', t('settings.sendShortcutModEnter')],
+                      ] as Array<[SendShortcutMode, string]>
+                    ).map(([val, label]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        role="radio"
+                        aria-checked={sendShortcut === val}
+                        className={sendShortcut === val ? 'active' : ''}
+                        onClick={() => setSendShortcut(val)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="settings-lang-hint">{t('settings.sendShortcutHint')}</div>
+                </section>
+
                 {shortcutGroups.map((group) => (
                   <section key={group.title} className="settings-section">
                     <div className="settings-section-title">{group.title}</div>
                     <div className="shortcut-table">
                       {group.items.map((item) => (
-                        <div key={item.keys} className="shortcut-row">
+                        <div key={`${item.keys}-${item.desc}`} className="shortcut-row">
                           <span className="kbd">{item.keys}</span>
                           <span>{item.desc}</span>
                         </div>

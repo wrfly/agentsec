@@ -600,6 +600,33 @@ button {
   border-color: var(--border-strong);
 }
 
+.session-item.is-subtask {
+  border-left: 2px solid var(--border-strong);
+  border-top-left-radius: 3px;
+  border-bottom-left-radius: 3px;
+  padding-left: 7px;
+}
+
+.subtask-tree-icon {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.subtask-parent-tag {
+  color: var(--text-secondary);
+  background: var(--bg-elevated);
+}
+
+.subtask-count-tag {
+  color: var(--purple);
+  background: rgba(168, 85, 247, 0.12);
+}
+
+.subtask-count-tag.running {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
 .session-item-top {
   display: flex;
   align-items: center;
@@ -1815,6 +1842,34 @@ button {
   border-color: var(--accent);
 }
 
+.composer-send-group {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.composer-footer-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.composer-shortcut-hint {
+  border: none;
+  background: transparent;
+  padding: 0 2px;
+  font-size: 11px;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: color 120ms ease;
+}
+
+.composer-shortcut-hint:hover {
+  color: var(--text-secondary);
+  text-decoration: underline;
+}
+
 .attachment-chips {
   display: flex;
   align-items: center;
@@ -1936,6 +1991,96 @@ button {
   display: flex;
   align-items: center;
   justify-content: space-between;
+}
+
+.inspector-subblock {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 2px;
+}
+
+.inspector-subblock-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.interactive-parent-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: 1px solid var(--border-strong);
+  cursor: pointer;
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.interactive-parent-tag:hover {
+  border-color: var(--accent);
+}
+
+.subtask-card {
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  border-radius: 7px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.subtask-card.running {
+  border-color: var(--accent);
+}
+
+.subtask-card.error {
+  border-color: var(--red);
+}
+
+.subtask-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.subtask-card-title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.subtask-card-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.subtask-card-detail {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-muted);
+  word-break: break-word;
+}
+
+.tool-group-subtask-pill {
+  color: var(--purple);
+  background: rgba(168, 85, 247, 0.12);
+  font-size: 10.5px;
+}
+
+.tool-call-item.is-subtask-call {
+  border-left: 2px solid var(--purple);
+  padding-left: 6px;
 }
 
 .decision-card {

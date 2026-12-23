@@ -1158,5 +1158,494 @@ class TestAgyPurificationAndPagination(unittest.TestCase):
         )
 
 
+class TestMultiEngineStepsAndSubtasks(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.streamer = TranscriptStreamer(
+            state_dir=self.root / "state",
+            agy_dir=self.root / "agy",
+            claude_dir=self.root / "claude",
+            codex_dir=self.root / "codex",
+        )
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_claude_todowrite_taskcreate_and_sync_async_bg_subtasks(self):
+        cpath = self.root / "claude" / "projects" / "demo" / "claude-sub-1.jsonl"
+        _write_jsonl(cpath, [
+            {
+                "type": "assistant",
+                "uuid": "a1",
+                "timestamp": "2026-12-23T10:00:00Z",
+                "message": {
+                    "id": "m1",
+                    "model": "claude-sonnet-4-5",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "tu-todo",
+                            "name": "TodoWrite",
+                            "input": {
+                                "todos": [
+                                    {"content": "Inspect daemon inspector", "status": "completed"},
+                                    {"content": "Fix worker sub-tasks", "status": "in_progress"},
+                                    {"content": "Run full tests", "status": "pending"},
+                                ]
+                            },
+                        },
+                        {
+                            "type": "tool_use",
+                            "id": "tu-agent-sync",
+                            "name": "Agent",
+                            "input": {
+                                "description": "Explore sidebar code",
+                                "subagent_type": "Explore",
+                                "prompt": "Check SessionSidebar.tsx",
+                            },
+                        },
+                        {
+                            "type": "tool_use",
+                            "id": "tu-agent-async",
+                            "name": "Task",
+                            "input": {
+                                "description": "Run integration audit",
+                                "subagent_type": "general-purpose",
+                                "prompt": "Verify daemon endpoints",
+                            },
+                        },
+                        {
+                            "type": "tool_use",
+                            "id": "tu-bash-bg",
+                            "name": "Bash",
+                            "input": {
+                                "description": "Run vitest watch",
+                                "command": "npx vitest run",
+                                "run_in_background": True,
+                            },
+                        },
+                    ],
+                },
+            },
+            {
+                "type": "user",
+                "uuid": "u1",
+                "timestamp": "2026-12-23T10:00:05Z",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "tu-agent-sync",
+                            "content": "Found root cause in SessionSidebar.tsx",
+                        }
+                    ]
+                },
+            },
+            {
+                "type": "user",
+                "uuid": "u2",
+                "timestamp": "2026-12-23T10:00:06Z",
+                "toolUseResult": {
+                    "isAsync": True,
+                    "agentId": "agent-async-42",
+                    "description": "Run integration audit",
+                },
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "tu-agent-async",
+                            "content": "Launched async agent",
+                        }
+                    ]
+                },
+            },
+            {
+                "type": "user",
+                "uuid": "u3",
+                "timestamp": "2026-12-23T10:00:07Z",
+                "toolUseResult": {
+                    "backgroundTaskId": "bg-vitest-9",
+                },
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "tu-bash-bg",
+                            "content": "Running in background",
+                        }
+                    ]
+                },
+            },
+        ])
+
+        res1 = self.streamer.read_turns("claude", "claude-sub-1")
+        self.assertEqual(
+            res1["live_steps"],
+            [
+                {"status": "done", "title": "Inspect daemon inspector"},
+                {"status": "in_progress", "title": "Fix worker sub-tasks"},
+                {"status": "pending", "title": "Run full tests"},
+            ],
+        )
+        by_title = {s["title"]: s for s in res1["live_subtasks"]}
+        self.assertEqual(by_title["Explore sidebar code"]["status"], "done")
+        self.assertEqual(by_title["Explore sidebar code"]["agent_type"], "Explore")
+        self.assertEqual(by_title["Run integration audit"]["status"], "running")
+        self.assertEqual(by_title["Run vitest watch"]["status"], "running")
+        self.assertEqual(by_title["Run vitest watch"]["kind"], "background_task")
+
+        # Append queue-operation completion notification & TaskStop
+        with open(cpath, "a", encoding="utf-8") as fh:
+            for item in [
+                {
+                    "type": "queue-operation",
+                    "timestamp": "2026-12-23T10:01:00Z",
+                    "content": (
+                        "<task-notification>"
+                        "<task-id>agent-async-42</task-id>"
+                        "<status>completed</status>"
+                        "<summary>All endpoints verified</summary>"
+                        "</task-notification>"
+                    ),
+                },
+                {
+                    "type": "assistant",
+                    "uuid": "a2",
+                    "timestamp": "2026-12-23T10:01:10Z",
+                    "message": {
+                        "content": [
+                            {
+                                "type": "tool_use",
+                                "id": "tu-stop",
+                                "name": "TaskStop",
+                                "input": {"task_id": "bg-vitest-9"},
+                            }
+                        ]
+                    },
+                },
+            ]:
+                fh.write(json.dumps(item, ensure_ascii=False) + "\n")
+
+        delta = self.streamer.read_delta_turns("claude", "claude-sub-1")
+        by_title2 = {s["title"]: s for s in delta["live_subtasks"]}
+        self.assertEqual(by_title2["Run integration audit"]["status"], "done")
+        self.assertIn("All endpoints verified", by_title2["Run integration audit"]["detail"])
+        self.assertEqual(by_title2["Run vitest watch"]["status"], "done")
+
+    def test_claude_taskcreate_and_taskupdate_live_steps(self):
+        cpath = self.root / "claude" / "projects" / "demo" / "claude-tasks-2.jsonl"
+        _write_jsonl(cpath, [
+            {
+                "type": "assistant",
+                "uuid": "a1",
+                "message": {
+                    "content": [
+                        {"type": "tool_use", "id": "t1", "name": "TaskCreate", "input": {"subject": "Audit protocol"}},
+                        {"type": "tool_use", "id": "t2", "name": "TaskCreate", "input": {"subject": "Patch UI"}},
+                        {"type": "tool_use", "id": "t3", "name": "TaskUpdate", "input": {"taskId": "1", "status": "completed"}},
+                        {"type": "tool_use", "id": "t4", "name": "TaskUpdate", "input": {"taskId": "2", "status": "in_progress"}},
+                    ]
+                },
+            }
+        ])
+        res = self.streamer.read_turns("claude", "claude-tasks-2")
+        self.assertEqual(
+            res["live_steps"],
+            [
+                {"status": "done", "title": "Audit protocol"},
+                {"status": "in_progress", "title": "Patch UI"},
+            ],
+        )
+
+    def test_agy_subagents_bg_commands_and_watch_filter(self):
+        conv = "agy-sub-conv-1"
+        tpath = self.root / "agy" / "brain" / conv / ".system_generated" / "logs" / "transcript.jsonl"
+        _write_jsonl(tpath, [
+            {
+                "step_index": 0,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-23T11:00:00Z",
+                "content": "Starting research and build.",
+                "tool_calls": [
+                    {
+                        "id": "tc-watch",
+                        "name": "run_command",
+                        "args": {
+                            "CommandLine": "/home/dev/.agentsec-remote/bin/agentsec watch",
+                            "toolSummary": "Start agentsec watch listener",
+                        },
+                    },
+                    {
+                        "id": "tc-sub",
+                        "name": "invoke_subagent",
+                        "args": {
+                            "TypeName": "research",
+                            "Role": "Codebase Researcher",
+                            "Prompt": "Survey inspector APIs",
+                        },
+                    },
+                    {
+                        "id": "tc-bg",
+                        "name": "run_command",
+                        "args": {
+                            "CommandLine": "npm run build",
+                            "toolSummary": "Build desktop bundle",
+                        },
+                    },
+                ],
+            },
+            {
+                "step_index": 1,
+                "type": "GENERIC",
+                "tool_call_id": "tc-watch",
+                "status": "DONE",
+                "content": "Tool is running as a background task with task id: conv/task-watch",
+            },
+            {
+                "step_index": 2,
+                "type": "GENERIC",
+                "tool_call_id": "tc-sub",
+                "status": "DONE",
+                "content": '{"conversationId": "sub-conv-999"}',
+            },
+            {
+                "step_index": 3,
+                "type": "GENERIC",
+                "tool_call_id": "tc-bg",
+                "status": "DONE",
+                "content": "Tool is running as a background task with task id: conv/task-build",
+            },
+        ])
+
+        res1 = self.streamer.read_turns("agy", conv)
+        # Internal `agentsec watch` must NOT pollute user-facing subtasks
+        titles = [s["title"] for s in res1["live_subtasks"]]
+        self.assertEqual(titles, ["Codebase Researcher", "Build desktop bundle"])
+        self.assertEqual(res1["live_subtasks"][0]["status"], "running")
+        self.assertEqual(res1["live_subtasks"][1]["status"], "running")
+
+        # Complete both subagent and background task via SYSTEM_MESSAGE notifications
+        with open(tpath, "a", encoding="utf-8") as fh:
+            for item in [
+                {
+                    "step_index": 4,
+                    "type": "SYSTEM_MESSAGE",
+                    "created_at": "2026-12-23T11:00:30Z",
+                    "content": "<SYSTEM_MESSAGE>[Message] sender=sub-conv-999 content=Done surveying</SYSTEM_MESSAGE>",
+                },
+                {
+                    "step_index": 5,
+                    "type": "SYSTEM_MESSAGE",
+                    "created_at": "2026-12-23T11:00:40Z",
+                    "content": '<SYSTEM_MESSAGE>Task id "conv/task-build" finished with result:\nCommand exited with code 0.</SYSTEM_MESSAGE>',
+                },
+            ]:
+                fh.write(json.dumps(item, ensure_ascii=False) + "\n")
+
+        res2 = self.streamer.read_turns("agy", conv)
+        by_t = {s["title"]: s for s in res2["live_subtasks"]}
+        self.assertEqual(by_t["Codebase Researcher"]["status"], "done")
+        self.assertEqual(by_t["Build desktop bundle"]["status"], "done")
+
+    def test_codex_update_plan_and_spawn_agent_subtasks(self):
+        cpath = self.root / "codex" / "sessions" / "2026" / "12" / "23" / "rollout-codex-sub-1.jsonl"
+        _write_jsonl(cpath, [
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-23T12:00:00Z",
+                "payload": {
+                    "type": "function_call",
+                    "call_id": "c-plan",
+                    "name": "update_plan",
+                    "arguments": json.dumps({
+                        "plan": [
+                            {"step": "Read protocol", "status": "completed"},
+                            {"step": "Emit subtasks", "status": "in_progress"},
+                        ]
+                    }),
+                },
+            },
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-23T12:00:01Z",
+                "payload": {
+                    "type": "function_call",
+                    "call_id": "c-sub",
+                    "name": "spawn_agent",
+                    "arguments": json.dumps({
+                        "role": "Diff Reviewer",
+                        "prompt": "Check edge cases",
+                    }),
+                },
+            },
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-23T12:00:10Z",
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": "c-sub",
+                    "output": "No issues found",
+                    "status": "DONE",
+                },
+            },
+        ])
+        res = self.streamer.read_turns("codex", "codex-sub-1")
+        self.assertEqual(
+            res["live_steps"],
+            [
+                {"status": "done", "title": "Read protocol"},
+                {"status": "in_progress", "title": "Emit subtasks"},
+            ],
+        )
+        self.assertEqual(len(res["live_subtasks"]), 1)
+        self.assertEqual(res["live_subtasks"][0]["title"], "Diff Reviewer")
+        self.assertEqual(res["live_subtasks"][0]["status"], "done")
+
+    def test_watch_filter_precision_swarm_lifecycle_and_exit_zero_failed_stdout(self):
+        conv = "agy-edge-conv-2"
+        tpath = self.root / "agy" / "brain" / conv / ".system_generated" / "logs" / "transcript.jsonl"
+        _write_jsonl(tpath, [
+            {
+                "step_index": 0,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-23T12:10:00Z",
+                "content": "Running grep and swarm.",
+                "tool_calls": [
+                    {
+                        "id": "tc-watch-env",
+                        "name": "run_command",
+                        "args": {
+                            "CommandLine": "AGENTSEC_HOME=/tmp/x /usr/local/bin/agentsec watch --timeout 60",
+                            "toolSummary": "Arm watch",
+                        },
+                    },
+                    {
+                        "id": "tc-grep-watch",
+                        "name": "run_command",
+                        "args": {
+                            "CommandLine": 'grep -rn "agentsec watch" core/',
+                            "toolSummary": "Grep watch usages",
+                        },
+                    },
+                    {
+                        "id": "tc-swarm-add",
+                        "name": "swarm",
+                        "args": {
+                            "action": "add",
+                            "name": "auditor",
+                            "brief": "Audit daemon poller",
+                        },
+                    },
+                ],
+            },
+            {
+                "step_index": 1,
+                "type": "GENERIC",
+                "tool_call_id": "tc-watch-env",
+                "status": "DONE",
+                "content": "Tool is running as a background task with task id: conv/task-w",
+            },
+            {
+                "step_index": 2,
+                "type": "GENERIC",
+                "tool_call_id": "tc-grep-watch",
+                "status": "DONE",
+                "content": "Tool is running as a background task with task id: conv/task-grep",
+            },
+            {
+                "step_index": 3,
+                "type": "GENERIC",
+                "tool_call_id": "tc-swarm-add",
+                "status": "DONE",
+                "content": "Added worker auditor to swarm.",
+            },
+        ])
+
+        res1 = self.streamer.read_turns("agy", conv)
+        by_t = {s["title"]: s for s in res1["live_subtasks"]}
+        self.assertNotIn("Arm watch", by_t)
+        # Normal command mentioning "agentsec watch" in args must NOT be filtered out
+        self.assertIn("Grep watch usages", by_t)
+        self.assertEqual(by_t["Grep watch usages"]["status"], "running")
+        # Swarm worker must remain running after immediate GENERIC ack
+        self.assertIn("auditor", by_t)
+        self.assertEqual(by_t["auditor"]["status"], "running")
+
+        # Idle delta fast-path returns no turns while preserving subtasks
+        idle = self.streamer.read_delta_turns("agy", conv)
+        self.assertEqual(idle["turns"], [])
+        self.assertEqual(len(idle["live_subtasks"]), 2)
+
+        # Finish grep with exit code 0 even though stdout contains the word "FAILED", and kill swarm worker
+        with open(tpath, "a", encoding="utf-8") as fh:
+            for item in [
+                {
+                    "step_index": 4,
+                    "type": "SYSTEM_MESSAGE",
+                    "created_at": "2026-12-23T12:10:20Z",
+                    "content": (
+                        '<SYSTEM_MESSAGE>[Message] sender=conv/task-grep content=Task id "conv/task-grep" '
+                        "finished with result:\nCommand exited with code 0.\n0 FAILED tests</SYSTEM_MESSAGE>"
+                    ),
+                },
+                {
+                    "step_index": 5,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-23T12:10:25Z",
+                    "content": "Stopping swarm worker.",
+                    "tool_calls": [
+                        {"id": "tc-swarm-kill", "name": "swarm", "args": {"action": "kill", "name": "auditor"}}
+                    ],
+                },
+            ]:
+                fh.write(json.dumps(item, ensure_ascii=False) + "\n")
+
+        res2 = self.streamer.read_turns("agy", conv)
+        by_t2 = {s["title"]: s for s in res2["live_subtasks"]}
+        self.assertEqual(by_t2["Grep watch usages"]["status"], "done")
+        self.assertEqual(by_t2["auditor"]["status"], "done")
+
+    def test_subtask_eviction_preserves_aliases_after_60_items(self):
+        conv = "agy-evict-conv-3"
+        tpath = self.root / "agy" / "brain" / conv / ".system_generated" / "logs" / "transcript.jsonl"
+        entries = []
+        step = 0
+        for i in range(65):
+            entries.append({
+                "step_index": step,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-23T12:20:00Z",
+                "content": f"Launch {i}",
+                "tool_calls": [{
+                    "id": f"tc-sub-{i}",
+                    "name": "invoke_subagent",
+                    "args": {"TypeName": "research", "Role": f"Worker {i}", "Prompt": "check"},
+                }],
+            })
+            step += 1
+            entries.append({
+                "step_index": step,
+                "type": "GENERIC",
+                "tool_call_id": f"tc-sub-{i}",
+                "status": "DONE",
+                "content": json.dumps({"conversationId": f"conv-alias-{i}"}),
+            })
+            step += 1
+        # Complete the 64th subagent via its aliased conversationId AFTER eviction happened at >60
+        entries.append({
+            "step_index": step,
+            "type": "SYSTEM_MESSAGE",
+            "created_at": "2026-12-23T12:25:00Z",
+            "content": "<SYSTEM_MESSAGE>[Message] sender=conv-alias-63 content=Finished</SYSTEM_MESSAGE>",
+        })
+        _write_jsonl(tpath, entries)
+        res = self.streamer.read_turns("agy", conv)
+        self.assertLessEqual(len(res["live_subtasks"]), 60)
+        by_t = {s["title"]: s for s in res["live_subtasks"]}
+        self.assertEqual(by_t["Worker 63"]["status"], "done")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,7 +1,9 @@
 import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowUpLeft,
   ArrowUpRight,
+  Bot,
   Check,
   CheckCircle2,
   Circle,
@@ -10,11 +12,14 @@ import {
   ExternalLink,
   GitFork,
   Loader2,
+  MinusCircle,
   Plus,
   Repeat,
   Scale,
   SlidersHorizontal,
+  Terminal,
   X,
+  XCircle,
 } from 'lucide-react';
 import { getDesktopBridge } from '../api/bridge';
 import { useI18n } from '../i18n';
@@ -25,7 +30,14 @@ import {
 } from '../store/workbenchStore';
 import { parseNaturalReminder } from '../utils/naturalReminder';
 import { isSafeExternalHttpUrl } from '../utils/url';
-import type { SessionInspector, SessionSummary } from '../types/protocol';
+import type {
+  SessionInspector,
+  SessionSummary,
+  SessionTurnsResponse,
+  WorkerChildSummary,
+  WorkerStep,
+  WorkerSubtask,
+} from '../types/protocol';
 
 export function isSecretaryActiveSession(
   activeSessionName: string,
@@ -37,12 +49,71 @@ export function isSecretaryActiveSession(
   return activeSessionName === 'secretary';
 }
 
-export function hasWorkerInspectorDetails(inspector?: SessionInspector): boolean {
-  if (!inspector) return false;
+export function resolveEffectiveInspectorData(
+  activeSessionName: string,
+  inspector?: SessionInspector,
+  turnsResp?: SessionTurnsResponse,
+  serverSessions?: SessionSummary[],
+): {
+  steps: WorkerStep[];
+  subtasks: WorkerSubtask[];
+  children: WorkerChildSummary[];
+  leftovers: SessionInspector['leftovers'];
+} {
+  const steps =
+    inspector?.steps && inspector.steps.length > 0
+      ? inspector.steps
+      : turnsResp?.live_steps ?? [];
+  const subtasks =
+    inspector?.subtasks && inspector.subtasks.length > 0
+      ? inspector.subtasks
+      : turnsResp?.live_subtasks ?? [];
+
+  const childMap = new Map<string, WorkerChildSummary>();
+  for (const ch of inspector?.children ?? []) {
+    childMap.set(ch.name, ch);
+  }
+  if (serverSessions && activeSessionName && activeSessionName !== 'secretary') {
+    for (const sess of serverSessions) {
+      if (sess.delegated_by === activeSessionName && !childMap.has(sess.name)) {
+        childMap.set(sess.name, {
+          name: sess.name,
+          status: sess.status,
+          engine: sess.engine,
+          summary: sess.summary,
+          ...(sess.host ? { host: sess.host } : {}),
+          ...(sess.children && sess.children.length > 0
+            ? { children_count: sess.children.length }
+            : {}),
+        });
+      }
+    }
+  }
+  const children = Array.from(childMap.values());
+  const leftovers = inspector?.leftovers ?? [];
+  return { steps, subtasks, children, leftovers };
+}
+
+export function hasWorkerInspectorDetails(
+  inspector?: SessionInspector,
+  extra?: {
+    activeSessionName?: string;
+    turnsResp?: SessionTurnsResponse;
+    serverSessions?: SessionSummary[];
+  },
+): boolean {
+  if (!inspector && !extra?.turnsResp && !extra?.serverSessions) return false;
+  const resolved = resolveEffectiveInspectorData(
+    extra?.activeSessionName || inspector?.session || '',
+    inspector,
+    extra?.turnsResp,
+    extra?.serverSessions,
+  );
   return (
-    inspector.steps.length > 0 ||
-    inspector.children.length > 0 ||
-    inspector.leftovers.length > 0
+    resolved.steps.length > 0 ||
+    resolved.subtasks.length > 0 ||
+    resolved.children.length > 0 ||
+    resolved.leftovers.length > 0
   );
 }
 
@@ -101,12 +172,14 @@ export const RightInspector: React.FC = () => {
     activeServerId,
     selectedServerId,
     activeSessionName,
+    turnsCache,
     inspectorCache,
     decideQueueItem,
     completeNotice,
     createReminder,
     cancelReminder,
     diveIntoWorker,
+    selectSession,
   } = useWorkbenchStore();
 
   const [customAnswers, setCustomAnswers] = useState<Record<string, string>>({});
@@ -151,15 +224,50 @@ export const RightInspector: React.FC = () => {
 
   const activeServer = servers[selectedServerId];
   const cost = activeServer?.state?.cost;
-  const activeSessionMeta = activeServer?.state?.sessions.find(
+  const serverSessions = activeServer?.state?.sessions ?? [];
+  const activeSessionMeta = serverSessions.find(
     (s) => s.name === activeSessionName,
   );
-  const inspector = inspectorCache[sessionCacheKey(selectedServerId, activeSessionName)];
+  const cacheKey = sessionCacheKey(selectedServerId, activeSessionName);
+  const inspector = inspectorCache[cacheKey];
+  const turnsResp = turnsCache[cacheKey];
   const isSecretaryWindow = isSecretaryActiveSession(
     activeSessionName,
     activeSessionMeta,
   );
-  const hasWorkerDetails = hasWorkerInspectorDetails(inspector);
+  const effectiveInspector = resolveEffectiveInspectorData(
+    activeSessionName,
+    inspector,
+    turnsResp,
+    serverSessions,
+  );
+  const hasWorkerDetails = hasWorkerInspectorDetails(inspector, {
+    activeSessionName,
+    turnsResp,
+    serverSessions,
+  });
+  const parentWorkerName = (() => {
+    const p = (
+      inspector?.worker_meta.delegated_by ||
+      activeSessionMeta?.delegated_by ||
+      ''
+    ).trim();
+    return p && p !== 'secretary' ? p : '';
+  })();
+  const doneStepsCount = effectiveInspector.steps.filter(
+    (s) => s.status === 'done',
+  ).length;
+  const runningSubtasksCount = effectiveInspector.subtasks.filter(
+    (st) => st.status === 'running',
+  ).length;
+
+  const formatSubtaskKind = (kind: string): string => {
+    const k = kind.toLowerCase();
+    if (k === 'background_task') return t('inspector.subtaskKindBgTask');
+    if (k === 'swarm') return t('inspector.subtaskKindSwarm');
+    if (k === 'monitor') return t('inspector.subtaskKindMonitor');
+    return t('inspector.subtaskKindSubagent');
+  };
 
   const targetServerId =
     activeServerId === 'all' ? selectedServerId || serverOrder[0] || '' : activeServerId;
@@ -358,9 +466,9 @@ export const RightInspector: React.FC = () => {
         </section>
       )}
 
-      {/* Dive into Workers: Steps & Sub-Worker Tree */}
-      {inspector && (
-        <section className="inspector-section">
+      {/* Dive into Workers: Steps, Internal Subtasks & Sub-Worker Tree */}
+      {(inspector || hasWorkerDetails) && (
+        <section className="inspector-section" data-testid="worker-subtasks-inspector">
           <div className="inspector-heading">
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
               <GitFork size={13} style={{ color: 'var(--accent)' }} />
@@ -369,61 +477,161 @@ export const RightInspector: React.FC = () => {
             <span className="mono">{activeSessionName}</span>
           </div>
 
-          {activeSessionMeta &&
-            (activeSessionMeta.engine || activeSessionMeta.branch || activeSessionMeta.host) && (
-              <div className="session-meta-row">
-                {activeSessionMeta.engine && (
-                  <span className="tag mono">{activeSessionMeta.engine}</span>
-                )}
-                {activeSessionMeta.branch && (
-                  <span className="tag mono">{activeSessionMeta.branch}</span>
-                )}
-                {activeSessionMeta.host && (
-                  <span className="tag host">--host {activeSessionMeta.host}</span>
-                )}
-              </div>
-            )}
-
-          {inspector.steps.length > 0 && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-              {inspector.steps.map((st, idx) => (
-                <div
-                  key={idx}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'flex-start',
-                    gap: 6,
-                    fontSize: 12,
-                  }}
+          {(activeSessionMeta &&
+            (activeSessionMeta.engine || activeSessionMeta.branch || activeSessionMeta.host)) ||
+          parentWorkerName ? (
+            <div className="session-meta-row">
+              {activeSessionMeta?.engine && (
+                <span className="tag mono">{activeSessionMeta.engine}</span>
+              )}
+              {activeSessionMeta?.branch && (
+                <span className="tag mono">{activeSessionMeta.branch}</span>
+              )}
+              {activeSessionMeta?.host && (
+                <span className="tag host">--host {activeSessionMeta.host}</span>
+              )}
+              {parentWorkerName && (
+                <button
+                  type="button"
+                  className="tag interactive-parent-tag"
+                  onClick={() =>
+                    void selectSession(selectedServerId, parentWorkerName, {
+                      resetBreadcrumbs: false,
+                    })
+                  }
                 >
-                  {st.status === 'done' ? (
-                    <CheckCircle2 size={13} style={{ color: 'var(--green)', marginTop: 2, flexShrink: 0 }} />
-                  ) : st.status === 'in_progress' ? (
-                    <Loader2 size={13} style={{ color: 'var(--accent)', marginTop: 2, flexShrink: 0 }} />
-                  ) : (
-                    <Circle size={13} style={{ color: 'var(--text-muted)', marginTop: 2, flexShrink: 0 }} />
-                  )}
-                  <span
+                  <ArrowUpLeft size={10} />
+                  <span>{t('inspector.parentWorkerLabel', { parent: parentWorkerName })}</span>
+                </button>
+              )}
+            </div>
+          ) : null}
+
+          {effectiveInspector.steps.length > 0 && (
+            <div className="inspector-subblock" data-testid="inspector-steps-list">
+              <div className="inspector-subblock-title">
+                <span>
+                  {t('inspector.stepsSectionLabel', {
+                    done: doneStepsCount,
+                    total: effectiveInspector.steps.length,
+                  })}
+                </span>
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                {effectiveInspector.steps.map((st, idx) => (
+                  <div
+                    key={idx}
                     style={{
-                      color:
-                        st.status === 'done'
-                          ? 'var(--text-secondary)'
-                          : 'var(--text-primary)',
+                      display: 'flex',
+                      alignItems: 'flex-start',
+                      gap: 6,
+                      fontSize: 12,
                     }}
                   >
-                    {st.title}
-                  </span>
-                </div>
-              ))}
+                    {st.status === 'done' ? (
+                      <CheckCircle2 size={13} style={{ color: 'var(--green)', marginTop: 2, flexShrink: 0 }} />
+                    ) : st.status === 'in_progress' ? (
+                      <Loader2 size={13} style={{ color: 'var(--accent)', marginTop: 2, flexShrink: 0 }} />
+                    ) : st.status === 'failed' ? (
+                      <XCircle size={13} style={{ color: 'var(--red)', marginTop: 2, flexShrink: 0 }} />
+                    ) : st.status === 'skipped' ? (
+                      <MinusCircle size={13} style={{ color: 'var(--text-muted)', marginTop: 2, flexShrink: 0 }} />
+                    ) : (
+                      <Circle size={13} style={{ color: 'var(--text-muted)', marginTop: 2, flexShrink: 0 }} />
+                    )}
+                    <span
+                      style={{
+                        color:
+                          st.status === 'done' || st.status === 'skipped'
+                            ? 'var(--text-secondary)'
+                            : st.status === 'failed'
+                              ? 'var(--red)'
+                              : 'var(--text-primary)',
+                      }}
+                    >
+                      {st.title}
+                    </span>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
 
-          {inspector.children.length > 0 && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 5, marginTop: 4 }}>
-              <div style={{ fontSize: 11, color: 'var(--text-muted)', fontWeight: 600 }}>
-                {t('inspector.childrenTitle')}
+          {effectiveInspector.subtasks.length > 0 && (
+            <div className="inspector-subblock" data-testid="inspector-subtasks-list">
+              <div className="inspector-subblock-title">
+                <span>
+                  {t('inspector.subtasksTitle', {
+                    count: effectiveInspector.subtasks.length,
+                  })}
+                </span>
+                {runningSubtasksCount > 0 && (
+                  <span className="tag ok">
+                    {t('inspector.subtaskRunningTag', { count: runningSubtasksCount })}
+                  </span>
+                )}
               </div>
-              {inspector.children.map((child) => (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                {effectiveInspector.subtasks.map((sub, idx) => {
+                  const isBg = sub.kind === 'background_task';
+                  return (
+                    <div
+                      key={sub.id || idx}
+                      className={`subtask-card ${sub.status}`}
+                      data-testid="inspector-subtask-item"
+                    >
+                      <div className="subtask-card-top">
+                        <span className="subtask-card-title-row">
+                          {sub.status === 'running' ? (
+                            <Loader2
+                              size={12}
+                              className="spin-icon"
+                              style={{ color: 'var(--accent)', flexShrink: 0 }}
+                            />
+                          ) : sub.status === 'error' ? (
+                            <XCircle
+                              size={12}
+                              style={{ color: 'var(--red)', flexShrink: 0 }}
+                            />
+                          ) : (
+                            <CheckCircle2
+                              size={12}
+                              style={{ color: 'var(--green)', flexShrink: 0 }}
+                            />
+                          )}
+                          {isBg ? (
+                            <Terminal size={11} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
+                          ) : (
+                            <Bot size={11} style={{ color: 'var(--purple)', flexShrink: 0 }} />
+                          )}
+                          <span className="subtask-card-title">{sub.title}</span>
+                        </span>
+                        <span className="tag">{formatSubtaskKind(sub.kind)}</span>
+                      </div>
+                      {(sub.agent_type || sub.detail) && (
+                        <div className="subtask-card-detail">
+                          {sub.agent_type && (
+                            <span className="mono" style={{ marginRight: 5, opacity: 0.85 }}>
+                              [{sub.agent_type}]
+                            </span>
+                          )}
+                          {sub.detail}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {effectiveInspector.children.length > 0 && (
+            <div className="inspector-subblock" data-testid="inspector-children-list">
+              <div className="inspector-subblock-title">
+                <span>{t('inspector.childrenTitle')}</span>
+                <span className="tag">{effectiveInspector.children.length}</span>
+              </div>
+              {effectiveInspector.children.map((child) => (
                 <button
                   key={child.name}
                   type="button"
@@ -437,10 +645,16 @@ export const RightInspector: React.FC = () => {
                   onClick={() => void diveIntoWorker(selectedServerId, child.name)}
                 >
                   <span style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontWeight: 600 }}>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontWeight: 600, flexWrap: 'wrap' }}>
                       <span className={`status-dot ${child.status}`} />
                       <span>{child.name}</span>
+                      {child.engine && <span className="tag mono">{child.engine}</span>}
                       {child.host && <span className="tag host">{child.host}</span>}
+                      {child.children_count && child.children_count > 0 ? (
+                        <span className="tag">
+                          {t('inspector.childSubCount', { count: child.children_count })}
+                        </span>
+                      ) : null}
                     </span>
                     {child.summary && (
                       <span
@@ -462,9 +676,9 @@ export const RightInspector: React.FC = () => {
             </div>
           )}
 
-          {inspector.leftovers.length > 0 && (
+          {effectiveInspector.leftovers.length > 0 && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-              {inspector.leftovers.map((lv, idx) => (
+              {effectiveInspector.leftovers.map((lv, idx) => (
                 <div
                   key={idx}
                   style={{

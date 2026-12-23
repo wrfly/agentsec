@@ -1438,13 +1438,34 @@ def _read_worker_steps(home: Path, name: str, *, allow_report_log: bool = True) 
         if reports:
             break
 
-    # If no explicit steps.json, synthesize timeline from reports
+    # If no explicit steps.json, synthesize timeline from reports or task.md checklist
     if not steps and reports:
         for idx, rep in enumerate(reports):
             st = "done" if rep["type"] in ("DONE", "PROGRESS") else ("failed" if rep["type"] == "FAILED" else "in_progress")
             steps.append({"title": rep["did"][:100], "status": st, "kind": rep["type"], "index": idx + 1})
         if reports[-1].get("next") and reports[-1]["type"] in ("PROGRESS", "WAITING"):
             steps.append({"title": reports[-1]["next"][:100], "status": "in_progress", "kind": "NEXT", "index": len(steps) + 1})
+    if not steps and allow_report_log:
+        task_file = wdir / "task.md"
+        with contextlib.suppress(OSError):
+            if not task_file.is_symlink():
+                resolved_task = task_file.resolve()
+                if wdir in resolved_task.parents and resolved_task.is_file():
+                    with open(resolved_task, "r", encoding="utf-8", errors="replace") as fh:
+                        task_text = fh.read(65536)
+                    for line in task_text.splitlines():
+                        m = re.match(r"^\s*(?:[-*•]\s*\[([ xX])\]\s*|(?:\d+[\.)]|[-*•])\s+)(.+)$", line)
+                        if m:
+                            chk, title = m.group(1), m.group(2).strip()
+                            if title:
+                                steps.append({
+                                    "index": len(steps) + 1,
+                                    "title": title[:120],
+                                    "status": "done" if chk in ("x", "X") else "pending",
+                                    "kind": "task.md",
+                                })
+                                if len(steps) >= 12:
+                                    break
 
     return {
         "worker": name,
@@ -1944,6 +1965,8 @@ class AgentSecDaemon:
         self._last_tui_states: dict[str, dict[str, Any]] = {}
         self._last_tui_models: dict[str, str] = {}
         self._seen_turn_ids: dict[str, set[str]] = {}
+        self._last_subtask_counts: dict[str, tuple[int, int]] = {}
+        self._last_inspector_sigs: dict[str, str] = {}
 
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._server_thread: Optional[threading.Thread] = None
@@ -3216,12 +3239,12 @@ class AgentSecDaemon:
         tmux_sess = str(cfg.get("tmux_session") or "agentsec")
         reg_workers = reg.get("workers") if isinstance(reg.get("workers"), dict) else {}
 
-        # Compute children mapping from delegated_by / for
+        # Compute children mapping from delegated_by / for / parent
         children_map: dict[str, list[str]] = {}
         for wname, meta in reg_workers.items():
             if not isinstance(meta, dict):
                 continue
-            parent = str(meta.get("delegated_by") or meta.get("for") or "").strip()
+            parent = str(meta.get("delegated_by") or meta.get("for") or meta.get("parent") or "").strip()
             if parent:
                 children_map.setdefault(parent, []).append(wname)
 
@@ -3272,7 +3295,7 @@ class AgentSecDaemon:
             wdir = str(meta.get("dir") or (ps["cwd"] if ps else ""))
             host = str(meta.get("host") or "")
             discuss = bool(meta.get("discuss")) or str(meta.get("mode") or "").lower() == "discuss"
-            delegated_by = str(meta.get("delegated_by") or meta.get("for") or "")
+            delegated_by = str(meta.get("delegated_by") or meta.get("for") or meta.get("parent") or "")
             remote_sess = str(meta.get("remote_session") or tmux_sess)
             sock_name = _validate_sim_socket_name(meta.get("tmux_socket"))
             eff_sess = str(meta.get("tmux_session") or tmux_sess)
@@ -3308,6 +3331,10 @@ class AgentSecDaemon:
                 "summary": str(meta.get("last_summary") or meta.get("shelved_note") or meta.get("task") or "")[:200],
                 "ssh_attach_cmd": attach_cmd,
             }
+            sub_counts = self._last_subtask_counts.get(name)
+            if sub_counts and sub_counts[0] > 0:
+                entry["subtask_count"] = sub_counts[0]
+                entry["active_subtask_count"] = sub_counts[1]
             if host:
                 entry["host"] = host
             if meta.get("simulated"):
@@ -3901,6 +3928,7 @@ class AgentSecDaemon:
         turns: list[dict[str, Any]] = []
         offset = 0
         live_steps: list[dict[str, Any]] = []
+        live_subtasks: list[dict[str, Any]] = []
         live_thinking = ""
         live_model = str(meta.get("model") or "")
 
@@ -3915,6 +3943,10 @@ class AgentSecDaemon:
             turns = [_normalize_turn(t) for t in res.get("turns") or []]
             offset = int(res.get("offset") or 0)
             live_steps = list(res.get("live_steps") or [])
+            live_subtasks = self._collect_live_subtasks(src, target_path, res.get("live_subtasks") or [])
+            if src in ("agy", "claude", "codex"):
+                running_cnt = sum(1 for st in live_subtasks if str(st.get("status") or "").lower() == "running")
+                self._last_subtask_counts[safe_name] = (len(live_subtasks), running_cnt)
             live_thinking = str(res.get("live_thinking") or "")
             if engine == "agy" and res.get("live_model_display"):
                 live_model = str(res["live_model_display"])
@@ -3947,9 +3979,76 @@ class AgentSecDaemon:
             "next_after": next_after,
             "offset": offset,
             "live_steps": live_steps,
+            "live_subtasks": live_subtasks,
             "live_thinking": live_thinking,
             "live_model": live_model,
         }
+
+    def _discover_claude_disk_subagents(
+        self,
+        transcript_path: Path,
+        existing_subtasks: Sequence[Mapping[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Discover any disk-backed Claude Code subagent transcripts under
+        `<project>/<session-id>/subagents/*.jsonl` not already present in `existing_subtasks`."""
+        try:
+            base_dir = transcript_path.parent.resolve()
+            sid_dir = transcript_path.parent / transcript_path.stem
+            sub_dir = sid_dir / "subagents"
+            if sid_dir.is_symlink() or sub_dir.is_symlink() or not sub_dir.is_dir():
+                return []
+            resolved_sub = sub_dir.resolve()
+            if base_dir not in resolved_sub.parents:
+                return []
+        except OSError:
+            return []
+
+        known_ids = {str(s.get("id") or "").strip() for s in existing_subtasks}
+        entries: list[tuple[float, Path, os.stat_result]] = []
+        with contextlib.suppress(OSError):
+            for f in resolved_sub.glob("*.jsonl"):
+                try:
+                    if f.is_symlink():
+                        continue
+                    resolved_f = f.resolve()
+                    if resolved_sub not in resolved_f.parents or not resolved_f.is_file():
+                        continue
+                    st = resolved_f.stat()
+                except OSError:
+                    continue
+                entries.append((st.st_mtime, resolved_f, st))
+
+        entries.sort(key=lambda item: item[0])
+        discovered: list[dict[str, Any]] = []
+        now = time.time()
+        for mtime, f, _st in entries[-50:]:
+            stem = f.stem
+            agent_id = stem[len("agent-"):] if stem.startswith("agent-") else stem
+            if stem in known_ids or agent_id in known_ids:
+                continue
+            running = (now - mtime) < 15.0
+            discovered.append({
+                "id": agent_id,
+                "title": f"Subagent {agent_id[:12]}",
+                "kind": "subagent",
+                "status": "running" if running else "done",
+                "engine": "claude",
+                "timestamp": datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat(timespec="seconds"),
+            })
+        return discovered
+
+    def _collect_live_subtasks(
+        self,
+        src: str,
+        target_path: Any,
+        raw_subtasks: Sequence[Any],
+    ) -> list[dict[str, Any]]:
+        subtasks = [dict(st) for st in raw_subtasks if isinstance(st, dict)]
+        if src == "claude" and isinstance(target_path, Path):
+            extra_disk = self._discover_claude_disk_subagents(target_path, subtasks)
+            if extra_disk:
+                subtasks.extend(extra_disk)
+        return subtasks
 
     def get_session_inspector(self, name: str) -> dict[str, Any]:
         safe_name = _validate_worker_name(name)
@@ -3962,10 +4061,11 @@ class AgentSecDaemon:
         if not workdir and safe_name == "secretary":
             workdir = str(self.home)
 
-        # Live steps from agy transcript or worker steps.json / reports.log
+        # Live steps & internal subtasks from transcript (agy / claude / codex) or worker steps.json / reports.log
         live_steps: list[dict[str, Any]] = []
+        live_subtasks: list[dict[str, Any]] = []
         src, target_path = self._resolve_transcript_source(safe_name, meta)
-        if src == "agy" and target_path is not None:
+        if src in ("agy", "claude", "codex") and target_path is not None:
             with contextlib.suppress(Exception):
                 t_res = self.transcripts.read_turns(src, target_path)
                 live_steps = [
@@ -3973,10 +4073,19 @@ class AgentSecDaemon:
                         "index": i + 1,
                         "title": str(s.get("title") or ""),
                         "status": str(s.get("status") or "pending"),
+                        **({"kind": str(s["kind"])} if s.get("kind") else {}),
+                        **({"detail": str(s["detail"])} if s.get("detail") else {}),
                     }
                     for i, s in enumerate(t_res.get("live_steps") or [])
-                    if isinstance(s, dict)
+                    if isinstance(s, dict) and s.get("title")
                 ]
+                live_subtasks = self._collect_live_subtasks(
+                    src,
+                    target_path,
+                    t_res.get("live_subtasks") or [],
+                )
+                running_cnt = sum(1 for st in live_subtasks if str(st.get("status") or "").lower() == "running")
+                self._last_subtask_counts[safe_name] = (len(live_subtasks), running_cnt)
         if not live_steps:
             is_sec = safe_name == "secretary" or str(meta.get("role") or "") == "secretary"
             with contextlib.suppress(Exception):
@@ -3985,11 +4094,19 @@ class AgentSecDaemon:
 
         # Children workers delegated by this session
         reg_workers = reg.get("workers") if isinstance(reg.get("workers"), dict) else {}
+        grandchild_counts: dict[str, int] = {}
+        for _, wmeta in reg_workers.items():
+            if not isinstance(wmeta, dict):
+                continue
+            p = str(wmeta.get("delegated_by") or wmeta.get("for") or wmeta.get("parent") or "").strip()
+            if p:
+                grandchild_counts[p] = grandchild_counts.get(p, 0) + 1
+
         children: list[dict[str, Any]] = []
         for cname, cmeta in reg_workers.items():
             if not isinstance(cmeta, dict):
                 continue
-            parent = str(cmeta.get("delegated_by") or cmeta.get("for") or "").strip()
+            parent = str(cmeta.get("delegated_by") or cmeta.get("for") or cmeta.get("parent") or "").strip()
             if parent != safe_name:
                 continue
             raw_st = str(cmeta.get("status") or cmeta.get("state") or "").lower()
@@ -4002,6 +4119,8 @@ class AgentSecDaemon:
             }
             if cmeta.get("host"):
                 child_entry["host"] = str(cmeta["host"])
+            if grandchild_counts.get(cname):
+                child_entry["children_count"] = grandchild_counts[cname]
             children.append(child_entry)
 
         allowed_roots = self._allowed_file_roots()
@@ -4011,6 +4130,7 @@ class AgentSecDaemon:
             report_dirs=report_dirs,
             allowed_roots=allowed_roots,
             live_steps=live_steps,
+            live_subtasks=live_subtasks,
         )
 
         # Normalize git_diff to include `repo_dir` and `branch` expected by desktop
@@ -4083,7 +4203,7 @@ class AgentSecDaemon:
             "model": str(meta.get("model") or ""),
             "dir": workdir,
             "branch": branch,
-            "delegated_by": str(meta.get("delegated_by") or meta.get("for") or ""),
+            "delegated_by": str(meta.get("delegated_by") or meta.get("for") or meta.get("parent") or ""),
             "discuss": bool(meta.get("discuss")) or str(meta.get("mode") or "").lower() == "discuss",
             "status": _map_worker_status(meta, alive=alive),
             "ssh_attach_cmd": attach_cmd,
@@ -4095,6 +4215,7 @@ class AgentSecDaemon:
             "session": safe_name,
             "worker_meta": worker_meta,
             "steps": insp.get("live_steps") or [],
+            "subtasks": insp.get("live_subtasks") or [],
             "children": children,
             "git_diff": git_diff,
             "reports": reports,
@@ -5289,6 +5410,7 @@ class AgentSecDaemon:
             if raw_st not in ("shelved", "closed", "archived", "exited"):
                 session_names.append(wname)
 
+        subtask_counts_changed = False
         for sname in session_names:
             meta = self._session_meta(sname)
             src, tpath = self._resolve_transcript_source(sname, meta)
@@ -5302,6 +5424,51 @@ class AgentSecDaemon:
                         ev_type = "turn.updated" if tid in seen_set else "turn.appended"
                         seen_set.add(tid)
                         self.broadcast_event(ev_type, {"session": sname, "turn": nt}, session=sname)
+
+                    if src in ("agy", "claude", "codex"):
+                        norm_steps = [
+                            {
+                                "index": i + 1,
+                                "title": str(st.get("title") or ""),
+                                "status": str(st.get("status") or "pending"),
+                                **({"kind": str(st["kind"])} if st.get("kind") else {}),
+                                **({"detail": str(st["detail"])} if st.get("detail") else {}),
+                            }
+                            for i, st in enumerate(delta.get("live_steps") or [])
+                            if isinstance(st, dict) and st.get("title")
+                        ]
+                        norm_subtasks = self._collect_live_subtasks(
+                            src,
+                            tpath,
+                            delta.get("live_subtasks") or [],
+                        )
+                        sig_digest = hashlib.sha256(
+                            json.dumps(
+                                {"steps": norm_steps, "subtasks": norm_subtasks},
+                                sort_keys=True,
+                                ensure_ascii=False,
+                            ).encode("utf-8")
+                        ).hexdigest()
+                        prev_sig = self._last_inspector_sigs.get(sname)
+                        if prev_sig != sig_digest and (norm_steps or norm_subtasks or prev_sig is not None):
+                            self._last_inspector_sigs[sname] = sig_digest
+                            self.broadcast_event(
+                                "inspector.updated",
+                                {
+                                    "session": sname,
+                                    "steps": norm_steps,
+                                    "subtasks": norm_subtasks,
+                                },
+                                session=sname,
+                            )
+                        new_counts = (
+                            len(norm_subtasks),
+                            sum(1 for st in norm_subtasks if str(st.get("status") or "").lower() == "running"),
+                        )
+                        prev_counts = self._last_subtask_counts.get(sname, (0, 0))
+                        self._last_subtask_counts[sname] = new_counts
+                        if prev_counts != new_counts:
+                            subtask_counts_changed = True
 
             if self._bridge_matches_meta(meta) or (shutil.which("tmux") and not meta.get("host")):
                 screen = self._capture_session_screen(sname)
@@ -5318,6 +5485,18 @@ class AgentSecDaemon:
                                 {"session": sname, "dialog": tui["prompt_dialog"], "tui_state": tui},
                                 session=sname,
                             )
+
+        # Prune cached inspector signatures & subtask counts for sessions no longer in registry
+        known_sessions = {"secretary", *workers.keys()}
+        for stale in list(self._last_inspector_sigs.keys()):
+            if stale not in known_sessions:
+                self._last_inspector_sigs.pop(stale, None)
+        for stale in list(self._last_subtask_counts.keys()):
+            if stale not in known_sessions:
+                self._last_subtask_counts.pop(stale, None)
+
+        if subtask_counts_changed:
+            self.broadcast_event("state.updated", {"state": self.state_snapshot()})
 
     def _event_poller_loop(self) -> None:
         sigs: dict[str, tuple[int, int]] = {}

@@ -292,6 +292,8 @@ function buildSydDataset(): MockDataset {
         worktree_name: 'wt-tmux-core',
         delegated_by: 'secretary',
         children: ['as-tmux-cc-parser'],
+        subtask_count: 2,
+        active_subtask_count: 1,
         has_pty: true,
         pending_dialog: true,
         prompt_dialog: {
@@ -824,6 +826,25 @@ const payload: ReviewSubmitPayload = {
         { index: 2, title: '实现按需 %output:off 节能切换', status: 'done' },
         { index: 3, title: '等待审批运行 pytest 断线重连回归', status: 'in_progress' },
         { index: 4, title: '提交 PR 并交由复审 Worker 检查', status: 'pending' },
+      ],
+      subtasks: [
+        {
+          id: 'sub-tmux-audit',
+          title: '审计 tmux -CC 重连状态机边界',
+          kind: 'subagent',
+          status: 'done',
+          engine: 'claude',
+          agent_type: 'Explore',
+          detail: '已定位 3 处断线重连重放缓冲边界并确认无竞态',
+        },
+        {
+          id: 'sub-tmux-bench',
+          title: '压测 %output:off 带宽占用',
+          kind: 'background_task',
+          status: 'running',
+          engine: 'claude',
+          detail: 'python3 scripts/bench_tmux_cc_throttle.py --duration 30',
+        },
       ],
       children: [
         {

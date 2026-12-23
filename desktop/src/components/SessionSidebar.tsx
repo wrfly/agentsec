@@ -3,9 +3,11 @@ import {
   CheckCheck,
   ChevronDown,
   ChevronRight,
+  CornerDownRight,
   Filter,
   FolderGit2,
   GitBranch,
+  GitFork,
   PanelLeftClose,
   Search,
   Server,
@@ -91,6 +93,57 @@ interface GroupedItem {
   serverId: string;
   serverName: string;
   session: SessionSummary;
+  depth?: number;
+}
+
+function getWorkerParentName(session: SessionSummary): string {
+  const p = (session.delegated_by || '').trim();
+  return p && p !== 'secretary' ? p : '';
+}
+
+/**
+ * Order items inside a non-status group so delegated sub-workers appear directly beneath
+ * their parent worker with tree depth >= 1 (gracefully keeping orphans at depth 0).
+ */
+function orderGroupHierarchy(items: GroupedItem[]): GroupedItem[] {
+  const byKey = new Map<string, GroupedItem>();
+  const childrenByParent = new Map<string, GroupedItem[]>();
+  for (const item of items) {
+    byKey.set(`${item.serverId}::${item.session.name}`, item);
+  }
+  const roots: GroupedItem[] = [];
+  for (const item of items) {
+    const parentName = getWorkerParentName(item.session);
+    const parentKey = parentName ? `${item.serverId}::${parentName}` : '';
+    if (parentKey && byKey.has(parentKey)) {
+      const list = childrenByParent.get(parentKey) ?? [];
+      list.push(item);
+      childrenByParent.set(parentKey, list);
+    } else {
+      roots.push(item);
+    }
+  }
+  const ordered: GroupedItem[] = [];
+  const visited = new Set<string>();
+  const visit = (item: GroupedItem, depth: number) => {
+    const k = `${item.serverId}::${item.session.name}`;
+    if (visited.has(k)) return;
+    visited.add(k);
+    ordered.push({ ...item, depth });
+    for (const child of childrenByParent.get(k) ?? []) {
+      visit(child, Math.min(depth + 1, 3));
+    }
+  };
+  for (const root of roots) {
+    visit(root, 0);
+  }
+  for (const item of items) {
+    const k = `${item.serverId}::${item.session.name}`;
+    if (!visited.has(k)) {
+      visit(item, 0);
+    }
+  }
+  return ordered;
 }
 
 export interface RenderedSessionGroup {
@@ -118,6 +171,7 @@ function matchesSidebarQuery(
     s.branch || '',
     s.host || '',
     s.engine || '',
+    s.delegated_by || '',
     item.serverName,
     statusLabel,
     STATUS_LABELS[s.status] || '',
@@ -144,6 +198,7 @@ export const SessionSidebar: React.FC = () => {
     groupBy,
     focusOnly,
     turnsCache,
+    inspectorCache,
     setGroupBy,
     toggleFocusOnly,
     toggleLeftSidebar,
@@ -267,7 +322,7 @@ export const SessionSidebar: React.FC = () => {
       return Array.from(map.entries()).map(([label, items]) => ({
         id: label,
         label,
-        items,
+        items: orderGroupHierarchy(items),
         collapsed: false,
         prefCollapsed: false,
       }));
@@ -356,17 +411,34 @@ export const SessionSidebar: React.FC = () => {
       item.serverId === selectedServerId && item.session.name === activeSessionName;
     const flatIndex = orderedFlat.indexOf(item);
     const isKeyboardFocused = flatIndex === focusedIdx;
+    const parentWorker = getWorkerParentName(item.session);
+    const depth = item.depth ?? 0;
+    const key = sessionCacheKey(item.serverId, item.session.name);
+    const insp = inspectorCache[key];
+    const delegatedChildCount = item.session.children?.length ?? 0;
+    const internalSubtaskCount = Math.max(
+      item.session.subtask_count ?? 0,
+      insp?.subtasks?.length ?? 0,
+      turnsCache[key]?.live_subtasks?.length ?? 0,
+    );
+    const totalSubtaskCount = delegatedChildCount + internalSubtaskCount;
+    const hasRunningSubtask =
+      (item.session.active_subtask_count ?? 0) > 0 ||
+      Boolean(insp?.subtasks?.some((st) => st.status === 'running')) ||
+      Boolean(turnsCache[key]?.live_subtasks?.some((st) => st.status === 'running'));
 
     return (
       <button
         key={`${item.serverId}::${item.session.name}`}
         type="button"
-        className={`session-item ${isActive ? 'active' : ''}`}
-        style={
-          isKeyboardFocused && !isActive
-            ? { borderColor: 'var(--accent)' }
-            : undefined
-        }
+        className={`session-item ${isActive ? 'active' : ''} ${
+          depth > 0 ? 'is-subtask' : ''
+        }`}
+        data-delegated-by={parentWorker || undefined}
+        style={{
+          ...(depth > 0 ? { marginLeft: depth * 14, width: `calc(100% - ${depth * 14}px)` } : {}),
+          ...(isKeyboardFocused && !isActive ? { borderColor: 'var(--accent)' } : {}),
+        }}
         onClick={() =>
           void selectSession(item.serverId, item.session.name, {
             resetBreadcrumbs: true,
@@ -375,6 +447,13 @@ export const SessionSidebar: React.FC = () => {
       >
         <div className="session-item-top">
           <span className="session-name">
+            {depth > 0 && (
+              <CornerDownRight
+                size={11}
+                className="subtask-tree-icon"
+                aria-hidden="true"
+              />
+            )}
             <span className={`status-dot ${item.session.status}`} />
             <span>{item.session.name}</span>
             {item.session.role === 'secretary' && (
@@ -395,6 +474,21 @@ export const SessionSidebar: React.FC = () => {
 
         <div className="session-meta-row">
           <span>{item.session.engine}</span>
+          {parentWorker && (
+            <span className="tag subtask-parent-tag">
+              <CornerDownRight size={9} style={{ verticalAlign: -1, marginRight: 2 }} />
+              {t('sidebar.delegatedByTag', { parent: parentWorker })}
+            </span>
+          )}
+          {totalSubtaskCount > 0 && item.session.role !== 'secretary' && (
+            <span
+              className={`tag subtask-count-tag ${hasRunningSubtask ? 'running' : ''}`}
+              title={t('sidebar.subtasksTitle', { count: totalSubtaskCount })}
+            >
+              <GitFork size={9} style={{ verticalAlign: -1, marginRight: 2 }} />
+              {t('sidebar.subtasksBadge', { count: totalSubtaskCount })}
+            </span>
+          )}
           {item.session.worktree_name && (
             <span className="tag mono">
               <GitBranch size={10} style={{ verticalAlign: -1, marginRight: 2 }} />
