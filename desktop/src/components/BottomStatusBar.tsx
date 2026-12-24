@@ -19,6 +19,8 @@ import {
 import { useI18n } from '../i18n';
 import {
   formatShortServerName,
+  resolveEffectiveSessionStatus,
+  sessionCacheKey,
   useWorkbenchStore,
 } from '../store/workbenchStore';
 import type { ServerRuntimeEntry } from '../types/protocol';
@@ -51,6 +53,7 @@ export const BottomStatusBar: React.FC = () => {
     serverOrder,
     activeServerId,
     selectedServerId,
+    turnsCache,
     theme,
     memoryInsightsOpen,
     settingsModalOpen,
@@ -280,18 +283,22 @@ export const BottomStatusBar: React.FC = () => {
       for (const s of sessions) {
         if (s.role === 'secretary' || s.name === 'secretary') continue;
         totalWorkers += 1;
-        if (s.status === 'running') running += 1;
+        const effStatus = resolveEffectiveSessionStatus(
+          s,
+          turnsCache[sessionCacheKey(sid, s.name)],
+        );
+        if (effStatus === 'running') running += 1;
         if (
-          s.status === 'waiting_permission' ||
-          s.status === 'blocked' ||
-          s.status === 'needs_attention'
+          effStatus === 'waiting_permission' ||
+          effStatus === 'blocked' ||
+          effStatus === 'needs_attention'
         ) {
           attention += 1;
         }
       }
     }
     return { workerCount: totalWorkers, runningCount: running, attentionCount: attention };
-  }, [visibleServerIds, servers]);
+  }, [visibleServerIds, servers, turnsCache]);
 
   const cost = useMemo(() => {
     if (activeServerId !== 'all' && servers[activeServerId]?.state?.cost) {

@@ -3828,5 +3828,84 @@ class TestWorkerSubtasksInspectorAndPolling(unittest.TestCase):
         self.assertEqual(by_name2["w-agy"]["active_subtask_count"], 1)
 
 
+class TestWorkerStatusMapping(unittest.TestCase):
+    def test_waiting_maps_to_running_unless_dialog_or_needs_user(self) -> None:
+        from core.daemon import _map_worker_status
+
+        # Normal WAITING (waiting on background task / CI) is NOT needs_attention
+        self.assertEqual(_map_worker_status({"status": "WAITING"}, alive=True), "running")
+        self.assertEqual(_map_worker_status({"status": "WAITING"}, alive=False), "running")
+        self.assertEqual(_map_worker_status({"status": "PROGRESS"}, alive=True), "running")
+
+        # WAITING with an active permission/prompt dialog or explicit needs_user=True DOES need user attention
+        self.assertEqual(
+            _map_worker_status({"status": "WAITING"}, alive=True, has_dialog=True),
+            "needs_attention",
+        )
+        self.assertEqual(
+            _map_worker_status({"status": "WAITING", "needs_user": True}, alive=True),
+            "needs_attention",
+        )
+
+        # Genuine user-intervention statuses remain in attention / waiting_permission
+        self.assertEqual(
+            _map_worker_status({"status": "WAITING_PERMISSION"}, alive=True),
+            "waiting_permission",
+        )
+        for st in ("BLOCKED", "NEED_DECISION", "FAILED", "API_ERROR", "STUCK", "ERROR"):
+            self.assertEqual(
+                _map_worker_status({"status": st}, alive=True),
+                "needs_attention",
+                f"{st} should map to needs_attention",
+            )
+
+    def test_api_state_maps_registry_waiting_worker_to_running(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name)
+        (home / "registry.json").write_text(
+            json.dumps({
+                "focus": None,
+                "secretary": None,
+                "workers": {
+                    "install-wowtype": {
+                        "agent": "agy",
+                        "dir": str(home),
+                        "window": "@42",
+                        "status": "WAITING",
+                        "last_summary": "等待后台任务：TMPDIR=$(mktemp -d)",
+                    },
+                    "blocked-deploy": {
+                        "agent": "claude",
+                        "dir": str(home),
+                        "window": "@43",
+                        "status": "BLOCKED",
+                        "last_summary": "需要确认生产凭据",
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+        daemon = AgentSecDaemon(
+            home,
+            host="127.0.0.1",
+            port=0,
+            transcript_streamer=TranscriptStreamer(state_dir=home),
+            attachment_service=AttachmentService(home),
+            tmux_bridge=None,
+            enable_event_poller=False,
+        )
+        info = daemon.start(background=True)
+        self.addCleanup(daemon.stop)
+
+        code, _, state = _http_req(f"{info['url']}/api/state", token=daemon.token)
+        self.assertEqual(code, 200)
+        by_name = {s["name"]: s for s in state["sessions"]}
+        self.assertEqual(by_name["install-wowtype"]["status"], "running")
+        self.assertEqual(by_name["install-wowtype"]["raw_state"], "WAITING")
+        self.assertEqual(by_name["blocked-deploy"]["status"], "needs_attention")
+        self.assertEqual(by_name["blocked-deploy"]["raw_state"], "BLOCKED")
+
+
 if __name__ == "__main__":
     unittest.main()
