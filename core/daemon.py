@@ -662,30 +662,88 @@ def _read_pending_ask_questions_from_transcript(src: str, path: Path) -> Optiona
         return None
 
     if src == "agy":
-        # Scan backward: any USER_INPUT or GENERIC after PLANNER_RESPONSE means prior tool calls completed.
+        # Scan backward: only the immediately pending PLANNER_RESPONSE at the tail can be active;
+        # any subsequent USER_INPUT / GENERIC / tool-result entry means prior tool calls completed.
         for entry in reversed(entries):
             etype = str(entry.get("type") or "").upper()
-            if etype in ("USER_INPUT", "GENERIC"):
+            if etype != "PLANNER_RESPONSE":
                 return None
-            if etype == "PLANNER_RESPONSE":
-                raw_tcs = entry.get("tool_calls") or []
-                for tc in reversed(raw_tcs):
-                    if not isinstance(tc, dict) or str(tc.get("name") or "") != "ask_question":
+            raw_tcs = entry.get("tool_calls") or []
+            for tc in reversed(raw_tcs):
+                if not isinstance(tc, dict) or str(tc.get("name") or "") != "ask_question":
+                    continue
+                targs = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                raw_qs = _unwrap_agy_arg(targs.get("questions"))
+                if isinstance(raw_qs, str):
+                    with contextlib.suppress(json.JSONDecodeError, ValueError):
+                        raw_qs = json.loads(raw_qs)
+                if not isinstance(raw_qs, list) or not raw_qs:
+                    return None
+                out_qs: list[dict[str, Any]] = []
+                for q in raw_qs:
+                    if not isinstance(q, dict):
                         continue
-                    targs = tc.get("args") if isinstance(tc.get("args"), dict) else {}
-                    raw_qs = _unwrap_agy_arg(targs.get("questions"))
-                    if isinstance(raw_qs, str):
-                        with contextlib.suppress(json.JSONDecodeError, ValueError):
-                            raw_qs = json.loads(raw_qs)
-                    if not isinstance(raw_qs, list) or not raw_qs:
+                    q_text = str(q.get("question") or "").strip()
+                    raw_opts = q.get("options") if isinstance(q.get("options"), list) else []
+                    opts: list[dict[str, str]] = []
+                    for opt in raw_opts:
+                        if isinstance(opt, str) and opt.strip():
+                            opts.append({"label": opt.strip(), "description": ""})
+                        elif isinstance(opt, dict) and str(opt.get("label") or "").strip():
+                            opts.append({
+                                "label": str(opt.get("label") or "").strip(),
+                                "description": str(opt.get("description") or "").strip(),
+                            })
+                    if q_text:
+                        out_qs.append({
+                            "question": q_text,
+                            "options": opts,
+                            "is_multi_select": bool(q.get("is_multi_select") or q.get("multiSelect")),
+                        })
+                return out_qs or None
+            # Most recent PLANNER_RESPONSE had no ask_question
+            return None
+        return None
+
+    if src == "claude":
+        answered_ids: set[str] = set()
+        for entry in reversed(entries):
+            msg = entry.get("message") if isinstance(entry.get("message"), dict) else entry
+            role = str(msg.get("role") or entry.get("type") or "").lower()
+            content = msg.get("content")
+            if role == "user":
+                if isinstance(content, list):
+                    saw_tool_result = False
+                    for blk in content:
+                        if isinstance(blk, dict) and blk.get("type") == "tool_result":
+                            saw_tool_result = True
+                            tid = str(blk.get("tool_use_id") or "").strip()
+                            if tid:
+                                answered_ids.add(tid)
+                    if not saw_tool_result:
                         return None
-                    out_qs: list[dict[str, Any]] = []
+                else:
+                    return None
+            elif role == "assistant":
+                if not isinstance(content, list):
+                    return None
+                for blk in reversed(content):
+                    if not isinstance(blk, dict) or blk.get("type") != "tool_use":
+                        continue
+                    if str(blk.get("name") or "") != "AskUserQuestion":
+                        continue
+                    tid = str(blk.get("id") or "").strip()
+                    if tid and tid in answered_ids:
+                        return None
+                    inp = blk.get("input") if isinstance(blk.get("input"), dict) else {}
+                    raw_qs = inp.get("questions") if isinstance(inp.get("questions"), list) else []
+                    out_qs = []
                     for q in raw_qs:
                         if not isinstance(q, dict):
                             continue
                         q_text = str(q.get("question") or "").strip()
                         raw_opts = q.get("options") if isinstance(q.get("options"), list) else []
-                        opts: list[dict[str, str]] = []
+                        opts = []
                         for opt in raw_opts:
                             if isinstance(opt, str) and opt.strip():
                                 opts.append({"label": opt.strip(), "description": ""})
@@ -698,61 +756,45 @@ def _read_pending_ask_questions_from_transcript(src: str, path: Path) -> Optiona
                             out_qs.append({
                                 "question": q_text,
                                 "options": opts,
-                                "is_multi_select": bool(q.get("is_multi_select") or q.get("multiSelect")),
+                                "is_multi_select": bool(q.get("multiSelect") or q.get("is_multi_select")),
                             })
                     return out_qs or None
-                # Most recent PLANNER_RESPONSE had no ask_question
+                # Most recent assistant turn had no AskUserQuestion -> do not leak older turns
                 return None
         return None
-
-    if src == "claude":
-        answered_ids: set[str] = set()
-        for entry in reversed(entries):
-            msg = entry.get("message") if isinstance(entry.get("message"), dict) else entry
-            role = str(msg.get("role") or entry.get("type") or "").lower()
-            content = msg.get("content")
-            if isinstance(content, list):
-                if role == "user":
-                    for blk in content:
-                        if isinstance(blk, dict) and blk.get("type") == "tool_result":
-                            tid = str(blk.get("tool_use_id") or "").strip()
-                            if tid:
-                                answered_ids.add(tid)
-                elif role == "assistant":
-                    for blk in reversed(content):
-                        if not isinstance(blk, dict) or blk.get("type") != "tool_use":
-                            continue
-                        if str(blk.get("name") or "") != "AskUserQuestion":
-                            continue
-                        tid = str(blk.get("id") or "").strip()
-                        if tid and tid in answered_ids:
-                            return None
-                        inp = blk.get("input") if isinstance(blk.get("input"), dict) else {}
-                        raw_qs = inp.get("questions") if isinstance(inp.get("questions"), list) else []
-                        out_qs = []
-                        for q in raw_qs:
-                            if not isinstance(q, dict):
-                                continue
-                            q_text = str(q.get("question") or "").strip()
-                            raw_opts = q.get("options") if isinstance(q.get("options"), list) else []
-                            opts = []
-                            for opt in raw_opts:
-                                if isinstance(opt, str) and opt.strip():
-                                    opts.append({"label": opt.strip(), "description": ""})
-                                elif isinstance(opt, dict) and str(opt.get("label") or "").strip():
-                                    opts.append({
-                                        "label": str(opt.get("label") or "").strip(),
-                                        "description": str(opt.get("description") or "").strip(),
-                                    })
-                            if q_text:
-                                out_qs.append({
-                                    "question": q_text,
-                                    "options": opts,
-                                    "is_multi_select": bool(q.get("multiSelect") or q.get("is_multi_select")),
-                                })
-                        return out_qs or None
-        return None
     return None
+
+
+def _titles_match_for_enrichment(
+    norm_screen_title: str,
+    cand_norm: str,
+    dialog: Mapping[str, Any],
+    cand: Mapping[str, Any],
+) -> bool:
+    if not norm_screen_title:
+        return False
+    if len(norm_screen_title) >= 6 and len(cand_norm) >= 6:
+        return (norm_screen_title[:12] in cand_norm) or (cand_norm[:12] in norm_screen_title)
+    if not (norm_screen_title == cand_norm or norm_screen_title in cand_norm or cand_norm in norm_screen_title):
+        return False
+    # For very short titles (<6 chars), require at least one regular option prefix match too.
+    t_opts = cand.get("options") if isinstance(cand.get("options"), list) else []
+    screen_opts = [
+        o for o in (dialog.get("options") or [])
+        if isinstance(o, Mapping) and not o.get("is_write_in")
+    ]
+    if not t_opts or not screen_opts:
+        return norm_screen_title == cand_norm
+    for so in screen_opts:
+        s_norm = re.sub(r"\s+", "", str(so.get("label") or "")).lower()
+        if not s_norm:
+            continue
+        for to in t_opts:
+            t_lbl = str(to.get("label") if isinstance(to, Mapping) else to or "")
+            t_norm = re.sub(r"\s+", "", t_lbl).lower()
+            if t_norm and (s_norm[:8] in t_norm or t_norm[:8] in s_norm):
+                return True
+    return False
 
 
 def _enrich_prompt_dialog_with_questions(
@@ -765,7 +807,6 @@ def _enrich_prompt_dialog_with_questions(
         return dialog
 
     q_idx = dialog.get("question_index")
-    q_total = dialog.get("question_total")
     screen_title = str(dialog.get("title") or "").strip()
     norm_screen_title = re.sub(r"\s+", "", screen_title).lower()
 
@@ -773,21 +814,13 @@ def _enrich_prompt_dialog_with_questions(
     if isinstance(q_idx, int) and 1 <= q_idx <= len(questions):
         cand = questions[q_idx - 1]
         cand_norm = re.sub(r"\s+", "", str(cand.get("question") or "")).lower()
-        prefix_ok = (
-            not norm_screen_title
-            or (len(norm_screen_title) >= 6 and norm_screen_title[:12] in cand_norm)
-            or (len(cand_norm) >= 6 and cand_norm[:12] in norm_screen_title)
-            or (isinstance(q_total, int) and q_total == len(questions))
-        )
-        if prefix_ok:
+        if _titles_match_for_enrichment(norm_screen_title, cand_norm, dialog, cand):
             matched_q = cand
 
     if matched_q is None and norm_screen_title:
         for cand in questions:
             cand_norm = re.sub(r"\s+", "", str(cand.get("question") or "")).lower()
-            if (len(norm_screen_title) >= 6 and norm_screen_title[:12] in cand_norm) or (
-                len(cand_norm) >= 6 and cand_norm[:12] in norm_screen_title
-            ):
+            if _titles_match_for_enrichment(norm_screen_title, cand_norm, dialog, cand):
                 matched_q = cand
                 break
 
@@ -3799,7 +3832,7 @@ class AgentSecDaemon:
         sec_tui = self._last_tui_states.get("secretary") or {}
         sec_dialog = sec_tui.get("prompt_dialog")
         sec_has_dialog = bool(sec_dialog)
-        sessions.append({
+        sec_entry: dict[str, Any] = {
             "name": "secretary",
             "role": "secretary",
             "engine": str(sec_meta.get("engine") or "claude"),
@@ -3814,7 +3847,10 @@ class AgentSecDaemon:
             "summary": "Secretary coordinator",
             "ssh_attach_cmd": f"tmux attach -t {tmux_sess}",
             **sec_metrics,
-        })
+        }
+        if sec_has_dialog:
+            sec_entry["needs_user"] = True
+        sessions.append(sec_entry)
 
         # 2. Registry workers (active + shelved)
         seen: set[str] = {"secretary"}
@@ -3874,7 +3910,7 @@ class AgentSecDaemon:
             raw_state_val = str(meta.get("status") or meta.get("state") or "").strip()
             if raw_state_val:
                 entry["raw_state"] = raw_state_val
-            if bool(meta.get("needs_user")):
+            if bool(meta.get("needs_user")) or has_dialog:
                 entry["needs_user"] = True
             sub_counts = self._last_subtask_counts.get(name)
             if sub_counts and sub_counts[0] > 0:
@@ -3901,7 +3937,7 @@ class AgentSecDaemon:
             pty_tui = self._last_tui_states.get(name) or {}
             pty_dialog = pty_tui.get("prompt_dialog")
             pty_has_dialog = bool(pty_dialog)
-            sessions.append({
+            pty_entry: dict[str, Any] = {
                 "name": name,
                 "role": "worker",
                 "engine": "pty",
@@ -3922,7 +3958,10 @@ class AgentSecDaemon:
                 "cache_hit_rate": None,
                 "tokens_total": None,
                 "token_breakdown": None,
-            })
+            }
+            if pty_has_dialog:
+                pty_entry["needs_user"] = True
+            sessions.append(pty_entry)
 
         return sessions
 
@@ -5580,6 +5619,56 @@ class AgentSecDaemon:
                     raw_tui["prompt_dialog"] = _enrich_prompt_dialog_with_questions(dlg, questions)
         return _normalize_tui_state(raw_tui)
 
+    @staticmethod
+    def _validate_write_in_text(raw: Any) -> str:
+        """Strictly validate single-line Write-in text, rejecting CR/LF, C0/C1 controls, DEL,
+        ESC sequences, and Unicode line separators before any key delivery."""
+        if raw is None or not isinstance(raw, str):
+            raise ValueError("write-in text must be a non-empty string")
+        if any(
+            ord(ch) < 0x20
+            or ord(ch) == 0x7F
+            or 0x80 <= ord(ch) <= 0x9F
+            or ch in ("\u2028", "\u2029")
+            for ch in raw
+        ):
+            raise ValueError("write-in text must not contain control characters or newlines")
+        clean_text = raw.strip()
+        if not clean_text:
+            raise ValueError("write-in text must not be empty")
+        if len(clean_text) > 4000:
+            raise ValueError("write-in text exceeds maximum length (4000 chars)")
+        return clean_text
+
+    @staticmethod
+    def _parse_strict_int(raw: Any, field: str) -> int:
+        if isinstance(raw, bool):
+            raise ValueError(f"{field} must be an integer")
+        if isinstance(raw, int):
+            return raw
+        if isinstance(raw, str) and re.fullmatch(r"-?\d+", raw.strip()):
+            return int(raw.strip())
+        raise ValueError(f"{field} must be an integer")
+
+    @staticmethod
+    def _validate_key_names(key_list: Sequence[Any]) -> list[str]:
+        keys = [str(k) for k in key_list if str(k)]
+        if not keys:
+            raise ValueError("keys must be a non-empty list of key names")
+        for k in keys:
+            if (
+                len(k) > 32
+                or any(
+                    ord(ch) < 0x20
+                    or ord(ch) == 0x7F
+                    or 0x80 <= ord(ch) <= 0x9F
+                    or ch.isspace()
+                    for ch in k
+                )
+            ):
+                raise ValueError(f"invalid key name: {k!r}")
+        return keys
+
     def _send_keys_to_session(
         self,
         safe_name: str,
@@ -5587,12 +5676,7 @@ class AgentSecDaemon:
         key_list: Sequence[str],
     ) -> str:
         """Deliver tmux/PTY key names to `safe_name` and return the transport (`via`)."""
-        keys = [str(k) for k in key_list if str(k)]
-        if not keys:
-            raise ValueError("keys must be a non-empty list of key names")
-        for k in keys:
-            if len(k) > 32 or "\n" in k or "\r" in k or "\x00" in k:
-                raise ValueError(f"invalid key name: {k!r}")
+        keys = self._validate_key_names(key_list)
 
         if self._bridge_matches_meta(meta):
             pane_target, _ = self._resolve_tmux_target(safe_name)
@@ -5650,11 +5734,7 @@ class AgentSecDaemon:
         submit: bool = True,
     ) -> str:
         """Type single-line literal text (for interactive Write-in prompts) and optionally submit."""
-        clean_text = re.sub(r"[\r\n]+", " ", str(text or "")).strip()
-        if not clean_text:
-            raise ValueError("write-in text must not be empty")
-        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in clean_text):
-            raise ValueError("write-in text must not contain control characters")
+        clean_text = self._validate_write_in_text(text)
 
         if self._bridge_matches_meta(meta):
             pane_target, _ = self._resolve_tmux_target(safe_name)
@@ -5677,7 +5757,12 @@ class AgentSecDaemon:
                 tmux_sess = str(meta.get("tmux_session") or cfg.get("tmux_session") or "agentsec")
                 win_id = str(meta.get("window") or "").strip()
                 pane_id = str(meta.get("pane_id") or "").strip()
-                pane_target = pane_id if pane_id.startswith("%") else (win_id or f"{tmux_sess}:{safe_name}")
+                if pane_id.startswith("%"):
+                    pane_target = pane_id
+                elif win_id and meta.get("tmux_session") and ":" not in win_id:
+                    pane_target = f"={tmux_sess}:{win_id}"
+                else:
+                    pane_target = win_id or f"{tmux_sess}:{safe_name}"
             if pane_target:
                 proc = _tmux_cli_run(eff_sock, "send-keys", "-l", "-t", pane_target, "--", clean_text, timeout=5.0)
                 if proc.returncode == 0:
@@ -5791,134 +5876,162 @@ class AgentSecDaemon:
 
         if action == "keys":
             raw_keys = body.get("keys")
-            key_list = raw_keys.split() if isinstance(raw_keys, str) else [str(k) for k in (raw_keys or []) if str(k)]
+            raw_list = raw_keys.split() if isinstance(raw_keys, str) else list(raw_keys or [])
+            key_list = self._validate_key_names(raw_list)
             via = self._send_keys_to_session(safe_name, meta, key_list)
             sent_keys.extend(key_list)
-        elif action in ("skip", "cancel"):
-            if write_in_active:
-                via = self._send_keys_to_session(safe_name, meta, ["Escape"])
-                sent_keys.append("Escape")
-                time.sleep(0.12)
-                self._send_keys_to_session(safe_name, meta, ["Escape"])
-                sent_keys.append("Escape")
-            else:
-                via = self._send_keys_to_session(safe_name, meta, ["Escape"])
-                sent_keys.append("Escape")
-        elif action == "back":
-            key = "Escape" if write_in_active else "Left"
-            via = self._send_keys_to_session(safe_name, meta, [key])
-            sent_keys.append(key)
-        elif action == "next":
-            via = self._send_keys_to_session(safe_name, meta, ["Right"])
-            sent_keys.append("Right")
-        elif action == "review":
-            via = self._send_keys_to_session(safe_name, meta, ["C-r"])
-            sent_keys.append("C-r")
-        elif action == "select":
-            opt_idx_raw = body.get("option_index")
-            if opt_idx_raw is None:
-                raise ValueError("select action requires option_index")
-            opt_idx = int(opt_idx_raw)
-            if opt_idx < 0:
-                raise ValueError("option_index must be >= 0")
-            if write_in_active:
-                self._send_keys_to_session(safe_name, meta, ["Escape"])
-                sent_keys.append("Escape")
-                time.sleep(0.12)
-                live_screen = self._capture_session_screen(safe_name)
-                live_tui = self._project_session_tui(safe_name, live_screen, meta=meta)
-                live_dialog = live_tui.get("prompt_dialog")
-                live_opts = list(live_dialog.get("options") or []) if isinstance(live_dialog, dict) else []
-                cur_sel = int(live_dialog.get("selected_index", 0)) if isinstance(live_dialog, dict) else 0
-            if isinstance(live_dialog, dict) and live_dialog.get("kind") == "question":
-                keys_to_send = [*_nav_keys(cur_sel, opt_idx), "Enter"]
-            elif 0 <= opt_idx < len(live_opts) and live_opts[opt_idx].get("keys"):
-                keys_to_send = list(live_opts[opt_idx]["keys"])
-            else:
-                keys_to_send = [*_nav_keys(cur_sel, opt_idx), "Enter"]
-            via = self._send_keys_to_session(safe_name, meta, keys_to_send)
-            sent_keys.extend(keys_to_send)
-        elif action == "multi_select":
-            raw_indices = body.get("selected_indices")
-            if not isinstance(raw_indices, list):
-                raise ValueError("multi_select action requires selected_indices list")
-            desired = {int(i) for i in raw_indices if int(i) >= 0}
-            write_in_text = str(body.get("write_in_text") or body.get("text") or "").strip()
-            write_in_idx = (
-                int(live_dialog["write_in_index"])
-                if isinstance(live_dialog, dict) and live_dialog.get("write_in_index") is not None
-                else None
-            )
-            if write_in_active:
-                self._send_keys_to_session(safe_name, meta, ["Escape"])
-                sent_keys.append("Escape")
-                time.sleep(0.12)
-                live_screen = self._capture_session_screen(safe_name)
-                live_tui = self._project_session_tui(safe_name, live_screen, meta=meta)
-                live_dialog = live_tui.get("prompt_dialog")
-                live_opts = list(live_dialog.get("options") or []) if isinstance(live_dialog, dict) else []
-                cur_sel = int(live_dialog.get("selected_index", 0)) if isinstance(live_dialog, dict) else 0
+        elif action in ("skip", "cancel", "back", "next", "review", "select", "multi_select", "write_in"):
+            if not isinstance(live_dialog, dict):
+                raise ValueError(f"no active dialog on session {safe_name!r}")
+
+            if action in ("skip", "cancel"):
+                if write_in_active:
+                    via = self._send_keys_to_session(safe_name, meta, ["Escape"])
+                    sent_keys.append("Escape")
+                    time.sleep(0.12)
+                    self._send_keys_to_session(safe_name, meta, ["Escape"])
+                    sent_keys.append("Escape")
+                else:
+                    via = self._send_keys_to_session(safe_name, meta, ["Escape"])
+                    sent_keys.append("Escape")
+            elif action == "back":
+                key = "Escape" if write_in_active else "Left"
+                via = self._send_keys_to_session(safe_name, meta, [key])
+                sent_keys.append(key)
+            elif action == "next":
+                via = self._send_keys_to_session(safe_name, meta, ["Right"])
+                sent_keys.append("Right")
+            elif action == "review":
+                via = self._send_keys_to_session(safe_name, meta, ["C-r"])
+                sent_keys.append("C-r")
+            elif action == "select":
+                opt_idx_raw = body.get("option_index")
+                if opt_idx_raw is None:
+                    raise ValueError("select action requires option_index")
+                opt_idx = self._parse_strict_int(opt_idx_raw, "option_index")
+                if opt_idx < 0 or opt_idx >= len(live_opts):
+                    raise ValueError(f"option_index {opt_idx} out of range (0..{max(0, len(live_opts) - 1)})")
+                if write_in_active:
+                    self._send_keys_to_session(safe_name, meta, ["Escape"])
+                    sent_keys.append("Escape")
+                    time.sleep(0.12)
+                    live_screen = self._capture_session_screen(safe_name)
+                    live_tui = self._project_session_tui(safe_name, live_screen, meta=meta)
+                    live_dialog = live_tui.get("prompt_dialog")
+                    if not isinstance(live_dialog, dict):
+                        raise ValueError(f"dialog closed before selecting option on session {safe_name!r}")
+                    live_opts = list(live_dialog.get("options") or [])
+                    if opt_idx >= len(live_opts):
+                        raise ValueError(f"option_index {opt_idx} out of range (0..{max(0, len(live_opts) - 1)})")
+                    cur_sel = int(live_dialog.get("selected_index", 0))
+                if live_dialog.get("kind") == "question":
+                    keys_to_send = [*_nav_keys(cur_sel, opt_idx), "Enter"]
+                elif live_opts[opt_idx].get("keys"):
+                    keys_to_send = list(live_opts[opt_idx]["keys"])
+                else:
+                    keys_to_send = [*_nav_keys(cur_sel, opt_idx), "Enter"]
+                via = self._send_keys_to_session(safe_name, meta, keys_to_send)
+                sent_keys.extend(keys_to_send)
+            elif action == "multi_select":
+                raw_indices = body.get("selected_indices")
+                if not isinstance(raw_indices, list):
+                    raise ValueError("multi_select action requires selected_indices list")
+                raw_wi = body.get("write_in_text") if "write_in_text" in body else body.get("text")
+                write_in_text = ""
+                if raw_wi is not None and str(raw_wi) != "":
+                    write_in_text = self._validate_write_in_text(raw_wi)
+                desired: set[int] = set()
+                for item in raw_indices:
+                    idx = self._parse_strict_int(item, "selected_indices")
+                    if idx < 0 or idx >= len(live_opts):
+                        raise ValueError(f"selected_indices value {idx} out of range (0..{max(0, len(live_opts) - 1)})")
+                    if live_opts[idx].get("is_write_in"):
+                        raise ValueError(f"selected_indices value {idx} cannot target Write-in option")
+                    desired.add(idx)
                 write_in_idx = (
                     int(live_dialog["write_in_index"])
-                    if isinstance(live_dialog, dict) and live_dialog.get("write_in_index") is not None
+                    if live_dialog.get("write_in_index") is not None
                     else None
                 )
-            cur = cur_sel
-            for idx, opt in enumerate(live_opts):
-                if opt.get("is_write_in"):
-                    continue
-                want_checked = idx in desired
-                is_checked = bool(opt.get("checked"))
-                if want_checked != is_checked:
-                    step_keys = [*_nav_keys(cur, idx), "Space"]
-                    via = self._send_keys_to_session(safe_name, meta, step_keys)
-                    sent_keys.extend(step_keys)
-                    cur = idx
-                    time.sleep(0.06)
-            if write_in_text and write_in_idx is not None:
-                open_keys = [*_nav_keys(cur, write_in_idx), "Enter"]
-                via = self._send_keys_to_session(safe_name, meta, open_keys)
-                sent_keys.extend(open_keys)
-                time.sleep(0.18)
-                via = self._send_literal_text_to_session(safe_name, meta, write_in_text, submit=True)
-            else:
-                # On agy multi-select, pressing Enter while cursor is on `Write-in...` opens the
-                # write-in box instead of submitting! Move cursor to a regular option first.
-                submit_keys: list[str] = []
-                if write_in_idx is not None and cur == write_in_idx:
-                    regular_idxs = [i for i, o in enumerate(live_opts) if not o.get("is_write_in")]
-                    target_regular = regular_idxs[-1] if regular_idxs else 0
-                    submit_keys.extend(_nav_keys(cur, target_regular))
-                submit_keys.append("Enter")
-                via = self._send_keys_to_session(safe_name, meta, submit_keys)
-                sent_keys.extend(submit_keys)
-        elif action == "write_in":
-            write_in_text = str(body.get("text") or body.get("write_in_text") or "").strip()
-            if not write_in_text:
-                raise ValueError("write_in action requires non-empty text")
-            if not write_in_active:
-                wi_idx: Optional[int] = None
-                if isinstance(live_dialog, dict) and live_dialog.get("write_in_index") is not None:
-                    wi_idx = int(live_dialog["write_in_index"])
-                elif body.get("option_index") is not None:
-                    wi_idx = int(body["option_index"])
-                elif live_opts:
-                    wi_idx = len(live_opts) - 1
-                if wi_idx is None:
+                if write_in_text and (write_in_idx is None or not (0 <= write_in_idx < len(live_opts))):
                     raise ValueError("active dialog does not have a Write-in option")
-                open_keys = [*_nav_keys(cur_sel, wi_idx), "Enter"]
-                via = self._send_keys_to_session(safe_name, meta, open_keys)
-                sent_keys.extend(open_keys)
-                # Poll briefly for `Your answer:` write-in prompt before typing
-                wi_deadline = time.monotonic() + 0.45
-                while time.monotonic() < wi_deadline:
-                    time.sleep(0.08)
-                    chk_screen = self._capture_session_screen(safe_name)
-                    chk_tui = self._project_session_tui(safe_name, chk_screen, meta=meta)
-                    chk_dlg = chk_tui.get("prompt_dialog")
-                    if isinstance(chk_dlg, dict) and chk_dlg.get("write_in_active"):
-                        break
-            via = self._send_literal_text_to_session(safe_name, meta, write_in_text, submit=True)
+                if write_in_active:
+                    self._send_keys_to_session(safe_name, meta, ["Escape"])
+                    sent_keys.append("Escape")
+                    time.sleep(0.12)
+                    live_screen = self._capture_session_screen(safe_name)
+                    live_tui = self._project_session_tui(safe_name, live_screen, meta=meta)
+                    live_dialog = live_tui.get("prompt_dialog")
+                    if not isinstance(live_dialog, dict):
+                        raise ValueError(f"dialog closed before multi_select on session {safe_name!r}")
+                    live_opts = list(live_dialog.get("options") or [])
+                    cur_sel = int(live_dialog.get("selected_index", 0))
+                    write_in_idx = (
+                        int(live_dialog["write_in_index"])
+                        if live_dialog.get("write_in_index") is not None
+                        else None
+                    )
+                    if write_in_text and (write_in_idx is None or not (0 <= write_in_idx < len(live_opts))):
+                        raise ValueError("active dialog does not have a Write-in option")
+                cur = cur_sel
+                for idx, opt in enumerate(live_opts):
+                    if opt.get("is_write_in"):
+                        continue
+                    want_checked = idx in desired
+                    is_checked = bool(opt.get("checked"))
+                    if want_checked != is_checked:
+                        step_keys = [*_nav_keys(cur, idx), "Space"]
+                        via = self._send_keys_to_session(safe_name, meta, step_keys)
+                        sent_keys.extend(step_keys)
+                        cur = idx
+                        time.sleep(0.06)
+                if write_in_text:
+                    assert write_in_idx is not None
+                    open_keys = [*_nav_keys(cur, write_in_idx), "Enter"]
+                    via = self._send_keys_to_session(safe_name, meta, open_keys)
+                    sent_keys.extend(open_keys)
+                    time.sleep(0.18)
+                    via = self._send_literal_text_to_session(safe_name, meta, write_in_text, submit=True)
+                else:
+                    # On agy multi-select, pressing Enter while cursor is on `Write-in...` opens the
+                    # write-in box instead of submitting! Move cursor to a regular option first.
+                    submit_keys: list[str] = []
+                    if write_in_idx is not None and cur == write_in_idx:
+                        regular_idxs = [i for i, o in enumerate(live_opts) if not o.get("is_write_in")]
+                        target_regular = regular_idxs[-1] if regular_idxs else 0
+                        submit_keys.extend(_nav_keys(cur, target_regular))
+                    submit_keys.append("Enter")
+                    via = self._send_keys_to_session(safe_name, meta, submit_keys)
+                    sent_keys.extend(submit_keys)
+            elif action == "write_in":
+                raw_wi = body.get("text") if "text" in body else body.get("write_in_text")
+                write_in_text = self._validate_write_in_text(raw_wi)
+                if not write_in_active:
+                    wi_idx: Optional[int] = None
+                    if live_dialog.get("write_in_index") is not None:
+                        wi_idx = int(live_dialog["write_in_index"])
+                    elif body.get("option_index") is not None:
+                        wi_idx = self._parse_strict_int(body["option_index"], "option_index")
+                    elif live_opts:
+                        wi_idx = len(live_opts) - 1
+                    if wi_idx is None or not (0 <= wi_idx < len(live_opts)):
+                        raise ValueError("active dialog does not have a valid Write-in option")
+                    open_keys = [*_nav_keys(cur_sel, wi_idx), "Enter"]
+                    via = self._send_keys_to_session(safe_name, meta, open_keys)
+                    sent_keys.extend(open_keys)
+                    # Poll briefly for `Your answer:` write-in prompt before typing
+                    wi_deadline = time.monotonic() + 0.45
+                    last_chk_dlg: Any = live_dialog
+                    while time.monotonic() < wi_deadline:
+                        time.sleep(0.08)
+                        chk_screen = self._capture_session_screen(safe_name)
+                        chk_tui = self._project_session_tui(safe_name, chk_screen, meta=meta)
+                        last_chk_dlg = chk_tui.get("prompt_dialog")
+                        if isinstance(last_chk_dlg, dict) and last_chk_dlg.get("write_in_active"):
+                            break
+                        if last_chk_dlg is None:
+                            raise ValueError(f"dialog closed before Write-in input opened on session {safe_name!r}")
+                via = self._send_literal_text_to_session(safe_name, meta, write_in_text, submit=True)
         else:
             raise ValueError(f"unsupported dialog action: {action!r}")
 
@@ -6890,6 +7003,10 @@ class AgentSecDaemon:
             raw_st = str(meta.get("status") or meta.get("state") or "").lower()
             if raw_st not in ("shelved", "closed", "archived", "exited"):
                 session_names.append(wname)
+        for pty_info in self.pty_host.list_sessions():
+            pname = str(pty_info.get("name") or "")
+            if pname and pty_info.get("alive") and pname not in session_names:
+                session_names.append(pname)
 
         subtask_counts_changed = False
         metrics_changed = False

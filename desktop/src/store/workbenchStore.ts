@@ -2163,6 +2163,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
                           ...sess,
                           pending_dialog: Boolean(effectiveDialog),
                           prompt_dialog: effectiveDialog,
+                          ...(effectiveDialog
+                            ? { needs_user: true }
+                            : sess.status === 'waiting_permission'
+                              ? { needs_user: false }
+                              : {}),
                           status: effectiveDialog
                             ? ('waiting_permission' as const)
                             : sess.status === 'waiting_permission'
@@ -2252,6 +2257,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
                           ...sess,
                           pending_dialog: Boolean(effectiveDialog),
                           prompt_dialog: effectiveDialog,
+                          ...(effectiveDialog
+                            ? { needs_user: true }
+                            : sess.status === 'waiting_permission'
+                              ? { needs_user: false }
+                              : {}),
                           status: effectiveDialog
                             ? ('waiting_permission' as const)
                             : sess.status === 'waiting_permission'
@@ -3023,6 +3033,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
               ...sess,
               pending_dialog: Boolean(effectiveDialog),
               prompt_dialog: effectiveDialog,
+              ...(effectiveDialog
+                ? { needs_user: true }
+                : sess.status === 'waiting_permission'
+                  ? { needs_user: false }
+                  : {}),
               status: effectiveDialog
                 ? ('waiting_permission' as const)
                 : sess.status === 'waiting_permission'

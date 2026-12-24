@@ -465,13 +465,12 @@ def _prompt_box(lines: Sequence[str]) -> Optional[tuple[int, list[str], str]]:
     top_i, bot_i = rule_idxs[-2], rule_idxs[-1]
     box_lines = list(lines[top_i + 1:bot_i])
     # agy 1.5.x renders a background-task strip in its own rule-framed row below the input box.
-    if (
-        len(rule_idxs) >= 3
-        and box_lines
-        and all(PROMPT_BG_TASK_RE.match(l) for l in box_lines)
-    ):
-        top_i, bot_i = rule_idxs[-3], rule_idxs[-2]
-        box_lines = list(lines[top_i + 1:bot_i])
+    if box_lines and all(PROMPT_BG_TASK_RE.match(l) for l in box_lines):
+        if len(rule_idxs) >= 3:
+            top_i, bot_i = rule_idxs[-3], rule_idxs[-2]
+            box_lines = list(lines[top_i + 1:bot_i])
+        else:
+            return None
     if not box_lines:
         return None
     return top_i, box_lines, footer
@@ -753,6 +752,21 @@ def _is_dialog_statusline_line1(line: str, *, has_line2: bool = False, prev_line
     return False
 
 
+def _bg_task_strip_len(lines: Sequence[str]) -> int:
+    """Return the trailing line count (rule + 1..6 bg-task lines + rule) when `lines` ends
+    with an agy rule-framed background-task strip, else 0."""
+    if len(lines) < 3 or not PROMPT_RULE_RE.match(lines[-1]):
+        return 0
+    k = len(lines) - 2
+    bg_count = 0
+    while k >= 0 and bg_count < 6 and PROMPT_BG_TASK_RE.match(lines[k]):
+        bg_count += 1
+        k -= 1
+    if bg_count > 0 and k >= 0 and PROMPT_RULE_RE.match(lines[k]):
+        return len(lines) - k
+    return 0
+
+
 def _strip_dialog_statusline(lines: Sequence[str]) -> list[str]:
     """Peel trailing `agentsec-agy-statusline`, agy turn-in-progress footer (`esc to cancel ...`),
     and optional rule-framed background task strip sitting below a modal dialog."""
@@ -769,43 +783,31 @@ def _strip_dialog_statusline(lines: Sequence[str]) -> list[str]:
             out.pop()
     # agy 1.6.x renders `esc to cancel   Gemini Neon · high · ⚑ 1 needs you · alt+[ agents`
     # directly beneath modal dialogs (including `ask_question`) while the tool call is blocked.
-    # Peel it ONLY when a strong dialog footer sits immediately above it so normal thinking
-    # screens with `esc to cancel` are never misclassified as dialogs.
+    # Peel it ONLY when a strong dialog footer sits immediately above it (optionally separated
+    # by a rule-framed background-task strip) so normal thinking screens are never misclassified.
     if (
         len(out) >= 2
         and PROMPT_BUSY_FOOTER_RE.search(out[-1])
         and not DIALOG_STRONG_FOOTER_RE.search(out[-1])
-        and (
-            any(
-                DIALOG_STRONG_FOOTER_RE.search(l) or _ASK_QUESTION_FOOTER_RE.search(l)
-                for l in out[-3:-1]
-            )
-            or (
-                len(out) >= 5
-                and PROMPT_RULE_RE.match(out[-2])
-                and PROMPT_BG_TASK_RE.match(out[-3])
-                and PROMPT_RULE_RE.match(out[-4])
-                and any(
-                    DIALOG_STRONG_FOOTER_RE.search(l) or _ASK_QUESTION_FOOTER_RE.search(l)
-                    for l in out[-6:-4]
-                )
-            )
-        )
     ):
-        out.pop()
+        above_busy = out[:-1]
+        bg_len = _bg_task_strip_len(above_busy)
+        anchor_region = above_busy[:-bg_len] if bg_len else above_busy
+        if any(
+            DIALOG_STRONG_FOOTER_RE.search(l) or _ASK_QUESTION_FOOTER_RE.search(l)
+            for l in anchor_region[-2:]
+        ):
+            out.pop()
     # agy 1.5.x can also render a rule-framed background-task strip (`● [HH:MM:SS] ... running`)
     # beneath a dialog box; peel it only when a strong dialog footer sits directly above.
-    if (
-        len(out) >= 4
-        and PROMPT_RULE_RE.match(out[-1])
-        and PROMPT_BG_TASK_RE.match(out[-2])
-        and PROMPT_RULE_RE.match(out[-3])
-        and any(
+    bg_len = _bg_task_strip_len(out)
+    if bg_len and len(out) > bg_len:
+        anchor_region = out[:-bg_len]
+        if any(
             DIALOG_STRONG_FOOTER_RE.search(l) or _ASK_QUESTION_FOOTER_RE.search(l)
-            for l in out[-5:-3]
-        )
-    ):
-        out = out[:-3]
+            for l in anchor_region[-2:]
+        ):
+            out = out[:-bg_len]
     return out
 
 
@@ -864,11 +866,6 @@ def _parse_ask_question_dialog(work_lines: Sequence[str]) -> Optional[dict[str, 
     region = list(work_lines[start_bound:footer_idx_in_work])
     footer_text = work_lines[footer_idx_in_work].strip()
 
-    # Never hijack explicit trust / permission prompts.
-    joined_region = "\n".join(region[-16:])
-    if TRUST_DIALOG_RE.search(joined_region) or PERMISSION_DIALOG_RE.search(joined_region):
-        return None
-
     # Check for active Write-in input prompt (`Your answer: ...`) between options and footer.
     write_in_active = False
     write_in_draft = ""
@@ -877,7 +874,12 @@ def _parse_ask_question_dialog(work_lines: Sequence[str]) -> Optional[dict[str, 
         wm = _ASK_QUESTION_WRITE_IN_PROMPT_RE.match(region[idx])
         if wm:
             write_in_active = True
-            write_in_draft = wm.group(1).strip()
+            draft_parts = [wm.group(1).strip()]
+            for cont in region[idx + 1:]:
+                cs = cont.strip()
+                if cs and not PEEK_NOISE_RE.match(cs) and not _BOX_BORDER_RE.match(cs):
+                    draft_parts.append(cs)
+            write_in_draft = _join_wrapped_lines(draft_parts)
             body_end = idx
             break
     body = region[:body_end]
@@ -957,6 +959,13 @@ def _parse_ask_question_dialog(work_lines: Sequence[str]) -> Optional[dict[str, 
         _ASK_QUESTION_CHECKBOX_RE.match(_join_wrapped_lines(o["lines"]))
         for o in raw_opts
     )
+    # Never hijack explicit trust / permission prompts on generic Claude menus (where `Question X/Y:`
+    # is absent), while allowing `agy` `Question X/Y:` / checkbox / Write-in dialogs whose question
+    # text happens to contain phrases like "Do you want to..." or "Approve".
+    if q_header_idx is None and not write_in_active and not has_checkbox_opt and not has_write_in_opt:
+        joined_block = "\n".join(block[-16:])
+        if TRUST_DIALOG_RE.search(joined_block) or PERMISSION_DIALOG_RE.search(joined_block):
+            return None
     if q_header_idx is None and not (
         has_write_in_opt
         or has_checkbox_opt

@@ -89,8 +89,12 @@ export const AskQuestionDialog: React.FC<AskQuestionDialogProps> = ({
   );
 
   const writeInInputRef = useRef<HTMLInputElement | null>(null);
+  const submittingRef = useRef(false);
+  const actionGenRef = useRef(0);
 
   useEffect(() => {
+    actionGenRef.current += 1;
+    submittingRef.current = false;
     setSubmitting(false);
     setSubmittingKey(null);
     setWriteInText(dialog.write_in_draft ?? '');
@@ -108,7 +112,9 @@ export const AskQuestionDialog: React.FC<AskQuestionDialogProps> = ({
   }, [dialog.write_in_active, questionKey]);
 
   const runAction = async (key: string, payload: SessionDialogAnswerRequest) => {
-    if (submitting) return;
+    if (submittingRef.current) return;
+    const gen = actionGenRef.current;
+    submittingRef.current = true;
     setSubmitting(true);
     setSubmittingKey(key);
     try {
@@ -116,8 +122,11 @@ export const AskQuestionDialog: React.FC<AskQuestionDialogProps> = ({
     } catch {
       // toast handled by store
     } finally {
-      setSubmitting(false);
-      setSubmittingKey(null);
+      if (actionGenRef.current === gen) {
+        submittingRef.current = false;
+        setSubmitting(false);
+        setSubmittingKey(null);
+      }
     }
   };
 

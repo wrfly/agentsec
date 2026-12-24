@@ -681,6 +681,70 @@ class TuiStateProjectorTests(unittest.TestCase):
         self.assertEqual(st_quoted["status"], "idle")
         self.assertIsNone(st_quoted["prompt_dialog"])
 
+        # Normal chat numbered list output MUST NOT be misclassified as a selection dialog
+        normal_list = (
+            "● Here is the rollout checklist:\n"
+            "  1. Run unit tests\n"
+            "  2. Merge branch to main\n"
+            "  3. Verify deployment health\n"
+            "────────────────────────────────────────────────────────────────────────────────\n"
+            "> \x1b[90mAuto mode: edits & safe commands auto-approved (shift+tab to cycle)\x1b[0m\n"
+            "────────────────────────────────────────────────────────────────────────────────\n"
+            "auto · Gemini 4 Neon (High) │ ctx 12%\n"
+        )
+        st_list = self.proj.project(normal_list, engine="agy")
+        self.assertEqual(st_list["status"], "idle")
+        self.assertIsNone(st_list["prompt_dialog"])
+
+    def test_agy_ask_question_with_permission_keywords_and_bg_strip_without_top_rule(self) -> None:
+        # Question title containing "Do you want to" / "Approve" / "tool call" must stay kind="question"
+        perm_worded_q = (
+            "Question\n"
+            "────────────────────────────────────────────────────────────\n"
+            "Question 1/1: Do you want to approve the tool call cache policy?\n"
+            "\n"
+            "> 1. (Recommended) Enable cache and approve automatically\n"
+            "  2. Keep manual approval\n"
+            "  3. Write-in...\n"
+            "\n"
+            "  ↑/↓ Navigate · enter Select · esc Skip · ctrl+r Review\n"
+            "esc to cancel                  Gemini Neon · high · ⚑ 1 needs you\n"
+        )
+        st = self.proj.project(perm_worded_q, engine="agy")
+        self.assertEqual(st["status"], "waiting_permission")
+        dlg = st["prompt_dialog"]
+        assert dlg is not None
+        self.assertEqual(dlg["kind"], "question")
+        self.assertEqual(dlg["options"][0]["keys"], "Enter")
+        self.assertEqual(dlg["options"][1]["keys"], "Down Enter")
+        self.assertTrue(dlg["options"][0]["recommended"])
+
+        # Scrolled-off top rule (only bg-task strip rules remain) with 2 bg tasks must NOT be swallowed
+        bg_strip_only = (
+            "Question 1/1: Select deployment window\n"
+            "\n"
+            "  1. Immediate canary\n"
+            "> 2. Write-in...\n"
+            "\n"
+            "  Your answer: Friday 10:00\n"
+            "UTC\n"
+            "\n"
+            "  enter Submit · esc Back\n"
+            "────────────────────────────────────────────────────────────────────────────────\n"
+            "  ● [15:40:01] agentsec watch running\n"
+            "  ● [15:41:05] gh run watch running\n"
+            "────────────────────────────────────────────────────────────────────────────────\n"
+            "esc to cancel                  Gemini Neon · high\n"
+            "auto · Gemini 4 Neon (High) │ ctx 34%\n"
+        )
+        st_bg = self.proj.project(bg_strip_only, engine="agy")
+        self.assertEqual(st_bg["status"], "waiting_permission")
+        dlg_bg = st_bg["prompt_dialog"]
+        assert dlg_bg is not None
+        self.assertEqual(dlg_bg["kind"], "question")
+        self.assertTrue(dlg_bg["write_in_active"])
+        self.assertEqual(dlg_bg["write_in_draft"], "Friday 10:00 UTC")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -305,6 +305,48 @@ describe('Native AskQuestionDialog UX (secretary & workers)', () => {
     });
   });
 
+  it('prevents duplicate submissions on synchronous rapid double-clicks', async () => {
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: '并行战线总览' })).toBeInTheDocument();
+    });
+
+    const client = getDaemonClient('demo-syd')!;
+    let resolveAnswer!: (val: { ok: boolean }) => void;
+    const answerSpy = vi.spyOn(client, 'answerSessionDialog').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveAnswer = resolve;
+        }),
+    );
+
+    useWorkbenchStore.getState().handleWsEvent('demo-syd', {
+      type: 'tui.dialog',
+      session: 'secretary',
+      payload: {
+        dialog: REAL_SECRETARY_QUESTION_DIALOG,
+        tui_state: {
+          status: 'waiting_permission',
+          prompt_dialog: REAL_SECRETARY_QUESTION_DIALOG,
+        },
+      },
+    });
+
+    const dialogEl = await screen.findByRole('region', { name: '交互选择框' });
+    const opt2Btn = within(dialogEl).getByRole('button', { name: /只做轻量模型兜底/ });
+
+    // Two synchronous clicks in the same React tick before state re-renders
+    fireEvent.click(opt2Btn);
+    fireEvent.click(opt2Btn);
+
+    expect(answerSpy).toHaveBeenCalledTimes(1);
+    resolveAnswer({ ok: true });
+    await waitFor(() => {
+      expect(answerSpy).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it('aligns all askDialog and notify.questionTitle i18n keys across zh-CN, en, fr, and ru', () => {
     const requiredKeys = [
       'askDialog.ariaLabel',

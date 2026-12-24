@@ -182,6 +182,7 @@ class AskQuestionDialogDaemonTests(unittest.TestCase):
         sec = next(s for s in state["sessions"] if s["name"] == "secretary")
         self.assertEqual(sec["status"], "waiting_permission")
         self.assertTrue(sec["pending_dialog"])
+        self.assertTrue(sec.get("needs_user"))
         dlg = sec["prompt_dialog"]
         self.assertIsNotNone(dlg)
         self.assertEqual(dlg["kind"], "question")
@@ -296,6 +297,141 @@ class AskQuestionDialogDaemonTests(unittest.TestCase):
             turns = self.daemon.get_session_turns("secretary")
         self.assertEqual(turns["tui_state"]["status"], "idle")
         self.assertIsNone(turns["tui_state"]["prompt_dialog"])
+
+    def test_dialog_security_rejects_control_chars_newlines_oob_and_inactive_dialog(self) -> None:
+        import urllib.error
+
+        sent_keys_log: list[list[str]] = []
+        sent_text_log: list[tuple[str, bool]] = []
+
+        def _fake_send_keys(_sname: str, _meta: Any, keys: list[str]) -> str:
+            sent_keys_log.append(list(keys))
+            return "mock_tmux"
+
+        def _fake_send_literal(_sname: str, _meta: Any, text: str, *, submit: bool = True) -> str:
+            sent_text_log.append((text, submit))
+            return "mock_tmux"
+
+        def _post_expect_400(payload: dict[str, Any]) -> None:
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                self._req("POST", "/api/sessions/secretary/dialog", payload)
+            try:
+                self.assertEqual(ctx.exception.code, 400)
+            finally:
+                ctx.exception.close()
+
+        # 1. Write-in strictly rejects CR, LF, Ctrl-C (\x03), ESC (\x1b), C1 CSI (\x9b), DEL (\x7f), U+2028
+        # BEFORE sending any navigation keys to tmux
+        bad_payloads = [
+            "hello\nrm -rf /",
+            "hello\rworld",
+            "abort\x03now",
+            "seq\x1b[A",
+            "csi\x9b31m",
+            "del\x7fchar",
+            "sep\u2028line",
+        ]
+        with (
+            mock.patch.object(self.daemon, "_capture_session_screen", return_value=REAL_AGY_Q1_SCREEN),
+            mock.patch.object(self.daemon, "_send_keys_to_session", side_effect=_fake_send_keys),
+            mock.patch.object(self.daemon, "_send_literal_text_to_session", side_effect=_fake_send_literal),
+        ):
+            for bad in bad_payloads:
+                _post_expect_400({"action": "write_in", "text": bad})
+            # Also reject bad write_in_text on multi_select before toggling checkboxes
+            _post_expect_400({
+                "action": "multi_select",
+                "selected_indices": [0],
+                "write_in_text": "bad\x03input",
+            })
+            # Reject out-of-bounds, negative, and bool option_index
+            _post_expect_400({"action": "select", "option_index": -1})
+            _post_expect_400({"action": "select", "option_index": 99})
+            _post_expect_400({"action": "select", "option_index": True})
+            # Reject out-of-bounds or write-in index in multi_select
+            _post_expect_400({"action": "multi_select", "selected_indices": [-1]})
+            _post_expect_400({"action": "multi_select", "selected_indices": [99]})
+            _post_expect_400({"action": "multi_select", "selected_indices": [3]})
+            # Reject control chars in raw keys
+            _post_expect_400({"action": "keys", "keys": ["\x03"]})
+            _post_expect_400({"action": "keys", "keys": ["\x1b[A"]})
+
+        self.assertEqual(sent_keys_log, [])
+        self.assertEqual(sent_text_log, [])
+
+        # 2. When NO live dialog is active on screen, structured actions MUST fail with 400 and send zero keys
+        with (
+            mock.patch.object(self.daemon, "_capture_session_screen", return_value=AGY_IDLE_SCREEN),
+            mock.patch.object(self.daemon, "_send_keys_to_session", side_effect=_fake_send_keys),
+            mock.patch.object(self.daemon, "_send_literal_text_to_session", side_effect=_fake_send_literal),
+        ):
+            _post_expect_400({"action": "select", "option_index": 0})
+            _post_expect_400({"action": "write_in", "text": "hello", "option_index": 3})
+            _post_expect_400({"action": "multi_select", "selected_indices": [0]})
+            _post_expect_400({"action": "skip"})
+
+        self.assertEqual(sent_keys_log, [])
+        self.assertEqual(sent_text_log, [])
+
+    def test_transcript_enrichment_never_leaks_mismatched_or_historical_questions(self) -> None:
+        from core.daemon import _read_pending_ask_questions_from_transcript
+
+        # 1. Live screen shows a DIFFERENT 1/1 question than the transcript's 1/1 question:
+        # enrichment MUST NOT overwrite live screen title/options just because question_total matches!
+        different_q_screen = """Question
+────────────────────────────────────────────────────────────
+Question 1/1: Which theme color do you prefer?
+
+> 1. Ocean blue
+  2. Forest green
+  3. Write-in...
+
+  ↑/↓ Navigate · enter Select · esc Skip
+esc to cancel                  Gemini Neon · high
+"""
+        with mock.patch.object(self.daemon, "_capture_session_screen", return_value=different_q_screen):
+            turns = self.daemon.get_session_turns("secretary")
+        dlg = turns["tui_state"]["prompt_dialog"]
+        self.assertIsNotNone(dlg)
+        assert dlg is not None
+        self.assertEqual(dlg["title"], "Which theme color do you prefer?")
+        self.assertEqual(dlg["options"][0]["label"], "Ocean blue")
+        self.assertEqual(dlg["options"][1]["label"], "Forest green")
+
+        # 2. Claude transcript with old AskUserQuestion followed by a plain-text user turn or
+        # newer assistant turn MUST return None (never leak old AskUserQuestion)
+        claude_path = self.home / "claude_hist.jsonl"
+        claude_path.write_text(
+            "\n".join([
+                json.dumps({
+                    "type": "assistant",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{
+                            "type": "tool_use",
+                            "id": "tu_old",
+                            "name": "AskUserQuestion",
+                            "input": {
+                                "questions": [{
+                                    "question": "Old question?",
+                                    "options": [{"label": "Old A"}, {"label": "Old B"}],
+                                }]
+                            },
+                        }],
+                    },
+                }),
+                json.dumps({
+                    "type": "user",
+                    "message": {"role": "user", "content": "Never mind, continue"},
+                }),
+                json.dumps({
+                    "type": "assistant",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "Continuing."}]},
+                }),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        self.assertIsNone(_read_pending_ask_questions_from_transcript("claude", claude_path))
 
 
 if __name__ == "__main__":
