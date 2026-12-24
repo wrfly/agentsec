@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ComposerBar } from '../src/components/ComposerBar';
 import { SettingsModal } from '../src/components/SettingsModal';
@@ -374,16 +374,20 @@ describe('Gemini-Style Capsule Composer, Slash Commands, Background Event Filter
     expect(stopTrackSpy).toHaveBeenCalled();
 
     // 4. Switch to CLI `/voice` mode: disabled on remote SSH server, enabled on local agy, disabled on codex
-    useWorkbenchStore.setState({
-      voiceSettings: { ...useWorkbenchStore.getState().voiceSettings, mode: 'cli' },
-      selectedServerId: 'ssh-prod',
+    act(() => {
+      useWorkbenchStore.setState({
+        voiceSettings: { ...useWorkbenchStore.getState().voiceSettings, mode: 'cli' },
+        selectedServerId: 'ssh-prod',
+      });
     });
     expect(screen.getByRole('button', { name: '开始语音输入' })).toBeDisabled();
 
     const toggleCliSpy = vi.fn().mockResolvedValue({ ok: true, active: true, command: '/voice' });
-    useWorkbenchStore.setState({
-      selectedServerId: 'local',
-      toggleCliVoice: toggleCliSpy,
+    act(() => {
+      useWorkbenchStore.setState({
+        selectedServerId: 'local',
+        toggleCliVoice: toggleCliSpy,
+      });
     });
     const localCliMic = screen.getByRole('button', { name: '开始语音输入' });
     expect(localCliMic).not.toBeDisabled();
@@ -393,8 +397,10 @@ describe('Gemini-Style Capsule Composer, Slash Commands, Background Event Filter
     });
 
     // When active, button switches to pulsing stop state
-    useWorkbenchStore.setState({
-      voiceActiveBySession: { [sessionCacheKey('local', 'secretary')]: true },
+    act(() => {
+      useWorkbenchStore.setState({
+        voiceActiveBySession: { [sessionCacheKey('local', 'secretary')]: true },
+      });
     });
     expect(screen.getByRole('button', { name: '停止语音输入' })).toHaveClass('recording');
 

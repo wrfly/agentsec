@@ -440,8 +440,8 @@ describe('Configurable Send Shortcut (Default Enter + IME Guard) & Worker Sub-Ta
     expect(textarea.style.height).toBe('160px');
     expect(textarea.style.overflowY).toBe('auto');
 
-    // Clearing after send resets height back to 36px
-    mockScrollHeight = 36;
+    // Clearing after send resets height back to 36px (34px scrollHeight + 2px jsdom default border)
+    mockScrollHeight = 34;
     fireEvent.keyDown(textarea, { key: 'Enter' });
     await waitFor(() => {
       expect(sendSpy).toHaveBeenCalledTimes(1);
