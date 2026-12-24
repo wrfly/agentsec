@@ -26,7 +26,6 @@ describe('Configurable Send Shortcut (Default Enter + IME Guard) & Worker Sub-Ta
       focusOnly: false,
       settingsModalOpen: false,
       settingsTab: 'appearance',
-      serverRailOpen: true,
       leftSidebarOpen: true,
       rightInspectorOpen: true,
       memoryInsightsOpen: false,

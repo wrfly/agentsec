@@ -82,7 +82,6 @@ export const SettingsModal: React.FC = () => {
     settingsTab,
     mode,
     themePreference,
-    serverRailOpen,
     leftSidebarOpen,
     rightInspectorOpen,
     outlineOpen,
@@ -96,7 +95,6 @@ export const SettingsModal: React.FC = () => {
     setSettingsModalOpen,
     setSettingsTab,
     setThemePreference,
-    setServerRailOpen,
     setLeftSidebarOpen,
     setRightInspectorOpen,
     setOutlineOpen,
@@ -802,14 +800,6 @@ export const SettingsModal: React.FC = () => {
                 <section className="settings-section">
                   <div className="settings-section-title">{t('settings.layoutTitle')}</div>
                   <div className="settings-toggle-grid">
-                    <label className="settings-checkbox-row">
-                      <input
-                        type="checkbox"
-                        checked={serverRailOpen}
-                        onChange={(e) => setServerRailOpen(e.target.checked)}
-                      />
-                      <span>{t('settings.toggleServerRail')}</span>
-                    </label>
                     <label className="settings-checkbox-row">
                       <input
                         type="checkbox"

@@ -317,7 +317,6 @@ interface WorkbenchState {
   theme: ThemeMode;
   themePreference: ThemePreference;
   outlineOpen: boolean;
-  serverRailOpen: boolean;
   leftSidebarOpen: boolean;
   rightInspectorOpen: boolean;
   focusOnly: boolean;
@@ -369,8 +368,6 @@ interface WorkbenchState {
   setThemePreference: (pref: ThemePreference) => void;
   toggleOutline: () => void;
   setOutlineOpen: (open: boolean) => void;
-  toggleServerRail: () => void;
-  setServerRailOpen: (open: boolean) => void;
   toggleLeftSidebar: () => void;
   setLeftSidebarOpen: (open: boolean) => void;
   toggleRightInspector: () => void;
@@ -387,6 +384,7 @@ interface WorkbenchState {
   setModelPickerOpen: (open: boolean) => void;
   openSettingsModal: (tab?: SettingsTab) => void;
   setSettingsModalOpen: (open: boolean) => void;
+  closeAllOverlays: () => void;
   setSettingsTab: (tab: SettingsTab) => void;
   openHelpModal: (tab?: HelpModalTab) => void;
   setHelpModalOpen: (open: boolean) => void;
@@ -464,7 +462,6 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   themePreference: getInitialThemePreference(),
   theme: resolveTheme(getInitialThemePreference()),
   outlineOpen: readBoolPref('agentsec.desktop.outline', true),
-  serverRailOpen: readBoolPref('agentsec.desktop.server_rail', true),
   leftSidebarOpen: readBoolPref('agentsec.desktop.left_sidebar', true),
   rightInspectorOpen: readBoolPref('agentsec.desktop.right_inspector', true),
   focusOnly: false,
@@ -1395,19 +1392,6 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     set({ outlineOpen: open });
   },
 
-  toggleServerRail() {
-    set((state) => {
-      const next = !state.serverRailOpen;
-      writePref('agentsec.desktop.server_rail', String(next));
-      return { serverRailOpen: next };
-    });
-  },
-
-  setServerRailOpen(open) {
-    writePref('agentsec.desktop.server_rail', String(open));
-    set({ serverRailOpen: open });
-  },
-
   toggleLeftSidebar() {
     set((state) => {
       const next = !state.leftSidebarOpen;
@@ -1448,11 +1432,23 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       memoryInsightsTab: tab,
       settingsModalOpen: false,
       commandPaletteOpen: false,
+      addServerModalOpen: false,
+      simModalOpen: false,
     });
   },
 
   setMemoryInsightsOpen(open) {
-    set({ memoryInsightsOpen: open });
+    if (open) {
+      set({
+        memoryInsightsOpen: true,
+        settingsModalOpen: false,
+        commandPaletteOpen: false,
+        addServerModalOpen: false,
+        simModalOpen: false,
+      });
+      return;
+    }
+    set({ memoryInsightsOpen: false });
   },
 
   setMemoryInsightsTab(tab) {
@@ -1460,15 +1456,45 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   setSimModalOpen(open) {
-    set({ simModalOpen: open });
+    if (open) {
+      set({
+        simModalOpen: true,
+        settingsModalOpen: false,
+        memoryInsightsOpen: false,
+        commandPaletteOpen: false,
+        addServerModalOpen: false,
+      });
+      return;
+    }
+    set({ simModalOpen: false });
   },
 
   setCommandPaletteOpen(open) {
-    set({ commandPaletteOpen: open });
+    if (open) {
+      set({
+        commandPaletteOpen: true,
+        settingsModalOpen: false,
+        memoryInsightsOpen: false,
+        addServerModalOpen: false,
+        simModalOpen: false,
+      });
+      return;
+    }
+    set({ commandPaletteOpen: false });
   },
 
   setAddServerModalOpen(open) {
-    set({ addServerModalOpen: open });
+    if (open) {
+      set({
+        addServerModalOpen: true,
+        settingsModalOpen: false,
+        memoryInsightsOpen: false,
+        commandPaletteOpen: false,
+        simModalOpen: false,
+      });
+      return;
+    }
+    set({ addServerModalOpen: false });
   },
 
   setSpawnModalOpen(open) {
@@ -1485,11 +1511,33 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       settingsTab: tab,
       memoryInsightsOpen: false,
       commandPaletteOpen: false,
+      addServerModalOpen: false,
+      simModalOpen: false,
     });
   },
 
   setSettingsModalOpen(open) {
-    set({ settingsModalOpen: open });
+    if (open) {
+      set({
+        settingsModalOpen: true,
+        memoryInsightsOpen: false,
+        commandPaletteOpen: false,
+        addServerModalOpen: false,
+        simModalOpen: false,
+      });
+      return;
+    }
+    set({ settingsModalOpen: false });
+  },
+
+  closeAllOverlays() {
+    set({
+      settingsModalOpen: false,
+      memoryInsightsOpen: false,
+      commandPaletteOpen: false,
+      addServerModalOpen: false,
+      simModalOpen: false,
+    });
   },
 
   setSettingsTab(tab) {
@@ -1500,6 +1548,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     set({
       settingsModalOpen: true,
       settingsTab: tab === 'about' ? 'about' : 'shortcuts',
+      memoryInsightsOpen: false,
+      commandPaletteOpen: false,
+      addServerModalOpen: false,
+      simModalOpen: false,
       helpModalOpen: false,
       helpModalTab: tab,
     });

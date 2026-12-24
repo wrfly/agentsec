@@ -38,7 +38,6 @@ describe('StreamView Auto-Scroll, Smart Outline & Modern Chrome-Style Settings U
     useWorkbenchStore.setState({
       settingsModalOpen: false,
       settingsTab: 'appearance',
-      serverRailOpen: true,
       leftSidebarOpen: true,
       rightInspectorOpen: true,
       outlineOpen: true,
@@ -294,7 +293,7 @@ describe('StreamView Auto-Scroll, Smart Outline & Modern Chrome-Style Settings U
     expect(await screen.findByRole('dialog', { name: '设置中心' })).toBeInTheDocument();
   });
 
-  it('keeps Settings button exclusively in bottom-left ServerRail, supports toggle-closing bottom-left icons, and exits Demo Mode back to Local Daemon', async () => {
+  it('keeps Settings and Memory buttons in BottomStatusBar, supports toggle-closing them, and exits Demo Mode back to Local Daemon', async () => {
     const fetchMock = vi.fn().mockImplementation(async (input: string) => {
       const url = String(input);
       if (url.endsWith('/api/state')) {
@@ -391,29 +390,30 @@ describe('StreamView Auto-Scroll, Smart Outline & Modern Chrome-Style Settings U
       expect(useWorkbenchStore.getState().mode).toBe('live');
     });
 
-    // Settings button exists ONLY inside ServerRail (not in WindowTitleBar)
-    const rail = screen.getByLabelText('服务器列表');
+    // Left vertical ServerRail is removed; Settings & Memory live in BottomStatusBar (not in WindowTitleBar)
+    expect(document.querySelector('.server-rail')).toBeNull();
+    const statusbar = screen.getByTestId('bottom-statusbar');
     const titlebar = screen.getByTestId('window-titlebar');
     expect(within(titlebar).queryByRole('button', { name: /设置/ })).not.toBeInTheDocument();
-    expect(within(rail).getByRole('button', { name: '设置' })).toBeInTheDocument();
-    expect(within(rail).queryByRole('button', { name: '模拟演练' })).not.toBeInTheDocument();
+    expect(within(statusbar).getByRole('button', { name: '设置' })).toBeInTheDocument();
+    expect(within(statusbar).queryByRole('button', { name: '模拟演练' })).not.toBeInTheDocument();
 
-    // Clicking bottom-left Settings button toggles Settings modal open & closed
-    const settingsBtn = within(rail).getByRole('button', { name: '设置' });
+    // Clicking bottom-right Settings button toggles Settings modal open & closed
+    const settingsBtn = within(statusbar).getByRole('button', { name: '设置' });
     fireEvent.click(settingsBtn);
     expect(await screen.findByRole('dialog', { name: '设置中心' })).toBeInTheDocument();
     fireEvent.click(settingsBtn);
     expect(screen.queryByRole('dialog', { name: '设置中心' })).not.toBeInTheDocument();
 
-    // Clicking bottom-left Memory & Insights button toggles drawer open & closed
-    const memoryBtn = within(rail).getByRole('button', { name: '记忆与洞察' });
+    // Clicking bottom-right Memory & Insights button toggles drawer open & closed
+    const memoryBtn = within(statusbar).getByRole('button', { name: '记忆与洞察' });
     fireEvent.click(memoryBtn);
     expect(await screen.findByRole('dialog', { name: '记忆与洞察中心' })).toBeInTheDocument();
     fireEvent.click(memoryBtn);
     expect(screen.queryByRole('dialog', { name: '记忆与洞察中心' })).not.toBeInTheDocument();
 
-    // Demo Mode button is removed from bottom-left ServerRail and lives inside Settings -> 服务器管理
-    expect(within(rail).queryByRole('button', { name: /离线演示模式/ })).not.toBeInTheDocument();
+    // Demo Mode toggle lives inside Settings -> 服务器管理 (not as a button in BottomStatusBar)
+    expect(within(statusbar).queryByRole('button', { name: /离线演示模式/ })).not.toBeInTheDocument();
 
     // Open Settings -> 服务器管理 -> toggle Demo Mode switch ON and OFF back to live Local Daemon!
     fireEvent.click(settingsBtn);
@@ -480,10 +480,11 @@ describe('StreamView Auto-Scroll, Smart Outline & Modern Chrome-Style Settings U
     expect(modelBtnRule).toContain('white-space: nowrap');
     expect(modelBtnRule).toContain('flex-shrink: 0');
 
-    // ServerRail must stack above modal/drawer backdrops so bottom-left toggle icons remain clickable in real browsers
-    const railRule = getRuleBody('.server-rail');
-    expect(railRule).toContain('position: relative');
-    expect(railRule).toContain('z-index: 115');
+    // BottomStatusBar must stack above modal/drawer backdrops so bottom action icons remain clickable in real browsers
+    const statusBarRule = getRuleBody('.bottom-statusbar');
+    expect(statusBarRule).toContain('position: relative');
+    expect(statusBarRule).toContain('z-index: 115');
+    expect(getRuleBody('.server-rail')).toBe('');
   });
 
   it('formats agy quota UTC ISO reset_time into readable local time without raw Z suffix', () => {

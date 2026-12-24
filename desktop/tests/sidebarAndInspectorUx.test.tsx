@@ -87,7 +87,6 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
       focusOnly: false,
       settingsModalOpen: false,
       settingsTab: 'appearance',
-      serverRailOpen: true,
       leftSidebarOpen: true,
       rightInspectorOpen: true,
       memoryInsightsOpen: false,
@@ -485,21 +484,27 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
       );
     });
 
-    // ServerRail and Topbar & WindowTitleBar reflect renamed servers immediately
-    const rail = screen.getByLabelText('服务器列表');
-    expect(within(rail).getByRole('button', { name: '服务器 我的主力本' })).toBeInTheDocument();
-    expect(within(rail).getByRole('button', { name: '服务器 东京训练机' })).toBeInTheDocument();
+    // BottomStatusBar server popover, Sidebar, and Topbar reflect renamed servers immediately
+    const serverTrigger = screen.getByTestId('statusbar-server-trigger');
+    fireEvent.click(serverTrigger);
+    const serverPopover = screen.getByTestId('statusbar-server-popover');
+    expect(within(serverPopover).getByRole('button', { name: '服务器 我的主力本' })).toBeInTheDocument();
+    expect(within(serverPopover).getByRole('button', { name: '服务器 东京训练机' })).toBeInTheDocument();
 
-    // Select "我的主力本" -> sidebar title & topbar breadcrumb sync live
-    fireEvent.click(within(rail).getByRole('button', { name: '服务器 我的主力本' }));
+    // Select "我的主力本" -> sidebar title, topbar breadcrumb & bottom status bar capsule sync live
+    fireEvent.click(within(serverPopover).getByRole('button', { name: '服务器 我的主力本' }));
+    expect(screen.getByTestId('statusbar-server-trigger')).toHaveTextContent('我的主力本');
     const sidebar = screen.getByLabelText('项目与会话列表');
     expect(within(sidebar).getByText('我的主力本')).toBeInTheDocument();
     const topbar = document.querySelector('header.topbar') as HTMLElement;
     expect(within(topbar).getByText('我的主力本')).toBeInTheDocument();
 
-    // Clear rename input -> restores default name ("Local Daemon")
-    fireEvent.click(within(dialog).getByRole('button', { name: '重命名服务器 我的主力本' }));
-    const resetInput = within(dialog).getByLabelText('编辑服务器名称');
+    // Reopen Settings -> Servers and clear rename input -> restores default name ("Local Daemon")
+    fireEvent.click(within(screen.getByTestId('bottom-statusbar')).getByRole('button', { name: '设置' }));
+    const reopenedDialog = await screen.findByRole('dialog', { name: '设置中心' });
+    fireEvent.click(within(reopenedDialog).getByRole('tab', { name: '服务器管理' }));
+    fireEvent.click(within(reopenedDialog).getByRole('button', { name: '重命名服务器 我的主力本' }));
+    const resetInput = within(reopenedDialog).getByLabelText('编辑服务器名称');
     fireEvent.change(resetInput, { target: { value: '   ' } });
     fireEvent.keyDown(resetInput, { key: 'Enter' });
 

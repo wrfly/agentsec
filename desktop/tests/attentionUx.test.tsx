@@ -209,7 +209,7 @@ describe('Attention UX, Memory v2, Insights & Zero-Sub Sim Sandbox', () => {
       expect(screen.getByRole('heading', { name: '并行战线总览' })).toBeInTheDocument();
     });
 
-    // Sim Sandbox is intentionally removed from ServerRail and accessed via CommandPalette (Ctrl+K)
+    // Sim Sandbox is intentionally kept out of BottomStatusBar and accessed via CommandPalette (Ctrl+K)
     expect(screen.queryByRole('button', { name: '模拟演练' })).not.toBeInTheDocument();
     fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
     const palette = await screen.findByRole('dialog', { name: '全局快速跳转' });

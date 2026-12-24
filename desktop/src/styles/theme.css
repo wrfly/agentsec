@@ -211,97 +211,440 @@ button {
   color: #fff;
 }
 
-/* Main 4-pane workbench grid */
+/* Main 3-pane workbench grid (SessionSidebar + MainWorkspace + RightInspector) */
 .workbench-shell {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 56px 264px minmax(0, 1fr) 316px;
+  grid-template-columns: 264px minmax(0, 1fr) 316px;
   overflow: hidden;
   background: var(--bg-canvas);
 }
 
-/* Far-left Server Rail */
-.server-rail {
+/* Bottom Status Bar (VS Code-style fixed 28px full-width bottom bar) */
+.bottom-statusbar {
   position: relative;
   z-index: 115;
+  height: 28px;
+  min-height: 28px;
+  flex-shrink: 0;
   display: flex;
-  flex-direction: column;
   align-items: center;
-  padding: 10px 0;
+  justify-content: space-between;
   gap: 8px;
+  padding: 0 8px;
   background: var(--bg-rail);
-  border-right: 1px solid var(--border-subtle);
+  border-top: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1;
   user-select: none;
 }
 
-.rail-btn {
-  position: relative;
-  width: 38px;
-  height: 38px;
-  border-radius: 10px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--text-secondary);
+.statusbar-left,
+.statusbar-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.statusbar-center {
   display: flex;
   align-items: center;
-  justify-content: center;
-  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  white-space: nowrap;
 }
 
-.rail-btn:hover {
-  background: var(--bg-hover);
+.statusbar-server-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.statusbar-server-trigger {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
   color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 210px;
+  white-space: nowrap;
+  transition: background 100ms ease, border-color 100ms ease, color 100ms ease;
 }
 
-.rail-btn.active {
+.statusbar-server-trigger:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.statusbar-server-trigger.active {
   background: var(--accent-soft);
   border-color: var(--accent);
   color: var(--accent);
 }
 
-.rail-dot {
-  position: absolute;
-  bottom: 4px;
-  right: 4px;
+.statusbar-server-trigger:focus-visible,
+.statusbar-btn:focus-visible {
+  outline: 1.5px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.statusbar-server-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.statusbar-dot {
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  border: 1.5px solid var(--bg-rail);
+  flex-shrink: 0;
 }
 
-.rail-badge {
-  position: absolute;
-  top: -3px;
-  right: -4px;
-  min-width: 16px;
-  height: 16px;
+.statusbar-badge {
+  min-width: 15px;
+  height: 15px;
   padding: 0 4px;
   border-radius: 99px;
   background: var(--amber);
   color: #111;
   font-size: 10px;
   font-weight: 700;
-  display: flex;
+  display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
 }
 
-.rail-spacer {
-  flex: 1;
+.statusbar-chevron {
+  opacity: 0.7;
+  flex-shrink: 0;
+  transition: transform 120ms ease;
 }
 
-.rail-divider {
-  width: 24px;
+.statusbar-chevron.open {
+  transform: rotate(180deg);
+}
+
+/* Upward Server Switcher Popover */
+.statusbar-server-popover {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  z-index: 125;
+  width: 308px;
+  max-width: calc(100vw - 16px);
+  max-height: min(400px, calc(100vh - 96px));
+  padding: 6px;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-popover);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  overflow: hidden;
+  color: var(--text-primary);
+}
+
+.statusbar-popover-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 6px 4px;
+  flex-shrink: 0;
+}
+
+.statusbar-popover-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  letter-spacing: 0.02em;
+}
+
+.statusbar-popover-refresh {
+  padding: 2px 4px;
+}
+
+.statusbar-popover-divider {
   height: 1px;
   background: var(--border-subtle);
-  margin: 2px 0;
+  margin: 2px 4px;
+  flex-shrink: 0;
+}
+
+.statusbar-popover-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1 1 auto;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  min-height: 0;
+  max-height: 240px;
+}
+
+.statusbar-server-popover > .statusbar-server-row {
+  flex-shrink: 0;
+}
+
+.statusbar-server-row {
+  width: 100%;
+  border: 1px solid transparent;
+  background: transparent;
+  border-radius: 6px;
+  padding: 5px 7px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-primary);
+  text-align: left;
+  transition: background 100ms ease, border-color 100ms ease;
+}
+
+.statusbar-server-row.interactive:hover {
+  background: var(--bg-hover);
+}
+
+.statusbar-server-row.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.statusbar-server-row.editing {
+  padding: 4px 6px;
+  border-color: var(--accent);
+  background: var(--bg-elevated);
+}
+
+.statusbar-server-select-btn {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  text-align: left;
+  color: inherit;
+  font-size: inherit;
+}
+
+.statusbar-server-row-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.statusbar-server-row-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.statusbar-server-row-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.statusbar-conn-pill {
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 99px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.statusbar-conn-pill.connected {
+  border-color: var(--green);
+  background: var(--green-soft);
+  color: var(--green);
+}
+
+.statusbar-conn-pill.connecting {
+  border-color: var(--amber);
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+.statusbar-conn-pill.error,
+.statusbar-conn-pill.disconnected {
+  border-color: var(--red);
+  background: var(--red-soft);
+  color: var(--red);
+}
+
+.statusbar-rename-btn {
+  flex-shrink: 0;
+  padding: 3px 4px;
+  color: var(--text-muted);
+}
+
+.statusbar-rename-btn:hover {
+  color: var(--text-primary);
+}
+
+.statusbar-rename-form {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.statusbar-rename-input {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  padding: 3px 6px;
+}
+
+.statusbar-rename-action {
+  padding: 3px 5px;
+  flex-shrink: 0;
+}
+
+.statusbar-add-server-btn {
+  width: 100%;
+  flex-shrink: 0;
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  text-align: left;
+  transition: background 100ms ease;
+}
+
+.statusbar-add-server-btn:hover {
+  background: var(--accent-soft);
+}
+
+/* Center Status Items */
+.statusbar-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.statusbar-item.running {
+  color: var(--accent);
+  font-weight: 500;
+}
+
+.statusbar-item.conn-error,
+.statusbar-item.conn-disconnected {
+  color: var(--red);
+}
+
+.statusbar-item.conn-connecting {
+  color: var(--amber);
+}
+
+.statusbar-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 19px;
+  padding: 0 7px;
+  border-radius: 99px;
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.statusbar-pill.demo {
+  background: var(--purple-soft);
+  color: var(--purple);
+}
+
+.statusbar-pill.warn {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+.statusbar-cost {
+  gap: 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.statusbar-quota-sep {
+  color: var(--text-muted);
+  padding-left: 4px;
+  border-left: 1px solid var(--border-subtle);
+}
+
+/* Right Action Buttons */
+.statusbar-btn {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  white-space: nowrap;
+  transition: background 100ms ease, border-color 100ms ease, color 100ms ease;
+}
+
+.statusbar-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.statusbar-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.statusbar-icon-btn {
+  width: 24px;
+  padding: 0;
 }
 
 /* Left Session Sidebar */
 .session-sidebar {
   display: flex;
   flex-direction: column;
+  min-height: 0;
   background: var(--bg-surface);
   border-right: 1px solid var(--border-subtle);
   overflow: hidden;
@@ -1923,7 +2266,7 @@ button {
   color: #e6ebf5;
   border-top: 1px solid var(--border-strong);
   min-height: 180px;
-  max-height: 75vh;
+  max-height: min(70vh, calc(100% - 120px));
   height: 320px;
   color-scheme: dark;
 }
@@ -1983,6 +2326,7 @@ button {
 .right-inspector {
   background: var(--bg-surface);
   border-left: 1px solid var(--border-subtle);
+  min-height: 0;
   overflow-y: auto;
   padding: 12px;
   display: flex;
@@ -2248,7 +2592,10 @@ button {
 /* Modals & Command Palette */
 .modal-backdrop {
   position: fixed;
-  inset: 0;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 28px;
   z-index: 100;
   background: rgba(0, 0, 0, 0.56);
   display: flex;
@@ -2297,8 +2644,8 @@ button {
 
 .toast {
   position: fixed;
-  bottom: 18px;
-  right: 20px;
+  bottom: 38px;
+  right: 16px;
   z-index: 130;
   padding: 9px 14px;
   border-radius: 8px;
@@ -2464,7 +2811,10 @@ button {
 
 .drawer-backdrop {
   position: fixed;
-  inset: 0;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 28px;
   z-index: 105;
   background: rgba(0, 0, 0, 0.56);
   display: flex;
@@ -3131,13 +3481,13 @@ button {
 
 .settings-modal-backdrop {
   align-items: center;
-  padding: 24px 16px;
+  padding: 44px 16px 16px;
 }
 
 .settings-center-card {
   width: 720px;
-  height: min(600px, calc(100vh - 64px));
-  max-height: calc(100vh - 64px);
+  height: min(600px, calc(100vh - 96px));
+  max-height: calc(100vh - 96px);
   padding: 0;
   gap: 0;
   overflow: hidden;
