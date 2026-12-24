@@ -5,6 +5,8 @@ import type {
   NativeNotificationPayload,
   NavigatePayload,
   ServerProfile,
+  VoiceSettingsUpdate,
+  VoiceTranscribeRequest,
 } from './types';
 
 const desktopBridge: DesktopBridge = {
@@ -57,6 +59,12 @@ const desktopBridge: DesktopBridge = {
       ipcRenderer.removeListener('window:maximized-changed', handler);
     };
   },
+  getVoiceSettings: () => ipcRenderer.invoke('voice:getSettings'),
+  saveVoiceSettings: (update: VoiceSettingsUpdate) =>
+    ipcRenderer.invoke('voice:saveSettings', update),
+  detectLocalVoice: () => ipcRenderer.invoke('voice:detectLocal'),
+  transcribeVoice: (req: VoiceTranscribeRequest) =>
+    ipcRenderer.invoke('voice:transcribe', req),
 };
 
 contextBridge.exposeInMainWorld('desktopBridge', desktopBridge);

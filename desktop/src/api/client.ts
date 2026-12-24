@@ -19,9 +19,11 @@ import type {
   ReviewDraft,
   ReviewSubmitPayload,
   ServerInfo,
+  SessionCommandsResponse,
   SessionInspector,
   SessionSummary,
   SessionTurnsResponse,
+  SessionVoiceResponse,
   SimRunRequest,
   SimRunResponse,
   SpawnSessionRequest,
@@ -79,7 +81,26 @@ export interface DaemonClient {
   sendMessage(
     sessionName: string,
     payload: { text: string; attachments?: UploadedAttachment[]; force?: boolean },
-  ): Promise<{ ok: boolean; via?: string; attachments?: string[] }>;
+  ): Promise<{
+    ok: boolean;
+    via?: string;
+    delivery?: string;
+    slash_command?: string;
+    command?: string;
+    attachments?: string[];
+    reply?: string;
+    reason?: string;
+    error?: string;
+  }>;
+  getSessionCommands?(sessionName: string): Promise<SessionCommandsResponse>;
+  triggerSessionVoice?(
+    sessionName: string,
+    payload?: {
+      action?: 'start' | 'stop' | 'toggle' | 'mute';
+      mode?: 'default' | 'dictate' | 'live';
+      force?: boolean;
+    },
+  ): Promise<SessionVoiceResponse>;
   sendTuiAction(sessionName: string, keys: string[]): Promise<{ ok: boolean }>;
   controlSession(
     sessionName: string,
@@ -370,11 +391,53 @@ export class HttpDaemonClient implements DaemonClient {
   async sendMessage(
     sessionName: string,
     payload: { text: string; attachments?: UploadedAttachment[]; force?: boolean },
-  ): Promise<{ ok: boolean; via?: string; attachments?: string[] }> {
-    return this.request<{ ok: boolean; via?: string; attachments?: string[] }>(
+  ): Promise<{
+    ok: boolean;
+    via?: string;
+    delivery?: string;
+    slash_command?: string;
+    command?: string;
+    attachments?: string[];
+    reply?: string;
+    reason?: string;
+    error?: string;
+  }> {
+    return this.request<{
+      ok: boolean;
+      via?: string;
+      delivery?: string;
+      slash_command?: string;
+      command?: string;
+      attachments?: string[];
+      reply?: string;
+      reason?: string;
+      error?: string;
+    }>(
       'POST',
       `/api/sessions/${encodeURIComponent(sessionName)}/send`,
       payload,
+    );
+  }
+
+  async getSessionCommands(sessionName: string): Promise<SessionCommandsResponse> {
+    return this.request<SessionCommandsResponse>(
+      'GET',
+      `/api/sessions/${encodeURIComponent(sessionName)}/commands`,
+    );
+  }
+
+  async triggerSessionVoice(
+    sessionName: string,
+    payload?: {
+      action?: 'start' | 'stop' | 'toggle' | 'mute';
+      mode?: 'default' | 'dictate' | 'live';
+      force?: boolean;
+    },
+  ): Promise<SessionVoiceResponse> {
+    return this.request<SessionVoiceResponse>(
+      'POST',
+      `/api/sessions/${encodeURIComponent(sessionName)}/voice`,
+      payload ?? { action: 'toggle' },
     );
   }
 

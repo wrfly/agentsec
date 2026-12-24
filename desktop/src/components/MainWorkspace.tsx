@@ -1,7 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React from 'react';
 import {
   ArrowLeft,
-  ChevronDown,
   FileCode2,
   FileText,
   MessageSquare,
@@ -13,13 +12,10 @@ import { getDesktopBridge } from '../api/bridge';
 import { useI18n } from '../i18n';
 import {
   formatShortServerName,
-  modelCatalogCacheKey,
-  normalizeCatalogEngine,
   sessionCacheKey,
   useWorkbenchStore,
   type ViewTab,
 } from '../store/workbenchStore';
-import type { ModelCatalogItem } from '../types/protocol';
 import { handleTitlebarDoubleClick } from '../utils/windowTitlebar';
 import {
   buildCacheHitTooltip,
@@ -30,9 +26,8 @@ import {
 } from '../utils/metrics';
 import { AttentionTriageBar } from './AttentionTriageBar';
 import { BootstrapStatusOverlay } from './BootstrapStatusOverlay';
-import { ComposerBar } from './ComposerBar';
+import { ComposerBar, formatCompactModelChip } from './ComposerBar';
 import { GitDiffView } from './GitDiffView';
-import { ModelPickerPopover } from './ModelPickerPopover';
 import { PermissionBanner } from './PermissionBanner';
 import { ReportView } from './ReportView';
 import {
@@ -44,69 +39,7 @@ import { SessionMoreMenu } from './SessionMoreMenu';
 import { StreamView } from './StreamView';
 import { TerminalDrawer } from './TerminalDrawer';
 
-const LEGACY_FALLBACK_MODELS: Record<string, ModelCatalogItem[]> = {
-  agy: [
-    { id: 'gemini-4-neon-high', label: 'Gemini Neon (High)' },
-    { id: 'gemini-4-carbon-high', label: 'Gemini Carbon (High)' },
-    { id: 'gemini-4-hydrogen-high', label: 'Gemini Hydrogen (High)' },
-    { id: 'default', label: '默认 (default)' },
-  ],
-  claude: [
-    { id: 'opus', label: 'Claude Opus' },
-    { id: 'sonnet', label: 'Claude Sonnet' },
-    { id: 'haiku', label: 'Claude Haiku' },
-    { id: 'default', label: '默认 (default)' },
-  ],
-  codex: [
-    { id: 'gpt-5.3-codex', label: 'GPT-5.3 Codex' },
-    { id: 'gpt-5.4', label: 'GPT-5.4' },
-    { id: 'default', label: '默认 (default)' },
-  ],
-  cursor: [
-    { id: 'auto', label: 'Auto (default)' },
-    {
-      id: 'gemini-4-neon[context=1m,reasoning_effort=high]',
-      label: 'Gemini 4 Neon (1M High)',
-    },
-    { id: 'gpt-5.6-sol-high', label: 'GPT-5.6 Sol 1M High' },
-    { id: 'default', label: '默认 (default)' },
-  ],
-};
-
-export function formatCompactModelChip(rawModel?: string): string {
-  const m = (rawModel || '').trim();
-  if (!m) return 'default';
-  const low = m.toLowerCase();
-  if (low === 'gemini-pro-orchestrator-neon') return 'Orchestrator (Neon)';
-  if (low === 'gemini-pro-orchestrator') return 'Orchestrator (Carbon)';
-  const gemMatch = m.match(/^Gemini(?:\s+\d+)?\s+([A-Za-z]+)(?:\s*\(([^)]+)\))?$/i);
-  if (gemMatch) {
-    return gemMatch[2] ? `${gemMatch[1]} (${gemMatch[2]})` : gemMatch[1];
-  }
-  const slugMatch = m.match(/^gemini-(?:\d+-)?([a-z]+)-([a-z]+)$/i);
-  if (slugMatch) {
-    const fam = slugMatch[1][0].toUpperCase() + slugMatch[1].slice(1).toLowerCase();
-    const tier =
-      slugMatch[2].toLowerCase() === 'xhigh'
-        ? 'XHigh'
-        : slugMatch[2][0].toUpperCase() + slugMatch[2].slice(1).toLowerCase();
-    return `${fam} (${tier})`;
-  }
-  const agyClaudeMatch = m.match(
-    /^claude-(opus|sonnet|haiku)-(\d+)-(\d+)-(xhigh|high|medium|low)$/i,
-  );
-  if (agyClaudeMatch) {
-    const fam =
-      agyClaudeMatch[1][0].toUpperCase() + agyClaudeMatch[1].slice(1).toLowerCase();
-    const tier =
-      agyClaudeMatch[4].toLowerCase() === 'xhigh'
-        ? 'XHigh'
-        : agyClaudeMatch[4][0].toUpperCase() +
-          agyClaudeMatch[4].slice(1).toLowerCase();
-    return `${fam} ${agyClaudeMatch[2]}.${agyClaudeMatch[3]} (${tier})`;
-  }
-  return m;
-}
+export { formatCompactModelChip };
 
 export const MainWorkspace: React.FC = () => {
   const { t } = useI18n();
@@ -120,46 +53,16 @@ export const MainWorkspace: React.FC = () => {
     terminalMode,
     leftSidebarOpen,
     rightInspectorOpen,
-    modelPickerOpen,
     turnsCache,
     inspectorCache,
-    modelsCatalogCache,
-    loadingModels,
     popBreadcrumb,
     jumpBreadcrumb,
     setViewTab,
     toggleTerminalDrawer,
     toggleLeftSidebar,
     toggleRightInspector,
-    setModelPickerOpen,
     sendTuiAction,
-    switchSessionModel,
-    fetchEngineModels,
   } = useWorkbenchStore();
-
-  const [switchingModel, setSwitchingModel] = useState(false);
-  const modelWrapRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (!modelPickerOpen) return;
-    const onMouseDown = (e: MouseEvent) => {
-      if (modelWrapRef.current && !modelWrapRef.current.contains(e.target as Node)) {
-        setModelPickerOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        setModelPickerOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', onMouseDown);
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => {
-      document.removeEventListener('mousedown', onMouseDown);
-      window.removeEventListener('keydown', onKeyDown, true);
-    };
-  }, [modelPickerOpen, setModelPickerOpen]);
 
   const cacheKey = sessionCacheKey(selectedServerId, activeSessionName);
   const turnsResp = turnsCache[cacheKey];
@@ -208,36 +111,7 @@ export const MainWorkspace: React.FC = () => {
   const diffCount = inspector?.git_diff?.files?.length ?? 0;
   const reportCount = inspector?.reports?.length ?? 0;
   const activeEngine = sessionMeta?.engine || turnsResp?.engine || 'claude';
-  const normCatalogEngine = normalizeCatalogEngine(activeEngine);
   const activeModel = turnsResp?.live_model || sessionMeta?.model || '';
-  const modelChipText = formatCompactModelChip(activeModel);
-  const catalogKey = modelCatalogCacheKey(selectedServerId, normCatalogEngine);
-  const dynamicCatalog = modelsCatalogCache[catalogKey];
-  const allEngineModels: ModelCatalogItem[] =
-    dynamicCatalog?.models && dynamicCatalog.models.length > 0
-      ? dynamicCatalog.models
-      : LEGACY_FALLBACK_MODELS[normCatalogEngine].map((m) =>
-          m.id === 'default' ? { ...m, label: t('topbar.modelDefaultOption') } : m,
-        );
-
-  useEffect(() => {
-    if (!modelPickerOpen || !selectedServerId) return;
-    void fetchEngineModels(selectedServerId, normCatalogEngine);
-  }, [modelPickerOpen, selectedServerId, normCatalogEngine, fetchEngineModels]);
-
-  const handleSelectModel = async (targetModel: string) => {
-    const clean = targetModel.trim();
-    if (!clean || switchingModel) return;
-    setSwitchingModel(true);
-    try {
-      await switchSessionModel(clean);
-      setModelPickerOpen(false);
-    } catch {
-      // toast already shown by store
-    } finally {
-      setSwitchingModel(false);
-    }
-  };
 
   const sessionDetailsTooltip = [
     serverLabel,
@@ -415,48 +289,6 @@ export const MainWorkspace: React.FC = () => {
                 )}
               </button>
             ))}
-          </div>
-
-          {/* Compact single-line model switcher chip */}
-          <div
-            ref={modelWrapRef}
-            className="chrome-more-wrap"
-            data-no-window-dblclick="true"
-          >
-            <button
-              type="button"
-              className={`btn btn-sm topbar-model-btn ${modelPickerOpen ? 'active' : ''}`}
-              aria-label={t('topbar.modelSwitchAria')}
-              aria-haspopup="menu"
-              aria-expanded={modelPickerOpen}
-              title={t('topbar.modelSwitchTitle', {
-                model: activeModel || 'default',
-                engine: activeEngine,
-              })}
-              onClick={() => {
-                setModelPickerOpen(!modelPickerOpen);
-              }}
-            >
-              <span className="topbar-model-btn-label">{modelChipText}</span>
-              <ChevronDown size={11} style={{ flexShrink: 0, opacity: 0.72 }} />
-            </button>
-
-            {modelPickerOpen && (
-              <ModelPickerPopover
-                activeEngine={activeEngine}
-                activeModel={activeModel}
-                models={allEngineModels}
-                loading={loadingModels}
-                hasDynamicCatalog={Boolean(dynamicCatalog)}
-                switching={switchingModel}
-                onRefresh={() =>
-                  void fetchEngineModels(selectedServerId, normCatalogEngine, {
-                    refresh: true,
-                  })
-                }
-                onSelectModel={(modelId) => void handleSelectModel(modelId)}
-              />
-            )}
           </div>
 
           {/* Single compact terminal icon toggle */}

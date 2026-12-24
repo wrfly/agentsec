@@ -22,12 +22,22 @@ import { SshTunnelManager } from './sshTunnelManager';
 import type {
   ClipboardImageResult,
   LocalBootstrapState,
+  LocalVoiceDetection,
   NativeNotificationPayload,
   PickedFileAttachment,
   ServerConnectionResult,
   ServerProfile,
+  VoiceSettingsPublic,
+  VoiceSettingsUpdate,
+  VoiceTranscribeRequest,
+  VoiceTranscribeResult,
   WindowStateResult,
 } from './types';
+import {
+  detectLocalVoiceBackends,
+  transcribeVoiceAudio,
+  VoiceConfigStore,
+} from './voiceTranscribe';
 import {
   buildMainWindowOptions,
   toggleWindowMaximize,
@@ -44,6 +54,7 @@ const tunnelManager = new SshTunnelManager({
   },
 });
 let serverStore: ServerConfigStore | null = null;
+const voiceConfigStore = new VoiceConfigStore();
 let mainWindow: BrowserWindow | null = null;
 const localBootstrap = new LocalBootstrapManager({
   onStateChange: (state: LocalBootstrapState) => {
@@ -341,6 +352,31 @@ function registerIpcHandlers(): void {
     await shell.openExternal(url);
     return { ok: true };
   });
+
+  ipcMain.handle('voice:getSettings', (): VoiceSettingsPublic => {
+    return voiceConfigStore.getPublic();
+  });
+
+  ipcMain.handle(
+    'voice:saveSettings',
+    (_event, update: VoiceSettingsUpdate): VoiceSettingsPublic => {
+      return voiceConfigStore.save(update || {});
+    },
+  );
+
+  ipcMain.handle('voice:detectLocal', (): LocalVoiceDetection => {
+    return detectLocalVoiceBackends(voiceConfigStore.loadRaw());
+  });
+
+  ipcMain.handle(
+    'voice:transcribe',
+    async (_event, req: VoiceTranscribeRequest): Promise<VoiceTranscribeResult> => {
+      return transcribeVoiceAudio(
+        voiceConfigStore.loadRaw(),
+        req || ({} as VoiceTranscribeRequest),
+      );
+    },
+  );
 
   const resolveSenderWindow = (
     event: Electron.IpcMainInvokeEvent,

@@ -143,7 +143,121 @@ _VALID_CONTROL_ACTIONS = frozenset({
     "discuss_on",
     "discuss_off",
     "model",
+    "voice",
 })
+
+_VOICE_SUPPORTED_ENGINES = frozenset({"agy", "claude", "ttadk"})
+_SLASH_CMD_LINE_RE = re.compile(r"^(/[a-z][a-z0-9_-]*)(?:\s+(.*))?$", re.I)
+
+_ENGINE_SLASH_COMMANDS: dict[str, tuple[dict[str, Any], ...]] = {
+    "agy": (
+        {"command": "/compact", "usage": "/compact", "description": "Compact conversation context", "category": "context", "supports_args": False},
+        {"command": "/clear", "usage": "/clear", "description": "Clear conversation and start fresh", "category": "context", "supports_args": False},
+        {"command": "/model", "usage": "/model <name>", "description": "Switch active session model", "category": "model", "supports_args": True},
+        {"command": "/voice", "usage": "/voice", "description": "Start native voice input (live or dictation)", "category": "voice", "supports_args": True},
+        {"command": "/voice dictate", "usage": "/voice dictate", "description": "Start microphone prompt dictation", "category": "voice", "supports_args": False},
+        {"command": "/voice live", "usage": "/voice live", "description": "Start live real-time voice conversation", "category": "voice", "supports_args": False},
+        {"command": "/voice stop", "usage": "/voice stop", "description": "Stop active voice input or call", "category": "voice", "supports_args": False},
+        {"command": "/voice mute", "usage": "/voice mute", "description": "Toggle microphone mute in voice mode", "category": "voice", "supports_args": False},
+        {"command": "/status", "usage": "/status", "description": "Show session status and quota info", "category": "info", "supports_args": False},
+        {"command": "/cost", "usage": "/cost", "description": "Show session usage and cost", "category": "info", "supports_args": False},
+        {"command": "/plan", "usage": "/plan", "description": "Enter step-by-step planning mode", "category": "mode", "supports_args": True},
+        {"command": "/review", "usage": "/review", "description": "Review current workspace changes", "category": "workflow", "supports_args": True},
+        {"command": "/settings", "usage": "/settings", "description": "Open CLI settings menu", "category": "config", "supports_args": False},
+        {"command": "/help", "usage": "/help", "description": "Show available CLI slash commands", "category": "info", "supports_args": False},
+    ),
+    "claude": (
+        {"command": "/compact", "usage": "/compact", "description": "Compact conversation context", "category": "context", "supports_args": True},
+        {"command": "/clear", "usage": "/clear", "description": "Clear conversation history", "category": "context", "supports_args": False},
+        {"command": "/model", "usage": "/model <name>", "description": "Switch active session model", "category": "model", "supports_args": True},
+        {"command": "/voice", "usage": "/voice", "description": "Toggle native voice dictation mode", "category": "voice", "supports_args": False},
+        {"command": "/status", "usage": "/status", "description": "Show session and connection status", "category": "info", "supports_args": False},
+        {"command": "/cost", "usage": "/cost", "description": "Show token usage and cost", "category": "info", "supports_args": False},
+        {"command": "/context", "usage": "/context", "description": "Inspect context window usage", "category": "context", "supports_args": False},
+        {"command": "/plan", "usage": "/plan", "description": "Toggle plan mode", "category": "mode", "supports_args": True},
+        {"command": "/review", "usage": "/review", "description": "Review current changes", "category": "workflow", "supports_args": True},
+        {"command": "/memory", "usage": "/memory", "description": "Inspect or edit memory files", "category": "config", "supports_args": False},
+        {"command": "/mcp", "usage": "/mcp", "description": "Show MCP server status", "category": "info", "supports_args": False},
+        {"command": "/settings", "usage": "/settings", "description": "Open CLI settings", "category": "config", "supports_args": False},
+        {"command": "/help", "usage": "/help", "description": "Show available CLI slash commands", "category": "info", "supports_args": False},
+    ),
+    "codex": (
+        {"command": "/compact", "usage": "/compact", "description": "Compact conversation context", "category": "context", "supports_args": False},
+        {"command": "/clear", "usage": "/clear", "description": "Clear conversation and start fresh", "category": "context", "supports_args": False},
+        {"command": "/model", "usage": "/model <name>", "description": "Switch active session model", "category": "model", "supports_args": True},
+        {"command": "/status", "usage": "/status", "description": "Show session status and limits", "category": "info", "supports_args": False},
+        {"command": "/review", "usage": "/review", "description": "Review workspace git changes", "category": "workflow", "supports_args": True},
+        {"command": "/diff", "usage": "/diff", "description": "Show git diff summary", "category": "workflow", "supports_args": False},
+        {"command": "/plan", "usage": "/plan", "description": "Switch into planning mode", "category": "mode", "supports_args": True},
+        {"command": "/permissions", "usage": "/permissions", "description": "Inspect or change approval policy", "category": "config", "supports_args": False},
+        {"command": "/help", "usage": "/help", "description": "Show available CLI slash commands", "category": "info", "supports_args": False},
+    ),
+    "cursor": (
+        {"command": "/compact", "usage": "/compact", "description": "Compact conversation context", "category": "context", "supports_args": False},
+        {"command": "/clear", "usage": "/clear", "description": "Clear conversation history", "category": "context", "supports_args": False},
+        {"command": "/model", "usage": "/model <name>", "description": "Switch active session model", "category": "model", "supports_args": True},
+        {"command": "/status", "usage": "/status", "description": "Show session status", "category": "info", "supports_args": False},
+        {"command": "/plan", "usage": "/plan", "description": "Enter planning mode", "category": "mode", "supports_args": True},
+        {"command": "/review", "usage": "/review", "description": "Review current changes", "category": "workflow", "supports_args": True},
+        {"command": "/help", "usage": "/help", "description": "Show available CLI slash commands", "category": "info", "supports_args": False},
+    ),
+}
+
+_KNOWN_SLASH_COMMANDS = frozenset({
+    "/compact", "/clear", "/model", "/voice", "/record", "/status", "/cost",
+    "/help", "/settings", "/review", "/plan", "/context", "/memory", "/mcp",
+    "/diff", "/permissions", "/doctor", "/usage", "/effort", "/fast", "/new",
+    "/rewind", "/btw", "/export", "/theme", "/vim", "/skills", "/agents",
+    "/agent", "/config", "/init", "/goal", "/schedule", "/browser",
+    "/grill-me", "/teamwork", "/learn", "/boost", "/swarm", "/copy",
+})
+
+
+def _normalize_command_engine(engine: str) -> str:
+    eng = str(engine or "claude").strip().lower()
+    if eng == "agy":
+        return "agy"
+    if eng == "codex":
+        return "codex"
+    if eng == "cursor":
+        return "cursor"
+    return "claude"
+
+
+def _contains_forbidden_control_chars(text: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
+
+
+def _parse_cli_slash_command(text: str, engine: str = "") -> Optional[tuple[str, str, str]]:
+    """If `text` is a recognized single-line CLI slash command (starts with `/cmd`),
+    return `(base_cmd, args_str, normalized_command_line)`. Otherwise return `None`.
+
+    Rejects file paths like `/home/dev/file.py` (which contain `/` inside the first token),
+    multi-line payloads (which must never bypass bracketed paste), and unrecognized slash
+    prefixes so normal prompts are never misrouted. Raises `ValueError` if a recognized
+    slash command contains forbidden ASCII control characters (e.g. Ctrl-C, ESC, CR, NUL).
+    """
+    raw = str(text or "")
+    stripped = raw.strip()
+    if not stripped.startswith("/"):
+        return None
+    # Never route multi-line input through unbracketed `send-keys -l`
+    if "\n" in stripped or "\r" in stripped:
+        return None
+    m_cmd = re.match(r"^(/[a-z][a-z0-9_-]*)(?:$|[\s\x00-\x1f\x7f])", stripped, re.I)
+    if not m_cmd:
+        return None
+    base_cmd = m_cmd.group(1).lower()
+    if base_cmd not in _KNOWN_SLASH_COMMANDS:
+        return None
+    if _contains_forbidden_control_chars(stripped):
+        raise ValueError("slash command must not contain control characters")
+    m = _SLASH_CMD_LINE_RE.match(stripped)
+    if not m:
+        return None
+    args_str = (m.group(2) or "").strip()
+    full_line = f"{base_cmd} {args_str}".strip() if args_str else base_cmd
+    return base_cmd, args_str, full_line
 
 
 _SAFE_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/() \[\]=,@+-]{0,127}$")
@@ -2040,6 +2154,8 @@ class AgentSecDaemon:
         self._tmux_version_cache: Optional[str] = None
         self._models_cache_lock = threading.Lock()
         self._models_cache: dict[str, tuple[float, bool, str, list[dict[str, str]]]] = {}
+        self._voice_lock = threading.Lock()
+        self._voice_active_sessions: dict[str, dict[str, Any]] = {}
         self._cockpit_path = Path(__file__).resolve().parent / "cockpit.html"
 
     def _load_or_create_token(self) -> str:
@@ -4799,6 +4915,23 @@ class AgentSecDaemon:
         if not clean_text.strip() and not resolved_paths:
             raise ValueError("text or attachments is required")
 
+        # True CLI slash command passthrough: bypass watch_queue wrapper and deliver directly
+        # to the active TUI pane (or model control for `/model <name>`).
+        if not resolved_paths:
+            meta = self._session_meta(safe_name)
+            engine = str(meta.get("engine") or meta.get("agent") or "claude").strip().lower()
+            parsed_slash = _parse_cli_slash_command(clean_text, engine=engine)
+            if parsed_slash is not None:
+                base_cmd, args_str, full_cmd = parsed_slash
+                return self._deliver_slash_command(
+                    safe_name,
+                    full_cmd,
+                    base_cmd=base_cmd,
+                    args_str=args_str,
+                    submit=submit,
+                    force=force,
+                )
+
         final_text = clean_text
         if resolved_paths:
             att_block = "\n".join(f"- {p}" for p in resolved_paths)
@@ -4810,6 +4943,362 @@ class AgentSecDaemon:
         res = self._deliver_text(safe_name, final_text, submit=submit, force=force)
         res["attachments"] = resolved_paths
         return res
+
+    def get_session_commands(self, name: str) -> dict[str, Any]:
+        """Return engine-aware slash commands and native `/voice` capability/state for `<name>`."""
+        safe_name = _validate_worker_name(name)
+        meta = self._session_meta(safe_name)
+        raw_engine = str(meta.get("engine") or meta.get("agent") or "claude").strip().lower()
+        norm_engine = _normalize_command_engine(raw_engine)
+        is_remote_host = bool(str(meta.get("host") or "").strip())
+        voice_supported = (raw_engine in _VOICE_SUPPORTED_ENGINES) and not is_remote_host
+        with self._voice_lock:
+            voice_state = dict(self._voice_active_sessions.get(safe_name) or {})
+        cmds = [dict(c) for c in _ENGINE_SLASH_COMMANDS.get(norm_engine, _ENGINE_SLASH_COMMANDS["claude"])]
+        if is_remote_host:
+            cmds = [c for c in cmds if c.get("category") != "voice"]
+        return {
+            "session": safe_name,
+            "engine": raw_engine,
+            "voice_supported": voice_supported,
+            "voice_active": bool(voice_state.get("active")),
+            "voice_mode": str(voice_state.get("mode") or ("default" if raw_engine == "agy" else "dictate")),
+            "commands": cmds,
+        }
+
+    def _update_voice_tracking_from_slash(
+        self,
+        session_name: str,
+        engine: str,
+        args_str: str,
+    ) -> None:
+        sub = (args_str.strip().split()[0].lower() if args_str.strip() else "")
+        eng = engine.lower()
+        with self._voice_lock:
+            prev = self._voice_active_sessions.get(session_name) or {}
+            was_active = bool(prev.get("active"))
+            if eng == "agy":
+                if sub == "stop":
+                    self._voice_active_sessions.pop(session_name, None)
+                    active, mode = False, "default"
+                elif sub in ("", "dictate", "live"):
+                    mode = sub or "default"
+                    self._voice_active_sessions[session_name] = {
+                        "active": True,
+                        "mode": mode,
+                        "engine": eng,
+                        "updated_at": _utc_now_iso(),
+                    }
+                    active = True
+                else:
+                    return
+            else:
+                # Claude Code `/voice` toggles dictation state
+                active = not was_active
+                mode = "dictate"
+                if active:
+                    self._voice_active_sessions[session_name] = {
+                        "active": True,
+                        "mode": mode,
+                        "engine": eng,
+                        "updated_at": _utc_now_iso(),
+                    }
+                else:
+                    self._voice_active_sessions.pop(session_name, None)
+        self.broadcast_event(
+            "voice.state",
+            {"session": session_name, "active": active, "mode": mode, "engine": eng},
+            session=session_name,
+        )
+
+    def _deliver_slash_command(
+        self,
+        session_name: str,
+        command_line: str,
+        *,
+        base_cmd: str,
+        args_str: str,
+        submit: bool = True,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Deliver a CLI slash command directly to the target session's live TUI pane
+        without wrapping in `[agentsec]` text or falling back to `watch_queue`."""
+        safe_name = _validate_worker_name(session_name)
+        if not command_line or _contains_forbidden_control_chars(command_line):
+            raise ValueError("slash command must be single-line printable text without control characters")
+        meta = self._session_meta(safe_name)
+        engine = str(meta.get("engine") or meta.get("agent") or "claude").strip().lower()
+        is_remote_host = bool(str(meta.get("host") or "").strip())
+
+        if base_cmd == "/voice" and is_remote_host:
+            raise ValueError("native /voice is only available on local sessions")
+
+        # `/model <arg>` reuses the validated model switching flow directly
+        if base_cmd == "/model" and args_str.strip():
+            res = self.control_session(
+                safe_name,
+                "model",
+                {"model": args_str.strip(), "force": force},
+            )
+            return {
+                **res,
+                "delivery": "model_control",
+                "slash_command": base_cmd,
+                "command": command_line,
+                "attachments": [],
+            }
+
+        def _pane_guard(screen: str) -> Optional[dict[str, Any]]:
+            if force:
+                return None
+            proj = self.tui_projector.project(screen, engine=engine)
+            if not isinstance(proj, dict):
+                return None
+            if proj.get("prompt_dialog") or proj.get("status") == "waiting_permission":
+                return {
+                    "ok": False,
+                    "delivery": "tmux_slash",
+                    "slash_command": base_cmd,
+                    "session": safe_name,
+                    "reason": "dialog_active",
+                    "error": "Target terminal has an active prompt dialog; resolve it before running slash commands",
+                }
+            if proj.get("has_user_draft"):
+                return {
+                    "ok": False,
+                    "delivery": "tmux_slash",
+                    "slash_command": base_cmd,
+                    "session": safe_name,
+                    "reason": "user_draft_present",
+                    "draft": proj.get("user_draft_text", ""),
+                }
+            return None
+
+        # 1. Live managed PTY session
+        sess = self.pty_host.get_session(safe_name)
+        if sess is not None and sess.is_alive():
+            pty_screen = sess.capture_screen(lines=80)
+            blocked = _pane_guard(pty_screen)
+            if blocked is not None:
+                blocked["via"] = "pty"
+                return blocked
+            sess.send_input(command_line, bracketed_paste=False, submit=submit)
+            if base_cmd == "/voice":
+                self._update_voice_tracking_from_slash(safe_name, engine, args_str)
+            return {
+                "ok": True,
+                "via": "pty",
+                "delivery": "tmux_slash",
+                "slash_command": base_cmd,
+                "command": command_line,
+                "session": safe_name,
+                "attachments": [],
+            }
+
+        # 2. Live tmux -CC control bridge
+        if self._bridge_matches_meta(meta):
+            pane_target, _ = self._resolve_tmux_target(safe_name)
+            if pane_target:
+                screen = self.tmux_bridge.capture_pane(pane_target, join_wrapped=True, keep_ansi=True)
+                blocked = _pane_guard(screen)
+                if blocked is not None:
+                    blocked["via"] = "tmux_cc"
+                    return blocked
+                self.tmux_bridge.send_literal(pane_target, command_line, submit=submit)
+                if base_cmd == "/voice":
+                    self._update_voice_tracking_from_slash(safe_name, engine, args_str)
+                return {
+                    "ok": True,
+                    "via": "tmux_cc",
+                    "delivery": "tmux_slash",
+                    "slash_command": base_cmd,
+                    "command": command_line,
+                    "session": safe_name,
+                    "target": pane_target,
+                    "attachments": [],
+                }
+
+        # 3. Local or isolated-socket tmux CLI
+        if shutil.which("tmux"):
+            pane_target, _, eff_sock = self._resolve_cli_tmux_target(safe_name, meta)
+            if pane_target:
+                cap = _tmux_cli_run(eff_sock, "capture-pane", "-p", "-J", "-e", "-t", pane_target, timeout=5.0)
+                if cap.returncode != 0:
+                    return {
+                        "ok": False,
+                        "via": "tmux_cli",
+                        "delivery": "tmux_slash",
+                        "slash_command": base_cmd,
+                        "session": safe_name,
+                        "reason": "pane_unavailable",
+                        "error": f"Target tmux pane {pane_target} is not healthy",
+                    }
+                blocked = _pane_guard(cap.stdout)
+                if blocked is not None:
+                    blocked["via"] = "tmux_cli"
+                    return blocked
+                lit = _tmux_cli_run(eff_sock, "send-keys", "-l", "-t", pane_target, "--", command_line, timeout=5.0)
+                if lit.returncode == 0:
+                    if submit:
+                        time.sleep(0.08)
+                        _tmux_cli_run(eff_sock, "send-keys", "-t", pane_target, "Enter", timeout=5.0)
+                    if base_cmd == "/voice":
+                        self._update_voice_tracking_from_slash(safe_name, engine, args_str)
+                    return {
+                        "ok": True,
+                        "via": "tmux_cli",
+                        "delivery": "tmux_slash",
+                        "slash_command": base_cmd,
+                        "command": command_line,
+                        "session": safe_name,
+                        "target": pane_target,
+                        "attachments": [],
+                    }
+                return {
+                    "ok": False,
+                    "via": "tmux_cli",
+                    "delivery": "tmux_slash",
+                    "slash_command": base_cmd,
+                    "session": safe_name,
+                    "reason": "tmux_send_failed",
+                    "error": (lit.stderr or "tmux send-keys failed").strip(),
+                }
+
+        # 4. Remote `--host` SSH tmux (never for `/voice`, which requires a local mic)
+        if base_cmd != "/voice":
+            rhost_pair = self._build_remote_host(meta)
+            if rhost_pair is not None:
+                rhost, rwin = rhost_pair
+                with contextlib.suppress(Exception):
+                    if rhost.is_alive(rwin):
+                        rscreen = rhost.capture_screen(rwin, lines=60, timeout=5.0)
+                        blocked = _pane_guard(rscreen)
+                        if blocked is not None:
+                            blocked["via"] = "ssh_tmux"
+                            return blocked
+                        rhost.send_input(rwin, command_line, bracketed_paste=False, submit=submit, submit_delay=0.1)
+                        return {
+                            "ok": True,
+                            "via": "ssh_tmux",
+                            "delivery": "tmux_slash",
+                            "slash_command": base_cmd,
+                            "command": command_line,
+                            "session": safe_name,
+                            "target": rwin,
+                            "attachments": [],
+                        }
+
+        return {
+            "ok": False,
+            "via": "none",
+            "delivery": "tmux_slash",
+            "slash_command": base_cmd,
+            "session": safe_name,
+            "reason": "no_active_tui",
+            "error": f"Session {safe_name!r} has no active terminal pane to execute {base_cmd}",
+        }
+
+    def voice_session(
+        self,
+        name: str,
+        *,
+        action: str = "toggle",
+        mode: str = "default",
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Start, stop, mute, or toggle native CLI `/voice` on a local `agy` or `claude` session."""
+        safe_name = _validate_worker_name(name)
+        meta = self._session_meta(safe_name)
+        engine = str(meta.get("engine") or meta.get("agent") or "claude").strip().lower()
+        if engine not in _VOICE_SUPPORTED_ENGINES:
+            raise ValueError(f"native /voice is not supported for engine {engine!r}")
+        if str(meta.get("host") or "").strip():
+            raise ValueError("native /voice is only available on local sessions")
+
+        act = str(action or "toggle").strip().lower()
+        if act not in ("start", "stop", "toggle", "mute"):
+            raise ValueError(f"unsupported voice action: {action!r}")
+
+        req_mode = str(mode or "default").strip().lower()
+        if req_mode not in ("default", "dictate", "live"):
+            raise ValueError(f"unsupported voice mode: {mode!r}")
+
+        with self._voice_lock:
+            cur_state = dict(self._voice_active_sessions.get(safe_name) or {})
+        currently_active = bool(cur_state.get("active"))
+
+        if act == "toggle":
+            effective_act = "stop" if currently_active else "start"
+        else:
+            effective_act = act
+
+        if engine == "agy":
+            if effective_act == "start":
+                if req_mode == "dictate":
+                    cmd_line, args_str = "/voice dictate", "dictate"
+                elif req_mode == "live":
+                    cmd_line, args_str = "/voice live", "live"
+                else:
+                    cmd_line, args_str = "/voice", ""
+            elif effective_act == "stop":
+                cmd_line, args_str = "/voice stop", "stop"
+            else:
+                cmd_line, args_str = "/voice mute", "mute"
+        else:
+            # Claude Code: `/voice` toggles native voice dictation
+            if effective_act == "mute":
+                raise ValueError("mute is not supported for claude /voice")
+            cmd_line, args_str = "/voice", ""
+
+        res = self._deliver_slash_command(
+            safe_name,
+            cmd_line,
+            base_cmd="/voice",
+            args_str=args_str,
+            submit=True,
+            force=force,
+        )
+        if not res.get("ok"):
+            return {
+                **res,
+                "engine": engine,
+                "active": currently_active,
+                "mode": str(cur_state.get("mode") or req_mode),
+            }
+
+        # Normalize final tracked active state (explicit start/stop ensures idempotency even if
+        # client and daemon disagreed before the click).
+        if effective_act == "start":
+            final_active = True
+            final_mode = req_mode if engine == "agy" else "dictate"
+            with self._voice_lock:
+                self._voice_active_sessions[safe_name] = {
+                    "active": True,
+                    "mode": final_mode,
+                    "engine": engine,
+                    "updated_at": _utc_now_iso(),
+                }
+        elif effective_act == "stop":
+            final_active = False
+            final_mode = req_mode if engine == "agy" else "dictate"
+            with self._voice_lock:
+                self._voice_active_sessions.pop(safe_name, None)
+        else:
+            final_active = currently_active
+            final_mode = str(cur_state.get("mode") or req_mode)
+
+        self.broadcast_event(
+            "voice.state",
+            {"session": safe_name, "active": final_active, "mode": final_mode, "engine": engine},
+            session=safe_name,
+        )
+        return {
+            **res,
+            "engine": engine,
+            "active": final_active,
+            "mode": final_mode,
+            "action": effective_act,
+        }
 
     def send_tui_action(self, name: str, keys: Any) -> dict[str, Any]:
         safe_name = _validate_worker_name(name)
@@ -4886,6 +5375,14 @@ class AgentSecDaemon:
 
         meta = self._session_meta(safe_name)
         worker_sock = _validate_sim_socket_name(meta.get("tmux_socket"))
+
+        if act == "voice":
+            return self.voice_session(
+                safe_name,
+                action=str(body.get("voice_action") or body.get("sub_action") or "toggle"),
+                mode=str(body.get("mode") or "default"),
+                force=bool(body.get("force", False)),
+            )
 
         if act == "interrupt":
             key = str(body.get("key") or "Escape")
@@ -6531,6 +7028,12 @@ class AgentSecDaemon:
                         self._send_json(daemon.get_session_inspector(sname))
                         return
 
+                    m_cmds = re.match(r"^/api/sessions/([^/]+)/commands$", path)
+                    if m_cmds:
+                        sname = urllib.parse.unquote(m_cmds.group(1))
+                        self._send_json(daemon.get_session_commands(sname))
+                        return
+
                     # Phase-1 compatible GET routes
                     if path == "/api/workers":
                         self._send_json({"workers": daemon.list_workers()})
@@ -6739,6 +7242,19 @@ class AgentSecDaemon:
                         sname = urllib.parse.unquote(m_sctrl.group(1))
                         res = daemon.control_session(sname, str(body.get("action") or ""), body)
                         self._send_json(res)
+                        return
+
+                    m_svoice = re.match(r"^/api/sessions/([^/]+)/voice$", path)
+                    if m_svoice:
+                        sname = urllib.parse.unquote(m_svoice.group(1))
+                        res = daemon.voice_session(
+                            sname,
+                            action=str(body.get("action") or "toggle"),
+                            mode=str(body.get("mode") or "default"),
+                            force=bool(body.get("force", False)),
+                        )
+                        status_code = HTTPStatus.OK if res.get("ok") else HTTPStatus.CONFLICT
+                        self._send_json(res, status=status_code)
                         return
 
                     if path == "/api/reviews/submit":

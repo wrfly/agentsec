@@ -673,6 +673,229 @@ class TestSecretaryChatAndPtyFixes(unittest.TestCase):
         self.assertTrue(all(e["status"] == "acked" for e in synced))
         self.assertTrue(all(e.get("acked_at") == "2026-12-24T12:05:30+08:00" for e in synced))
 
+    def test_slash_commands_bypass_watch_queue_and_deliver_literally_to_tmux(self) -> None:
+        cli_calls: list[tuple[Optional[str], tuple[str, ...], Optional[str]]] = []
+
+        def _fake_tmux_cli(sock: Optional[str], *args: str, timeout: float = 5.0, input_text: Optional[str] = None):
+            cli_calls.append((sock, args, input_text))
+            cmd = args[0] if args else ""
+            if cmd == "display-message":
+                out = f"agentsec\t%0\t@0\tsecretary\t{self.home}\tAGENTSEC_HOME={self.home} agentsec run\n"
+                return subprocess.CompletedProcess(["tmux", *args], 0, out, "")
+            if cmd == "capture-pane":
+                return subprocess.CompletedProcess(["tmux", *args], 0, "────────\n> \n────────\n", "")
+            return subprocess.CompletedProcess(["tmux", *args], 0, "", "")
+
+        # Active watch lock MUST NOT divert `/compact` into watch_queue
+        watch_lock_path = self.home / "events-watch.lock"
+        with open(watch_lock_path, "w", encoding="utf-8") as watch_fh:
+            watch_fh.write(json.dumps({"pid": os.getpid(), "conv": self.conv_id}) + "\n")
+            watch_fh.flush()
+            fcntl.flock(watch_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                with mock.patch("core.daemon.shutil.which", return_value="/usr/bin/tmux"), mock.patch(
+                    "core.daemon._tmux_cli_run", side_effect=_fake_tmux_cli
+                ):
+                    code, sent = _http_json(
+                        f"{self.base}/api/sessions/secretary/send",
+                        method="POST",
+                        token=self.token,
+                        body={"text": "/compact"},
+                    )
+            finally:
+                fcntl.flock(watch_fh.fileno(), fcntl.LOCK_UN)
+
+        self.assertEqual(code, 200)
+        self.assertTrue(sent["ok"])
+        self.assertEqual(sent["delivery"], "tmux_slash")
+        self.assertEqual(sent["via"], "tmux_cli")
+        self.assertEqual(sent["slash_command"], "/compact")
+
+        # Must use `send-keys -l` + `Enter`, NEVER paste-buffer or watch_queue events file
+        lit_calls = [c for c in cli_calls if c[1][:2] == ("send-keys", "-l")]
+        enter_calls = [c for c in cli_calls if c[1][0] == "send-keys" and "Enter" in c[1]]
+        paste_calls = [c for c in cli_calls if c[1][0] in ("load-buffer", "paste-buffer")]
+        self.assertEqual(len(lit_calls), 1)
+        self.assertIn("/compact", lit_calls[0][1])
+        self.assertEqual(len(enter_calls), 1)
+        self.assertEqual(len(paste_calls), 0)
+        self.assertFalse((self.home / "events" / "000001.json").exists())
+
+    def test_slash_command_blocks_on_draft_or_dialog_and_never_falls_back_to_watch_queue(self) -> None:
+        def _fake_tmux_draft(sock: Optional[str], *args: str, timeout: float = 5.0, input_text: Optional[str] = None):
+            cmd = args[0] if args else ""
+            if cmd == "display-message":
+                out = f"agentsec\t%0\t@0\tsecretary\t{self.home}\tAGENTSEC_HOME={self.home} agentsec run\n"
+                return subprocess.CompletedProcess(["tmux", *args], 0, out, "")
+            if cmd == "capture-pane":
+                return subprocess.CompletedProcess(
+                    ["tmux", *args],
+                    0,
+                    "────────────────────\n> unsent draft text\n────────────────────\n",
+                    "",
+                )
+            raise AssertionError(f"must not send keys when draft present: {args}")
+
+        watch_lock_path = self.home / "events-watch.lock"
+        with open(watch_lock_path, "w", encoding="utf-8") as watch_fh:
+            watch_fh.write(json.dumps({"pid": os.getpid(), "conv": self.conv_id}) + "\n")
+            watch_fh.flush()
+            fcntl.flock(watch_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                with mock.patch("core.daemon.shutil.which", return_value="/usr/bin/tmux"), mock.patch(
+                    "core.daemon._tmux_cli_run", side_effect=_fake_tmux_draft
+                ):
+                    code, resp = _http_json(
+                        f"{self.base}/api/sessions/secretary/send",
+                        method="POST",
+                        token=self.token,
+                        body={"text": "/clear"},
+                    )
+            finally:
+                fcntl.flock(watch_fh.fileno(), fcntl.LOCK_UN)
+
+        self.assertEqual(code, 409)
+        self.assertFalse(resp["ok"])
+        self.assertEqual(resp["delivery"], "tmux_slash")
+        self.assertEqual(resp["reason"], "user_draft_present")
+        self.assertFalse((self.home / "events" / "000001.json").exists())
+
+    def test_slash_model_reuses_control_and_file_paths_stay_normal_messages(self) -> None:
+        with mock.patch("core.daemon.shutil.which", return_value=None):
+            code, resp = _http_json(
+                f"{self.base}/api/sessions/secretary/send",
+                method="POST",
+                token=self.token,
+                body={"text": "/model gemini-4-carbon-high"},
+            )
+        self.assertEqual(code, 200)
+        self.assertTrue(resp["ok"])
+        self.assertEqual(resp["delivery"], "model_control")
+        self.assertEqual(resp["raw_model"], "gemini-4-carbon-high")
+
+        # File path starting with `/` must NOT be misclassified as a slash command
+        with mock.patch("core.daemon.shutil.which", return_value=None):
+            code2, resp2 = _http_json(
+                f"{self.base}/api/sessions/secretary/send",
+                method="POST",
+                token=self.token,
+                body={"text": "/home/dev/github/claudesec/core/daemon.py"},
+            )
+        self.assertEqual(code2, 200)
+        self.assertTrue(resp2["ok"])
+        self.assertNotEqual(resp2.get("delivery"), "tmux_slash")
+
+    def test_session_commands_catalog_and_native_voice_start_stop_and_validation(self) -> None:
+        # 1. GET /api/sessions/secretary/commands returns agy slash catalog & voice_supported=True
+        code, cmds = _http_json(f"{self.base}/api/sessions/secretary/commands", token=self.token)
+        self.assertEqual(code, 200)
+        self.assertEqual(cmds["engine"], "agy")
+        self.assertTrue(cmds["voice_supported"])
+        self.assertFalse(cmds["voice_active"])
+        cmd_names = [c["command"] for c in cmds["commands"]]
+        self.assertIn("/compact", cmd_names)
+        self.assertIn("/voice", cmd_names)
+        self.assertIn("/voice stop", cmd_names)
+
+        # Remote `--host` worker reports voice_supported=False and omits voice commands
+        code_r, cmds_r = _http_json(f"{self.base}/api/sessions/rv-al802/commands", token=self.token)
+        self.assertEqual(code_r, 200)
+        self.assertFalse(cmds_r["voice_supported"])
+        self.assertNotIn("/voice", [c["command"] for c in cmds_r["commands"]])
+
+        # 2. POST /api/sessions/secretary/voice starts (`/voice`) and stops (`/voice stop`) cleanly
+        sent_literals: list[str] = []
+
+        def _fake_tmux_voice(sock: Optional[str], *args: str, timeout: float = 5.0, input_text: Optional[str] = None):
+            cmd = args[0] if args else ""
+            if cmd == "display-message":
+                out = f"agentsec\t%0\t@0\tsecretary\t{self.home}\tAGENTSEC_HOME={self.home} agentsec run\n"
+                return subprocess.CompletedProcess(["tmux", *args], 0, out, "")
+            if cmd == "capture-pane":
+                return subprocess.CompletedProcess(["tmux", *args], 0, "────────\n> \n────────\n", "")
+            if args[:2] == ("send-keys", "-l"):
+                sent_literals.append(args[-1])
+            return subprocess.CompletedProcess(["tmux", *args], 0, "", "")
+
+        with mock.patch("core.daemon.shutil.which", return_value="/usr/bin/tmux"), mock.patch(
+            "core.daemon._tmux_cli_run", side_effect=_fake_tmux_voice
+        ):
+            code_start, v_start = _http_json(
+                f"{self.base}/api/sessions/secretary/voice",
+                method="POST",
+                token=self.token,
+                body={"action": "start"},
+            )
+            code_stop, v_stop = _http_json(
+                f"{self.base}/api/sessions/secretary/voice",
+                method="POST",
+                token=self.token,
+                body={"action": "stop"},
+            )
+
+        self.assertEqual(code_start, 200)
+        self.assertTrue(v_start["ok"])
+        self.assertTrue(v_start["active"])
+        self.assertEqual(v_start["command"], "/voice")
+        self.assertEqual(v_start["delivery"], "tmux_slash")
+
+        self.assertEqual(code_stop, 200)
+        self.assertTrue(v_stop["ok"])
+        self.assertFalse(v_stop["active"])
+        self.assertEqual(v_stop["command"], "/voice stop")
+        self.assertEqual(sent_literals, ["/voice", "/voice stop"])
+
+        # 3. Remote `--host` session rejects native CLI `/voice` with HTTP 400
+        code_err, err_body = _http_json(
+            f"{self.base}/api/sessions/rv-al802/voice",
+            method="POST",
+            token=self.token,
+            body={"action": "start"},
+        )
+        self.assertEqual(code_err, 400)
+        self.assertIn("local", err_body.get("error", "").lower())
+
+    def test_slash_command_security_blocks_control_chars_multiline_injection_and_remote_voice(self) -> None:
+        from core.tmux_control import TmuxControlBridge
+
+        # 1. TmuxControlBridge.send_literal rejects newlines and ASCII control chars
+        bridge = TmuxControlBridge(session="test")
+        for bad in ("/compact\n/clear", "/status\r", "/help\x03", "/plan \x1b[A"):
+            with self.assertRaises(ValueError):
+                bridge.send_literal("%0", bad)
+
+        # 2. Control characters in slash commands via HTTP API return HTTP 400
+        for bad_cmd in ("/compact \x03rm -rf /", "/status \x1b[2J", "/help\x00"):
+            code_bad, resp_bad = _http_json(
+                f"{self.base}/api/sessions/secretary/send",
+                method="POST",
+                token=self.token,
+                body={"text": bad_cmd},
+            )
+            self.assertEqual(code_bad, 400)
+            self.assertIn("control", resp_bad.get("error", "").lower())
+
+        # 3. Multi-line `/compact\nrm -rf /` must NEVER route to unbracketed tmux_slash
+        with mock.patch("core.daemon.shutil.which", return_value=None):
+            code_ml, resp_ml = _http_json(
+                f"{self.base}/api/sessions/secretary/send",
+                method="POST",
+                token=self.token,
+                body={"text": "/compact\nrm -rf /"},
+            )
+        self.assertEqual(code_ml, 200)
+        self.assertNotEqual(resp_ml.get("delivery"), "tmux_slash")
+
+        # 4. `/voice` via `/send` is blocked on remote `--host` sessions regardless of transport
+        code_rv, resp_rv = _http_json(
+            f"{self.base}/api/sessions/rv-al802/send",
+            method="POST",
+            token=self.token,
+            body={"text": "/voice"},
+        )
+        self.assertEqual(code_rv, 400)
+        self.assertIn("local", resp_rv.get("error", "").lower())
+
 
 if __name__ == "__main__":
     unittest.main()

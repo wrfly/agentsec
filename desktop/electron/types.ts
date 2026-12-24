@@ -117,6 +117,58 @@ export interface WindowStateResult {
   maximized: boolean;
 }
 
+export type VoiceEngineMode = 'local' | 'api' | 'cli';
+
+export interface VoiceSettingsPublic {
+  enabled: boolean;
+  mode: VoiceEngineMode;
+  language: string;
+  localModel: string;
+  localEndpoint: string;
+  localCommand: string;
+  apiEndpoint: string;
+  apiModel: string;
+  hasApiKey: boolean;
+  apiKeyMask: string;
+}
+
+export interface VoiceSettingsUpdate {
+  enabled?: boolean;
+  mode?: VoiceEngineMode;
+  language?: string;
+  localModel?: string;
+  localEndpoint?: string;
+  localCommand?: string;
+  apiEndpoint?: string;
+  apiModel?: string;
+  apiKey?: string;
+}
+
+export interface LocalVoiceDetection {
+  available: boolean;
+  backends: Array<{
+    id: 'local_endpoint' | 'custom_command' | 'whisper-cli' | 'whisper' | 'faster-whisper';
+    label: string;
+    path?: string;
+  }>;
+  hint?: string;
+}
+
+export interface VoiceTranscribeRequest {
+  audioBase64: string;
+  mimeType: string;
+  mode?: VoiceEngineMode;
+  language?: string;
+}
+
+export interface VoiceTranscribeResult {
+  ok: boolean;
+  text?: string;
+  engine?: string;
+  error?: string;
+  hint?: string;
+}
+
 export interface DesktopBridge {
   isElectron: boolean;
   /** Synchronous OS platform string exposed by preload (`process.platform`), eliminating first-frame layout flash. */
@@ -143,4 +195,8 @@ export interface DesktopBridge {
   closeWindow(): Promise<{ ok: boolean }>;
   isWindowMaximized(): Promise<boolean>;
   onWindowMaximizedChange(listener: (maximized: boolean) => void): () => void;
+  getVoiceSettings?(): Promise<VoiceSettingsPublic>;
+  saveVoiceSettings?(update: VoiceSettingsUpdate): Promise<VoiceSettingsPublic>;
+  detectLocalVoice?(): Promise<LocalVoiceDetection>;
+  transcribeVoice?(req: VoiceTranscribeRequest): Promise<VoiceTranscribeResult>;
 }

@@ -46,6 +46,24 @@ const ATT_HEADER_RE = /^\s*(?:附图[：:]|\[Attachments\])\s*$/i;
 const ATT_BULLET_RE = /^\s*[-*]\s+(?:`([^`\n]+)`|(\S+))\s*$/;
 const STANDALONE_UPLOADED_IMG_RE =
   /^\s*(?:[-*]\s+)?`?((?:\/|~\/)[^`\n]*\/(?:\.user_uploaded|attachments)\/[^`\n]+\.(?:png|jpe?g|webp|gif))`?\s*$/i;
+const INTERNAL_BG_SYSTEM_RE =
+  /^\s*(?:\[后台事件\]|\[agentsec(?:\s+通知|\s+进度|\s+提醒)\]|The following system message was injected by a \w+ hook:)/i;
+
+/**
+ * Filter out internal background wakeup system cards (`[后台事件]`, `[agentsec 通知]`,
+ * `[agentsec 进度]`, `[agentsec 提醒]`, hook injections) so the chat stream only shows
+ * human/agent dialogue and genuinely actionable system notices.
+ */
+export function isInternalBackgroundSystemTurn(turn: Turn): boolean {
+  if (turn.role !== 'system') return false;
+  const joined = (turn.blocks ?? [])
+    .map((b) => String(b.raw_markdown || '').trim())
+    .filter(Boolean)
+    .join('\n')
+    .trim();
+  if (!joined) return true;
+  return INTERNAL_BG_SYSTEM_RE.test(joined);
+}
 
 export interface OutlineHeadingItem {
   id: string;
@@ -504,6 +522,10 @@ export const StreamView: React.FC<StreamViewProps> = ({
   const resolvedRef = useRef<Map<string, ResolvedHighlightEntry>>(new Map());
   const [pendingSelection, setPendingSelection] = useState<PendingSelection | null>(null);
 
+  const visibleTurns = useMemo(
+    () => turns.filter((turn) => !isInternalBackgroundSystemTurn(turn)),
+    [turns],
+  );
   const setBlockRef = useCallback((key: string, el: HTMLElement | null) => {
     if (el) blockElsRef.current.set(key, el);
     else blockElsRef.current.delete(key);
@@ -689,13 +711,13 @@ export const StreamView: React.FC<StreamViewProps> = ({
         onScroll={handleScroll}
         onMouseUp={handleMouseUp}
       >
-        {turns.length === 0 && !showThinking ? (
+        {visibleTurns.length === 0 && !showThinking ? (
           <div style={{ color: 'var(--text-muted)', padding: '32px 0', textAlign: 'center' }}>
             {t('stream.emptyBeforeKbd')} <span className="kbd">⌘J</span> {t('stream.emptyAfterKbd')}
           </div>
         ) : (
           <>
-            {turns.map((turn) => {
+            {visibleTurns.map((turn) => {
             const localTime = formatTurnLocalTime(turn.timestamp);
             const isSystem = turn.role === 'system';
             const annotatedBlockIndices = new Set(

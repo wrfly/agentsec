@@ -389,7 +389,7 @@ describe('Configurable Send Shortcut (Default Enter + IME Guard) & Worker Sub-Ta
     ).toBeInTheDocument();
   });
 
-  it('aligns ComposerBar attach button, textarea, and send button to a consistent 38px control height and auto-grows cleanly across lines', async () => {
+  it('renders unified floating capsule ComposerBar with auto-growing borderless textarea and aligned inline controls', async () => {
     const sendSpy = vi.fn().mockResolvedValue(undefined);
     useWorkbenchStore.setState({
       sendShortcut: 'enter',
@@ -397,21 +397,23 @@ describe('Configurable Send Shortcut (Default Enter + IME Guard) & Worker Sub-Ta
     });
 
     const { container, rerender, unmount } = render(<ComposerBar sessionName="secretary" />);
+    const capsule = container.querySelector('.composer-capsule') as HTMLElement;
     const row = container.querySelector('.composer-row') as HTMLElement;
     const attachBtn = screen.getByRole('button', { name: '添加附件' });
     const textarea = screen.getByPlaceholderText(/发消息给 secretary/) as HTMLTextAreaElement;
     const sendBtn = screen.getByRole('button', { name: '发送' });
 
+    expect(capsule).toBeTruthy();
     expect(row).toBeTruthy();
     expect(attachBtn).toHaveClass('composer-attach-btn');
     expect(textarea).toHaveClass('composer-textarea');
     expect(sendBtn).toHaveClass('composer-send-btn');
 
-    // Initial single-line height is strictly 38px (matching both 38px side buttons) with hidden overflow
-    expect(textarea.style.height).toBe('38px');
+    // Initial single-line height is 36px with hidden overflow
+    expect(textarea.style.height).toBe('36px');
     expect(textarea.style.overflowY).toBe('hidden');
 
-    // Simulate multiline content (e.g. 3 lines -> scrollHeight 76 + 2px border = 78px)
+    // Simulate multiline content (3 lines -> scrollHeight 76)
     let mockScrollHeight = 76;
     let mockClientWidth = 600;
     Object.defineProperty(textarea, 'scrollHeight', {
@@ -432,38 +434,37 @@ describe('Configurable Send Shortcut (Default Enter + IME Guard) & Worker Sub-Ta
     fireEvent(window, new Event('resize'));
     expect(textarea.style.height).toBe('98px');
 
-    // Oversized content is clamped at max-height 120px and enables vertical scrolling
+    // Oversized content is clamped at max-height 160px and enables vertical scrolling
     mockScrollHeight = 260;
     fireEvent.change(textarea, { target: { value: 'a\nb\nc\nd\ne\nf\ng\nh' } });
-    expect(textarea.style.height).toBe('120px');
+    expect(textarea.style.height).toBe('160px');
     expect(textarea.style.overflowY).toBe('auto');
 
-    // Clearing after send resets height back to 38px
-    mockScrollHeight = 36;
+    // Clearing after send resets height back to 36px (34px scrollHeight + 2px jsdom default border)
+    mockScrollHeight = 34;
     fireEvent.keyDown(textarea, { key: 'Enter' });
     await waitFor(() => {
       expect(sendSpy).toHaveBeenCalledTimes(1);
-      expect(textarea.style.height).toBe('38px');
+      expect(textarea.style.height).toBe('36px');
       expect(textarea.style.overflowY).toBe('hidden');
     });
 
-    // Switching session re-syncs height cleanly back to 38px even after manual vertical resize
+    // Switching session re-syncs height cleanly back to 36px even after manual vertical resize
     textarea.style.height = '104px';
     rerender(<ComposerBar sessionName="worker-alpha" />);
-    expect(textarea.style.height).toBe('38px');
+    expect(textarea.style.height).toBe('36px');
 
-    // Verify theme.css defines compact composer-bar padding, matching 38px heights, and removes dead hint row
+    // Verify theme.css defines floating capsule container, borderless textarea, and removes dead hint row
     const css = fs.readFileSync(
       path.resolve(__dirname, '../src/styles/theme.css'),
       'utf-8',
     );
-    expect(css).toMatch(/\.composer-bar\s*\{[^}]*padding:\s*6px 12px;/s);
+    expect(css).toMatch(/\.composer-capsule\s*\{[^}]*border-radius:\s*26px;/s);
     expect(css).not.toContain('.composer-footer-row');
     expect(css).not.toContain('.composer-shortcut-hint');
     expect(css).toMatch(/\.composer-row\s*\{[^}]*align-items:\s*flex-end;/s);
-    expect(css).toMatch(/\.composer-attach-btn\s*\{[^}]*width:\s*38px;[^}]*height:\s*38px;/s);
-    expect(css).toMatch(/\.composer-textarea\s*\{[^}]*min-height:\s*38px;[^}]*resize:\s*none;[^}]*padding:\s*8px 10px;[^}]*line-height:\s*20px;/s);
-    expect(css).toMatch(/\.composer-send-btn\s*\{[^}]*height:\s*38px;/s);
+    expect(css).toMatch(/\.composer-textarea\s*\{[^}]*min-height:\s*36px;[^}]*resize:\s*none;[^}]*border:\s*none;[^}]*background:\s*transparent;/s);
+    expect(css).toMatch(/\.composer-send-btn\s*\{[^}]*width:\s*34px;[^}]*height:\s*34px;/s);
 
     unmount();
   });

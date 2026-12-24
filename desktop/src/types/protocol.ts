@@ -9,6 +9,7 @@ export type {
   DesktopBridge,
   LocalBootstrapState,
   LocalDaemonInfo,
+  LocalVoiceDetection,
   NativeNotificationPayload,
   NavigatePayload,
   PickedFileAttachment,
@@ -17,6 +18,11 @@ export type {
   ServerProfile,
   SshHostEntry,
   SshJumpHop,
+  VoiceEngineMode,
+  VoiceSettingsPublic,
+  VoiceSettingsUpdate,
+  VoiceTranscribeRequest,
+  VoiceTranscribeResult,
   WindowStateResult,
 } from '../../electron/types';
 
@@ -633,4 +639,36 @@ export interface SimRunResponse {
   session: string;
   engine: string;
   scenario: string;
+}
+
+// ---------- Slash Commands & Native Voice API Types ----------
+
+export interface SlashCommandItem {
+  command: string;
+  usage: string;
+  description: string;
+  category: string;
+  supports_args?: boolean;
+}
+
+export interface SessionCommandsResponse {
+  session: string;
+  engine: EngineKind;
+  voice_supported: boolean;
+  voice_active: boolean;
+  voice_mode?: string;
+  commands: SlashCommandItem[];
+}
+
+export interface SessionVoiceResponse {
+  ok: boolean;
+  session: string;
+  engine?: string;
+  active?: boolean;
+  mode?: string;
+  command?: string;
+  delivery?: string;
+  via?: string;
+  reason?: string;
+  error?: string;
 }

@@ -987,12 +987,11 @@ class TestAgyPurificationAndPagination(unittest.TestCase):
         res = self.streamer.read_turns("agy", self.conv_id)
         self.assertEqual(res["live_model"], "gemini-4-carbon-high")
         self.assertEqual(res["live_model_display"], "Gemini Carbon (High)")
-        # Turns: [0: compact startup system note, 1: secretary ready, 2: purified user turn, 3: assistant reply]
-        self.assertEqual([t["role"] for t in res["turns"]], ["system", "assistant", "user", "assistant"])
-        self.assertEqual(res["turns"][0]["blocks"][0]["raw_markdown"], "[后台事件] 秘书会话启动初始化")
-        self.assertEqual(res["turns"][0]["blocks"][0]["section_heading"], "")
+        # Turns: [0: secretary ready, 1: purified user turn, 2: assistant reply]
+        # Internal `[后台事件]` startup bootstrap card is omitted from chat stream.
+        self.assertEqual([t["role"] for t in res["turns"]], ["assistant", "user", "assistant"])
 
-        user_md = "\n\n".join(b["raw_markdown"] for b in res["turns"][2]["blocks"])
+        user_md = "\n\n".join(b["raw_markdown"] for b in res["turns"][1]["blocks"])
         self.assertIn("我怎么找不到当前的对话", user_md)
         self.assertIn("顺便看看右上角按钮", user_md)
         self.assertIn("附图：", user_md)
@@ -1107,20 +1106,19 @@ class TestAgyPurificationAndPagination(unittest.TestCase):
 
         res = self.streamer.read_turns("agy", self.conv_id)
         turns = res["turns"]
-        # Silent round (steps 2..4) completely omitted!
+        # Silent round (steps 2..4) and redundant `[后台事件]` system wakeup card (step 5) omitted!
         self.assertEqual([t["turn_id"] for t in turns], [
             "agy-step-0",
             "agy-step-1",
-            "agy-step-5",
             "agy-step-6",
             "agy-step-9",
             "agy-step-10",
         ])
-        self.assertEqual(turns[2]["role"], "system")
-        self.assertEqual(turns[2]["blocks"][0]["raw_markdown"], "[后台事件] 收到 worker 汇报（w-fix · DONE）")
-        self.assertEqual(turns[2]["blocks"][0]["section_heading"], "")
-        self.assertIn("✓ DONE", "\n".join(b["raw_markdown"] for b in turns[3]["blocks"]))
-        self.assertEqual(turns[4]["blocks"][0]["raw_markdown"], "[秘书转达] 请改用极简设置入口")
+        self.assertEqual(turns[2]["role"], "assistant")
+        self.assertIn("✓ DONE", "\n".join(b["raw_markdown"] for b in turns[2]["blocks"]))
+        self.assertEqual(turns[3]["role"], "system")
+        self.assertEqual(turns[3]["blocks"][0]["raw_markdown"], "[秘书转达] 请改用极简设置入口")
+        self.assertNotIn("[后台事件]", json.dumps(turns, ensure_ascii=False))
         self.assertNotIn("agentsec silent", json.dumps(turns, ensure_ascii=False))
 
     def test_turns_limit_returns_latest_without_after_and_incremental_with_after(self):

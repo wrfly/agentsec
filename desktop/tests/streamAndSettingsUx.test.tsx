@@ -185,33 +185,35 @@ describe('StreamView Auto-Scroll, Smart Outline & Modern Chrome-Style Settings U
     expect(document.querySelector('.control-strip')).toBeNull();
     expect(screen.queryByRole('button', { name: '派发新 Worker' })).not.toBeInTheDocument();
 
-    // Topbar shows concise 2-level breadcrumbs, short view tabs (对话 / 报告 / Diff), compact model switcher chip, and no cluttered token pills
+    // Topbar shows concise 2-level breadcrumbs, short view tabs (对话 / 报告 / Diff), and no duplicate model button or cluttered token pills
     const topbar = document.querySelector('header.topbar') as HTMLElement;
     expect(within(topbar).getByRole('tab', { name: '对话' })).toBeInTheDocument();
     expect(within(topbar).getByRole('tab', { name: /报告/ })).toBeInTheDocument();
     expect(within(topbar).getByRole('tab', { name: /Diff/ })).toBeInTheDocument();
     expect(within(topbar).queryByText(/tok/)).not.toBeInTheDocument();
+    expect(within(topbar).queryByRole('button', { name: '切换模型' })).not.toBeInTheDocument();
 
-    // Compact model switcher chip opens engine-aware model picker and switches model
-    const modelBtn = within(topbar).getByRole('button', { name: '切换模型' });
+    // Embedded minimalist model switcher inside floating capsule opens engine-aware model picker and switches model
+    const capsule = screen.getByTestId('composer-capsule');
+    const modelBtn = within(capsule).getByRole('button', { name: '切换模型' });
     fireEvent.click(modelBtn);
     const modelMenu = screen.getByRole('menu', { name: '切换模型菜单' });
     fireEvent.click(within(modelMenu).getByRole('menuitem', { name: 'Gemini Carbon (High)' }));
     await waitFor(() => {
-      expect(within(topbar).getByRole('button', { name: '切换模型' })).toHaveTextContent(
+      expect(within(capsule).getByRole('button', { name: '切换模型' })).toHaveTextContent(
         'Carbon (High)',
       );
     });
 
     // Also supports custom model input fallback inside model switcher
-    fireEvent.click(within(topbar).getByRole('button', { name: '切换模型' }));
+    fireEvent.click(within(capsule).getByRole('button', { name: '切换模型' }));
     const modelMenu2 = screen.getByRole('menu', { name: '切换模型菜单' });
     fireEvent.change(within(modelMenu2).getByLabelText('自定义模型名'), {
       target: { value: 'gemini-4-neon-high' },
     });
     fireEvent.click(within(modelMenu2).getByRole('button', { name: '切换' }));
     await waitFor(() => {
-      expect(within(topbar).getByRole('button', { name: '切换模型' })).toHaveTextContent(
+      expect(within(capsule).getByRole('button', { name: '切换模型' })).toHaveTextContent(
         'Neon (High)',
       );
     });
@@ -242,11 +244,12 @@ describe('StreamView Auto-Scroll, Smart Outline & Modern Chrome-Style Settings U
 
     const dialog = await screen.findByRole('dialog', { name: '设置中心' });
 
-    // Settings nav has exactly 4 tabs in order: 外观与显示, 服务器管理, 快捷键, 关于 (at the very bottom)
+    // Settings nav has 5 tabs in order: 外观与显示, 语音听写, 服务器管理, 快捷键, 关于 (at the very bottom)
     const nav = within(dialog).getByRole('tablist', { name: '设置分类' });
     const tabs = within(nav).getAllByRole('tab');
     expect(tabs.map((t) => t.textContent?.trim())).toEqual([
       '外观与显示',
+      '语音听写',
       '服务器管理',
       '快捷键',
       '关于',
@@ -704,8 +707,8 @@ describe('StreamView Auto-Scroll, Smart Outline & Modern Chrome-Style Settings U
       expect(useWorkbenchStore.getState().mode).toBe('live');
     });
 
-    const topbar = document.querySelector('header.topbar') as HTMLElement;
-    fireEvent.click(within(topbar).getByRole('button', { name: '切换模型' }));
+    const capsule = screen.getByTestId('composer-capsule');
+    fireEvent.click(within(capsule).getByRole('button', { name: '切换模型' }));
 
     const menu = await screen.findByRole('menu', { name: '切换模型菜单' });
     await waitFor(() => {
@@ -742,7 +745,7 @@ describe('StreamView Auto-Scroll, Smart Outline & Modern Chrome-Style Settings U
         action: 'model',
         model: 'gemini-helium-xhigh',
       });
-      expect(within(topbar).getByRole('button', { name: '切换模型' })).toHaveTextContent(
+      expect(within(capsule).getByRole('button', { name: '切换模型' })).toHaveTextContent(
         'Helium (XHigh)',
       );
     });

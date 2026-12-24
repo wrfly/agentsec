@@ -115,6 +115,10 @@ _AGY_WATCH_OUTPUT_RE = re.compile(
     r"(?:\[agentsec(?:\s+通知|\s+提醒)?\]|agentsec-shim:\s*empty response|已有一个\s*watch\s*在运行|another\s+watch\s+is\s+already)",
     re.I,
 )
+_INTERNAL_BG_SYSTEM_TEXT_RE = re.compile(
+    r"^\s*(?:\[后台事件\]|\[agentsec(?:\s+通知|\s+进度|\s+提醒)\]|The following system message was injected by a \w+ hook:)",
+    re.I,
+)
 _AGY_BG_CAPABLE_TOOLS = frozenset({"", "run_command", "schedule", "run_workflow"})
 _CODEX_BG_SESSION_RE = re.compile(
     r"(?:Process|Background terminal)\s+running\s+with\s+session\s+ID\s+([A-Za-z0-9_.:-]+)",
@@ -1526,24 +1530,9 @@ class TranscriptStreamer:
             state.agy_user_round_done = False
             state.agy_pending_tool_calls = []
 
-            if not text:
+            if not text or is_bootstrap:
                 return
             turn_id = f"agy-step-{step_key}"
-            if is_bootstrap:
-                state.turns.append({
-                    "turn_id": turn_id,
-                    "role": "system",
-                    "timestamp": ts,
-                    "blocks": [{
-                        "block_index": 0,
-                        "type": "markdown",
-                        "section_heading": "",
-                        "raw_markdown": "[后台事件] 秘书会话启动初始化",
-                        "tool_calls": [],
-                    }],
-                })
-                state.heading_by_turn[turn_id] = ""
-                return
 
             blocks, heading = split_markdown_blocks(text)
             state.turns.append({
@@ -1885,21 +1874,9 @@ class TranscriptStreamer:
                     return
 
                 # Background round produced a user-facing response (e.g. formal worker report summary):
-                if state.agy_bg_trigger_label:
-                    sys_tid = f"agy-step-{state.agy_bg_step_key}"
-                    state.turns.append({
-                        "turn_id": sys_tid,
-                        "role": "system",
-                        "timestamp": state.agy_bg_trigger_ts or ts,
-                        "blocks": [{
-                            "block_index": 0,
-                            "type": "markdown",
-                            "section_heading": "",
-                            "raw_markdown": state.agy_bg_trigger_label,
-                            "tool_calls": [],
-                        }],
-                    })
-                    state.heading_by_turn[sys_tid] = ""
+                # Omit internal `[后台事件]` system wakeup cards so the chat stream stays clean;
+                # the assistant's own response follows immediately.
+                state.agy_bg_trigger_label = ""
 
                 if state.agy_bg_pending_turn is not None:
                     turn = state.agy_bg_pending_turn
@@ -2104,7 +2081,7 @@ class TranscriptStreamer:
         if etype == "system":
             raw = msg.get("content") if isinstance(msg, dict) else entry.get("content")
             text = _extract_text_from_content(raw)
-            if not text.strip():
+            if not text.strip() or _INTERNAL_BG_SYSTEM_TEXT_RE.match(text):
                 return
             blocks, heading = split_markdown_blocks(text)
             tid = str(entry.get("uuid") or f"claude-sys-{line_no}")
@@ -2542,6 +2519,8 @@ class TranscriptStreamer:
             role = "user" if raw_role == "user" else ("assistant" if raw_role == "assistant" else "system")
             text = _extract_text_from_content(payload.get("content"))
             if not text.strip():
+                return
+            if role == "system" and _INTERNAL_BG_SYSTEM_TEXT_RE.match(text):
                 return
             state.last_codex_text = (role, text.strip())
             if role == "assistant" and state.turns and state.turns[-1]["role"] == "assistant":

@@ -6,6 +6,7 @@ import {
   Info,
   Keyboard,
   Languages,
+  Mic,
   Monitor,
   Moon,
   Pencil,
@@ -28,6 +29,7 @@ import {
   useI18n,
   type BuiltinLocaleId,
 } from '../i18n';
+import type { LocalVoiceDetection, VoiceEngineMode } from '../types/protocol';
 import {
   getDaemonClient,
   useWorkbenchStore,
@@ -88,6 +90,7 @@ export const SettingsModal: React.FC = () => {
     focusOnly,
     preferredTerminalMode,
     sendShortcut,
+    voiceSettings,
     servers,
     serverOrder,
     activeServerId,
@@ -101,6 +104,8 @@ export const SettingsModal: React.FC = () => {
     setFocusOnly,
     setPreferredTerminalMode,
     setSendShortcut,
+    loadVoiceSettings,
+    updateVoiceSettings,
     selectServer,
     renameServer,
     setAddServerModalOpen,
@@ -129,6 +134,18 @@ export const SettingsModal: React.FC = () => {
   const [importError, setImportError] = useState('');
   const [savingPack, setSavingPack] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Voice dictation settings form state
+  const [voiceLanguage, setVoiceLanguage] = useState(voiceSettings.language);
+  const [voiceLocalModel, setVoiceLocalModel] = useState(voiceSettings.localModel);
+  const [voiceLocalEndpoint, setVoiceLocalEndpoint] = useState(voiceSettings.localEndpoint);
+  const [voiceLocalCommand, setVoiceLocalCommand] = useState(voiceSettings.localCommand);
+  const [voiceApiEndpoint, setVoiceApiEndpoint] = useState(voiceSettings.apiEndpoint);
+  const [voiceApiModel, setVoiceApiModel] = useState(voiceSettings.apiModel);
+  const [voiceApiKeyDraft, setVoiceApiKeyDraft] = useState('');
+  const [voiceSaving, setVoiceSaving] = useState(false);
+  const [localVoiceDetection, setLocalVoiceDetection] = useState<LocalVoiceDetection | null>(null);
+  const [detectingLocalVoice, setDetectingLocalVoice] = useState(false);
 
   const shortcutGroups = useMemo(
     () => [
@@ -198,6 +215,29 @@ export const SettingsModal: React.FC = () => {
       active = false;
     };
   }, [settingsModalOpen, settingsTab]);
+
+  useEffect(() => {
+    setVoiceLanguage(voiceSettings.language);
+    setVoiceLocalModel(voiceSettings.localModel);
+    setVoiceLocalEndpoint(voiceSettings.localEndpoint);
+    setVoiceLocalCommand(voiceSettings.localCommand);
+    setVoiceApiEndpoint(voiceSettings.apiEndpoint);
+    setVoiceApiModel(voiceSettings.apiModel);
+  }, [voiceSettings]);
+
+  useEffect(() => {
+    if (!settingsModalOpen || settingsTab !== 'voice') return;
+    void loadVoiceSettings();
+    const bridge = getDesktopBridge();
+    if (typeof bridge.detectLocalVoice === 'function') {
+      setDetectingLocalVoice(true);
+      void bridge
+        .detectLocalVoice()
+        .then((res) => setLocalVoiceDetection(res))
+        .catch(() => {})
+        .finally(() => setDetectingLocalVoice(false));
+    }
+  }, [settingsModalOpen, settingsTab, loadVoiceSettings]);
 
   useEffect(() => {
     if (settingsModalOpen && contentRef.current) {
@@ -356,6 +396,65 @@ export const SettingsModal: React.FC = () => {
     showToast(t('language.toastDeleted', { id: packId }), 'info');
   };
 
+  const handleToggleVoiceEnabled = async (nextEnabled: boolean) => {
+    await updateVoiceSettings({ enabled: nextEnabled });
+    showToast(
+      nextEnabled ? t('voice.toastEnabled') : t('voice.toastDisabled'),
+      'info',
+    );
+  };
+
+  const handleSelectVoiceMode = async (nextMode: VoiceEngineMode) => {
+    await updateVoiceSettings({ mode: nextMode });
+  };
+
+  const handleSaveVoiceConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setVoiceSaving(true);
+    try {
+      await updateVoiceSettings({
+        language: voiceLanguage.trim() || 'auto',
+        localModel: voiceLocalModel.trim() || 'small',
+        localEndpoint: voiceLocalEndpoint.trim(),
+        localCommand: voiceLocalCommand.trim(),
+        apiEndpoint:
+          voiceApiEndpoint.trim() ||
+          'https://api.openai.com/v1/audio/transcriptions',
+        apiModel: voiceApiModel.trim() || 'whisper-1',
+        ...(voiceApiKeyDraft.trim() ? { apiKey: voiceApiKeyDraft.trim() } : {}),
+      });
+      setVoiceApiKeyDraft('');
+      showToast(t('voice.toastSaved'), 'success');
+      const bridge = getDesktopBridge();
+      if (typeof bridge.detectLocalVoice === 'function') {
+        void bridge
+          .detectLocalVoice()
+          .then((res) => setLocalVoiceDetection(res))
+          .catch(() => {});
+      }
+    } finally {
+      setVoiceSaving(false);
+    }
+  };
+
+  const handleClearVoiceApiKey = async () => {
+    await updateVoiceSettings({ apiKey: '' });
+    setVoiceApiKeyDraft('');
+    showToast(t('voice.toastApiKeyCleared'), 'info');
+  };
+
+  const handleDetectLocalVoice = async () => {
+    const bridge = getDesktopBridge();
+    if (typeof bridge.detectLocalVoice !== 'function') return;
+    setDetectingLocalVoice(true);
+    try {
+      const res = await bridge.detectLocalVoice();
+      setLocalVoiceDetection(res);
+    } finally {
+      setDetectingLocalVoice(false);
+    }
+  };
+
   if (!settingsModalOpen) return null;
 
   const activeServer = servers[selectedServerId];
@@ -368,6 +467,7 @@ export const SettingsModal: React.FC = () => {
 
   const mainNavTabs: Array<[SettingsTab, string, typeof Sliders]> = [
     ['appearance', t('settings.tabAppearance'), Sliders],
+    ['voice', t('settings.tabVoice'), Mic],
     ['servers', t('settings.tabServers'), Server],
     ['shortcuts', t('settings.tabShortcuts'), Keyboard],
   ];
@@ -899,6 +999,236 @@ export const SettingsModal: React.FC = () => {
                   </div>
                   <div className="settings-lang-hint">{t('settings.sendShortcutHint')}</div>
                 </section>
+              </div>
+            )}
+
+            {settingsTab === 'voice' && (
+              <div className="settings-pane-stack" data-testid="voice-settings-pane">
+                <section className="settings-section">
+                  <div className="settings-section-title">{t('voice.sectionTitle')}</div>
+                  <label className="settings-checkbox-row voice-master-toggle">
+                    <input
+                      type="checkbox"
+                      checked={voiceSettings.enabled}
+                      onChange={(e) => void handleToggleVoiceEnabled(e.target.checked)}
+                    />
+                    <span>
+                      <strong>{t('voice.enableLabel')}</strong>
+                      <span className="voice-toggle-desc">{t('voice.enableHint')}</span>
+                    </span>
+                  </label>
+                </section>
+
+                <section className="settings-section">
+                  <div className="settings-section-title">{t('voice.engineSectionTitle')}</div>
+                  <div
+                    className="voice-mode-grid"
+                    role="radiogroup"
+                    aria-label={t('voice.engineGroupAria')}
+                  >
+                    {(
+                      [
+                        ['local', t('voice.modeLocalTitle'), t('voice.modeLocalDesc')],
+                        ['api', t('voice.modeApiTitle'), t('voice.modeApiDesc')],
+                        ['cli', t('voice.modeCliTitle'), t('voice.modeCliDesc')],
+                      ] as Array<[VoiceEngineMode, string, string]>
+                    ).map(([m, label, desc]) => (
+                      <button
+                        key={m}
+                        type="button"
+                        role="radio"
+                        aria-checked={voiceSettings.mode === m}
+                        className={`voice-mode-card ${voiceSettings.mode === m ? 'active' : ''}`}
+                        onClick={() => void handleSelectVoiceMode(m)}
+                      >
+                        <div className="voice-mode-card-title">
+                          <span>{label}</span>
+                          {voiceSettings.mode === m && (
+                            <Check size={13} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                          )}
+                        </div>
+                        <div className="voice-mode-card-desc">{desc}</div>
+                      </button>
+                    ))}
+                  </div>
+                </section>
+
+                {voiceSettings.mode !== 'cli' && (
+                  <form className="settings-section voice-config-form" onSubmit={(e) => void handleSaveVoiceConfig(e)}>
+                    <div className="voice-field-row">
+                      <label className="voice-field-label" htmlFor="voice-lang-select">
+                        {t('voice.languageLabel')}
+                      </label>
+                      <select
+                        id="voice-lang-select"
+                        className="input"
+                        value={voiceLanguage}
+                        onChange={(e) => setVoiceLanguage(e.target.value)}
+                      >
+                        <option value="auto">{t('voice.languageAuto')}</option>
+                        <option value="zh">中文 (zh)</option>
+                        <option value="en">English (en)</option>
+                        <option value="fr">Français (fr)</option>
+                        <option value="ru">Русский (ru)</option>
+                        <option value="ja">日本語 (ja)</option>
+                      </select>
+                    </div>
+
+                    {voiceSettings.mode === 'local' && (
+                      <>
+                        <div className="voice-field-row">
+                          <label className="voice-field-label" htmlFor="voice-local-model">
+                            {t('voice.localModelLabel')}
+                          </label>
+                          <input
+                            id="voice-local-model"
+                            className="input mono"
+                            value={voiceLocalModel}
+                            placeholder="small / base / medium / large-v3-turbo"
+                            onChange={(e) => setVoiceLocalModel(e.target.value)}
+                          />
+                        </div>
+
+                        <div className="voice-field-row">
+                          <label className="voice-field-label" htmlFor="voice-local-endpoint">
+                            {t('voice.localEndpointLabel')}
+                          </label>
+                          <input
+                            id="voice-local-endpoint"
+                            className="input mono"
+                            value={voiceLocalEndpoint}
+                            placeholder="http://127.0.0.1:8000/v1/audio/transcriptions"
+                            onChange={(e) => setVoiceLocalEndpoint(e.target.value)}
+                          />
+                        </div>
+
+                        <div className="voice-field-row">
+                          <label className="voice-field-label" htmlFor="voice-local-cmd">
+                            {t('voice.localCommandLabel')}
+                          </label>
+                          <input
+                            id="voice-local-cmd"
+                            className="input mono"
+                            value={voiceLocalCommand}
+                            placeholder="whisper-cli -m ~/.cache/whisper/ggml-small.bin -f {file}"
+                            onChange={(e) => setVoiceLocalCommand(e.target.value)}
+                          />
+                        </div>
+
+                        <div className="voice-detect-box">
+                          <div className="sidebar-title-row">
+                            <span className="voice-field-label">{t('voice.localDetectTitle')}</span>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-ghost"
+                              disabled={detectingLocalVoice}
+                              onClick={() => void handleDetectLocalVoice()}
+                            >
+                              <RefreshCw size={11} />
+                              <span>{t('voice.localDetectBtn')}</span>
+                            </button>
+                          </div>
+                          {localVoiceDetection && localVoiceDetection.backends.length > 0 ? (
+                            <div className="voice-detect-tags">
+                              {localVoiceDetection.backends.map((b) => (
+                                <span key={b.id} className="tag ok mono" title={b.path || ''}>
+                                  {b.label}
+                                </span>
+                              ))}
+                            </div>
+                          ) : (
+                            <div className="settings-lang-hint">
+                              {localVoiceDetection?.hint || t('voice.localDetectEmpty')}
+                            </div>
+                          )}
+                        </div>
+                      </>
+                    )}
+
+                    {voiceSettings.mode === 'api' && (
+                      <>
+                        <div className="voice-field-row">
+                          <label className="voice-field-label" htmlFor="voice-api-endpoint">
+                            {t('voice.apiEndpointLabel')}
+                          </label>
+                          <input
+                            id="voice-api-endpoint"
+                            className="input mono"
+                            value={voiceApiEndpoint}
+                            placeholder="https://api.openai.com/v1/audio/transcriptions"
+                            onChange={(e) => setVoiceApiEndpoint(e.target.value)}
+                          />
+                        </div>
+
+                        <div className="voice-field-row">
+                          <label className="voice-field-label" htmlFor="voice-api-model">
+                            {t('voice.apiModelLabel')}
+                          </label>
+                          <input
+                            id="voice-api-model"
+                            className="input mono"
+                            value={voiceApiModel}
+                            placeholder="whisper-1 / gpt-4o-mini-transcribe"
+                            onChange={(e) => setVoiceApiModel(e.target.value)}
+                          />
+                        </div>
+
+                        <div className="voice-field-row">
+                          <label className="voice-field-label" htmlFor="voice-api-key">
+                            {t('voice.apiKeyLabel')}
+                          </label>
+                          <div className="voice-key-input-row">
+                            <input
+                              id="voice-api-key"
+                              type="password"
+                              autoComplete="off"
+                              className="input mono"
+                              value={voiceApiKeyDraft}
+                              placeholder={
+                                voiceSettings.hasApiKey
+                                  ? t('voice.apiKeyConfiguredPlaceholder', {
+                                      mask: voiceSettings.apiKeyMask,
+                                    })
+                                  : t('voice.apiKeyPlaceholder')
+                              }
+                              onChange={(e) => setVoiceApiKeyDraft(e.target.value)}
+                            />
+                            {voiceSettings.hasApiKey && (
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-ghost"
+                                onClick={() => void handleClearVoiceApiKey()}
+                              >
+                                {t('voice.apiKeyClear')}
+                              </button>
+                            )}
+                          </div>
+                          <div className="settings-lang-hint">
+                            {voiceSettings.hasApiKey
+                              ? t('voice.apiKeySavedHint', { mask: voiceSettings.apiKeyMask })
+                              : t('voice.apiKeySecurityHint')}
+                          </div>
+                        </div>
+                      </>
+                    )}
+
+                    <div className="voice-form-actions">
+                      <button
+                        type="submit"
+                        className="btn btn-sm btn-primary"
+                        disabled={voiceSaving}
+                      >
+                        {t('voice.saveConfig')}
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {voiceSettings.mode === 'cli' && (
+                  <section className="settings-section">
+                    <div className="settings-lang-hint">{t('voice.modeCliDetailHint')}</div>
+                  </section>
+                )}
               </div>
             )}
 
