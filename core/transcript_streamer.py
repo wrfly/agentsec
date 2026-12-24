@@ -3355,6 +3355,7 @@ class SessionInspector:
         *,
         workdir: Optional[str | Path] = None,
         report_dirs: Sequence[str | Path] = (),
+        include_workdir_reports: bool = True,
         allowed_roots: Optional[Sequence[str | Path]] = None,
         live_steps: Optional[Sequence[Mapping[str, Any]]] = None,
         live_subtasks: Optional[Sequence[Mapping[str, Any]]] = None,
@@ -3376,9 +3377,9 @@ class SessionInspector:
             "error": None,
         }
         search = list(report_dirs)
-        if workdir and workdir not in search:
+        if include_workdir_reports and workdir and workdir not in search:
             search.append(workdir)
-        reports = self.list_report_files(search, roots) if roots else []
+        reports = self.list_report_files(search, roots) if (roots and search) else []
 
         return {
             "git_diff": diff_info,

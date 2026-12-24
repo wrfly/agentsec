@@ -30,6 +30,7 @@ import {
 } from '../store/workbenchStore';
 import { parseNaturalReminder } from '../utils/naturalReminder';
 import { isSafeExternalHttpUrl } from '../utils/url';
+import { SessionMoreMenu } from './SessionMoreMenu';
 import type {
   SessionInspector,
   SessionSummary,
@@ -166,6 +167,7 @@ function formatEveryBadge(
 
 export const RightInspector: React.FC = () => {
   const { t } = useI18n();
+  const isElectron = getDesktopBridge().isElectron;
   const {
     servers,
     serverOrder,
@@ -379,6 +381,14 @@ export const RightInspector: React.FC = () => {
       className="right-inspector"
       aria-label={isSecretaryWindow ? t('inspector.secretaryAria') : t('inspector.workerAria')}
     >
+      {/* In Web mode (no Electron WindowTitleBar), RightInspector is the rightmost pane
+          so the "⋮" menu anchors here at the top-right edge of the window. */}
+      {!isElectron && (
+        <div className="inspector-web-more-row">
+          <SessionMoreMenu />
+        </div>
+      )}
+
       {/* Decision Queue (Secretary only) */}
       {isSecretaryWindow && (
         <section className="inspector-section">

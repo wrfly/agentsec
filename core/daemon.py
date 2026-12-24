@@ -83,6 +83,8 @@ from core.transcript_streamer import (
     PathAccessError,
     SessionInspector,
     TranscriptStreamer,
+    _resolve_allowed_roots,
+    _sha256_file,
     format_agy_model_display,
     validate_safe_file_path,
 )
@@ -4039,9 +4041,175 @@ class AgentSecDaemon:
                 subtasks.extend(extra_disk)
         return subtasks
 
+    @staticmethod
+    def _flat_report_belongs_to_session(filename: str, session_name: str) -> bool:
+        """Return True iff a direct child file under `<home>/reports/` is owned by `session_name`.
+
+        Recognizes canonical report filenames produced for a session:
+        - `<session_name>.md`
+        - `<session_name>-report.md`
+        - `<session_name>-report-<suffix>.md` (canonical `bin/agentsec` report digest format)
+        Explicitly rejects other workers' reports (including prefix collisions like
+        `w1-sub-report-*.md` when querying `w1`, or `fix-report-bug-report-*.md` when querying
+        `fix`), handles worker names containing `-report` / `-report-`, and rejects empty suffixes
+        and unowned global files.
+        """
+        if not session_name or not filename.lower().endswith(".md"):
+            return False
+        stem = filename[:-3]
+        if stem == session_name or stem == f"{session_name}-report":
+            return True
+        if "-report-" in stem:
+            owner, suffix = stem.rsplit("-report-", 1)
+            return bool(suffix) and owner == session_name
+        return False
+
+    @staticmethod
+    def _path_is_within(path: Path, root: Path) -> bool:
+        try:
+            path.relative_to(root)
+            return True
+        except ValueError:
+            return False
+
+    def _collect_session_report_files(
+        self,
+        safe_name: str,
+        *,
+        workdir: str,
+        is_secretary: bool,
+        allowed_roots: Sequence[Path],
+        max_files: int = 100,
+        max_flat_scan: int = 20000,
+    ) -> list[dict[str, Any]]:
+        """Collect only `.md` reports strictly owned by `safe_name`.
+
+        - Never dumps global `<home>/reports/` or `<home>/work/` files from unrelated workers
+          into `secretary` or into another worker's inspector.
+        - Never walks `<home>` itself (or any ancestor of `<home>`) as a report directory.
+        - Rejects symlink escapes on per-session directories and flat report files so a symlink
+          cannot traverse out of `<safe_name>`'s own scope into another worker's files.
+        """
+        if max_files <= 0:
+            return []
+        resolved_allowed = _resolve_allowed_roots(allowed_roots)
+        if not resolved_allowed:
+            return []
+
+        def _within_allowed(p: Path) -> bool:
+            return any(self._path_is_within(p, root) for root in resolved_allowed)
+
+        owned_dirs: list[Path] = []
+        owned_dir_set: set[Path] = set()
+
+        def _add_owned_dir(real_dir: Path) -> None:
+            if real_dir not in owned_dir_set and _within_allowed(real_dir):
+                owned_dir_set.add(real_dir)
+                owned_dirs.append(real_dir)
+
+        reports_root = self.home / "reports"
+        work_root = self.home / "work"
+        reports_root_real = (
+            Path(os.path.realpath(str(reports_root))) if reports_root.is_dir() else None
+        )
+        work_root_real = (
+            Path(os.path.realpath(str(work_root))) if work_root.is_dir() else None
+        )
+
+        per_session_reports_dir = reports_root / safe_name
+        if (
+            reports_root_real is not None
+            and not per_session_reports_dir.is_symlink()
+            and per_session_reports_dir.is_dir()
+        ):
+            rep_dir_real = Path(os.path.realpath(str(per_session_reports_dir)))
+            if rep_dir_real != reports_root_real and self._path_is_within(rep_dir_real, reports_root_real):
+                _add_owned_dir(rep_dir_real)
+
+        per_session_work_dir = work_root / safe_name
+        if (
+            work_root_real is not None
+            and not per_session_work_dir.is_symlink()
+            and per_session_work_dir.is_dir()
+        ):
+            work_dir_real = Path(os.path.realpath(str(per_session_work_dir)))
+            if work_dir_real != work_root_real and self._path_is_within(work_dir_real, work_root_real):
+                _add_owned_dir(work_dir_real)
+
+        if not is_secretary and workdir:
+            wd_real = Path(os.path.realpath(os.path.expanduser(workdir)))
+            home_real = Path(os.path.realpath(str(self.home)))
+            shared_roots = {
+                home_real,
+                home_real / "reports",
+                home_real / "work",
+                home_real / "workers",
+                home_real / "history",
+            }
+            is_home_ancestor = wd_real == home_real or wd_real in home_real.parents
+            if wd_real.is_dir() and wd_real not in shared_roots and not is_home_ancestor:
+                _add_owned_dir(wd_real)
+
+        # Scope `list_report_files` strictly to `owned_dirs` (already validated against
+        # `resolved_allowed`) so symlinks inside a worker's dir cannot leak another worker's files.
+        found: list[dict[str, Any]] = (
+            self.inspector.list_report_files(owned_dirs, owned_dirs, max_files=max_files)
+            if owned_dirs
+            else []
+        )
+        seen_real: set[str] = {str(item.get("path") or "") for item in found if item.get("path")}
+
+        if reports_root_real is not None and _within_allowed(reports_root_real):
+            candidates: list[tuple[int, Path]] = []
+            try:
+                with os.scandir(reports_root) as it:
+                    for scanned, de in enumerate(it, start=1):
+                        if scanned > max_flat_scan:
+                            break
+                        if not self._flat_report_belongs_to_session(de.name, safe_name):
+                            continue
+                        try:
+                            if de.is_symlink() or not de.is_file(follow_symlinks=False):
+                                continue
+                            st = de.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        candidates.append((st.st_mtime_ns, Path(de.path)))
+            except OSError:
+                candidates = []
+
+            candidates.sort(key=lambda pair: (pair[0], pair[1].name), reverse=True)
+            for _, cand_path in candidates[:max_files]:
+                try:
+                    real_file = validate_safe_file_path(cand_path, [reports_root_real])
+                except (PathAccessError, OSError):
+                    continue
+                if real_file.parent != reports_root_real:
+                    continue
+                real_str = str(real_file)
+                if real_str in seen_real:
+                    continue
+                try:
+                    st = real_file.stat()
+                    digest = _sha256_file(real_file)
+                except OSError:
+                    continue
+                seen_real.add(real_str)
+                found.append({
+                    "path": real_str,
+                    "name": real_file.name,
+                    "size": st.st_size,
+                    "sha256": digest,
+                    "mtime": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(timespec="seconds"),
+                })
+
+        found.sort(key=lambda item: str(item.get("mtime") or ""), reverse=True)
+        return found[:max_files]
+
     def get_session_inspector(self, name: str) -> dict[str, Any]:
         safe_name = _validate_worker_name(name)
         meta = self._session_meta(safe_name)
+        is_sec = safe_name == "secretary" or str(meta.get("role") or "") == "secretary"
         cfg = self._read_config()
         reg = self._read_registry()
         tmux_sess = str(cfg.get("tmux_session") or "agentsec")
@@ -4076,7 +4244,6 @@ class AgentSecDaemon:
                 running_cnt = sum(1 for st in live_subtasks if str(st.get("status") or "").lower() == "running")
                 self._last_subtask_counts[safe_name] = (len(live_subtasks), running_cnt)
         if not live_steps:
-            is_sec = safe_name == "secretary" or str(meta.get("role") or "") == "secretary"
             with contextlib.suppress(Exception):
                 ws = _read_worker_steps(self.home, safe_name, allow_report_log=not is_sec)
                 live_steps = list(ws.get("steps") or [])
@@ -4113,13 +4280,19 @@ class AgentSecDaemon:
             children.append(child_entry)
 
         allowed_roots = self._allowed_file_roots()
-        report_dirs: list[Path] = [self.home / "reports", self.home / "work"]
         insp = self.inspector.inspect_session(
             workdir=workdir or None,
-            report_dirs=report_dirs,
+            report_dirs=(),
+            include_workdir_reports=False,
             allowed_roots=allowed_roots,
             live_steps=live_steps,
             live_subtasks=live_subtasks,
+        )
+        session_report_files = self._collect_session_report_files(
+            safe_name,
+            workdir=workdir,
+            is_secretary=is_sec,
+            allowed_roots=allowed_roots,
         )
 
         # Normalize git_diff to include `repo_dir` and `branch` expected by desktop
@@ -4139,7 +4312,7 @@ class AgentSecDaemon:
 
         # Normalize reports to include `title`
         reports: list[dict[str, Any]] = []
-        for rf in insp.get("report_files") or []:
+        for rf in session_report_files:
             rpath = Path(str(rf.get("path") or ""))
             reports.append({
                 "path": str(rf.get("path") or ""),

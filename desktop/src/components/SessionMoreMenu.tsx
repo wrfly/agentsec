@@ -1,0 +1,423 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Activity,
+  Brain,
+  Check,
+  Columns2,
+  Copy,
+  Cpu,
+  FileText,
+  Info,
+  Keyboard,
+  MessageSquare,
+  MoreVertical,
+  PauseCircle,
+  PlayCircle,
+  Search,
+  Settings,
+  Square,
+  Terminal,
+} from 'lucide-react';
+import { getDesktopBridge } from '../api/bridge';
+import { useI18n } from '../i18n';
+import {
+  sessionCacheKey,
+  useWorkbenchStore,
+  type ThemePreference,
+} from '../store/workbenchStore';
+
+interface SessionMoreMenuProps {
+  variant?: 'titlebar' | 'toolbar';
+}
+
+export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
+  variant = 'toolbar',
+}) => {
+  const { t } = useI18n();
+  const {
+    servers,
+    selectedServerId,
+    activeSessionName,
+    terminalMode,
+    themePreference,
+    outlineOpen,
+    focusOnly,
+    inspectorCache,
+    modelPickerOpen,
+    memoryInsightsOpen,
+    settingsModalOpen,
+    commandPaletteOpen,
+    addServerModalOpen,
+    simModalOpen,
+    setTerminalMode,
+    setThemePreference,
+    toggleOutline,
+    toggleFocusOnly,
+    openMemoryInsights,
+    setCommandPaletteOpen,
+    setModelPickerOpen,
+    openSettingsModal,
+    closeAllOverlays,
+    controlSession,
+    closeDoneWorkers,
+    showToast,
+  } = useWorkbenchStore();
+
+  const [moreOpen, setMoreOpen] = useState(false);
+  const moreWrapRef = useRef<HTMLDivElement | null>(null);
+
+  const anyOtherOverlayOpen =
+    memoryInsightsOpen ||
+    settingsModalOpen ||
+    commandPaletteOpen ||
+    addServerModalOpen ||
+    simModalOpen ||
+    modelPickerOpen;
+
+  useEffect(() => {
+    if (anyOtherOverlayOpen && moreOpen) {
+      setMoreOpen(false);
+    }
+  }, [anyOtherOverlayOpen, moreOpen]);
+
+  useEffect(() => {
+    if (!moreOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (moreWrapRef.current && !moreWrapRef.current.contains(e.target as Node)) {
+        setMoreOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setMoreOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [moreOpen]);
+
+  const cacheKey = sessionCacheKey(selectedServerId, activeSessionName);
+  const inspector = inspectorCache[cacheKey];
+  const serverEntry = servers[selectedServerId];
+  const sessionMeta = serverEntry?.state?.sessions.find(
+    (s) => s.name === activeSessionName,
+  );
+
+  const sshAttachCmd =
+    inspector?.worker_meta.ssh_attach_cmd ||
+    sessionMeta?.ssh_attach_cmd ||
+    `tmux attach -t agentsec:${activeSessionName}`;
+
+  const handleCopyAttach = async () => {
+    await getDesktopBridge().writeClipboardText(sshAttachCmd);
+    showToast(t('toast.copiedAttachCmd', { cmd: sshAttachCmd }), 'success');
+  };
+
+  const runMenuAction = (fn: () => void) => {
+    setMoreOpen(false);
+    fn();
+  };
+
+  const buttonClassName =
+    variant === 'titlebar'
+      ? `window-titlebar-more-btn ${moreOpen ? 'active' : ''}`
+      : `btn btn-sm icon-only-btn ${moreOpen ? '' : 'btn-ghost'}`;
+
+  return (
+    <div
+      ref={moreWrapRef}
+      className={`chrome-more-wrap ${variant === 'titlebar' ? 'titlebar-more-wrap' : ''}`}
+      data-no-window-dblclick="true"
+    >
+      <button
+        type="button"
+        className={buttonClassName}
+        aria-label={t('topbar.moreAria')}
+        aria-haspopup="menu"
+        aria-expanded={moreOpen}
+        title={t('topbar.moreTitle')}
+        onClick={() => {
+          if (!moreOpen) {
+            if (anyOtherOverlayOpen) {
+              closeAllOverlays();
+              setModelPickerOpen(false);
+            }
+            setMoreOpen(true);
+          } else {
+            setMoreOpen(false);
+          }
+        }}
+      >
+        <MoreVertical size={15} />
+      </button>
+
+      {moreOpen && (
+        <div
+          className="chrome-more-popover"
+          role="menu"
+          aria-label={t('topbar.moreMenuAria')}
+        >
+          {/* Quick inline theme switcher */}
+          <div className="chrome-menu-theme-row">
+            <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+              {t('topbar.menuAppearance')}
+            </span>
+            <div className="chrome-theme-pills">
+              {(
+                [
+                  ['dark', t('topbar.themeDarkShort')],
+                  ['light', t('topbar.themeLightShort')],
+                  ['system', t('topbar.themeSystemShort')],
+                ] as Array<[ThemePreference, string]>
+              ).map(([pref, label]) => (
+                <button
+                  key={pref}
+                  type="button"
+                  className={themePreference === pref ? 'active' : ''}
+                  onClick={() => setThemePreference(pref)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="chrome-menu-divider" />
+
+          <button
+            type="button"
+            role="menuitem"
+            className="chrome-menu-item"
+            onClick={() =>
+              runMenuAction(() =>
+                setTerminalMode(terminalMode === 'bottom' ? 'closed' : 'bottom'),
+              )
+            }
+          >
+            <span className="chrome-menu-left">
+              <Terminal size={13} />
+              <span>{t('topbar.menuBottomTerminal')}</span>
+            </span>
+            <span className="chrome-menu-right">
+              {terminalMode === 'bottom' && <Check size={13} />}
+              <span className="kbd">⌘J</span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            className="chrome-menu-item"
+            onClick={() =>
+              runMenuAction(() =>
+                setTerminalMode(terminalMode === 'split' ? 'closed' : 'split'),
+              )
+            }
+          >
+            <span className="chrome-menu-left">
+              <Columns2 size={13} />
+              <span>{t('topbar.menuSplitTerminal')}</span>
+            </span>
+            {terminalMode === 'split' && <Check size={13} />}
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            className="chrome-menu-item"
+            onClick={() => runMenuAction(toggleFocusOnly)}
+          >
+            <span className="chrome-menu-left">
+              <Activity size={13} />
+              <span>{t('topbar.menuFocusOnly')}</span>
+            </span>
+            {focusOnly && <Check size={13} />}
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            className="chrome-menu-item"
+            onClick={() => runMenuAction(toggleOutline)}
+          >
+            <span className="chrome-menu-left">
+              <FileText size={13} />
+              <span>{t('topbar.menuOutline')}</span>
+            </span>
+            {outlineOpen && <Check size={13} />}
+          </button>
+
+          <div className="chrome-menu-divider" />
+
+          <button
+            type="button"
+            role="menuitem"
+            className="chrome-menu-item"
+            onClick={() => runMenuAction(() => setModelPickerOpen(true))}
+          >
+            <span className="chrome-menu-left">
+              <Cpu size={13} />
+              <span>{t('topbar.menuSwitchModel')}</span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            className="chrome-menu-item"
+            onClick={() =>
+              runMenuAction(() =>
+                void controlSession(
+                  sessionMeta?.discuss ? 'discuss_off' : 'discuss_on',
+                ),
+              )
+            }
+          >
+            <span className="chrome-menu-left">
+              <MessageSquare size={13} />
+              <span>
+                {sessionMeta?.discuss
+                  ? t('topbar.menuDiscussOff')
+                  : t('topbar.menuDiscussOn')}
+              </span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            className="chrome-menu-item"
+            onClick={() =>
+              runMenuAction(() =>
+                void controlSession(
+                  sessionMeta?.status === 'shelved' ? 'wake' : 'shelve',
+                ),
+              )
+            }
+          >
+            <span className="chrome-menu-left">
+              {sessionMeta?.status === 'shelved' ? (
+                <PlayCircle size={13} />
+              ) : (
+                <PauseCircle size={13} />
+              )}
+              <span>
+                {sessionMeta?.status === 'shelved'
+                  ? t('topbar.menuWake')
+                  : t('topbar.menuShelve')}
+              </span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            className="chrome-menu-item"
+            onClick={() => runMenuAction(() => void controlSession('interrupt'))}
+          >
+            <span className="chrome-menu-left">
+              <Square size={13} />
+              <span>{t('topbar.menuInterrupt')}</span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            className="chrome-menu-item"
+            onClick={() => runMenuAction(() => void closeDoneWorkers())}
+          >
+            <span className="chrome-menu-left">
+              <Check size={13} />
+              <span>{t('topbar.menuCloseDone')}</span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            className="chrome-menu-item"
+            onClick={() => runMenuAction(() => void handleCopyAttach())}
+          >
+            <span className="chrome-menu-left">
+              <Copy size={13} />
+              <span>{t('topbar.menuCopyAttach')}</span>
+            </span>
+          </button>
+
+          <div className="chrome-menu-divider" />
+
+          <button
+            type="button"
+            role="menuitem"
+            className="chrome-menu-item"
+            onClick={() => runMenuAction(() => openMemoryInsights('memory'))}
+          >
+            <span className="chrome-menu-left">
+              <Brain size={13} />
+              <span>{t('topbar.menuMemoryInsights')}</span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            className="chrome-menu-item"
+            onClick={() => runMenuAction(() => setCommandPaletteOpen(true))}
+          >
+            <span className="chrome-menu-left">
+              <Search size={13} />
+              <span>{t('topbar.menuCommandPalette')}</span>
+            </span>
+            <span className="kbd">⌘K</span>
+          </button>
+
+          <div className="chrome-menu-divider" />
+
+          <button
+            type="button"
+            role="menuitem"
+            className="chrome-menu-item"
+            onClick={() => runMenuAction(() => openSettingsModal('appearance'))}
+          >
+            <span className="chrome-menu-left">
+              <Settings size={13} />
+              <span>{t('topbar.menuSettings')}</span>
+            </span>
+            <span className="kbd">Ctrl+,</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            className="chrome-menu-item"
+            onClick={() => runMenuAction(() => openSettingsModal('shortcuts'))}
+          >
+            <span className="chrome-menu-left">
+              <Keyboard size={13} />
+              <span>{t('topbar.menuShortcuts')}</span>
+            </span>
+            <span className="kbd">F1</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            className="chrome-menu-item"
+            onClick={() => runMenuAction(() => openSettingsModal('about'))}
+          >
+            <span className="chrome-menu-left">
+              <Info size={13} />
+              <span>{t('topbar.menuAbout')}</span>
+            </span>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+};
