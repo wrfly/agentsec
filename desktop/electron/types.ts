@@ -89,6 +89,30 @@ export interface LocalDaemonInfo {
   pid?: number;
 }
 
+export type BootstrapPhase =
+  | 'idle'
+  | 'checking'
+  | 'starting_daemon'
+  | 'starting_secretary'
+  | 'ready'
+  | 'error';
+
+export interface LocalBootstrapState {
+  phase: BootstrapPhase;
+  daemonRunning: boolean;
+  secretaryRunning: boolean;
+  daemonUrl: string;
+  daemonPort: number;
+  token: string;
+  agentsecBin?: string;
+  agentsecHome?: string;
+  startedDaemon?: boolean;
+  startedSecretary?: boolean;
+  error?: string;
+  detail?: string;
+  updatedAt: number;
+}
+
 export interface WindowStateResult {
   maximized: boolean;
 }
@@ -102,6 +126,9 @@ export interface DesktopBridge {
   saveServer(profile: ServerProfile): Promise<ServerProfile[]>;
   removeServer(serverId: string): Promise<ServerProfile[]>;
   detectLocalDaemon(): Promise<LocalDaemonInfo>;
+  bootstrapLocal?(): Promise<LocalBootstrapState>;
+  getBootstrapState?(): Promise<LocalBootstrapState>;
+  onBootstrapStateChange?(listener: (state: LocalBootstrapState) => void): () => void;
   importSshConfig(): Promise<SshHostEntry[]>;
   connectServer(profile: ServerProfile): Promise<ServerConnectionResult>;
   disconnectServer(serverId: string): Promise<{ ok: boolean }>;

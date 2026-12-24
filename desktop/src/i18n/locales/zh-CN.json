@@ -665,5 +665,20 @@
   "toast.reviewSubmitted": "已打包发送 {count} 条批注至 {target}",
   "toast.copiedAttachCmd": "已复制连接命令：{cmd}",
   "toast.noServerConnected": "当前未连接到可用服务器",
-  "notify.approvalTitle": "需要审批：{session}"
+  "notify.approvalTitle": "需要审批：{session}",
+
+  "bootstrap.ariaLabel": "本机服务自动启动状态",
+  "bootstrap.title": "正在准备本机工作台",
+  "bootstrap.phaseChecking": "正在检测本机服务...",
+  "bootstrap.phaseStartingDaemon": "正在启动本机 Daemon...",
+  "bootstrap.phaseStartingSecretary": "正在拉起秘书会话...",
+  "bootstrap.phaseError": "本机服务启动失败",
+  "bootstrap.subtitle": "就绪后将自动连接本机服务并进入秘书会话，无需手动操作。",
+  "bootstrap.stepCheck": "检测本机 Daemon 与环境",
+  "bootstrap.stepDaemon": "启动本机 Daemon 服务",
+  "bootstrap.stepSecretary": "拉起并就绪秘书会话 (secretary)",
+  "bootstrap.errorFallback": "自动拉起本机服务时遇到异常，请检查依赖或配置后重试。",
+  "bootstrap.connectAfterReadyFailed": "本机服务已启动，但桌面端连接失败，请点击重试。",
+  "bootstrap.retry": "重试启动",
+  "bootstrap.openDemo": "进入离线演示"
 }

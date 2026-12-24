@@ -665,5 +665,20 @@
   "toast.reviewSubmitted": "{count} annotation(s) envoyée(s) vers {target}",
   "toast.copiedAttachCmd": "Commande copiée : {cmd}",
   "toast.noServerConnected": "Aucun serveur disponible connecté",
-  "notify.approvalTitle": "Approbation requise : {session}"
+  "notify.approvalTitle": "Approbation requise : {session}",
+
+  "bootstrap.ariaLabel": "État du démarrage automatique local",
+  "bootstrap.title": "Préparation de l'espace local",
+  "bootstrap.phaseChecking": "Vérification des services locaux...",
+  "bootstrap.phaseStartingDaemon": "Démarrage du Daemon local...",
+  "bootstrap.phaseStartingSecretary": "Lancement de la session secrétaire...",
+  "bootstrap.phaseError": "Échec du démarrage des services locaux",
+  "bootstrap.subtitle": "Dès que tout est prêt, l'application se connecte automatiquement à la session secrétaire.",
+  "bootstrap.stepCheck": "Vérifier le Daemon et l'environnement local",
+  "bootstrap.stepDaemon": "Démarrer le service Daemon local",
+  "bootstrap.stepSecretary": "Démarrer la session secrétaire (secretary)",
+  "bootstrap.errorFallback": "Une erreur s'est produite lors du démarrage automatique. Vérifiez les dépendances ou la configuration puis réessayez.",
+  "bootstrap.connectAfterReadyFailed": "Les services locaux ont démarré, mais la connexion a échoué. Veuillez réessayer.",
+  "bootstrap.retry": "Réessayer le démarrage",
+  "bootstrap.openDemo": "Ouvrir la démo hors ligne"
 }

@@ -3524,3 +3524,171 @@ button {
   padding: 5px 12px;
   box-shadow: var(--shadow-popover);
 }
+
+/* ---------- Local Auto-Bootstrap Overlay ---------- */
+
+@keyframes bootstrap-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.bootstrap-overlay .spin {
+  animation: bootstrap-spin 1s linear infinite;
+}
+
+.bootstrap-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  background: var(--bg-canvas);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+
+.bootstrap-card {
+  width: 100%;
+  max-width: 460px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 14px;
+  padding: 22px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  box-shadow: var(--shadow-popover);
+}
+
+.bootstrap-card.is-error {
+  border-color: color-mix(in srgb, var(--red) 45%, var(--border-subtle));
+}
+
+.bootstrap-header {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.bootstrap-badge {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.bootstrap-badge.loading {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.bootstrap-badge.error {
+  background: var(--red-soft);
+  color: var(--red);
+}
+
+.bootstrap-heading-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.bootstrap-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.bootstrap-subtitle {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.bootstrap-steps {
+  list-style: none;
+  margin: 0;
+  padding: 10px 12px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bootstrap-step {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.bootstrap-step.active {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.bootstrap-step.done {
+  color: var(--text-secondary);
+}
+
+.bootstrap-step.error {
+  color: var(--red);
+  font-weight: 500;
+}
+
+.bootstrap-step-icon {
+  flex-shrink: 0;
+}
+
+.bootstrap-step-icon.done {
+  color: var(--green);
+}
+
+.bootstrap-step-icon.active {
+  color: var(--accent);
+}
+
+.bootstrap-step-icon.error {
+  color: var(--red);
+}
+
+.bootstrap-step-icon.pending {
+  color: var(--text-muted);
+  opacity: 0.55;
+}
+
+.bootstrap-detail {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-code);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.45;
+  max-height: 140px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.bootstrap-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-top: 2px;
+}

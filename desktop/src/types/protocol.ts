@@ -4,8 +4,10 @@ import type {
 } from '../../electron/types';
 
 export type {
+  BootstrapPhase,
   ClipboardImageResult,
   DesktopBridge,
+  LocalBootstrapState,
   LocalDaemonInfo,
   NativeNotificationPayload,
   NavigatePayload,

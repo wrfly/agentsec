@@ -665,5 +665,20 @@
   "toast.reviewSubmitted": "Sent {count} review item(s) to {target}",
   "toast.copiedAttachCmd": "Copied attach command: {cmd}",
   "toast.noServerConnected": "No available server connected",
-  "notify.approvalTitle": "Approval needed: {session}"
+  "notify.approvalTitle": "Approval needed: {session}",
+
+  "bootstrap.ariaLabel": "Local service auto-bootstrap status",
+  "bootstrap.title": "Preparing local workbench",
+  "bootstrap.phaseChecking": "Checking local services...",
+  "bootstrap.phaseStartingDaemon": "Starting local Daemon...",
+  "bootstrap.phaseStartingSecretary": "Starting secretary session...",
+  "bootstrap.phaseError": "Failed to start local services",
+  "bootstrap.subtitle": "Once ready, the app will automatically connect and open the secretary session.",
+  "bootstrap.stepCheck": "Check local Daemon & environment",
+  "bootstrap.stepDaemon": "Start local Daemon service",
+  "bootstrap.stepSecretary": "Start and attach secretary session",
+  "bootstrap.errorFallback": "An error occurred while starting local services. Check dependencies or configuration and retry.",
+  "bootstrap.connectAfterReadyFailed": "Local services started, but connecting from the desktop app failed. Please retry.",
+  "bootstrap.retry": "Retry Startup",
+  "bootstrap.openDemo": "Open Offline Demo"
 }

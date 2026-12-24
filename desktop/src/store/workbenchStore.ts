@@ -11,6 +11,7 @@ import type {
   EngineModelCatalog,
   FileContentResponse,
   InsightsResponse,
+  LocalBootstrapState,
   MemoryBriefRequest,
   MemoryBriefResponse,
   MemoryListResponse,
@@ -58,6 +59,8 @@ const clientsRegistry = new Map<string, DaemonClient>();
 const wsUnsubs = new Map<string, () => void>();
 const attachmentPreviewRegistry = new Map<string, string>();
 let optimisticTurnCounter = 0;
+let bootstrapBridgeUnsub: (() => void) | null = null;
+let navigateBridgeUnsub: (() => void) | null = null;
 
 export const OPTIMISTIC_TURN_PREFIX = 'optimistic-user-';
 const OPTIMISTIC_TURN_TTL_MS = 20_000;
@@ -335,9 +338,11 @@ interface WorkbenchState {
   modelsCatalogCache: Record<string, EngineModelCatalog>;
   loadingModels: boolean;
   loadingSession: boolean;
+  localBootstrap: LocalBootstrapState | null;
   toast: ToastMessage | null;
 
   bootstrap: (opts?: { forceDemo?: boolean }) => Promise<void>;
+  retryLocalBootstrap: () => Promise<boolean>;
   enterDemoMode: () => Promise<void>;
   exitDemoMode: () => Promise<boolean>;
   toggleDemoMode: () => Promise<void>;
@@ -480,6 +485,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   modelsCatalogCache: {},
   loadingModels: false,
   loadingSession: false,
+  localBootstrap: null,
   toast: null,
 
   showToast(message, kind = 'info') {
@@ -498,12 +504,14 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   async bootstrap(opts) {
     if (opts?.forceDemo) {
+      set({ localBootstrap: null });
       await get().enterDemoMode();
       return;
     }
 
     const bridge = getDesktopBridge();
-    bridge.onNavigate((payload) => {
+    navigateBridgeUnsub?.();
+    navigateBridgeUnsub = bridge.onNavigate((payload) => {
       if (payload.serverId && payload.sessionName) {
         void get().selectSession(payload.serverId, payload.sessionName, {
           resetBreadcrumbs: true,
@@ -511,46 +519,246 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       }
     });
 
+    if (bridge.isElectron && typeof bridge.onBootstrapStateChange === 'function') {
+      bootstrapBridgeUnsub?.();
+      bootstrapBridgeUnsub = bridge.onBootstrapStateChange((bs) => {
+        set({ localBootstrap: bs });
+      });
+    }
+
     try {
       const saved = await bridge.listServers();
-      const localInfo = await bridge.detectLocalDaemon();
-      const profiles = saved.length > 0
-        ? saved
-        : localInfo.found
-          ? [
-              {
-                id: 'local',
-                name: 'Local Daemon',
-                kind: 'local' as const,
-                url: localInfo.url,
-                token: localInfo.token,
-                color: '#22c55e',
-                autoConnect: true,
-              },
-            ]
-          : [];
 
-      if (profiles.length > 0 && bridge.isElectron) {
-        let anyConnected = false;
-        for (const p of profiles) {
-          if (p.autoConnect !== false) {
+      if (bridge.isElectron) {
+        const hasLocalProfile = saved.some((p) => p.kind === 'local');
+        const wantsLocalAutoConnect =
+          saved.length === 0 ||
+          saved.some((p) => p.kind === 'local' && p.autoConnect !== false);
+
+        let localBoot: LocalBootstrapState | null = null;
+        if (wantsLocalAutoConnect && typeof bridge.bootstrapLocal === 'function') {
+          let initialBoot: LocalBootstrapState | null = null;
+          if (typeof bridge.getBootstrapState === 'function') {
             try {
-              await get().addAndConnectServer(p);
-              anyConnected = true;
+              const cur = await bridge.getBootstrapState();
+              if (
+                cur &&
+                (cur.phase === 'checking' ||
+                  cur.phase === 'starting_daemon' ||
+                  cur.phase === 'starting_secretary')
+              ) {
+                initialBoot = cur;
+              }
             } catch {
-              // Keep going to other profiles
+              // ignore state query error and fall back to checking
             }
           }
+          set({
+            mode: 'live',
+            localBootstrap: initialBoot ?? {
+              phase: 'checking',
+              daemonRunning: false,
+              secretaryRunning: false,
+              daemonUrl: 'http://127.0.0.1:17830',
+              daemonPort: 17830,
+              token: '',
+              updatedAt: Date.now(),
+            },
+          });
+          localBoot = await bridge.bootstrapLocal();
+          set({ localBootstrap: localBoot });
         }
+
+        const localInfo = await bridge.detectLocalDaemon();
+        const freshLocalUrl = localBoot?.daemonUrl || localInfo.url;
+        const freshLocalToken = localBoot?.token || localInfo.token;
+
+        const profiles: ServerProfile[] =
+          saved.length > 0
+            ? saved.map((p) =>
+                p.kind === 'local'
+                  ? {
+                      ...p,
+                      url: freshLocalUrl || p.url,
+                      token: freshLocalToken || p.token,
+                    }
+                  : p,
+              )
+            : localBoot?.phase === 'ready' || localInfo.found
+              ? [
+                  {
+                    id: 'local',
+                    name: 'Local Daemon',
+                    kind: 'local' as const,
+                    url: freshLocalUrl,
+                    token: freshLocalToken,
+                    color: '#22c55e',
+                    autoConnect: true,
+                  },
+                ]
+              : [];
+
+        const connectTargets = profiles.filter((p) => {
+          if (p.autoConnect === false) return false;
+          if (p.kind === 'local' && localBoot && localBoot.phase === 'error') {
+            return false;
+          }
+          return true;
+        });
+
+        let anyConnected = false;
+        let connectedLocalId: string | null = null;
+        for (const p of connectTargets) {
+          try {
+            await get().addAndConnectServer(p);
+            anyConnected = true;
+            if (p.kind === 'local' && !connectedLocalId) {
+              connectedLocalId = p.id;
+            }
+          } catch {
+            // Keep going to other profiles
+          }
+        }
+
         if (anyConnected) {
+          set({ localBootstrap: null });
+          if (connectedLocalId) {
+            const localEntry = get().servers[connectedLocalId];
+            const secSess =
+              localEntry?.state?.sessions.find((s) => s.name === 'secretary')?.name ||
+              localEntry?.state?.sessions[0]?.name ||
+              'secretary';
+            await get().selectSession(connectedLocalId, secSess, {
+              resetBreadcrumbs: true,
+            });
+          }
+          return;
+        }
+
+        // Local bootstrap failed and no other server connected: keep calm recovery panel visible
+        // with error details + Retry button instead of silently dumping into offline Demo Mode.
+        if (localBoot?.phase === 'error') {
+          return;
+        }
+
+        // Local bootstrap reported ready, yet HTTP/state connect failed (e.g. race/token issue)
+        if (localBoot && wantsLocalAutoConnect && (hasLocalProfile || saved.length === 0)) {
+          set({
+            mode: 'live',
+            localBootstrap: {
+              phase: 'error',
+              daemonRunning: Boolean(localBoot?.daemonRunning),
+              secretaryRunning: Boolean(localBoot?.secretaryRunning),
+              daemonUrl: freshLocalUrl,
+              daemonPort: localBoot?.daemonPort || localInfo.port,
+              token: freshLocalToken,
+              error:
+                localBoot?.error ||
+                t('bootstrap.connectAfterReadyFailed'),
+              detail: localBoot?.detail,
+              updatedAt: Date.now(),
+            },
+          });
           return;
         }
       }
-    } catch {
-      // Fall back to demo workbench
+    } catch (err) {
+      if (bridge.isElectron) {
+        const msg = err instanceof Error ? err.message : String(err);
+        set({
+          mode: 'live',
+          localBootstrap: {
+            phase: 'error',
+            daemonRunning: false,
+            secretaryRunning: false,
+            daemonUrl: 'http://127.0.0.1:17830',
+            daemonPort: 17830,
+            token: '',
+            error: msg,
+            updatedAt: Date.now(),
+          },
+        });
+        return;
+      }
     }
 
     await get().enterDemoMode();
+  },
+
+  async retryLocalBootstrap() {
+    const bridge = getDesktopBridge();
+    if (!bridge.isElectron || typeof bridge.bootstrapLocal !== 'function') {
+      return false;
+    }
+
+    set({
+      mode: 'live',
+      localBootstrap: {
+        phase: 'checking',
+        daemonRunning: false,
+        secretaryRunning: false,
+        daemonUrl: get().localBootstrap?.daemonUrl || 'http://127.0.0.1:17830',
+        daemonPort: get().localBootstrap?.daemonPort || 17830,
+        token: '',
+        updatedAt: Date.now(),
+      },
+    });
+
+    try {
+      const bootRes = await bridge.bootstrapLocal();
+      set({ localBootstrap: bootRes });
+      if (bootRes.phase !== 'ready') {
+        return false;
+      }
+
+      const saved = await bridge.listServers();
+      const localInfo = await bridge.detectLocalDaemon();
+      const freshUrl = bootRes.daemonUrl || localInfo.url;
+      const freshToken = bootRes.token || localInfo.token;
+      const existingLocal = saved.find((p) => p.kind === 'local');
+      const localProfile: ServerProfile = existingLocal
+        ? {
+            ...existingLocal,
+            url: freshUrl,
+            token: freshToken,
+          }
+        : {
+            id: 'local',
+            name: 'Local Daemon',
+            kind: 'local',
+            url: freshUrl,
+            token: freshToken,
+            color: '#22c55e',
+            autoConnect: true,
+          };
+
+      await get().addAndConnectServer(localProfile);
+      const localEntry = get().servers[localProfile.id];
+      const secSess =
+        localEntry?.state?.sessions.find((s) => s.name === 'secretary')?.name ||
+        localEntry?.state?.sessions[0]?.name ||
+        'secretary';
+      await get().selectSession(localProfile.id, secSess, {
+        resetBreadcrumbs: true,
+      });
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      set((s) => ({
+        localBootstrap: {
+          phase: 'error',
+          daemonRunning: Boolean(s.localBootstrap?.daemonRunning),
+          secretaryRunning: Boolean(s.localBootstrap?.secretaryRunning),
+          daemonUrl: s.localBootstrap?.daemonUrl || 'http://127.0.0.1:17830',
+          daemonPort: s.localBootstrap?.daemonPort || 17830,
+          token: s.localBootstrap?.token || '',
+          error: msg,
+          detail: s.localBootstrap?.detail,
+          updatedAt: Date.now(),
+        },
+      }));
+      return false;
+    }
   },
 
   async enterDemoMode() {
@@ -595,6 +803,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const firstServerId = serverOrder[0] || 'demo-syd';
     set({
       mode: 'demo',
+      localBootstrap: null,
       servers,
       serverOrder,
       activeServerId: 'all',
@@ -751,6 +960,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
     set({
       mode: 'live',
+      localBootstrap: null,
       servers: nextServers,
       serverOrder: nextOrder,
       activeServerId: targetActiveServerId,
@@ -855,10 +1065,23 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
       set((state) => ({
         mode: 'live',
+        localBootstrap:
+          state.localBootstrap &&
+          (state.localBootstrap.phase === 'error' ||
+            state.localBootstrap.phase === 'ready')
+            ? null
+            : state.localBootstrap,
         servers: {
           ...state.servers,
           [profile.id]: {
-            profile,
+            profile:
+              profile.kind === 'local'
+                ? {
+                    ...profile,
+                    url: conn.localUrl || profile.url,
+                    token: conn.token || profile.token,
+                  }
+                : profile,
             connectionStatus: 'connected',
             localUrl: conn.localUrl,
             wsBaseUrl: conn.wsBaseUrl,
@@ -868,7 +1091,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         },
       }));
 
-      const defaultSess = daemonState.sessions[0]?.name || 'secretary';
+      const defaultSess =
+        daemonState.sessions.find((s) => s.name === 'secretary')?.name ||
+        daemonState.sessions[0]?.name ||
+        'secretary';
       await get().selectSession(profile.id, defaultSess, { resetBreadcrumbs: true });
       void useI18nStore.getState().hydrateFromDaemon(client);
       get().showToast(t('toast.serverConnected', { name: profile.name }), 'success');

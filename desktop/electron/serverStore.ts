@@ -3,15 +3,89 @@ import os from 'node:os';
 import path from 'node:path';
 import type { LocalDaemonInfo, ServerProfile } from './types';
 
+const DEFAULT_LOCAL_HOST = '127.0.0.1';
 const DEFAULT_LOCAL_PORT = 17830;
 
-export function detectLocalDaemon(homeDir = os.homedir()): LocalDaemonInfo {
-  const agentsecHome = process.env.AGENTSEC_HOME || path.join(homeDir, '.agentsec');
+export interface LocalAgentSecConfig {
+  agentsecHome: string;
+  daemonHost: string;
+  daemonPort: number;
+  tmuxSession: string;
+  secretaryAgent: string;
+  hostMode: string;
+}
+
+export function resolveAgentSecHome(
+  homeDir = os.homedir(),
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const raw = env.AGENTSEC_HOME?.trim();
+  return raw ? path.resolve(raw) : path.join(homeDir, '.agentsec');
+}
+
+export function readLocalAgentSecConfig(
+  homeDir = os.homedir(),
+  env: NodeJS.ProcessEnv = process.env,
+): LocalAgentSecConfig {
+  const agentsecHome = resolveAgentSecHome(homeDir, env);
+  const configPath = path.join(agentsecHome, 'config.json');
+
+  let daemonHost = DEFAULT_LOCAL_HOST;
+  let daemonPort = DEFAULT_LOCAL_PORT;
+  let tmuxSession = 'agentsec';
+  let secretaryAgent = 'claude';
+  let hostMode = 'tmux';
+
+  try {
+    if (fs.existsSync(configPath)) {
+      const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+      if (typeof parsed.daemon_host === 'string' && parsed.daemon_host.trim()) {
+        daemonHost = parsed.daemon_host.trim();
+      }
+      if (typeof parsed.daemon_port === 'number' && parsed.daemon_port > 0 && parsed.daemon_port <= 65535) {
+        daemonPort = parsed.daemon_port;
+      } else if (typeof parsed.daemon_port === 'string') {
+        const parsedPort = Number.parseInt(parsed.daemon_port, 10);
+        if (Number.isFinite(parsedPort) && parsedPort > 0 && parsedPort <= 65535) {
+          daemonPort = parsedPort;
+        }
+      }
+      if (typeof parsed.tmux_session === 'string' && parsed.tmux_session.trim()) {
+        tmuxSession = parsed.tmux_session.trim();
+      }
+      if (typeof parsed.secretary_agent === 'string' && parsed.secretary_agent.trim()) {
+        secretaryAgent = parsed.secretary_agent.trim().toLowerCase();
+      }
+      if (typeof parsed.host === 'string' && parsed.host.trim()) {
+        hostMode = parsed.host.trim().toLowerCase();
+      }
+    }
+  } catch {
+    // Ignore malformed config.json
+  }
+
+  return {
+    agentsecHome,
+    daemonHost,
+    daemonPort,
+    tmuxSession,
+    secretaryAgent,
+    hostMode,
+  };
+}
+
+export function detectLocalDaemon(
+  homeDir = os.homedir(),
+  env: NodeJS.ProcessEnv = process.env,
+): LocalDaemonInfo {
+  const cfg = readLocalAgentSecConfig(homeDir, env);
+  const agentsecHome = cfg.agentsecHome;
   const daemonJsonPath = path.join(agentsecHome, 'daemon.json');
   const tokenPath = path.join(agentsecHome, 'daemon.token');
 
-  let port = DEFAULT_LOCAL_PORT;
-  let url = `http://127.0.0.1:${DEFAULT_LOCAL_PORT}`;
+  let host = cfg.daemonHost;
+  let port = cfg.daemonPort;
+  let url = `http://${host}:${port}`;
   let pid: number | undefined;
   let found = false;
 
@@ -23,11 +97,16 @@ export function detectLocalDaemon(homeDir = os.homedir()): LocalDaemonInfo {
         url?: string;
         pid?: number;
       };
-      if (typeof parsed.port === 'number' && parsed.port > 0) {
+      if (typeof parsed.host === 'string' && parsed.host.trim()) {
+        host = parsed.host.trim();
+      }
+      if (typeof parsed.port === 'number' && parsed.port > 0 && parsed.port <= 65535) {
         port = parsed.port;
       }
-      url = parsed.url || `http://${parsed.host || '127.0.0.1'}:${port}`;
-      pid = parsed.pid;
+      url = (typeof parsed.url === 'string' && parsed.url.trim())
+        ? parsed.url.trim().replace(/\/+$/, '')
+        : `http://${host}:${port}`;
+      pid = typeof parsed.pid === 'number' ? parsed.pid : undefined;
       found = true;
     }
   } catch {

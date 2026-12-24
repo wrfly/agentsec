@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
   DesktopBridge,
+  LocalBootstrapState,
   NativeNotificationPayload,
   NavigatePayload,
   ServerProfile,
@@ -14,6 +15,17 @@ const desktopBridge: DesktopBridge = {
   saveServer: (profile: ServerProfile) => ipcRenderer.invoke('servers:save', profile),
   removeServer: (serverId: string) => ipcRenderer.invoke('servers:remove', serverId),
   detectLocalDaemon: () => ipcRenderer.invoke('servers:detectLocal'),
+  bootstrapLocal: () => ipcRenderer.invoke('bootstrap:ensure'),
+  getBootstrapState: () => ipcRenderer.invoke('bootstrap:state'),
+  onBootstrapStateChange: (listener: (state: LocalBootstrapState) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, state: LocalBootstrapState) => {
+      listener(state);
+    };
+    ipcRenderer.on('bootstrap:state-changed', handler);
+    return () => {
+      ipcRenderer.removeListener('bootstrap:state-changed', handler);
+    };
+  },
   importSshConfig: () => ipcRenderer.invoke('servers:importSshConfig'),
   connectServer: (profile: ServerProfile) => ipcRenderer.invoke('servers:connect', profile),
   disconnectServer: (serverId: string) => ipcRenderer.invoke('servers:disconnect', serverId),
