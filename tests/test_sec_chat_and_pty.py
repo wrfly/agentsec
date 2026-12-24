@@ -855,6 +855,47 @@ class TestSecretaryChatAndPtyFixes(unittest.TestCase):
         self.assertEqual(code_err, 400)
         self.assertIn("local", err_body.get("error", "").lower())
 
+    def test_slash_command_security_blocks_control_chars_multiline_injection_and_remote_voice(self) -> None:
+        from core.tmux_control import TmuxControlBridge
+
+        # 1. TmuxControlBridge.send_literal rejects newlines and ASCII control chars
+        bridge = TmuxControlBridge(session="test")
+        for bad in ("/compact\n/clear", "/status\r", "/help\x03", "/plan \x1b[A"):
+            with self.assertRaises(ValueError):
+                bridge.send_literal("%0", bad)
+
+        # 2. Control characters in slash commands via HTTP API return HTTP 400
+        for bad_cmd in ("/compact \x03rm -rf /", "/status \x1b[2J", "/help\x00"):
+            code_bad, resp_bad = _http_json(
+                f"{self.base}/api/sessions/secretary/send",
+                method="POST",
+                token=self.token,
+                body={"text": bad_cmd},
+            )
+            self.assertEqual(code_bad, 400)
+            self.assertIn("control", resp_bad.get("error", "").lower())
+
+        # 3. Multi-line `/compact\nrm -rf /` must NEVER route to unbracketed tmux_slash
+        with mock.patch("core.daemon.shutil.which", return_value=None):
+            code_ml, resp_ml = _http_json(
+                f"{self.base}/api/sessions/secretary/send",
+                method="POST",
+                token=self.token,
+                body={"text": "/compact\nrm -rf /"},
+            )
+        self.assertEqual(code_ml, 200)
+        self.assertNotEqual(resp_ml.get("delivery"), "tmux_slash")
+
+        # 4. `/voice` via `/send` is blocked on remote `--host` sessions regardless of transport
+        code_rv, resp_rv = _http_json(
+            f"{self.base}/api/sessions/rv-al802/send",
+            method="POST",
+            token=self.token,
+            body={"text": "/voice"},
+        )
+        self.assertEqual(code_rv, 400)
+        self.assertIn("local", resp_rv.get("error", "").lower())
+
 
 if __name__ == "__main__":
     unittest.main()

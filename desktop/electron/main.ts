@@ -371,7 +371,10 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     'voice:transcribe',
     async (_event, req: VoiceTranscribeRequest): Promise<VoiceTranscribeResult> => {
-      return transcribeVoiceAudio(voiceConfigStore.loadRaw(), req);
+      return transcribeVoiceAudio(
+        voiceConfigStore.loadRaw(),
+        req || ({} as VoiceTranscribeRequest),
+      );
     },
   );
 

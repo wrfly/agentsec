@@ -436,4 +436,124 @@ describe('Gemini-Style Capsule Composer, Slash Commands, Background Event Filter
       );
     });
   });
+
+  it('stops microphone tracks on global Esc (even when mic button has focus), when voice is disabled mid-recording, and on unmount during pending getUserMedia', async () => {
+    window.desktopBridge = {
+      isElectron: true,
+      platform: 'linux',
+      getAppInfo: vi.fn().mockResolvedValue({ platform: 'linux', version: '0.1.0', electronVersion: '43' }),
+      listServers: vi.fn().mockResolvedValue([]),
+      saveServer: vi.fn().mockResolvedValue([]),
+      removeServer: vi.fn().mockResolvedValue([]),
+      detectLocalDaemon: vi.fn().mockResolvedValue({ found: true, url: 'http://127.0.0.1:17830', port: 17830, token: 't' }),
+      importSshConfig: vi.fn().mockResolvedValue([]),
+      connectServer: vi.fn(),
+      disconnectServer: vi.fn(),
+      readClipboardImage: vi.fn().mockResolvedValue(null),
+      writeClipboardText: vi.fn().mockResolvedValue({ ok: true }),
+      pickFiles: vi.fn().mockResolvedValue([]),
+      showNotification: vi.fn().mockResolvedValue({ ok: true }),
+      openExternal: vi.fn().mockResolvedValue({ ok: true }),
+      onNavigate: vi.fn(() => () => {}),
+      minimizeWindow: vi.fn().mockResolvedValue({ ok: true }),
+      toggleMaximizeWindow: vi.fn().mockResolvedValue({ maximized: false }),
+      closeWindow: vi.fn().mockResolvedValue({ ok: true }),
+      isWindowMaximized: vi.fn().mockResolvedValue(false),
+      onWindowMaximizedChange: vi.fn(() => () => {}),
+      getVoiceSettings: vi.fn().mockResolvedValue({ ...DEFAULT_VOICE_SETTINGS_PUBLIC, enabled: true, mode: 'local' }),
+      saveVoiceSettings: vi.fn(),
+      detectLocalVoice: vi.fn().mockResolvedValue({ available: false, backends: [] }),
+      transcribeVoice: vi.fn().mockResolvedValue({ ok: true, text: 'should not run' }),
+    };
+
+    const stopTrackSpy1 = vi.fn();
+    const stopTrackSpy2 = vi.fn();
+    let pendingResolve: ((stream: MediaStream) => void) | null = null;
+    const getUserMediaSpy = vi
+      .fn()
+      .mockResolvedValueOnce({ getTracks: () => [{ stop: stopTrackSpy1 }] })
+      .mockImplementationOnce(
+        () =>
+          new Promise<MediaStream>((resolve) => {
+            pendingResolve = resolve;
+          }),
+      );
+
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia: getUserMediaSpy },
+    });
+
+    class FakeMediaRecorder {
+      static isTypeSupported = () => true;
+      state: 'inactive' | 'recording' = 'inactive';
+      mimeType = 'audio/webm';
+      ondataavailable: ((ev: BlobEvent) => void) | null = null;
+      onstop: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+
+      start() {
+        this.state = 'recording';
+      }
+
+      stop() {
+        this.state = 'inactive';
+        this.onstop?.();
+      }
+    }
+    globalThis.MediaRecorder = FakeMediaRecorder as unknown as typeof MediaRecorder;
+
+    useWorkbenchStore.setState({
+      voiceSettings: { ...DEFAULT_VOICE_SETTINGS_PUBLIC, enabled: true, mode: 'local' },
+    });
+
+    const { unmount } = render(<ComposerBar sessionName="secretary" />);
+    const micBtn = screen.getByRole('button', { name: '开始语音输入' });
+    micBtn.focus();
+    fireEvent.click(micBtn);
+
+    await screen.findByRole('button', { name: '停止语音输入' });
+
+    // Press Escape on window while focus is NOT inside textarea -> must cancel and release mic track
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => {
+      expect(stopTrackSpy1).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole('button', { name: '开始语音输入' })).toBeInTheDocument();
+    });
+    expect(window.desktopBridge.transcribeVoice).not.toHaveBeenCalled();
+
+    // Unmount while second getUserMedia() is still pending -> late stream must immediately stop tracks
+    fireEvent.click(screen.getByRole('button', { name: '开始语音输入' }));
+    unmount();
+    await act(async () => {
+      pendingResolve?.({ getTracks: () => [{ stop: stopTrackSpy2 }] } as unknown as MediaStream);
+    });
+    expect(stopTrackSpy2).toHaveBeenCalledTimes(1);
+  });
+
+  it('clamps upward ModelPickerPopover max-height and max-width to available viewport space above composer', async () => {
+    const { container } = render(<ComposerBar sessionName="secretary" />);
+    const anchor = container.querySelector('.composer-capsule-anchor') as HTMLElement;
+    vi.spyOn(anchor, 'getBoundingClientRect').mockReturnValue({
+      top: 260,
+      bottom: 310,
+      left: 20,
+      right: 340,
+      width: 320,
+      height: 50,
+      x: 20,
+      y: 260,
+      toJSON: () => ({}),
+    });
+
+    const capsule = screen.getByTestId('composer-capsule');
+    fireEvent.click(within(capsule).getByRole('button', { name: '切换模型' }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('menu', { name: '切换模型菜单' })).toBeInTheDocument();
+      // 260 - 68 = 192px max-height so popover never clips past topbar/viewport
+      expect(anchor.style.getPropertyValue('--composer-popover-max-h')).toBe('192px');
+      expect(anchor.style.getPropertyValue('--composer-popover-max-w')).toBe('320px');
+    });
+  });
 });

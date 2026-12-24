@@ -224,31 +224,38 @@ def _normalize_command_engine(engine: str) -> str:
     return "claude"
 
 
+def _contains_forbidden_control_chars(text: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
+
+
 def _parse_cli_slash_command(text: str, engine: str = "") -> Optional[tuple[str, str, str]]:
-    """If `text` is a recognized CLI slash command (first line starts with `/cmd`),
+    """If `text` is a recognized single-line CLI slash command (starts with `/cmd`),
     return `(base_cmd, args_str, normalized_command_line)`. Otherwise return `None`.
 
-    Rejects file paths like `/home/dev/file.py` (which contain `/` inside the first token)
-    and unrecognized slash prefixes so normal prompts are never misrouted.
+    Rejects file paths like `/home/dev/file.py` (which contain `/` inside the first token),
+    multi-line payloads (which must never bypass bracketed paste), and unrecognized slash
+    prefixes so normal prompts are never misrouted. Raises `ValueError` if a recognized
+    slash command contains forbidden ASCII control characters (e.g. Ctrl-C, ESC, CR, NUL).
     """
-    stripped = str(text or "").strip()
+    raw = str(text or "")
+    stripped = raw.strip()
     if not stripped.startswith("/"):
         return None
-    first_line, *rest_lines = stripped.splitlines()
-    m = _SLASH_CMD_LINE_RE.match(first_line.strip())
-    if not m:
+    # Never route multi-line input through unbracketed `send-keys -l`
+    if "\n" in stripped or "\r" in stripped:
         return None
-    base_cmd = m.group(1).lower()
+    m_cmd = re.match(r"^(/[a-z][a-z0-9_-]*)(?:$|[\s\x00-\x1f\x7f])", stripped, re.I)
+    if not m_cmd:
+        return None
+    base_cmd = m_cmd.group(1).lower()
     if base_cmd not in _KNOWN_SLASH_COMMANDS:
         return None
-    # Multi-line messages with arbitrary body text are only treated as slash commands
-    # when the command accepts freeform arguments (e.g. /plan, /review, /btw, /goal).
-    if rest_lines and base_cmd not in ("/plan", "/review", "/btw", "/goal", "/compact", "/schedule"):
+    if _contains_forbidden_control_chars(stripped):
+        raise ValueError("slash command must not contain control characters")
+    m = _SLASH_CMD_LINE_RE.match(stripped)
+    if not m:
         return None
     args_str = (m.group(2) or "").strip()
-    if rest_lines:
-        extra = "\n".join(rest_lines).strip()
-        args_str = f"{args_str}\n{extra}".strip() if args_str else extra
     full_line = f"{base_cmd} {args_str}".strip() if args_str else base_cmd
     return base_cmd, args_str, full_line
 
@@ -5017,8 +5024,14 @@ class AgentSecDaemon:
         """Deliver a CLI slash command directly to the target session's live TUI pane
         without wrapping in `[agentsec]` text or falling back to `watch_queue`."""
         safe_name = _validate_worker_name(session_name)
+        if not command_line or _contains_forbidden_control_chars(command_line):
+            raise ValueError("slash command must be single-line printable text without control characters")
         meta = self._session_meta(safe_name)
         engine = str(meta.get("engine") or meta.get("agent") or "claude").strip().lower()
+        is_remote_host = bool(str(meta.get("host") or "").strip())
+
+        if base_cmd == "/voice" and is_remote_host:
+            raise ValueError("native /voice is only available on local sessions")
 
         # `/model <arg>` reuses the validated model switching flow directly
         if base_cmd == "/model" and args_str.strip():
@@ -5064,6 +5077,11 @@ class AgentSecDaemon:
         # 1. Live managed PTY session
         sess = self.pty_host.get_session(safe_name)
         if sess is not None and sess.is_alive():
+            pty_screen = sess.capture_screen(lines=80)
+            blocked = _pane_guard(pty_screen)
+            if blocked is not None:
+                blocked["via"] = "pty"
+                return blocked
             sess.send_input(command_line, bracketed_paste=False, submit=submit)
             if base_cmd == "/voice":
                 self._update_voice_tracking_from_slash(safe_name, engine, args_str)

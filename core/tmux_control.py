@@ -968,6 +968,10 @@ class TmuxControlBridge:
         if not tgt:
             raise ValueError("send_literal target must not be empty")
         if text:
+            if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+                raise ValueError(
+                    "send_literal text must be single-line printable text without control characters"
+                )
             self.send_command(
                 f"send-keys -l -t {tmux_quote(tgt)} -- {tmux_quote(text)}",
                 timeout=timeout,

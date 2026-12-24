@@ -215,4 +215,64 @@ describe('Electron VoiceConfigStore & transcribeVoiceAudio', () => {
       '{file}',
     ]);
   });
+
+  it('enforces http/https endpoint protocol whitelist, base64 size cap, safe model/language args, and finally temp cleanup on failure', async () => {
+    const cfgPath = path.join(tmpDir, 'desktop-voice.json');
+    const store = new VoiceConfigStore(cfgPath);
+
+    // Non-http(s) protocols are rejected for both localEndpoint and apiEndpoint
+    const saved = store.save({
+      localEndpoint: 'file:///etc/passwd',
+      apiEndpoint: 'javascript:alert(1)',
+      localModel: '--evil-flag',
+      language: '--inject',
+    });
+    expect(saved.localEndpoint).toBe('');
+    expect(saved.apiEndpoint).toBe('https://api.openai.com/v1/audio/transcriptions');
+    expect(saved.localModel).toBe('small');
+    expect(saved.language).toBe('auto');
+
+    // detectLocalVoiceBackends also ignores unsafe localEndpoint protocols
+    const det = detectLocalVoiceBackends(
+      { ...createDefaultVoiceConfig(), localEndpoint: 'file:///tmp/x' },
+      { whichImpl: () => null },
+    );
+    expect(det.available).toBe(false);
+    expect(det.backends).toEqual([]);
+
+    // Oversized base64 payload (>25 MB) is rejected cleanly before decoding
+    const hugeB64 = 'A'.repeat(35 * 1024 * 1024);
+    const sizeRes = await transcribeVoiceAudio(
+      { ...createDefaultVoiceConfig(), enabled: true, mode: 'local' },
+      { audioBase64: hugeB64, mimeType: 'audio/webm' },
+    );
+    expect(sizeRes.ok).toBe(false);
+    expect(sizeRes.error).toMatch(/25 MB/i);
+
+    // Temp workDir is always cleaned up even when custom command throws
+    let seenTempFile = '';
+    const failCmdRes = await transcribeVoiceAudio(
+      {
+        ...createDefaultVoiceConfig(),
+        enabled: true,
+        mode: 'local',
+        localModel: '--flag-inject',
+        localCommand: 'my-whisper --model {model} -f {file}',
+      },
+      { audioBase64: Buffer.from('audio').toString('base64'), mimeType: 'audio/wav' },
+      {
+        tmpDir,
+        execFileImpl: async (_file, args) => {
+          seenTempFile = args[args.length - 1];
+          expect(args[1]).toBe('small');
+          expect(fs.existsSync(seenTempFile)).toBe(true);
+          throw new Error('simulated crash');
+        },
+      },
+    );
+    expect(failCmdRes.ok).toBe(false);
+    expect(seenTempFile).toBeTruthy();
+    expect(fs.existsSync(seenTempFile)).toBe(false);
+    expect(fs.existsSync(path.dirname(seenTempFile))).toBe(false);
+  });
 });

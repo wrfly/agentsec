@@ -17,7 +17,10 @@ export const DEFAULT_VOICE_API_ENDPOINT =
 export const DEFAULT_VOICE_API_MODEL = 'whisper-1';
 export const DEFAULT_VOICE_LOCAL_MODEL = 'small';
 const MAX_VOICE_AUDIO_BYTES = 25 * 1024 * 1024;
+const MAX_VOICE_AUDIO_BASE64_CHARS = Math.ceil((MAX_VOICE_AUDIO_BYTES * 4) / 3) + 64;
 const TRANSCRIBE_TIMEOUT_MS = 90_000;
+const SAFE_VOICE_LANGUAGE_RE = /^(?:auto|[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})?)$/;
+const SAFE_VOICE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$/;
 
 export interface StoredVoiceConfig {
   enabled: boolean;
@@ -55,6 +58,23 @@ export function maskSecretKey(rawKey: string): string {
 function normalizeMode(raw: unknown): VoiceEngineMode {
   if (raw === 'api' || raw === 'cli' || raw === 'local') return raw;
   return 'local';
+}
+
+function sanitizeVoiceLanguage(raw: unknown, fallback = 'auto'): string {
+  const s = String(raw ?? '').trim();
+  if (!s) return fallback;
+  return SAFE_VOICE_LANGUAGE_RE.test(s) ? s : fallback;
+}
+
+function sanitizeLocalModel(raw: unknown, fallback = DEFAULT_VOICE_LOCAL_MODEL): string {
+  const s = String(raw ?? '').trim();
+  if (!s) return fallback;
+  if (s.startsWith('-') || /[\x00-\x1f\x7f]/.test(s)) return fallback;
+  // Allow either a clean model identifier or an absolute/relative path to a local ggml weights file
+  if (SAFE_VOICE_MODEL_RE.test(s) || path.isAbsolute(s) || s.startsWith('~/')) {
+    return s;
+  }
+  return fallback;
 }
 
 function sanitizeHttpUrl(raw: unknown, fallback = ''): string {
@@ -123,9 +143,9 @@ export class VoiceConfigStore {
       return {
         enabled: Boolean(parsed.enabled),
         mode: normalizeMode(parsed.mode),
-        language: typeof parsed.language === 'string' && parsed.language.trim() ? parsed.language.trim() : defaults.language,
-        localModel: typeof parsed.localModel === 'string' && parsed.localModel.trim() ? parsed.localModel.trim() : defaults.localModel,
-        localEndpoint: typeof parsed.localEndpoint === 'string' ? parsed.localEndpoint.trim() : '',
+        language: sanitizeVoiceLanguage(parsed.language, defaults.language),
+        localModel: sanitizeLocalModel(parsed.localModel, defaults.localModel),
+        localEndpoint: sanitizeHttpUrl(parsed.localEndpoint, ''),
         localCommand: typeof parsed.localCommand === 'string' ? parsed.localCommand.trim() : '',
         apiEndpoint: sanitizeHttpUrl(parsed.apiEndpoint, defaults.apiEndpoint),
         apiModel: typeof parsed.apiModel === 'string' && parsed.apiModel.trim() ? parsed.apiModel.trim() : defaults.apiModel,
@@ -146,16 +166,16 @@ export class VoiceConfigStore {
       enabled: typeof update.enabled === 'boolean' ? update.enabled : current.enabled,
       mode: update.mode !== undefined ? normalizeMode(update.mode) : current.mode,
       language:
-        typeof update.language === 'string' && update.language.trim()
-          ? update.language.trim()
+        typeof update.language === 'string'
+          ? sanitizeVoiceLanguage(update.language, current.language)
           : current.language,
       localModel:
-        typeof update.localModel === 'string' && update.localModel.trim()
-          ? update.localModel.trim()
+        typeof update.localModel === 'string'
+          ? sanitizeLocalModel(update.localModel, current.localModel)
           : current.localModel,
       localEndpoint:
         typeof update.localEndpoint === 'string'
-          ? update.localEndpoint.trim()
+          ? sanitizeHttpUrl(update.localEndpoint, '')
           : current.localEndpoint,
       localCommand:
         typeof update.localCommand === 'string'
@@ -176,20 +196,29 @@ export class VoiceConfigStore {
     const dir = path.dirname(this.filePath);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const tmpPath = `${this.filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-    fs.writeFileSync(tmpPath, `${JSON.stringify(next, null, 2)}\n`, {
-      encoding: 'utf8',
-      mode: 0o600,
-    });
     try {
-      fs.chmodSync(tmpPath, 0o600);
-    } catch {
-      // ignore chmod errors on platforms without POSIX modes
-    }
-    fs.renameSync(tmpPath, this.filePath);
-    try {
-      fs.chmodSync(this.filePath, 0o600);
-    } catch {
-      // ignore chmod errors on platforms without POSIX modes
+      fs.writeFileSync(tmpPath, `${JSON.stringify(next, null, 2)}\n`, {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+      try {
+        fs.chmodSync(tmpPath, 0o600);
+      } catch {
+        // ignore chmod errors on platforms without POSIX modes
+      }
+      fs.renameSync(tmpPath, this.filePath);
+      try {
+        fs.chmodSync(this.filePath, 0o600);
+      } catch {
+        // ignore chmod errors on platforms without POSIX modes
+      }
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore cleanup error
+      }
+      throw err;
     }
     return toPublicVoiceSettings(next);
   }
@@ -373,11 +402,12 @@ export function detectLocalVoiceBackends(
   const which = deps.whichImpl ?? findBinaryOnPath;
   const backends: LocalVoiceDetection['backends'] = [];
 
-  if (cfg.localEndpoint.trim()) {
+  const safeLocalEndpoint = sanitizeHttpUrl(cfg.localEndpoint, '');
+  if (safeLocalEndpoint) {
     backends.push({
       id: 'local_endpoint',
-      label: `Local HTTP (${cfg.localEndpoint.trim()})`,
-      path: cfg.localEndpoint.trim(),
+      label: `Local HTTP (${safeLocalEndpoint})`,
+      path: safeLocalEndpoint,
     });
   }
   if (cfg.localCommand.trim()) {
@@ -471,11 +501,15 @@ export async function transcribeVoiceAudio(
   req: VoiceTranscribeRequest,
   deps: VoiceTranscribeDeps = {},
 ): Promise<VoiceTranscribeResult> {
-  const mode = normalizeMode(req.mode ?? cfg.mode);
-  const language = String(req.language || cfg.language || 'auto').trim() || 'auto';
-  const b64 = String(req.audioBase64 || '').trim();
+  const mode = normalizeMode(req?.mode ?? cfg.mode);
+  const language = sanitizeVoiceLanguage(req?.language || cfg.language, 'auto');
+  const safeLocalModel = sanitizeLocalModel(cfg.localModel, DEFAULT_VOICE_LOCAL_MODEL);
+  const b64 = String(req?.audioBase64 || '').trim();
   if (!b64) {
     return { ok: false, error: 'Empty audio recording.' };
+  }
+  if (b64.length > MAX_VOICE_AUDIO_BASE64_CHARS) {
+    return { ok: false, error: 'Audio recording exceeds the 25 MB limit.' };
   }
 
   const audioBuffer = Buffer.from(b64, 'base64');
@@ -565,11 +599,25 @@ export async function transcribeVoiceAudio(
   const workDir = fs.mkdtempSync(path.join(tmpDir, 'agentsec-voice-'));
   const ext = extensionForMime(mimeType);
   const audioFile = path.join(workDir, `input${ext}`);
-  fs.writeFileSync(audioFile, audioBuffer, { mode: 0o600 });
 
   try {
+    try {
+      fs.chmodSync(workDir, 0o700);
+    } catch {
+      // ignore chmod errors on platforms without POSIX modes
+    }
+    fs.writeFileSync(audioFile, audioBuffer, { mode: 0o600 });
+    try {
+      fs.chmodSync(audioFile, 0o600);
+    } catch {
+      // ignore chmod errors on platforms without POSIX modes
+    }
+
     // 2. User-configured custom local command template
     if (cfg.localCommand.trim()) {
+      if (/\0/.test(cfg.localCommand)) {
+        return { ok: false, error: 'Custom local transcription command contains invalid null bytes.' };
+      }
       const rawTokens = splitCommandTemplate(cfg.localCommand.trim());
       if (rawTokens.length === 0) {
         return { ok: false, error: 'Custom local transcription command is empty.' };
@@ -577,9 +625,9 @@ export async function transcribeVoiceAudio(
       const hasFilePlaceholder = rawTokens.some((tok) => tok.includes('{file}'));
       const resolvedTokens = rawTokens.map((tok) =>
         tok
-          .replace(/\{file\}/g, audioFile)
-          .replace(/\{model\}/g, cfg.localModel || DEFAULT_VOICE_LOCAL_MODEL)
-          .replace(/\{language\}/g, language === 'auto' ? '' : language),
+          .replace(/\{file\}/g, () => audioFile)
+          .replace(/\{model\}/g, () => safeLocalModel)
+          .replace(/\{language\}/g, () => (language === 'auto' ? '' : language)),
       );
       if (!hasFilePlaceholder) {
         resolvedTokens.push(audioFile);
@@ -593,7 +641,7 @@ export async function transcribeVoiceAudio(
     const whisperCli = which('whisper-cli');
     if (whisperCli) {
       const ggmlModel = findCachedGgmlModel(
-        cfg.localModel || DEFAULT_VOICE_LOCAL_MODEL,
+        safeLocalModel,
         homeDir,
         existsSyncImpl,
         readdirSyncImpl,
@@ -628,7 +676,7 @@ export async function transcribeVoiceAudio(
     if (
       whisperBin &&
       hasCachedOpenAiWhisperModel(
-        cfg.localModel || DEFAULT_VOICE_LOCAL_MODEL,
+        safeLocalModel,
         homeDir,
         existsSyncImpl,
         readdirSyncImpl,
@@ -637,7 +685,7 @@ export async function transcribeVoiceAudio(
       const args = [
         audioFile,
         '--model',
-        cfg.localModel || DEFAULT_VOICE_LOCAL_MODEL,
+        safeLocalModel,
         '--output_format',
         'txt',
         '--output_dir',
@@ -666,7 +714,7 @@ export async function transcribeVoiceAudio(
       try {
         const { stdout } = await execFileImpl(
           py3,
-          ['-c', pyScript, cfg.localModel || DEFAULT_VOICE_LOCAL_MODEL, audioFile, language],
+          ['-c', pyScript, safeLocalModel, audioFile, language],
           { timeout: TRANSCRIBE_TIMEOUT_MS },
         );
         return { ok: true, text: stdout.trim(), engine: 'faster-whisper' };
@@ -677,7 +725,7 @@ export async function transcribeVoiceAudio(
 
     return {
       ok: false,
-      error: `No ready local speech model found for "${cfg.localModel || DEFAULT_VOICE_LOCAL_MODEL}".`,
+      error: `No ready local speech model found for "${safeLocalModel}".`,
       hint: 'Install whisper-cli or faster-whisper with a local model, point Local Endpoint to a local Whisper server (e.g. http://127.0.0.1:8000/v1/audio/transcriptions), or switch to Cloud API Key / CLI /voice mode in Settings.',
       engine: 'local',
     };

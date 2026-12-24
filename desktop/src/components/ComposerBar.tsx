@@ -219,12 +219,19 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
   const [cliVoiceBusy, setCliVoiceBusy] = useState(false);
 
   const isComposingRef = useRef(false);
+  const isMountedRef = useRef(true);
+  const startingRecordingRef = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const capsuleAnchorRef = useRef<HTMLDivElement | null>(null);
   const modelWrapRef = useRef<HTMLDivElement | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const discardRecordingRef = useRef(false);
+  const [popoverBounds, setPopoverBounds] = useState<{
+    maxHeight?: number;
+    maxWidth?: number;
+  }>({});
 
   const cacheKey = sessionCacheKey(selectedServerId, sessionName);
   const serverEntry = servers[selectedServerId];
@@ -274,12 +281,16 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
     if (!slashMatch) return [];
     const query = slashMatch.trim();
     if (query === '/') return rawSlashCommands;
-    const byCmd = rawSlashCommands.filter(
-      (item) =>
-        item.command.toLowerCase().startsWith(query) ||
-        item.command.toLowerCase().includes(query),
-    );
-    if (byCmd.length > 0) return byCmd;
+    const prefixHits: SlashCommandItem[] = [];
+    const containsHits: SlashCommandItem[] = [];
+    for (const item of rawSlashCommands) {
+      const cmd = item.command.toLowerCase();
+      if (cmd.startsWith(query)) prefixHits.push(item);
+      else if (cmd.includes(query)) containsHits.push(item);
+    }
+    if (prefixHits.length > 0 || containsHits.length > 0) {
+      return [...prefixHits, ...containsHits];
+    }
     return rawSlashCommands.filter((item) =>
       item.description.toLowerCase().includes(query.slice(1)),
     );
@@ -333,6 +344,32 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
     void fetchEngineModels(selectedServerId, normCatalogEngine);
   }, [modelPickerOpen, selectedServerId, normCatalogEngine, fetchEngineModels]);
 
+  useLayoutEffect(() => {
+    if (!modelPickerOpen && !slashMenuOpen) {
+      setPopoverBounds({});
+      return;
+    }
+    const updateBounds = () => {
+      const anchor = capsuleAnchorRef.current ?? modelWrapRef.current;
+      if (!anchor) return;
+      const rect = anchor.getBoundingClientRect();
+      const next: { maxHeight?: number; maxWidth?: number } = {};
+      if (rect.top > 0) {
+        // Reserve space for the topbar (48px) + safety margin (20px) so upward popovers never clip off-screen
+        next.maxHeight = Math.max(160, Math.min(420, Math.floor(rect.top - 68)));
+      }
+      if (rect.width > 0) {
+        next.maxWidth = Math.max(240, Math.min(368, Math.floor(rect.width)));
+      }
+      setPopoverBounds(next);
+    };
+    updateBounds();
+    window.addEventListener('resize', updateBounds);
+    return () => {
+      window.removeEventListener('resize', updateBounds);
+    };
+  }, [modelPickerOpen, slashMenuOpen]);
+
   const stopMediaTracks = useCallback(() => {
     if (mediaStreamRef.current) {
       for (const track of mediaStreamRef.current.getTracks()) {
@@ -347,7 +384,9 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
   }, []);
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       discardRecordingRef.current = true;
       try {
         if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
@@ -498,7 +537,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
   }, []);
 
   const handleCancelRecording = useCallback(() => {
-    if (!voiceRecording) return;
+    if (!voiceRecording && !startingRecordingRef.current) return;
     discardRecordingRef.current = true;
     try {
       if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
@@ -511,6 +550,38 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
     setVoiceRecording(false);
     showToast(t('composer.voiceCancelled'), 'info');
   }, [voiceRecording, stopMediaTracks, showToast, t]);
+
+  // Global Escape handler while recording (works even when focus is on the Mic button, not textarea)
+  useEffect(() => {
+    if (!voiceRecording) return;
+    const onWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        handleCancelRecording();
+      }
+    };
+    window.addEventListener('keydown', onWindowKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', onWindowKeyDown, true);
+    };
+  }, [voiceRecording, handleCancelRecording]);
+
+  // Always release microphone tracks if voice dictation is turned off or switched to CLI mode mid-recording
+  useEffect(() => {
+    if ((!voiceSettings.enabled || voiceSettings.mode === 'cli') && (voiceRecording || startingRecordingRef.current)) {
+      discardRecordingRef.current = true;
+      try {
+        if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+          mediaRecorderRef.current.stop();
+        }
+      } catch {
+        // ignore
+      }
+      stopMediaTracks();
+      setVoiceRecording(false);
+    }
+  }, [voiceSettings.enabled, voiceSettings.mode, voiceRecording, stopMediaTracks]);
 
   const handleVoiceClick = async () => {
     if (!voiceSettings.enabled) return;
@@ -557,7 +628,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
     }
 
     // Mode 2 & 3: Desktop microphone recording -> Electron main process transcription (`local` | `api`)
-    if (voiceTranscribing) return;
+    if (voiceTranscribing || startingRecordingRef.current) return;
 
     // Stop active recording & transcribe
     if (voiceRecording) {
@@ -595,11 +666,24 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
       return;
     }
 
+    startingRecordingRef.current = true;
+    discardRecordingRef.current = false;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      // Guard against unmount or cancel occurring while awaiting mic permission
+      if (!isMountedRef.current || discardRecordingRef.current) {
+        for (const track of stream.getTracks()) {
+          try {
+            track.stop();
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
+      stopMediaTracks();
       mediaStreamRef.current = stream;
       audioChunksRef.current = [];
-      discardRecordingRef.current = false;
 
       const preferredMime =
         typeof MediaRecorder.isTypeSupported === 'function' &&
@@ -621,14 +705,25 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
         }
       };
 
+      recorder.onerror = () => {
+        audioChunksRef.current = [];
+        stopMediaTracks();
+        if (isMountedRef.current) {
+          setVoiceRecording(false);
+          showToast(t('composer.voiceFailed', { error: 'MediaRecorder error' }), 'error');
+        }
+      };
+
       recorder.onstop = () => {
         const wasDiscarded = discardRecordingRef.current;
         const chunks = audioChunksRef.current.slice();
         audioChunksRef.current = [];
         stopMediaTracks();
-        setVoiceRecording(false);
+        if (isMountedRef.current) {
+          setVoiceRecording(false);
+        }
 
-        if (wasDiscarded || chunks.length === 0) return;
+        if (wasDiscarded || !isMountedRef.current || chunks.length === 0) return;
 
         const mimeType = recorder.mimeType || preferredMime || 'audio/webm';
         const audioBlob = new Blob(chunks, { type: mimeType });
@@ -643,6 +738,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
             }),
           )
           .then((result) => {
+            if (!isMountedRef.current) return;
             if (!result.ok) {
               const detail = result.hint
                 ? `${result.error || ''} ${result.hint}`.trim()
@@ -657,6 +753,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
             }
           })
           .catch((err) => {
+            if (!isMountedRef.current) return;
             showToast(
               t('composer.voiceFailed', {
                 error: err instanceof Error ? err.message : String(err),
@@ -665,7 +762,9 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
             );
           })
           .finally(() => {
-            setVoiceTranscribing(false);
+            if (isMountedRef.current) {
+              setVoiceTranscribing(false);
+            }
           });
       };
 
@@ -673,13 +772,17 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
       setVoiceRecording(true);
     } catch (err) {
       stopMediaTracks();
-      setVoiceRecording(false);
-      showToast(
-        t('composer.voiceFailed', {
-          error: err instanceof Error ? err.message : String(err),
-        }),
-        'error',
-      );
+      if (isMountedRef.current) {
+        setVoiceRecording(false);
+        showToast(
+          t('composer.voiceFailed', {
+            error: err instanceof Error ? err.message : String(err),
+          }),
+          'error',
+        );
+      }
+    } finally {
+      startingRecordingRef.current = false;
     }
   };
 
@@ -792,7 +895,20 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
         </div>
       )}
 
-      <div className="composer-capsule-anchor">
+      <div
+        ref={capsuleAnchorRef}
+        className="composer-capsule-anchor"
+        style={
+          {
+            ...(popoverBounds.maxHeight
+              ? { '--composer-popover-max-h': `${popoverBounds.maxHeight}px` }
+              : {}),
+            ...(popoverBounds.maxWidth
+              ? { '--composer-popover-max-w': `${popoverBounds.maxWidth}px` }
+              : {}),
+          } as React.CSSProperties
+        }
+      >
         {slashMenuOpen && (
           <div
             className="composer-slash-popover"
