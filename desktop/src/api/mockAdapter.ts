@@ -1733,34 +1733,88 @@ export class MockServerAdapter implements DaemonClient {
     };
     this.data.turnsBySession[routedTo] = target;
 
-    const lines = [
-      payload.route_mode === 'via_secretary'
-        ? `### 收到转交批注包（来源：\`${payload.origin_session || payload.target_session}\` → 秘书统筹）`
-        : `### 收到打包批注（共 ${payload.items.length} 处）`,
-    ];
-    if (payload.summary_note) {
-      lines.push(`\n**总体补充意见**：${payload.summary_note}`);
-    }
-    payload.items.forEach((item, idx) => {
-      const loc =
-        item.anchor.file_path ||
-        item.anchor.section_heading ||
-        item.anchor.turn_id ||
-        '引用片段';
-      const lineSuffix =
-        item.anchor.line_start !== undefined
-          ? item.anchor.line_end && item.anchor.line_end !== item.anchor.line_start
-            ? ` L${item.anchor.line_start}-L${item.anchor.line_end}`
-            : ` L${item.anchor.line_start}`
-          : '';
-      const attSuffix =
-        item.attachment_ids && item.attachment_ids.length > 0
-          ? `\n   - 附件：${item.attachment_ids.map((id) => `\`${id}\``).join(', ')}`
-          : '';
+    const reviewId = `rev-${new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')}-${Math.random().toString(16).slice(2, 10)}`;
+    const origin = payload.origin_session || payload.target_session;
+    const lines: string[] = [];
+    if (payload.route_mode === 'via_secretary') {
+      lines.push(`[BatchReview ${reviewId}] 用户批注转交秘书统筹（共 ${payload.items.length} 条）`);
+      lines.push(`- 原会话：\`${origin}\``);
+      const files = Array.from(
+        new Set(payload.items.map((it) => it.anchor.file_path).filter(Boolean)),
+      ) as string[];
+      if (files.length > 0) {
+        lines.push('- 涉及文件：');
+        for (const fp of files) {
+          lines.push(`  - \`${fp}\``);
+        }
+      } else {
+        lines.push('- 涉及文件：（仅会话输出，无独立文件路径）');
+      }
+      lines.push('- 处理要求：请根据下方批注统筹处理，可直接回复、转交原会话或派新 Worker 落地。');
+    } else {
       lines.push(
-        `\n${idx + 1}. **[${loc}${lineSuffix}]** \`${item.anchor.quote.exact.slice(0, 72)}\`\n   - 批注：${item.comment}${attSuffix}`,
+        `[BatchReview ${reviewId}] 划词批注反馈（目标：\`${payload.target_session}\`，共 ${payload.items.length} 条）`,
       );
+    }
+
+    payload.items.forEach((item, idx) => {
+      const parts: string[] = [`\`${item.anchor.source_type}\``];
+      if (item.anchor.file_path) {
+        let loc = `\`${item.anchor.file_path}\``;
+        if (item.anchor.line_start !== undefined) {
+          loc +=
+            item.anchor.line_end && item.anchor.line_end !== item.anchor.line_start
+              ? ` L${item.anchor.line_start}-L${item.anchor.line_end}`
+              : ` L${item.anchor.line_start}`;
+        }
+        parts.push(loc);
+      } else if (item.anchor.turn_id) {
+        let loc = `turn \`${item.anchor.turn_id}\``;
+        if (item.anchor.block_index !== undefined) {
+          loc += ` block #${item.anchor.block_index}`;
+        }
+        parts.push(loc);
+      }
+      if (item.anchor.section_heading) {
+        parts.push(`节「${item.anchor.section_heading}」`);
+      }
+
+      const exact = item.anchor.quote.exact.trim();
+      const comment = item.comment.trim();
+      const attIds = item.attachment_ids ?? [];
+
+      lines.push('');
+      lines.push(`### #${idx + 1} ${parts.join(' · ')}`);
+      if (exact) {
+        lines.push(
+          exact
+            .split('\n')
+            .map((l) => (l ? `> ${l}` : '>'))
+            .join('\n'),
+        );
+        if (comment || attIds.length > 0) {
+          lines.push('');
+        }
+      }
+      if (comment) {
+        lines.push(`**批注/指令**：${comment}`);
+      }
+      if (attIds.length > 0) {
+        if (comment) {
+          lines.push('');
+        }
+        lines.push('**附图/附件**：');
+        for (const id of attIds) {
+          lines.push(`- \`${id}\``);
+        }
+      }
     });
+
+    if (payload.summary_note?.trim()) {
+      lines.push('');
+      lines.push('### 总体补充');
+      lines.push(payload.summary_note.trim());
+    }
 
     const userTurn: Turn = {
       turn_id: `rev-sub-${Date.now()}`,
