@@ -210,6 +210,7 @@
   "stream.lightboxCloseAria": "Close image preview",
   "stream.lightboxClose": "Close (Esc)",
   "stream.askImmediatelyPrompt": "Regarding \"{quote}\", please elaborate:",
+  "stream.thinkingBubble": "Thinking...",
 
   "composer.draftConflictMessage": "Unsent draft detected in target terminal; injection paused to prevent mixing.",
   "composer.draftConflictToast": "Unsent draft found in terminal input; confirm force send if needed",

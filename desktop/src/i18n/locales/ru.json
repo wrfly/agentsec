@@ -210,6 +210,7 @@
   "stream.lightboxCloseAria": "Закрыть просмотр изображения",
   "stream.lightboxClose": "Закрыть (Esc)",
   "stream.askImmediatelyPrompt": "По поводу фрагмента «{quote}», уточните пожалуйста:",
+  "stream.thinkingBubble": "Думаю...",
 
   "composer.draftConflictMessage": "В целевом терминале есть неотправленный черновик; отправка приостановлена.",
   "composer.draftConflictToast": "В терминале найден черновик; подтвердите принудительную отправку при необходимости",
