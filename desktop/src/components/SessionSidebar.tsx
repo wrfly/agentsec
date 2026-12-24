@@ -20,6 +20,7 @@ import {
   getAllVisibleSessions,
   isClosableDoneWorker,
   isSessionNeedsFocus,
+  resolveEffectiveSessionStatus,
   sessionCacheKey,
   useWorkbenchStore,
   type GroupByMode,
@@ -159,10 +160,14 @@ function matchesSidebarQuery(
   item: GroupedItem,
   normalizedQuery: string,
   translate: (key: string) => string,
+  effectiveStatus: SessionStatus,
 ): boolean {
   if (!normalizedQuery) return true;
   const s = item.session;
-  const statusLabel = translate(`status.${s.status}`) || STATUS_LABELS[s.status] || s.status;
+  const statusLabel =
+    translate(`status.${effectiveStatus}`) ||
+    STATUS_LABELS[effectiveStatus] ||
+    effectiveStatus;
   const haystack = [
     s.name,
     s.summary || '',
@@ -174,8 +179,8 @@ function matchesSidebarQuery(
     s.delegated_by || '',
     item.serverName,
     statusLabel,
-    STATUS_LABELS[s.status] || '',
-    s.status,
+    STATUS_LABELS[effectiveStatus] || '',
+    effectiveStatus,
   ]
     .join(' ')
     .toLowerCase();
@@ -270,7 +275,11 @@ export const SessionSidebar: React.FC = () => {
       });
     }
     if (normalizedQuery) {
-      list = list.filter((item) => matchesSidebarQuery(item, normalizedQuery, t));
+      list = list.filter((item) => {
+        const key = sessionCacheKey(item.serverId, item.session.name);
+        const effStatus = resolveEffectiveSessionStatus(item.session, turnsCache[key]);
+        return matchesSidebarQuery(item, normalizedQuery, t, effStatus);
+      });
     }
     return list;
   }, [allFlatSessions, focusOnly, normalizedQuery, turnsCache, servers, t]);
@@ -311,7 +320,8 @@ export const SessionSidebar: React.FC = () => {
           ? `${item.serverName} ▸ --host ${item.session.host}`
           : item.serverName;
       } else {
-        key = item.session.status;
+        const cacheKey = sessionCacheKey(item.serverId, item.session.name);
+        key = resolveEffectiveSessionStatus(item.session, turnsCache[cacheKey]);
       }
       const list = map.get(key) ?? [];
       list.push(item);
@@ -350,7 +360,7 @@ export const SessionSidebar: React.FC = () => {
     const expanded = statusGroups.filter((g) => !g.collapsed);
     const collapsed = statusGroups.filter((g) => g.collapsed);
     return [...expanded, ...collapsed];
-  }, [workerSessions, groupBy, collapsedStatusGroups, hasActiveSearch, t]);
+  }, [workerSessions, groupBy, collapsedStatusGroups, hasActiveSearch, turnsCache, t]);
 
   const expandedGroups = useMemo(
     () => (groupBy === 'status' ? groups.filter((g) => !g.collapsed) : groups),
@@ -414,6 +424,10 @@ export const SessionSidebar: React.FC = () => {
     const parentWorker = getWorkerParentName(item.session);
     const depth = item.depth ?? 0;
     const key = sessionCacheKey(item.serverId, item.session.name);
+    const effectiveStatus = resolveEffectiveSessionStatus(
+      item.session,
+      turnsCache[key],
+    );
     const insp = inspectorCache[key];
     const delegatedChildCount = item.session.children?.length ?? 0;
     const internalSubtaskCount = Math.max(
@@ -454,7 +468,7 @@ export const SessionSidebar: React.FC = () => {
                 aria-hidden="true"
               />
             )}
-            <span className={`status-dot ${item.session.status}`} />
+            <span className={`status-dot ${effectiveStatus}`} />
             <span>{item.session.name}</span>
             {item.session.role === 'secretary' && (
               <span className="tag">{t('sidebar.secretaryTag')}</span>

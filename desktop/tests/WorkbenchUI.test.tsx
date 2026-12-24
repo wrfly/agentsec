@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { App } from '../src/App';
 import { useReviewStore } from '../src/review/reviewStore';
 
@@ -9,7 +9,7 @@ describe('AgentSec Desktop Workbench UI', () => {
     useReviewStore.getState().resetAll();
   });
 
-  it('renders demo workbench, supports Dive into Workers + Esc return, and native permission banner', async () => {
+  it('renders demo workbench, hides steps/sub-workers tree on secretary, supports worker Dive into Workers + Esc return, and native permission banner', async () => {
     render(<App />);
 
     // Wait for Demo Workbench to hydrate
@@ -17,13 +17,15 @@ describe('AgentSec Desktop Workbench UI', () => {
       expect(screen.getByRole('heading', { name: '并行战线总览' })).toBeInTheDocument();
     });
 
-    // Check right-hand Decision Queue and Cost/Quota display
+    // Check right-hand Decision Queue and Cost/Quota display, while steps/sub-worker tree is removed on secretary
     expect(screen.getByText(/决策队列/)).toBeInTheDocument();
     expect(screen.getByText(/今日花费 & agy 额度/)).toBeInTheDocument();
+    expect(screen.queryByTestId('worker-subtasks-inspector')).not.toBeInTheDocument();
+    expect(screen.queryByText('步骤与子 Worker 树')).not.toBeInTheDocument();
 
-    // Dive into worker as-tmux-core from Right Inspector children list
-    const diveBtn = screen.getByRole('button', { name: /as-tmux-core.*等待批准/ });
-    fireEvent.click(diveBtn);
+    // Select worker as-tmux-core from SessionSidebar
+    const sidebar = screen.getByLabelText('项目与会话列表');
+    fireEvent.click(within(sidebar).getByRole('button', { name: /^as-tmux-core\b/ }));
 
     // Permission approval banner appears
     let banner!: HTMLElement;
@@ -39,10 +41,20 @@ describe('AgentSec Desktop Workbench UI', () => {
       expect(screen.queryByRole('alert', { name: '权限审批横幅' })).not.toBeInTheDocument();
     });
 
-    // Press Esc to pop back to secretary breadcrumb
+    // Non-secretary worker RightInspector renders steps & delegated children -> dive into child worker
+    const workerInspector = screen.getByTestId('worker-subtasks-inspector');
+    fireEvent.click(
+      within(workerInspector).getByRole('button', { name: /as-tmux-cc-parser/ }),
+    );
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '返回' })).toBeInTheDocument();
+    });
+
+    // Press Esc to pop back to parent worker breadcrumb
     fireEvent.keyDown(window, { key: 'Escape' });
     await waitFor(() => {
-      expect(screen.getByRole('heading', { name: '并行战线总览' })).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: '返回' })).not.toBeInTheDocument();
+      expect(within(screen.getByTestId('worker-subtasks-inspector')).getByText('as-tmux-core')).toBeInTheDocument();
     });
   });
 

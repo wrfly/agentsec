@@ -128,6 +128,32 @@ function inferRepoName(dir: string): string {
   return leaf.replace(/-wt-[a-zA-Z0-9._-]+$/, '');
 }
 
+function normalizeSessionStatus(session: SessionSummary): SessionSummary {
+  const statusStr = String(session.status || '').trim().toLowerCase();
+  const rawUpper = String(session.raw_state || '').trim().toUpperCase();
+  const hasDialog = Boolean(session.pending_dialog || session.prompt_dialog);
+  const needsUser = Boolean(session.needs_user);
+
+  if (
+    (statusStr === 'waiting' ||
+      (statusStr === 'needs_attention' && rawUpper === 'WAITING')) &&
+    !hasDialog &&
+    !needsUser
+  ) {
+    return {
+      ...session,
+      status: session.discuss ? 'discussing' : 'running',
+    };
+  }
+  if (statusStr === 'waiting' && (hasDialog || needsUser)) {
+    return {
+      ...session,
+      status: hasDialog ? 'waiting_permission' : 'needs_attention',
+    };
+  }
+  return session;
+}
+
 /**
  * Normalize both Daemon v1 `/api/state` and legacy Phase-1 `/api/state` payloads
  * into a single unified `DaemonState` shape.
@@ -137,7 +163,11 @@ export function normalizeDaemonState(
   fallbackServerId: string,
 ): DaemonState {
   if (Array.isArray(raw.sessions) && raw.server && typeof raw.server === 'object') {
-    return raw as unknown as DaemonState;
+    const state = raw as unknown as DaemonState;
+    return {
+      ...state,
+      sessions: state.sessions.map(normalizeSessionStatus),
+    };
   }
 
   const daemon = (raw.daemon as Record<string, unknown> | undefined) ?? {};
@@ -161,13 +191,33 @@ export function normalizeDaemonState(
       const dir = String(w.dir || '');
       const rawState = String(w.state || 'running');
       const stateStr = rawState.toLowerCase();
+      const needsUser = Boolean(w.needs_user);
+      const pendingDialog = Boolean(w.pending_dialog);
       let status: SessionSummary['status'] = 'running';
-      if (w.discuss) status = 'discussing';
-      else if (stateStr === 'waiting_permission') status = 'waiting_permission';
-      else if (stateStr === 'blocked') status = 'blocked';
-      else if (stateStr === 'done') status = 'done';
-      else if (stateStr === 'shelved' || stateStr === 'closed') status = 'shelved';
-      else if (stateStr === 'exited') status = 'exited';
+      if (stateStr === 'shelved' || stateStr === 'closed') status = 'shelved';
+      else if (stateStr === 'exited' || stateStr === 'archived') status = 'exited';
+      else if (stateStr === 'waiting_permission' || pendingDialog) status = 'waiting_permission';
+      else if (
+        needsUser ||
+        stateStr === 'need_decision' ||
+        stateStr === 'api_error' ||
+        stateStr === 'failed' ||
+        stateStr === 'error' ||
+        stateStr === 'stuck' ||
+        stateStr === 'needs_attention'
+      ) {
+        status = 'needs_attention';
+      } else if (stateStr === 'blocked') status = 'blocked';
+      else if (w.discuss) status = 'discussing';
+      else if (
+        stateStr === 'waiting' ||
+        stateStr === 'progress' ||
+        stateStr === 'starting' ||
+        stateStr === 'working' ||
+        stateStr === 'running'
+      ) {
+        status = 'running';
+      } else if (stateStr === 'done') status = 'done';
       else if (!w.alive) status = 'idle';
       return {
         name: String(w.name || 'worker'),
@@ -176,6 +226,8 @@ export function normalizeDaemonState(
         model: String(w.model || ''),
         status,
         raw_state: rawState,
+        ...(needsUser ? { needs_user: true } : {}),
+        ...(pendingDialog ? { pending_dialog: true } : {}),
         dir,
         repo_name: inferRepoName(dir),
         discuss: Boolean(w.discuss),

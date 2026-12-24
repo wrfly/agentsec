@@ -3,6 +3,9 @@ import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { App } from '../src/App';
+import { normalizeDaemonState } from '../src/api/client';
+import { AttentionTriageBar } from '../src/components/AttentionTriageBar';
+import { BottomStatusBar } from '../src/components/BottomStatusBar';
 import {
   REPORT_LIST_OPEN_STORAGE_KEY,
   ReportView,
@@ -16,6 +19,8 @@ import {
 import { useI18nStore } from '../src/i18n';
 import { useReviewStore } from '../src/review/reviewStore';
 import {
+  isSessionNeedsFocus,
+  resolveEffectiveSessionStatus,
   SERVER_ALIASES_STORAGE_KEY,
   useWorkbenchStore,
 } from '../src/store/workbenchStore';
@@ -288,7 +293,7 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
   it('hides Decision Queue, Reminders, Todos, and Cost in RightInspector on non-secretary workers and collapses empty worker inspector cleanly', async () => {
     render(<App />);
 
-    // On secretary window: all 4 global panels are visible
+    // On secretary window: all 4 global panels are visible, and steps/sub-worker tree is removed
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: '并行战线总览' })).toBeInTheDocument();
     });
@@ -296,9 +301,12 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
     expect(screen.getByText('待办事项')).toBeInTheDocument();
     expect(screen.getByRole('region', { name: '定时任务' })).toBeInTheDocument();
     expect(screen.getByText(/今日花费 & agy 额度/)).toBeInTheDocument();
+    expect(screen.queryByTestId('worker-subtasks-inspector')).not.toBeInTheDocument();
+    expect(screen.queryByText('步骤与子 Worker 树')).not.toBeInTheDocument();
 
-    // Switch to worker WITH steps/children (as-tmux-core)
-    fireEvent.click(screen.getByRole('button', { name: /as-tmux-core.*等待批准/ }));
+    // Switch to worker WITH steps/children (as-tmux-core) via sidebar
+    const sidebar = screen.getByLabelText('项目与会话列表');
+    fireEvent.click(within(sidebar).getByRole('button', { name: /^as-tmux-core\b/ }));
     await waitFor(() => {
       expect(useWorkbenchStore.getState().activeSessionName).toBe('as-tmux-core');
     });
@@ -311,11 +319,11 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
 
     // Worker's own steps/children inspector remains visible
     expect(screen.getByLabelText('Worker 检查器')).toBeInTheDocument();
+    expect(screen.getByTestId('worker-subtasks-inspector')).toBeInTheDocument();
     expect(screen.getByText('步骤与子 Worker 树')).toBeInTheDocument();
     expect(screen.getByText(/封装 tmux -CC 控制通道状态机/)).toBeInTheDocument();
 
     // Switch to worker WITHOUT any steps/children/leftovers -> RightInspector collapses cleanly (no empty shell!)
-    const sidebar = screen.getByLabelText('项目与会话列表');
     fireEvent.click(within(sidebar).getByRole('tab', { name: '项目仓库' }));
     fireEvent.click(within(sidebar).getByRole('button', { name: /docs-cleanup/ }));
     await waitFor(() => {
@@ -343,7 +351,7 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
       expect(screen.queryByLabelText('秘书与下钻工作台')).not.toBeInTheDocument();
     });
 
-    // Return to pinned secretary -> all 4 global panels immediately reappear
+    // Return to pinned secretary -> all 4 global panels immediately reappear, while worker tree stays hidden
     const pinned = screen.getByTestId('pinned-secretary-section');
     fireEvent.click(within(pinned).getAllByRole('button', { name: /secretary/ })[0]);
     await waitFor(() => {
@@ -352,6 +360,8 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
       expect(screen.getByText('待办事项')).toBeInTheDocument();
       expect(screen.getByText(/今日花费 & agy 额度/)).toBeInTheDocument();
     });
+    expect(screen.queryByTestId('worker-subtasks-inspector')).not.toBeInTheDocument();
+    expect(screen.queryByText('步骤与子 Worker 树')).not.toBeInTheDocument();
   });
 
   it('supports inline server renaming for Local Daemon and SSH servers with persistence, Esc cancel, default restore, and live sync across UI', async () => {
@@ -740,7 +750,7 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
       mode: 'live',
       activeServerId: 'all',
       selectedServerId: 'srv-ubuntu',
-      activeSessionName: 'secretary',
+      activeSessionName: 'w-AgentLodge',
       serverOrder: ['srv-ubuntu'],
       groupBy: 'server',
       servers: {
@@ -769,9 +779,9 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
         },
       },
       inspectorCache: {
-        'srv-ubuntu::secretary': {
-          session: 'secretary',
-          worker_meta: { name: 'secretary', role: 'secretary', engine: 'agy' },
+        'srv-ubuntu::w-AgentLodge': {
+          session: 'w-AgentLodge',
+          worker_meta: { name: 'w-AgentLodge', role: 'worker', engine: 'agy' },
           steps: [{ title: '校验大小写保留', status: 'done' }],
           subtasks: [
             {
@@ -806,12 +816,12 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
     expect(projectHeadings.some((t) => t.includes('ipad'))).toBe(true);
     expect(projectHeadings.some((t) => /AGENTLODGE|CLAUDESEC|IPAD/.test(t))).toBe(false);
 
-    // 2. RightInspector preserves exact session name case ("secretary") and gives "后台任务" badge nowrap class
+    // 2. RightInspector preserves exact worker session name case ("w-AgentLodge") and gives "后台任务" badge nowrap class
     const { container: inspectorContainer } = render(<RightInspector />);
     const workerSection = within(inspectorContainer).getByTestId('worker-subtasks-inspector');
     const headingEl = workerSection.querySelector('.inspector-heading') as HTMLElement;
-    expect(headingEl.textContent).toContain('secretary');
-    expect(headingEl.textContent).not.toContain('SECRETARY');
+    expect(headingEl.textContent).toContain('w-AgentLodge');
+    expect(headingEl.textContent).not.toContain('W-AGENTLODGE');
     const bgTag = within(workerSection).getByText('后台任务');
     expect(bgTag).toHaveClass('tag', 'subtask-kind-tag');
 
@@ -825,5 +835,156 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
     const subtaskTagRule = themeCss.match(/\.subtask-kind-tag\s*\{[^}]*\}/);
     expect(subtaskTagRule?.[0]).toMatch(/white-space\s*:\s*nowrap/);
     expect(subtaskTagRule?.[0]).toMatch(/flex-shrink\s*:\s*0/);
+  });
+
+  it('classifies normal WAITING workers under Running rather than Needs Attention across sidebar, focus filter, triage bar, status bar, and daemon state normalization', () => {
+    const waitingBgWorker = makeSession({
+      name: 'install-wowtype',
+      status: 'running',
+      raw_state: 'WAITING',
+      summary: '等待后台任务：TMPDIR=$(mktemp -d)',
+    });
+    // Defensive case: older daemon payload sending status='needs_attention' with raw_state='WAITING' and no dialog/needs_user
+    const legacyWaitingWorker = makeSession({
+      name: 'ci-watch-worker',
+      status: 'needs_attention',
+      raw_state: 'WAITING',
+      summary: '等待 CI 完成',
+    });
+    // WAITING worker that genuinely hits a permission dialog MUST stay in attention/triage
+    const waitingWithDialog = makeSession({
+      name: 'waiting-dialog-worker',
+      status: 'waiting_permission',
+      raw_state: 'WAITING',
+      pending_dialog: true,
+      summary: '等待批准写入',
+    });
+    // WAITING worker with explicit needs_user=true MUST stay in needs_attention
+    const waitingNeedsUser = makeSession({
+      name: 'waiting-needs-user',
+      status: 'needs_attention',
+      raw_state: 'WAITING',
+      needs_user: true,
+      summary: '需要用户拍板',
+    });
+    const blockedWorker = makeSession({
+      name: 'blocked-worker',
+      status: 'blocked',
+      raw_state: 'BLOCKED',
+      summary: '缺少生产凭据',
+    });
+
+    expect(resolveEffectiveSessionStatus(waitingBgWorker)).toBe('running');
+    expect(resolveEffectiveSessionStatus(legacyWaitingWorker)).toBe('running');
+    expect(resolveEffectiveSessionStatus(waitingWithDialog)).toBe('waiting_permission');
+    expect(resolveEffectiveSessionStatus(waitingNeedsUser)).toBe('needs_attention');
+    expect(isSessionNeedsFocus(waitingBgWorker)).toBe(false);
+    expect(isSessionNeedsFocus(legacyWaitingWorker)).toBe(false);
+    expect(isSessionNeedsFocus(waitingWithDialog)).toBe(true);
+    expect(isSessionNeedsFocus(waitingNeedsUser)).toBe(true);
+    expect(isSessionNeedsFocus(blockedWorker)).toBe(true);
+
+    // normalizeDaemonState normalizes both v1 and legacy payloads for WAITING
+    const normalizedV1 = normalizeDaemonState(
+      {
+        server: { server_id: 'srv-1', hostname: 'box', platform: 'linux', version: 'v1', home: '/tmp' },
+        sessions: [legacyWaitingWorker, waitingNeedsUser],
+        decisions: [],
+        todos: [],
+        reminders: [],
+        updated_at: '2026-12-24T00:00:00Z',
+      },
+      'srv-1',
+    );
+    expect(normalizedV1.sessions[0].status).toBe('running');
+    expect(normalizedV1.sessions[1].status).toBe('needs_attention');
+
+    const normalizedLegacy = normalizeDaemonState(
+      {
+        daemon: { host: 'box', home: '/tmp' },
+        workers: [
+          { name: 'w-wait', state: 'WAITING', alive: false, dir: '/repo' },
+          { name: 'w-fail', state: 'FAILED', alive: false, dir: '/repo' },
+        ],
+      },
+      'srv-1',
+    );
+    const byNameLegacy = Object.fromEntries(normalizedLegacy.sessions.map((s) => [s.name, s]));
+    expect(byNameLegacy['w-wait'].status).toBe('running');
+    expect(byNameLegacy['w-fail'].status).toBe('needs_attention');
+
+    useWorkbenchStore.setState({
+      mode: 'live',
+      activeServerId: 'srv-1',
+      selectedServerId: 'srv-1',
+      activeSessionName: 'secretary',
+      serverOrder: ['srv-1'],
+      groupBy: 'status',
+      focusOnly: false,
+      servers: {
+        'srv-1': {
+          profile: { id: 'srv-1', name: 'syd', kind: 'local' },
+          connectionStatus: 'connected',
+          state: {
+            server: {
+              server_id: 'srv-1',
+              hostname: 'syd-box',
+              platform: 'linux',
+              version: 'v1',
+              home: '/home/dev/.agentsec',
+            },
+            sessions: [
+              makeSession({ name: 'secretary', role: 'secretary', status: 'idle' }),
+              waitingBgWorker,
+              legacyWaitingWorker,
+              waitingNeedsUser,
+              blockedWorker,
+            ],
+            decisions: [],
+            todos: [],
+            reminders: [],
+            updated_at: '2026-12-24T00:00:00Z',
+          },
+        },
+      },
+    });
+
+    const { container } = render(
+      <>
+        <SessionSidebar />
+        <AttentionTriageBar />
+        <BottomStatusBar />
+      </>,
+    );
+
+    // Status grouping: BOTH normal WAITING workers land inside `running` (运行中), NOT `needs_attention` (等你处理)
+    const runningGroup = container.querySelector('[data-status-group="running"]') as HTMLElement;
+    const attentionGroup = container.querySelector('[data-status-group="needs_attention"]') as HTMLElement;
+    const blockedGroup = container.querySelector('[data-status-group="blocked"]') as HTMLElement;
+    expect(runningGroup).toBeTruthy();
+    expect(within(runningGroup).getByText('install-wowtype')).toBeInTheDocument();
+    expect(within(runningGroup).getByText('ci-watch-worker')).toBeInTheDocument();
+    expect(within(attentionGroup).queryByText('install-wowtype')).not.toBeInTheDocument();
+    expect(within(attentionGroup).queryByText('ci-watch-worker')).not.toBeInTheDocument();
+    expect(within(attentionGroup).getByText('waiting-needs-user')).toBeInTheDocument();
+    expect(within(blockedGroup).getByText('blocked-worker')).toBeInTheDocument();
+
+    // BottomStatusBar counts the 2 WAITING workers under 运行中 (2) and only blocked + waitingNeedsUser under 待处理 (2)
+    expect(screen.getByTestId('statusbar-workers-status')).toHaveTextContent('2 运行中');
+    expect(screen.getByTestId('statusbar-attention-status')).toHaveTextContent('2 待处理');
+
+    // AttentionTriageBar shows only blocked-worker, NEVER install-wowtype or ci-watch-worker
+    const triage = screen.getByLabelText('注意力焦点栏');
+    expect(triage).toHaveTextContent('blocked-worker');
+    expect(triage).not.toHaveTextContent('install-wowtype');
+    expect(triage).not.toHaveTextContent('ci-watch-worker');
+
+    // Focus-only filter hides normal WAITING workers while keeping blocked & needs_user workers
+    const sidebar = screen.getByLabelText('项目与会话列表');
+    fireEvent.click(within(sidebar).getByRole('button', { name: /仅看需我介入/ }));
+    expect(within(sidebar).queryByText('install-wowtype')).not.toBeInTheDocument();
+    expect(within(sidebar).queryByText('ci-watch-worker')).not.toBeInTheDocument();
+    expect(within(sidebar).getByText('blocked-worker')).toBeInTheDocument();
+    expect(within(sidebar).getByText('waiting-needs-user')).toBeInTheDocument();
   });
 });

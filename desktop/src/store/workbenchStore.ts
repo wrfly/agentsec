@@ -19,6 +19,7 @@ import type {
   ServerProfile,
   ServerRuntimeEntry,
   SessionInspector,
+  SessionStatus,
   SessionSummary,
   SessionTurnsResponse,
   SimRunRequest,
@@ -2397,13 +2398,46 @@ export function getSessionPromptDialog(
   return turnsResp?.tui_state?.prompt_dialog ?? session.prompt_dialog ?? null;
 }
 
+/**
+ * Resolve the effective UI status for a session, ensuring normal `WAITING`
+ * (waiting on a background command / CI / async task) is grouped under `running`
+ * rather than `needs_attention` unless a permission/prompt dialog or explicit
+ * `needs_user` flag is active.
+ */
+export function resolveEffectiveSessionStatus(
+  session: SessionSummary,
+  turnsResp?: SessionTurnsResponse,
+): SessionStatus {
+  const statusStr = String(session.status || '').trim().toLowerCase();
+  const rawUpper = String(session.raw_state || '').trim().toUpperCase();
+  const hasDialog = Boolean(
+    getSessionPromptDialog(session, turnsResp) ||
+      session.pending_dialog ||
+      turnsResp?.tui_state?.status === 'waiting_permission',
+  );
+  const needsUser = Boolean(session.needs_user);
+
+  if (
+    (statusStr === 'waiting' ||
+      (statusStr === 'needs_attention' && rawUpper === 'WAITING')) &&
+    !hasDialog &&
+    !needsUser
+  ) {
+    return session.discuss ? 'discussing' : 'running';
+  }
+  if (statusStr === 'waiting' && (hasDialog || needsUser)) {
+    return hasDialog ? 'waiting_permission' : 'needs_attention';
+  }
+  return session.status;
+}
+
 export function isSessionBlockedOrPermission(
   session: SessionSummary,
   turnsResp?: SessionTurnsResponse,
 ): boolean {
   if (getSessionPromptDialog(session, turnsResp)) return true;
   if (session.pending_dialog) return true;
-  const status = String(session.status || '').toLowerCase();
+  const status = String(resolveEffectiveSessionStatus(session, turnsResp) || '').toLowerCase();
   const raw = String(session.raw_state || '').toUpperCase();
   if (
     status === 'waiting_permission' ||
@@ -2437,7 +2471,9 @@ export function isSessionNeedsFocus(
   serverState?: DaemonState,
 ): boolean {
   if (isSessionBlockedOrPermission(session, turnsResp)) return true;
-  if (session.status === 'needs_attention') return true;
+  if (resolveEffectiveSessionStatus(session, turnsResp) === 'needs_attention') {
+    return true;
+  }
   if (hasUnresolvedDecisionForWorker(session.name, serverState?.decisions)) {
     return true;
   }
@@ -2504,8 +2540,10 @@ export function isClosableDoneWorker(
       if (!isChild) continue;
       visited.add(other.name);
 
-      const childStatus = String(other.status || '').toLowerCase();
       const childTurns = resolveTurns(other.name);
+      const childStatus = String(
+        resolveEffectiveSessionStatus(other, childTurns) || '',
+      ).toLowerCase();
       if (
         activeStatuses.has(childStatus) ||
         other.discuss ||
