@@ -4101,7 +4101,7 @@ def cmd_silent(args):
     """Signal the agy secretary PostInvocation hook to terminate the current turn with zero text."""
     if not os.environ.get("AGENTSEC_SECRETARY") or os.environ.get("AGENTSEC_WORKER"):
         return
-    conv = os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or ""
+    conv = conv_of({}, secretary=True)
     root_conv = os.environ.get("ANTIGRAVITY_ROOT_CONVERSATION_ID") or ""
     if conv and root_conv and conv != root_conv:
         return
@@ -4319,7 +4319,7 @@ def conv_of(data, *, secretary=False):
             delivered_evs = [ev for ev in all_events(None) if ev.get("status") == "delivered"]
             has_unscoped = any(not str(ev.get("conv") or "") for ev in delivered_evs)
             turn_map = _read_turn_events(None)
-            has_recorded = bool(turn_map.get(recorded)) or any(
+            has_recorded = (recorded in turn_map) or any(
                 str(ev.get("conv") or "") == recorded for ev in delivered_evs
             )
             if has_recorded and not has_unscoped:

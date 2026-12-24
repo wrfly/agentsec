@@ -496,6 +496,40 @@ class AgySilentTurnTests(AgyBase):
         self.assertEqual(self.cs.pending_events()[1], 0)
         self.assertEqual(self.cs._turn_claimed_ids(conv), [id3])
 
+    def test_silent_terminate_and_trailing_stop_clean_empty_turn_when_conv_id_omitted(self):
+        """When neither env nor hook payload carries conversationId, cmd_silent, PostInvocation,
+        and trailing Stop must all consistently fall back to recorded session_id — including
+        clearing the empty-turn sentinel `{recorded: []}` left by keep_empty_turn=True."""
+        self.cs._watcher_armed_for = lambda who, conv="": True
+        self.cs._wait_watcher_armed = lambda conv, timeout=0.3: True
+        self.cs.agy_user_turn = lambda data, st: (False, {})
+        self.cs.ensure_reminder_checker = lambda: None
+        conv = "sec-fallback-silent"
+        self.cs.update_agy_secretary_state(session_id=conv, status="idle")
+        os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+        os.environ.pop("ANTIGRAVITY_ROOT_CONVERSATION_ID", None)
+
+        id1 = int(self.cs.record_event("[agentsec] 用户从桌面端发来的消息：\n无conv测试", kind="message"))
+        ev1 = self.cs.read_event(self.cs.events_root(None) / f"{id1:06d}.json")
+        self.cs.take_event(ev1, who=None, conv=conv, via="watch", flushed=True, turn_claimed=False)
+
+        self._run_hook(self.cs.hook_agy_secretary_prompt, {
+            "invocationNum": 0,
+            "initialNumSteps": 10,
+            "lastUserInput": "",
+        })
+        self.assertEqual(self.cs._turn_claimed_ids(conv), [id1])
+
+        self.cs.cmd_silent(SimpleNamespace())
+        res = self._run_hook(self.cs.hook_agy_secretary_post_invocation, {})
+        self.assertEqual(res, {"terminationBehavior": "terminate"})
+        self.assertEqual(self.cs.read_event(self.cs.events_root(None) / f"{id1:06d}.json").get("status"), "acked")
+        self.assertIn(conv, self.cs._read_turn_events(None))
+
+        # Trailing Stop with no conversationId must still resolve `conv` via `{conv: []}` and pop it cleanly
+        self._run_hook(self.cs.hook_agy_secretary_stop, {"terminationReason": "COMPLETED"})
+        self.assertNotIn(conv, self.cs._read_turn_events(None))
+
 
 class StuckOnDialogAndNoWaitTests(AgyBase):
     def test_stuck_on_dialog_early_returns_when_agy_screen_up_and_skips_remote_list_panes(self):

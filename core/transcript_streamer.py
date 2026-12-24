@@ -100,8 +100,9 @@ _AGY_CONV_ID_RE = re.compile(
 _AGY_INTERNAL_WATCH_RE = re.compile(
     r"^\s*(?:cd\s+(?:'[^']+'|\"[^\"]+\"|[^\s&;|()<>`]+)\s*&&\s*)?"
     r"(?:(?:nohup|env|exec)\s+)*(?:(?:-u\s+[A-Za-z_][A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*=\S+)\s+)*"
+    r"(?:['\"]?(?:[^\s'\"&;|()]*/)?python3?(?:\.\d+)?['\"]?\s+)?"
     r"['\"]?(?:[^\s'\"&;|()]*/)?(?:agentsec|claudesec)['\"]?\s+watch"
-    r"(?:\s+[^\s&;|()<>`]+)*\s*(?:(?:[0-9]*>>?|<)\s*[^\s&;|()<>`]+\s*)*&?\s*$"
+    r"(?:\s+[^\s&;|()<>`]+)*\s*(?:(?:[0-9]*>>?|&>>?|<)\s*(?:&[0-9]+|[^\s&;|()<>`]+)\s*)*&?\s*$"
 )
 _AGY_WATCH_OUTPUT_RE = re.compile(
     r"(?:\[agentsec(?:\s+通知|\s+提醒)?\]|agentsec-shim:\s*empty response|已有一个\s*watch\s*在运行|another\s+watch\s+is\s+already)",
@@ -113,7 +114,7 @@ _CODEX_BG_SESSION_RE = re.compile(
     re.I,
 )
 _CODEX_BG_EXIT_RE = re.compile(
-    r"Process\s+exited\s+with\s+code\s+(\d+)",
+    r"Process\s+exited\s+with\s+code\s+(-?\d+)",
     re.I,
 )
 _CLAUDE_TASK_NOTIF_ID_RE = re.compile(r"<task-id>([^<]+)</task-id>")
@@ -1454,11 +1455,12 @@ class TranscriptStreamer:
             if model_disp:
                 state.live_model_display = model_disp
 
-            # Reset any unpromoted background wakeup turn
+            # Reset any unpromoted background wakeup turn and stale pending tool calls
             state.agy_bg_pending_turn = None
             state.agy_bg_promoted = False
             state.agy_round_kind = "user"
             state.agy_user_round_done = False
+            state.agy_pending_tool_calls = []
 
             if not text:
                 return
@@ -1893,7 +1895,8 @@ class TranscriptStreamer:
             out_text = _extract_text_from_content(out_raw)
 
             # Correlate GENERIC output to its PLANNER_RESPONSE tool call:
-            # explicit tool_call_id if present, else positional FIFO match (real agy transcripts).
+            # explicit tool_call_id if present, else exact Task Description match for background
+            # commands when out-of-order/skipped, else positional FIFO (real agy transcripts).
             matched_tc: Optional[dict[str, Any]] = None
             if call_id:
                 for i, ptc in enumerate(state.agy_pending_tool_calls):
@@ -1901,7 +1904,17 @@ class TranscriptStreamer:
                         matched_tc = state.agy_pending_tool_calls.pop(i)
                         break
             elif state.agy_pending_tool_calls:
-                matched_tc = state.agy_pending_tool_calls.pop(0)
+                desc_probe = _AGY_TASK_DESC_RE.search(out_text) if _AGY_BG_TASK_ID_RE.match(out_text) else None
+                probe_desc = desc_probe.group(1).strip() if desc_probe else ""
+                if probe_desc:
+                    head = state.agy_pending_tool_calls[0]
+                    if head["name"] not in _AGY_BG_CAPABLE_TOOLS or head.get("cmd_line") != probe_desc:
+                        for i, ptc in enumerate(state.agy_pending_tool_calls):
+                            if ptc["name"] in _AGY_BG_CAPABLE_TOOLS and ptc.get("cmd_line") == probe_desc:
+                                matched_tc = state.agy_pending_tool_calls.pop(i)
+                                break
+                if matched_tc is None:
+                    matched_tc = state.agy_pending_tool_calls.pop(0)
             eff_call_id = call_id or (matched_tc["id"] if matched_tc else "")
             matched_tool_name = matched_tc["name"] if matched_tc else ""
 
@@ -2516,7 +2529,8 @@ class TranscriptStreamer:
                         oldest = next(iter(state.codex_pending_cmds))
                         state.codex_pending_cmds.pop(oldest, None)
                 elif tname.lower() == "write_stdin":
-                    sid_val = str(parsed_args.get("session_id") or "").strip()
+                    raw_sid = parsed_args.get("session_id")
+                    sid_val = "" if raw_sid is None else str(raw_sid).strip()
                     if sid_val:
                         state.codex_pending_cmds[call_id] = ("__write_stdin__", sid_val)
                         if len(state.codex_pending_cmds) > 100:

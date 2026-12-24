@@ -2068,6 +2068,96 @@ class TestMultiEngineStepsAndSubtasks(unittest.TestCase):
         self.assertEqual(res["live_subtasks"][0]["kind"], "background_task")
         self.assertEqual(res["live_subtasks"][0]["status"], "done")
 
+    def test_agy_watch_fd_redirections_python_wrapper_out_of_order_and_delta_polling(self):
+        conv = "agy-edge-cases-conv"
+        tpath = self.root / "agy" / "brain" / conv / ".system_generated" / "logs" / "transcript.jsonl"
+        # Poll 1: PLANNER_RESPONSE written before GENERICs (tests incremental delta persistence)
+        _write_jsonl(tpath, [
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-24T07:00:00Z",
+                "tool_calls": [
+                    {
+                        "name": "read_file",
+                        "args": {"Path": '"/tmp/skipped.txt"'},
+                    },
+                    {
+                        "name": "run_command",
+                        "args": {
+                            "CommandLine": '"nohup /home/dev/.agentsec-remote/bin/agentsec watch >/dev/null 2>&1 &"',
+                            "toolSummary": '"Watch with fd redirect"',
+                        },
+                    },
+                    {
+                        "name": "run_command",
+                        "args": {
+                            "CommandLine": '"python3 /home/dev/.agentsec-remote/bin/agentsec watch"',
+                            "toolSummary": '"Python-wrapped watch"',
+                        },
+                    },
+                    {
+                        "name": "run_command",
+                        "args": {
+                            "CommandLine": '"npm run build > /tmp/build.log 2>&1"',
+                            "toolSummary": '"Build desktop bundle"',
+                        },
+                    },
+                ],
+            },
+        ])
+        res1 = self.streamer.read_delta_turns("agy", conv)
+        self.assertEqual(res1["live_subtasks"], [])
+
+        # Poll 2: read_file GENERIC is skipped/missing, and remaining bg GENERICs arrive incrementally
+        with open(tpath, "a", encoding="utf-8") as fh:
+            for item in [
+                {
+                    "step_index": 2,
+                    "type": "GENERIC",
+                    "status": "RUNNING",
+                    "created_at": "2026-12-24T07:00:01Z",
+                    "content": (
+                        "Created At: 2026-12-24T07:00:01Z\n"
+                        f"Tool is running as a background task with task id: {conv}/task-2\n"
+                        "Task Description: nohup /home/dev/.agentsec-remote/bin/agentsec watch >/dev/null 2>&1 &\n"
+                        f"Task logs are available at: file:///tmp/{conv}/task-2.log"
+                    ),
+                },
+                {
+                    "step_index": 3,
+                    "type": "GENERIC",
+                    "status": "RUNNING",
+                    "created_at": "2026-12-24T07:00:01Z",
+                    "content": (
+                        "Created At: 2026-12-24T07:00:01Z\n"
+                        f"Tool is running as a background task with task id: {conv}/task-3\n"
+                        "Task Description: python3 /home/dev/.agentsec-remote/bin/agentsec watch\n"
+                        f"Task logs are available at: file:///tmp/{conv}/task-3.log"
+                    ),
+                },
+                {
+                    "step_index": 4,
+                    "type": "GENERIC",
+                    "status": "RUNNING",
+                    "created_at": "2026-12-24T07:00:01Z",
+                    "content": (
+                        "Created At: 2026-12-24T07:00:01Z\n"
+                        f"Tool is running as a background task with task id: {conv}/task-4\n"
+                        "Task Description: npm run build > /tmp/build.log 2>&1\n"
+                        f"Task logs are available at: file:///tmp/{conv}/task-4.log"
+                    ),
+                },
+            ]:
+                fh.write(json.dumps(item, ensure_ascii=False) + "\n")
+
+        res2 = self.streamer.read_delta_turns("agy", conv)
+        self.assertEqual(len(res2["live_subtasks"]), 1)
+        self.assertEqual(res2["live_subtasks"][0]["id"], f"{conv}/task-4")
+        self.assertEqual(res2["live_subtasks"][0]["title"], "Build desktop bundle")
+        self.assertEqual(res2["live_subtasks"][0]["status"], "running")
+
 
 if __name__ == "__main__":
     unittest.main()

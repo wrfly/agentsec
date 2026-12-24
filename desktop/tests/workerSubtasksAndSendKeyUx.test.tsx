@@ -385,7 +385,7 @@ describe('Configurable Send Shortcut (Default Enter + IME Guard) & Worker Sub-Ta
       sendMessage: sendSpy,
     });
 
-    const { container, unmount } = render(<ComposerBar sessionName="secretary" />);
+    const { container, rerender, unmount } = render(<ComposerBar sessionName="secretary" />);
     const row = container.querySelector('.composer-row') as HTMLElement;
     const attachBtn = screen.getByRole('button', { name: '添加附件' });
     const textarea = screen.getByPlaceholderText(/发消息给 secretary/) as HTMLTextAreaElement;
@@ -396,35 +396,50 @@ describe('Configurable Send Shortcut (Default Enter + IME Guard) & Worker Sub-Ta
     expect(textarea).toHaveClass('composer-textarea');
     expect(sendBtn).toHaveClass('composer-send-btn');
 
-    // Initial single-line height is strictly 38px (matching both 38px side buttons)
+    // Initial single-line height is strictly 38px (matching both 38px side buttons) with hidden overflow
     expect(textarea.style.height).toBe('38px');
+    expect(textarea.style.overflowY).toBe('hidden');
 
     // Simulate multiline content (e.g. 3 lines -> scrollHeight 76 + 2px border = 78px)
+    let mockScrollHeight = 76;
+    let mockClientWidth = 600;
     Object.defineProperty(textarea, 'scrollHeight', {
       configurable: true,
-      get: () => 76,
+      get: () => mockScrollHeight,
+    });
+    Object.defineProperty(textarea, 'clientWidth', {
+      configurable: true,
+      get: () => mockClientWidth,
     });
     fireEvent.change(textarea, { target: { value: 'line 1\nline 2\nline 3' } });
     expect(textarea.style.height).toBe('78px');
+    expect(textarea.style.overflowY).toBe('hidden');
 
-    // Oversized content is clamped at max-height 120px
-    Object.defineProperty(textarea, 'scrollHeight', {
-      configurable: true,
-      get: () => 260,
-    });
+    // Window resize narrows container causing text to wrap taller without text changing
+    mockClientWidth = 320;
+    mockScrollHeight = 96;
+    fireEvent(window, new Event('resize'));
+    expect(textarea.style.height).toBe('98px');
+
+    // Oversized content is clamped at max-height 120px and enables vertical scrolling
+    mockScrollHeight = 260;
     fireEvent.change(textarea, { target: { value: 'a\nb\nc\nd\ne\nf\ng\nh' } });
     expect(textarea.style.height).toBe('120px');
+    expect(textarea.style.overflowY).toBe('auto');
 
     // Clearing after send resets height back to 38px
-    Object.defineProperty(textarea, 'scrollHeight', {
-      configurable: true,
-      get: () => 36,
-    });
+    mockScrollHeight = 36;
     fireEvent.keyDown(textarea, { key: 'Enter' });
     await waitFor(() => {
       expect(sendSpy).toHaveBeenCalledTimes(1);
       expect(textarea.style.height).toBe('38px');
+      expect(textarea.style.overflowY).toBe('hidden');
     });
+
+    // Switching session re-syncs height cleanly back to 38px even after manual vertical resize
+    textarea.style.height = '104px';
+    rerender(<ComposerBar sessionName="worker-alpha" />);
+    expect(textarea.style.height).toBe('38px');
 
     // Verify theme.css defines matching 38px heights and bottom-aligned flex row so single-line & multiline stay aligned
     const css = fs.readFileSync(

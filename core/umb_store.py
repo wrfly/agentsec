@@ -245,37 +245,57 @@ class UmbSqliteStore:
                     ).fetchone()
                 if dup is not None:
                     if legacy_file_id is not None and dup["legacy_file_id"] is None:
-                        conn.execute(
-                            "UPDATE events SET legacy_file_id = ? WHERE id = ?",
-                            (int(legacy_file_id), int(dup["id"])),
-                        )
-                        conn.commit()
+                        try:
+                            conn.execute(
+                                "UPDATE events SET legacy_file_id = ? WHERE id = ?",
+                                (int(legacy_file_id), int(dup["id"])),
+                            )
+                            conn.commit()
+                        except sqlite3.IntegrityError:
+                            conn.rollback()
+                            by_legacy = conn.execute(
+                                "SELECT * FROM events WHERE target = ? AND legacy_file_id = ? LIMIT 1",
+                                (target, int(legacy_file_id)),
+                            ).fetchone()
+                            if by_legacy is not None:
+                                return self._row_to_envelope(by_legacy)
                         dup = conn.execute("SELECT * FROM events WHERE id = ?", (int(dup["id"]),)).fetchone()
                     return self._row_to_envelope(dup)
 
-                cur = conn.execute(
-                    """
-                    INSERT INTO events (
-                        target, source, kind, subtype, priority, wake_policy, fp,
-                        status, summary, text, payload_ref, conv_id, retry_count,
-                        created_at, legacy_file_id, meta_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'new', '', ?, NULL, ?, 0, ?, ?, ?)
-                    """,
-                    (
-                        target,
-                        source,
-                        kind,
-                        subtype,
-                        priority,
-                        wake_policy,
-                        fp,
-                        str(text),
-                        conv_id,
-                        created_at,
-                        int(legacy_file_id) if legacy_file_id is not None else None,
-                        meta_json,
-                    ),
-                )
+                try:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO events (
+                            target, source, kind, subtype, priority, wake_policy, fp,
+                            status, summary, text, payload_ref, conv_id, retry_count,
+                            created_at, legacy_file_id, meta_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'new', '', ?, NULL, ?, 0, ?, ?, ?)
+                        """,
+                        (
+                            target,
+                            source,
+                            kind,
+                            subtype,
+                            priority,
+                            wake_policy,
+                            fp,
+                            str(text),
+                            conv_id,
+                            created_at,
+                            int(legacy_file_id) if legacy_file_id is not None else None,
+                            meta_json,
+                        ),
+                    )
+                except sqlite3.IntegrityError:
+                    conn.rollback()
+                    if legacy_file_id is not None:
+                        by_legacy = conn.execute(
+                            "SELECT * FROM events WHERE target = ? AND legacy_file_id = ? LIMIT 1",
+                            (target, int(legacy_file_id)),
+                        ).fetchone()
+                        if by_legacy is not None:
+                            return self._row_to_envelope(by_legacy)
+                    raise
                 ev_id = int(cur.lastrowid)
                 inline_text, payload_ref, summary = offload_large_payload(
                     str(text),

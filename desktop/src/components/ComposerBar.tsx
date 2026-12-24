@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { AlertTriangle, ImagePlus, Paperclip, Send, X } from 'lucide-react';
 import { getDesktopBridge } from '../api/bridge';
 import { DaemonHttpError } from '../api/client';
@@ -31,11 +31,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
   const isComposingRef = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
-  useEffect(() => {
-    setDraftConflict(false);
-  }, [sessionName]);
-
-  useEffect(() => {
+  const syncTextareaHeight = useCallback(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = '0px';
@@ -46,7 +42,41 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
     const rawHeight = el.scrollHeight > 0 ? el.scrollHeight + borderY : 38;
     const nextHeight = Math.min(120, Math.max(38, Math.ceil(rawHeight)));
     el.style.height = `${nextHeight}px`;
-  }, [text]);
+    el.style.overflowY = rawHeight > 120 ? 'auto' : 'hidden';
+  }, []);
+
+  useEffect(() => {
+    setDraftConflict(false);
+  }, [sessionName]);
+
+  useLayoutEffect(() => {
+    syncTextareaHeight();
+  }, [text, sessionName, syncTextareaHeight]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    let lastWidth = el.clientWidth;
+    const handleResize = () => {
+      const nextWidth = el.clientWidth;
+      if (nextWidth !== lastWidth) {
+        lastWidth = nextWidth;
+        syncTextareaHeight();
+      }
+    };
+    window.addEventListener('resize', handleResize);
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(() => {
+        handleResize();
+      });
+      observer.observe(el);
+    }
+    return () => {
+      window.removeEventListener('resize', handleResize);
+      observer?.disconnect();
+    };
+  }, [syncTextareaHeight]);
 
   const handleSend = async (force = false) => {
     if (sending || (!text.trim() && attachments.length === 0)) return;
