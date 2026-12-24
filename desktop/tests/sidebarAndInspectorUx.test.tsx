@@ -986,5 +986,60 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
     expect(within(sidebar).queryByText('ci-watch-worker')).not.toBeInTheDocument();
     expect(within(sidebar).getByText('blocked-worker')).toBeInTheDocument();
     expect(within(sidebar).getByText('waiting-needs-user')).toBeInTheDocument();
+
+    // WAITING worker reported as running that later hits a live turnsResp permission dialog or needs_user flag
+    const runningWaitingWithDialog = makeSession({
+      name: 'running-waiting-dialog',
+      status: 'running',
+      raw_state: 'WAITING',
+    });
+    const runningWaitingNeedsUser = makeSession({
+      name: 'running-waiting-needs-user',
+      status: 'running',
+      raw_state: 'WAITING',
+      needs_user: true,
+    });
+    expect(
+      resolveEffectiveSessionStatus(runningWaitingWithDialog, {
+        session: 'running-waiting-dialog',
+        engine: 'agy',
+        turns: [],
+        tui_state: { status: 'waiting_permission', prompt_dialog: null },
+      }),
+    ).toBe('waiting_permission');
+    expect(resolveEffectiveSessionStatus(runningWaitingNeedsUser)).toBe('needs_attention');
+    expect(isSessionNeedsFocus(runningWaitingNeedsUser)).toBe(true);
+
+    // WS state.updated event normalizes legacy needs_attention + raw_state=WAITING into running
+    act(() => {
+      useWorkbenchStore.getState().handleWsEvent('srv-1', {
+        type: 'state.updated',
+        payload: {
+          state: {
+            server: {
+              server_id: 'srv-1',
+              hostname: 'syd-box',
+              platform: 'linux',
+              version: 'v1',
+              home: '/home/dev/.agentsec',
+            },
+            sessions: [
+              makeSession({ name: 'secretary', role: 'secretary', status: 'idle' }),
+              legacyWaitingWorker,
+              runningWaitingNeedsUser,
+            ],
+            decisions: [],
+            todos: [],
+            reminders: [],
+            updated_at: '2026-12-24T00:01:00Z',
+          },
+        },
+      });
+    });
+    const updatedSessions = useWorkbenchStore.getState().servers['srv-1']?.state?.sessions ?? [];
+    expect(updatedSessions.find((s) => s.name === 'ci-watch-worker')?.status).toBe('running');
+    expect(
+      updatedSessions.find((s) => s.name === 'running-waiting-needs-user')?.status,
+    ).toBe('needs_attention');
   });
 });

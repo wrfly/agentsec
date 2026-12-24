@@ -1,6 +1,10 @@
 import { create } from 'zustand';
 import { getDesktopBridge } from '../api/bridge';
-import { HttpDaemonClient, type DaemonClient } from '../api/client';
+import {
+  HttpDaemonClient,
+  normalizeSessionStatus,
+  type DaemonClient,
+} from '../api/client';
 import { DEMO_SERVER_PROFILES, MockServerAdapter } from '../api/mockAdapter';
 import { t, useI18nStore } from '../i18n';
 import { useReviewStore } from '../review/reviewStore';
@@ -2122,7 +2126,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const sessionName = event.session || String(payload.session || '');
 
     if (event.type === 'state.updated' && payload.state) {
-      const nextState = payload.state as DaemonState;
+      const rawNextState = payload.state as DaemonState;
+      const nextState: DaemonState = Array.isArray(rawNextState.sessions)
+        ? {
+            ...rawNextState,
+            sessions: rawNextState.sessions.map(normalizeSessionStatus),
+          }
+        : rawNextState;
       set((s) => {
         const entry = s.servers[serverId];
         if (!entry) return s;
@@ -2425,7 +2435,12 @@ export function resolveEffectiveSessionStatus(
   ) {
     return session.discuss ? 'discussing' : 'running';
   }
-  if (statusStr === 'waiting' && (hasDialog || needsUser)) {
+  const isTerminal = statusStr === 'shelved' || statusStr === 'exited';
+  const isAttention =
+    statusStr === 'waiting_permission' ||
+    statusStr === 'needs_attention' ||
+    statusStr === 'blocked';
+  if (!isTerminal && !isAttention && (hasDialog || needsUser)) {
     return hasDialog ? 'waiting_permission' : 'needs_attention';
   }
   return session.status;

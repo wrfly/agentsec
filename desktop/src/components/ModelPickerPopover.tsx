@@ -401,8 +401,9 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
         className="model-picker-custom"
         onSubmit={(e) => {
           e.preventDefault();
-          if (customModelInput.trim()) {
-            onSelectModel(customModelInput);
+          const trimmed = customModelInput.trim();
+          if (trimmed) {
+            onSelectModel(trimmed);
           }
         }}
       >

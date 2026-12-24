@@ -3490,8 +3490,8 @@ button {
   min-width: 0;
 }
 
-.model-picker-popover {
-  width: 356px;
+.chrome-more-popover.model-picker-popover {
+  width: 368px;
   max-width: calc(100vw - 24px);
 }
 
@@ -3546,8 +3546,8 @@ button {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  min-width: 0;
-  flex: 1 1 auto;
+  min-width: 80px;
+  flex: 1 1 112px;
   padding: 2px 2px;
   border: none;
   background: transparent;
@@ -3591,7 +3591,8 @@ button {
   justify-content: flex-end;
   gap: 4px;
   flex-wrap: wrap;
-  flex-shrink: 0;
+  flex: 0 1 auto;
+  min-width: 0;
 }
 
 .model-tier-pill {

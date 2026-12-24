@@ -128,7 +128,7 @@ function inferRepoName(dir: string): string {
   return leaf.replace(/-wt-[a-zA-Z0-9._-]+$/, '');
 }
 
-function normalizeSessionStatus(session: SessionSummary): SessionSummary {
+export function normalizeSessionStatus(session: SessionSummary): SessionSummary {
   const statusStr = String(session.status || '').trim().toLowerCase();
   const rawUpper = String(session.raw_state || '').trim().toUpperCase();
   const hasDialog = Boolean(session.pending_dialog || session.prompt_dialog);
@@ -145,7 +145,12 @@ function normalizeSessionStatus(session: SessionSummary): SessionSummary {
       status: session.discuss ? 'discussing' : 'running',
     };
   }
-  if (statusStr === 'waiting' && (hasDialog || needsUser)) {
+  const isTerminal = statusStr === 'shelved' || statusStr === 'exited';
+  const isAttention =
+    statusStr === 'waiting_permission' ||
+    statusStr === 'needs_attention' ||
+    statusStr === 'blocked';
+  if (!isTerminal && !isAttention && (hasDialog || needsUser)) {
     return {
       ...session,
       status: hasDialog ? 'waiting_permission' : 'needs_attention',
