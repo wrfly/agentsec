@@ -88,6 +88,7 @@ from core.transcript_streamer import (
     format_agy_model_display,
     validate_safe_file_path,
 )
+from core.usage_metrics import UsageMetricsCollector
 from core.tui_projector import TuiStateProjector, extract_clean_body_blocks, strip_ansi
 from core.umb import BLOB_OFFLOAD_BYTES, build_envelope, ring_doorbell
 from core.umb_store import UmbSqliteStore
@@ -1262,10 +1263,17 @@ def _cancel_reminder(home: Path, rem_id: str) -> bool:
         return changed
 
 
-def _read_cost_and_quota(home: Path) -> dict[str, Any]:
-    """Read today's spend, optional daily budget, and cached `agy-quota.json`."""
-    today_usd = 0.0
+def _read_cost_and_quota(
+    home: Path,
+    *,
+    today_usage: Optional[Mapping[str, Any]] = None,
+) -> dict[str, Any]:
+    """Read today's spend, daily tokens & cache hit rate, optional budget, and cached `agy-quota.json`."""
+    file_today_usd: Optional[float] = None
     daily_budget_usd: Optional[float] = None
+    file_tokens_today: Optional[int] = None
+    file_cache_hit_rate: Optional[float] = None
+    file_breakdown: Optional[dict[str, int]] = None
 
     budget = _read_json_file(home / "budget.json", None)
     if isinstance(budget, dict):
@@ -1274,20 +1282,59 @@ def _read_cost_and_quota(home: Path) -> dict[str, Any]:
                 daily_budget_usd = float(budget[k])
                 break
         if isinstance(budget.get("spent_usd"), (int, float)):
-            today_usd = float(budget["spent_usd"])
+            file_today_usd = float(budget["spent_usd"])
 
     for fname in ("cost.json", "spend.json", "usage-today.json"):
         data = _read_json_file(home / fname, None)
         if isinstance(data, dict):
             for k in ("today_usd", "total_usd", "usd"):
                 if isinstance(data.get(k), (int, float)):
-                    today_usd = float(data[k])
+                    file_today_usd = float(data[k])
                     break
             if daily_budget_usd is None and isinstance(data.get("daily_budget_usd"), (int, float)):
                 daily_budget_usd = float(data["daily_budget_usd"])
+            if isinstance(data.get("tokens_today"), (int, float)) and data["tokens_today"] > 0:
+                file_tokens_today = int(data["tokens_today"])
+            if isinstance(data.get("cache_hit_rate"), (int, float)):
+                file_cache_hit_rate = round(max(0.0, min(100.0, float(data["cache_hit_rate"]))), 1)
+            if isinstance(data.get("token_breakdown_today"), dict):
+                file_breakdown = {
+                    k: int(v)
+                    for k, v in data["token_breakdown_today"].items()
+                    if isinstance(v, (int, float))
+                }
             break
 
-    summary: dict[str, Any] = {"today_usd": round(today_usd, 4)}
+    computed_usd = today_usage.get("computed_usd") if isinstance(today_usage, Mapping) else None
+    if file_today_usd is not None:
+        today_usd = file_today_usd
+    elif isinstance(computed_usd, (int, float)):
+        today_usd = float(computed_usd)
+    else:
+        today_usd = 0.0
+
+    tokens_today: Optional[int] = (
+        int(today_usage["tokens_today"])
+        if isinstance(today_usage, Mapping) and isinstance(today_usage.get("tokens_today"), (int, float))
+        else file_tokens_today
+    )
+    cache_hit_rate: Optional[float] = (
+        float(today_usage["cache_hit_rate"])
+        if isinstance(today_usage, Mapping) and isinstance(today_usage.get("cache_hit_rate"), (int, float))
+        else file_cache_hit_rate
+    )
+    token_breakdown_today: Optional[dict[str, int]] = (
+        dict(today_usage["token_breakdown_today"])
+        if isinstance(today_usage, Mapping) and isinstance(today_usage.get("token_breakdown_today"), Mapping)
+        else file_breakdown
+    )
+
+    summary: dict[str, Any] = {
+        "today_usd": round(today_usd, 4),
+        "tokens_today": tokens_today,
+        "cache_hit_rate": cache_hit_rate,
+        "token_breakdown_today": token_breakdown_today,
+    }
     if daily_budget_usd is not None:
         summary["daily_budget_usd"] = round(daily_budget_usd, 4)
 
@@ -1926,6 +1973,7 @@ class AgentSecDaemon:
         self.tmux_bridge: Optional[TmuxControlBridge] = tmux_bridge
         self.memory_engine = memory_engine or MemoryEngine(self.home)
         self.insights_analyzer = insights_analyzer or UserInsightsAnalyzer(self.home)
+        self.usage_metrics = UsageMetricsCollector()
         self.sim_tmux_socket = _validate_sim_socket_name(sim_tmux_socket)
 
         # Draft UI metadata sidecar (preserves route_mode / origin_session alongside ReviewBundleService)
@@ -3234,6 +3282,106 @@ class AgentSecDaemon:
             })
         return result
 
+    def _effective_claude_dirs(self, cfg: Mapping[str, Any]) -> list[Path]:
+        dirs: list[Path] = [self.transcripts.claude_dir]
+        raw_cdir = str(cfg.get("claude_config_dir") or "").strip()
+        if raw_cdir:
+            p = Path(os.path.expanduser(raw_cdir))
+            if p not in dirs:
+                dirs.append(p)
+        return dirs
+
+    @staticmethod
+    def _extract_session_id(meta: Mapping[str, Any]) -> str:
+        return str(
+            meta.get("agy_conv_id")
+            or meta.get("conv_id")
+            or meta.get("conversation_id")
+            or meta.get("claude_session_id")
+            or meta.get("codex_session_id")
+            or meta.get("session")
+            or meta.get("session_id")
+            or ""
+        ).strip()
+
+    def _collect_session_metrics(
+        self,
+        meta: Mapping[str, Any],
+        cfg: Mapping[str, Any],
+        *,
+        model_override: str = "",
+    ) -> dict[str, Any]:
+        engine = str(meta.get("engine") or meta.get("agent") or "claude").strip().lower()
+        sid = self._extract_session_id(meta)
+        raw_tp = str(meta.get("transcript_path") or "").strip()
+        tpath = Path(raw_tp) if raw_tp else None
+        claude_dirs = self._effective_claude_dirs(cfg)
+        codex_dirs: list[Path] = [self.transcripts.codex_dir]
+        if meta.get("codex_dir"):
+            codex_dirs.insert(0, Path(str(meta["codex_dir"])))
+        claude_settings = next(
+            (d / "settings.json" for d in claude_dirs if (d / "settings.json").is_file()),
+            None,
+        )
+        return self.usage_metrics.collect_session_metrics(
+            engine=engine,
+            session_id=sid,
+            model=model_override or str(meta.get("model") or ""),
+            transcript_path=tpath,
+            agy_dir=self.transcripts.agy_dir,
+            claude_dirs=claude_dirs,
+            codex_dirs=codex_dirs,
+            claude_settings_path=claude_settings,
+        )
+
+    def _collect_today_usage(
+        self,
+        cfg: Mapping[str, Any],
+        reg: Mapping[str, Any],
+        sec_meta: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        sources: list[dict[str, Any]] = []
+        sec_sid = self._extract_session_id(sec_meta)
+        sec_tp = str(sec_meta.get("transcript_path") or "").strip()
+        if sec_sid or sec_tp:
+            sources.append({
+                "engine": str(sec_meta.get("engine") or sec_meta.get("agent") or "claude"),
+                "session_id": sec_sid,
+                "transcript_path": sec_tp,
+            })
+        marker_sid = self._read_secretary_session_marker()
+        if marker_sid and marker_sid != sec_sid:
+            sources.append({
+                "engine": str(sec_meta.get("engine") or cfg.get("secretary_agent") or "claude"),
+                "session_id": marker_sid,
+            })
+        reg_workers = reg.get("workers") if isinstance(reg.get("workers"), dict) else {}
+        for meta in reg_workers.values():
+            if not isinstance(meta, dict):
+                continue
+            sid = self._extract_session_id(meta)
+            tp = str(meta.get("transcript_path") or "").strip()
+            if not sid and not tp:
+                continue
+            item: dict[str, Any] = {
+                "engine": str(meta.get("agent") or meta.get("engine") or "claude"),
+                "session_id": sid,
+                "transcript_path": tp,
+            }
+            if meta.get("codex_dir"):
+                item["codex_dir"] = str(meta["codex_dir"])
+            sources.append(item)
+
+        custom_prices = cfg.get("prices") if isinstance(cfg.get("prices"), dict) else None
+        return self.usage_metrics.collect_today_summary(
+            home=self.home,
+            session_sources=sources,
+            agy_dir=self.transcripts.agy_dir,
+            claude_dirs=self._effective_claude_dirs(cfg),
+            codex_dirs=[self.transcripts.codex_dir],
+            custom_prices=custom_prices,
+        )
+
     def list_sessions(self) -> list[dict[str, Any]]:
         """Build unified Daemon v1 `SessionSummary[]` (secretary + active + shelved + PTY)."""
         cfg = self._read_config()
@@ -3267,11 +3415,13 @@ class AgentSecDaemon:
             or bool(self.tmux_bridge and self.tmux_bridge.connected)
             or bool(sec_cli_pane)
         )
+        sec_model = str(sec_snap.get("model") or sec_meta.get("model") or "")
+        sec_metrics = self._collect_session_metrics(sec_meta, cfg, model_override=sec_model)
         sessions.append({
             "name": "secretary",
             "role": "secretary",
             "engine": str(sec_meta.get("engine") or "claude"),
-            "model": str(sec_snap.get("model") or sec_meta.get("model") or ""),
+            "model": sec_model,
             "status": "running" if sec_busy else "idle",
             "dir": str(sec_meta.get("dir") or self.home),
             "repo_name": _infer_repo_name(str(sec_meta.get("dir") or self.home)) or "agentsec",
@@ -3280,6 +3430,7 @@ class AgentSecDaemon:
             "pending_dialog": bool((self._last_tui_states.get("secretary") or {}).get("prompt_dialog")),
             "summary": "Secretary coordinator",
             "ssh_attach_cmd": f"tmux attach -t {tmux_sess}",
+            **sec_metrics,
         })
 
         # 2. Registry workers (active + shelved)
@@ -3307,6 +3458,7 @@ class AgentSecDaemon:
                 if host
                 else f"tmux {sock_prefix}attach -t {eff_sess}:{name}"
             )
+            w_metrics = self._collect_session_metrics(meta, cfg)
             entry: dict[str, Any] = {
                 "name": name,
                 "role": "worker",
@@ -3332,6 +3484,7 @@ class AgentSecDaemon:
                 "last_activity_at": str(meta.get("last_report_at") or meta.get("shelved_at") or meta.get("started_at") or ""),
                 "summary": str(meta.get("last_summary") or meta.get("shelved_note") or meta.get("task") or "")[:200],
                 "ssh_attach_cmd": attach_cmd,
+                **w_metrics,
             }
             sub_counts = self._last_subtask_counts.get(name)
             if sub_counts and sub_counts[0] > 0:
@@ -3369,6 +3522,12 @@ class AgentSecDaemon:
                 "has_pty": True,
                 "pending_dialog": False,
                 "summary": "",
+                "context_pct": None,
+                "context_tokens": None,
+                "context_window": None,
+                "cache_hit_rate": None,
+                "tokens_total": None,
+                "token_breakdown": None,
             })
 
         return sessions
@@ -5459,7 +5618,11 @@ class AgentSecDaemon:
         decisions = self.list_decisions()
         todos = self.list_todos()
         reminders = _read_reminders(self.home)
-        cost = _read_cost_and_quota(self.home)
+        cfg = self._read_config()
+        reg = self._read_registry()
+        sec_meta = self._session_meta("secretary")
+        today_usage = self._collect_today_usage(cfg, reg, sec_meta)
+        cost = _read_cost_and_quota(self.home, today_usage=today_usage)
         sessions = self.list_sessions()
         return {
             # Unified Daemon v1 fields (aligned with desktop/src/types/protocol.ts)
@@ -5471,6 +5634,7 @@ class AgentSecDaemon:
             "todos": todos,
             "reminders": reminders,
             "cost": cost,
+            "cost_today": cost,
             "remote_hosts": srv.get("remote_hosts", []),
             "updated_at": _utc_now_iso(),
             # Phase-1 backwards-compatible fields

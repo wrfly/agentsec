@@ -639,6 +639,46 @@ button {
   text-overflow: ellipsis;
 }
 
+.statusbar-session-metrics {
+  gap: 5px;
+  padding: 0 5px;
+  height: 17px;
+  border-radius: 4px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.statusbar-metric-ctx.ctx-normal {
+  color: var(--text-secondary);
+}
+
+.statusbar-metric-ctx.ctx-warn {
+  color: var(--amber);
+  font-weight: 600;
+}
+
+.statusbar-metric-ctx.ctx-danger {
+  color: var(--red);
+  font-weight: 600;
+}
+
+.statusbar-metric-cache.cache-good,
+.statusbar-today-cache.cache-good {
+  color: var(--green);
+}
+
+.statusbar-metric-cache.cache-warn,
+.statusbar-today-cache.cache-warn {
+  color: var(--amber);
+}
+
+.statusbar-metric-cache.cache-low,
+.statusbar-today-cache.cache-low {
+  color: var(--red);
+}
+
 .statusbar-quota-sep {
   color: var(--text-muted);
   padding-left: 4px;
@@ -1259,6 +1299,82 @@ button {
 
 .tui-capsule.error .tui-dot {
   background: var(--red);
+}
+
+.topbar-session-metrics {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.topbar-metric-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 99px;
+  font-size: 11px;
+  line-height: 1;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.topbar-metric-pill.ctx-warn {
+  border-color: var(--amber);
+  background: var(--amber-soft);
+  color: var(--amber);
+  font-weight: 600;
+}
+
+.topbar-metric-pill.ctx-danger {
+  border-color: var(--red);
+  background: var(--red-soft);
+  color: var(--red);
+  font-weight: 600;
+}
+
+.topbar-metric-pill.cache-good {
+  color: var(--green);
+}
+
+.topbar-metric-pill.cache-warn {
+  color: var(--amber);
+}
+
+.topbar-metric-pill.cache-low {
+  border-color: var(--red);
+  background: var(--red-soft);
+  color: var(--red);
+}
+
+.inspector-cache-value {
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+}
+
+.inspector-cache-pct.cache-good {
+  color: var(--green);
+  font-weight: 600;
+}
+
+.inspector-cache-pct.cache-warn {
+  color: var(--amber);
+  font-weight: 600;
+}
+
+.inspector-cache-pct.cache-low {
+  color: var(--red);
+  font-weight: 600;
+}
+
+.inspector-tokens-sub {
+  color: var(--text-muted);
 }
 
 .view-tabs {

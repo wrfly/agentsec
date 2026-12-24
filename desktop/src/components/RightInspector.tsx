@@ -30,6 +30,12 @@ import {
   useWorkbenchStore,
 } from '../store/workbenchStore';
 import { parseNaturalReminder } from '../utils/naturalReminder';
+import {
+  buildCacheHitTooltip,
+  formatMetricPct,
+  formatTokenCount,
+  getCacheHitSeverity,
+} from '../utils/metrics';
 import { isSafeExternalHttpUrl } from '../utils/url';
 import { SessionMoreMenu } from './SessionMoreMenu';
 import type {
@@ -994,6 +1000,64 @@ export const RightInspector: React.FC = () => {
                   background: 'var(--green)',
                 }}
               />
+            </div>
+          )}
+
+          {((typeof cost.cache_hit_rate === 'number' &&
+            Number.isFinite(cost.cache_hit_rate)) ||
+            (typeof cost.tokens_today === 'number' && cost.tokens_today > 0)) && (
+            <div
+              style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11.5 }}
+              data-testid="inspector-today-cache"
+              title={buildCacheHitTooltip(t, {
+                cache_hit_rate: cost.cache_hit_rate,
+                tokens_total: cost.tokens_today,
+                token_breakdown: cost.token_breakdown_today,
+              })}
+            >
+              <div className="sidebar-title-row">
+                <span>
+                  {typeof cost.cache_hit_rate === 'number'
+                    ? t('inspector.todayCacheHit')
+                    : t('inspector.todayTokensLabel')}
+                </span>
+                <span className="mono inspector-cache-value">
+                  {typeof cost.cache_hit_rate === 'number' && (
+                    <span
+                      className={`inspector-cache-pct cache-${getCacheHitSeverity(
+                        cost.cache_hit_rate,
+                      )}`}
+                      data-testid="inspector-today-cache-pct"
+                    >
+                      {formatMetricPct(cost.cache_hit_rate)}
+                    </span>
+                  )}
+                  {typeof cost.tokens_today === 'number' && cost.tokens_today > 0 && (
+                    <span className="inspector-tokens-sub">
+                      {typeof cost.cache_hit_rate === 'number' ? ' · ' : ''}
+                      {t('metrics.todayTokens', {
+                        total: formatTokenCount(cost.tokens_today),
+                      })}
+                    </span>
+                  )}
+                </span>
+              </div>
+              {typeof cost.cache_hit_rate === 'number' && (
+                <div className="progress-track">
+                  <div
+                    className="progress-fill"
+                    style={{
+                      width: `${Math.max(0, Math.min(100, cost.cache_hit_rate))}%`,
+                      background:
+                        getCacheHitSeverity(cost.cache_hit_rate) === 'good'
+                          ? 'var(--green)'
+                          : getCacheHitSeverity(cost.cache_hit_rate) === 'warn'
+                            ? 'var(--amber)'
+                            : 'var(--red)',
+                    }}
+                  />
+                </div>
+              )}
             </div>
           )}
 

@@ -59,6 +59,13 @@ export interface RemoteHostNode {
   worker_count: number;
 }
 
+export interface TokenBreakdown {
+  input_tokens: number;
+  cache_creation_tokens: number;
+  cache_read_tokens: number;
+  output_tokens: number;
+}
+
 export interface SessionSummary {
   name: string;
   role: 'secretary' | 'worker';
@@ -84,6 +91,12 @@ export interface SessionSummary {
   last_activity_at?: string;
   summary?: string;
   ssh_attach_cmd?: string;
+  context_pct?: number | null;
+  context_tokens?: number | null;
+  context_window?: number | null;
+  cache_hit_rate?: number | null;
+  tokens_total?: number | null;
+  token_breakdown?: TokenBreakdown | null;
 }
 
 export interface DecisionOption {
@@ -135,6 +148,9 @@ export interface CreateReminderRequest {
 export interface CostQuotaSummary {
   today_usd: number;
   daily_budget_usd?: number;
+  tokens_today?: number | null;
+  cache_hit_rate?: number | null;
+  token_breakdown_today?: TokenBreakdown | null;
   agy_5h_used_pct?: number;
   agy_5h_reset_at?: string;
   agy_7d_used_pct?: number;
@@ -148,6 +164,7 @@ export interface DaemonState {
   todos: TodoItem[];
   reminders: ReminderItem[];
   cost?: CostQuotaSummary;
+  cost_today?: CostQuotaSummary;
   remote_hosts?: RemoteHostNode[];
   updated_at: string;
 }
