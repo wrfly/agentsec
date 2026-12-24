@@ -20,6 +20,8 @@ import type {
   ReviewSubmitPayload,
   ServerInfo,
   SessionCommandsResponse,
+  SessionDialogAnswerRequest,
+  SessionDialogAnswerResponse,
   SessionInspector,
   SessionSummary,
   SessionTurnsResponse,
@@ -28,6 +30,8 @@ import type {
   SimRunResponse,
   SpawnSessionRequest,
   TodoItem,
+  TuiPromptDialog,
+  TuiState,
   UploadedAttachment,
   WorkerControlAction,
   WsEventMessage,
@@ -101,7 +105,14 @@ export interface DaemonClient {
       force?: boolean;
     },
   ): Promise<SessionVoiceResponse>;
-  sendTuiAction(sessionName: string, keys: string[]): Promise<{ ok: boolean }>;
+  sendTuiAction(
+    sessionName: string,
+    keys: string[],
+  ): Promise<{ ok: boolean; tui_state?: TuiState; prompt_dialog?: TuiPromptDialog | null }>;
+  answerSessionDialog(
+    sessionName: string,
+    payload: SessionDialogAnswerRequest,
+  ): Promise<SessionDialogAnswerResponse>;
   controlSession(
     sessionName: string,
     action: WorkerControlAction,
@@ -441,11 +452,25 @@ export class HttpDaemonClient implements DaemonClient {
     );
   }
 
-  async sendTuiAction(sessionName: string, keys: string[]): Promise<{ ok: boolean }> {
-    return this.request<{ ok: boolean }>(
+  async sendTuiAction(
+    sessionName: string,
+    keys: string[],
+  ): Promise<{ ok: boolean; tui_state?: TuiState; prompt_dialog?: TuiPromptDialog | null }> {
+    return this.request<{ ok: boolean; tui_state?: TuiState; prompt_dialog?: TuiPromptDialog | null }>(
       'POST',
       `/api/sessions/${encodeURIComponent(sessionName)}/tui-action`,
       { keys },
+    );
+  }
+
+  async answerSessionDialog(
+    sessionName: string,
+    payload: SessionDialogAnswerRequest,
+  ): Promise<SessionDialogAnswerResponse> {
+    return this.request<SessionDialogAnswerResponse>(
+      'POST',
+      `/api/sessions/${encodeURIComponent(sessionName)}/dialog`,
+      payload,
     );
   }
 

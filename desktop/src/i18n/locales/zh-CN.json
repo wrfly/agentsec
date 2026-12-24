@@ -192,6 +192,23 @@
 
   "permission.bannerAria": "权限审批横幅",
 
+  "askDialog.ariaLabel": "交互选择框",
+  "askDialog.badge": "选择确认",
+  "askDialog.progressAria": "第 {current} 题，共 {total} 题",
+  "askDialog.multiSelectHint": "可多选",
+  "askDialog.submitting": "正在提交...",
+  "askDialog.back": "上一题",
+  "askDialog.skip": "跳过 (Esc)",
+  "askDialog.skipAria": "跳过或取消当前选择",
+  "askDialog.recommended": "推荐",
+  "askDialog.writeInPlaceholder": "自定义回复（对应 Write-in...）",
+  "askDialog.writeInAria": "输入自定义回复",
+  "askDialog.writeInSubmit": "发送回复",
+  "askDialog.writeInSubmitAria": "发送自定义回复",
+  "askDialog.selectedCount": "已选 {count} 项",
+  "askDialog.submitAll": "确认提交",
+  "askDialog.submitNext": "确认并继续",
+
   "stream.emptyBeforeKbd": "暂无结构化对话记录。可以直接在下方输入框发消息，或按",
   "stream.emptyAfterKbd": "打开原生终端抽屉。",
   "stream.authorSystem": "System",
@@ -731,6 +748,7 @@
   "toast.copiedAttachCmd": "已复制连接命令：{cmd}",
   "toast.noServerConnected": "当前未连接到可用服务器",
   "notify.approvalTitle": "需要审批：{session}",
+  "notify.questionTitle": "等待选择：{session}",
 
   "bootstrap.ariaLabel": "本机服务自动启动状态",
   "bootstrap.title": "正在准备本机工作台",

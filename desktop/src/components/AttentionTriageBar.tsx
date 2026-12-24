@@ -52,6 +52,7 @@ export const AttentionTriageBar: React.FC = () => {
         const turnsResp = turnsCache[key];
         if (!isSessionBlockedOrPermission(sess, turnsResp)) continue;
         const dialog = getSessionPromptDialog(sess, turnsResp);
+        const isQuestionDialog = dialog?.kind === 'question';
         const primaryOpt = dialog?.options?.[0];
         list.push({
           serverId: sid,
@@ -59,7 +60,9 @@ export const AttentionTriageBar: React.FC = () => {
           sessionName: sess.name,
           title: dialog?.title || sess.summary || t('triage.defaultTitle'),
           detail: dialog?.command_or_detail || sess.summary || '',
-          primaryKeys: primaryOpt?.keys ?? (sess.pending_dialog ? ['1'] : null),
+          primaryKeys: isQuestionDialog
+            ? null
+            : (primaryOpt?.keys ?? (sess.pending_dialog ? ['1'] : null)),
           hasDialog: Boolean(dialog || sess.pending_dialog),
         });
       }

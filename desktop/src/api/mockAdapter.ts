@@ -18,6 +18,8 @@ import type {
   ServerInfo,
   ServerProfile,
   SessionCommandsResponse,
+  SessionDialogAnswerRequest,
+  SessionDialogAnswerResponse,
   SessionInspector,
   SessionTurnsResponse,
   SessionVoiceResponse,
@@ -25,6 +27,7 @@ import type {
   SimRunResponse,
   SpawnSessionRequest,
   TuiPromptDialog,
+  TuiState,
   Turn,
   UploadedAttachment,
   WorkerControlAction,
@@ -1503,7 +1506,10 @@ export class MockServerAdapter implements DaemonClient {
     };
   }
 
-  async sendTuiAction(sessionName: string, keys: string[]): Promise<{ ok: boolean }> {
+  async sendTuiAction(
+    sessionName: string,
+    keys: string[],
+  ): Promise<{ ok: boolean; tui_state?: TuiState; prompt_dialog?: TuiPromptDialog | null }> {
     const target = this.data.turnsBySession[sessionName];
     if (target) {
       const dialogTitle = target.tui_state.prompt_dialog?.title ?? '交互确认';
@@ -1541,7 +1547,79 @@ export class MockServerAdapter implements DaemonClient {
       this.emit({ type: 'turn.appended', session: sessionName, payload: { turn: ackTurn } });
       this.emit({ type: 'state.updated', payload: { state: this.data.state } });
     }
-    return { ok: true };
+    return {
+      ok: true,
+      tui_state: target?.tui_state,
+      prompt_dialog: target?.tui_state?.prompt_dialog ?? null,
+    };
+  }
+
+  async answerSessionDialog(
+    sessionName: string,
+    payload: SessionDialogAnswerRequest,
+  ): Promise<SessionDialogAnswerResponse> {
+    const target = this.data.turnsBySession[sessionName];
+    if (target) {
+      const dialog = target.tui_state.prompt_dialog;
+      const dialogTitle = dialog?.title ?? '交互选择';
+      let summary: string = payload.action;
+      if (payload.action === 'select' && payload.option_index !== undefined) {
+        const picked =
+          dialog?.options?.[payload.option_index]?.label ?? `#${payload.option_index + 1}`;
+        summary = picked;
+      } else if (payload.action === 'write_in') {
+        summary = payload.text || payload.write_in_text || 'Write-in';
+      } else if (payload.action === 'multi_select') {
+        const labels = (payload.selected_indices ?? [])
+          .map((i) => dialog?.options?.[i]?.label ?? `#${i + 1}`)
+          .filter(Boolean);
+        if (payload.write_in_text) labels.push(payload.write_in_text);
+        summary = labels.join(', ') || '已提交';
+      } else if (payload.action === 'skip' || payload.action === 'cancel') {
+        summary = '已跳过';
+      }
+      target.tui_state = {
+        status: 'thinking',
+        spinner_text: `已提交选择：${summary}`,
+        active_tool: '',
+        stream_tokens: (target.tui_state.stream_tokens ?? 0) + 60,
+        prompt_dialog: null,
+      };
+      const sess = this.data.state.sessions.find((s) => s.name === sessionName);
+      if (sess) {
+        sess.pending_dialog = false;
+        sess.prompt_dialog = null;
+        sess.status = 'running';
+      }
+      const ackTurn: Turn = {
+        turn_id: `dialog-${Date.now()}`,
+        role: 'system',
+        timestamp: new Date().toTimeString().slice(0, 8),
+        blocks: [
+          {
+            block_index: 0,
+            type: 'markdown',
+            raw_markdown: `已回答「${dialogTitle}」：${summary}`,
+          },
+        ],
+      };
+      target.turns.push(ackTurn);
+      this.emit({
+        type: 'tui.state',
+        session: sessionName,
+        payload: { tui_state: target.tui_state },
+      });
+      this.emit({ type: 'turn.appended', session: sessionName, payload: { turn: ackTurn } });
+      this.emit({ type: 'state.updated', payload: { state: this.data.state } });
+    }
+    return {
+      ok: true,
+      session: sessionName,
+      action: payload.action,
+      via: 'mock',
+      tui_state: target?.tui_state,
+      prompt_dialog: target?.tui_state?.prompt_dialog ?? null,
+    };
   }
 
   async controlSession(

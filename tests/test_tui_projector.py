@@ -495,6 +495,192 @@ class TuiStateProjectorTests(unittest.TestCase):
         st_table = self.proj.project(quoted_above_table, engine="agy")
         self.assertIsNone(st_table["prompt_dialog"])
 
+    def test_agy_ask_question_real_screenshot_wrapped_options_and_statusbars(self) -> None:
+        real_agy_q1 = (
+            "? #119 定时任务自然语言解析：是否接入轻量模型兜底？\n"
+            "\n"
+            "Question\n"
+            "────────────────────────────────────────────────────────────\n"
+            "Question 1/1: #119 定时任务自然语言解析：是否接入轻量模型兜底？\n"
+            "\n"
+            "> 1. (Recommended) 轻量模型兜底 + 底层补齐 cron\n"
+            "循环（中英文复杂口语、工作日、每周一三五、每月底全覆盖）\n"
+            "  2. 只做轻量模型兜底（仅覆盖复杂单次时间与现有固定周期，不改底层调度格式）\n"
+            "  3. 先不做，继续用现有本地规则 + 复杂提醒直接跟秘书说\n"
+            "  4. Write-in...\n"
+            "\n"
+            "  ↑/↓ Navigate · enter Select · esc Skip · ctrl+r Review\n"
+            "esc to cancel                  Gemini Neon · high · ⚑ 1 needs you · alt+[ agents\n"
+            "auto · Gemini 4 Neon (High) │ ctx 34%\n"
+            "5h ▰▰▰▰▰▰▱▱ 71% ⟳3h19m │ 7d ▰▰▰▰▰▱▱▱ 58% ⟳6d12h\n"
+        )
+        st = self.proj.project(real_agy_q1, engine="agy")
+        self.assertEqual(st["status"], "waiting_permission")
+        self.assertFalse(st["has_user_draft"])
+        dlg = st["prompt_dialog"]
+        self.assertIsNotNone(dlg)
+        assert dlg is not None
+        self.assertEqual(dlg["kind"], "question")
+        self.assertEqual(dlg["title"], "#119 定时任务自然语言解析：是否接入轻量模型兜底？")
+        self.assertEqual(dlg["command_or_detail"], "")
+        self.assertEqual(dlg["question_index"], 1)
+        self.assertEqual(dlg["question_total"], 1)
+        self.assertEqual(dlg["selected_index"], 0)
+        self.assertFalse(dlg["is_multi_select"])
+        self.assertTrue(dlg["has_write_in"])
+        self.assertEqual(dlg["write_in_index"], 3)
+        self.assertFalse(dlg["write_in_active"])
+        self.assertTrue(dlg["can_skip"])
+        self.assertTrue(dlg["can_review"])
+        self.assertEqual(len(dlg["options"]), 4)
+        self.assertIn("轻量模型兜底 + 底层补齐 cron", dlg["options"][0]["label"])
+        self.assertIn("循环（中英文复杂口语、工作日、每周一三五、每月底全覆盖）", dlg["options"][0]["label"])
+        self.assertTrue(dlg["options"][0]["recommended"])
+        self.assertEqual(dlg["options"][0]["keys"], "Enter")
+        self.assertEqual(dlg["options"][1]["keys"], "Down Enter")
+        self.assertEqual(dlg["options"][2]["keys"], "Down Down Enter")
+        self.assertTrue(dlg["options"][3]["is_write_in"])
+        self.assertEqual(dlg["options"][3]["keys"], "Down Down Down Enter")
+
+    def test_agy_ask_question_multi_question_multiselect_and_write_in_mode(self) -> None:
+        # Q1/2 with wrapped English option + bg watch strip + esc to cancel
+        q1_screen = (
+            "Question\n"
+            "────────────────────────────────────────────────────────────────────────────────\n"
+            "\n"
+            "Question 1/2: Which caching layer should we enable for the API?\n"
+            "\n"
+            "  1. (Recommended) Redis cluster with automatic failover and write-through\n"
+            "invalidation across all edge nodes\n"
+            "> 2. ✓ In-memory LRU only\n"
+            "  3. Write-in...\n"
+            "\n"
+            "  ↑/↓ Navigate · → Next · enter Select · esc Skip\n"
+            "────────────────────────────────────────────────────────────────────────────────\n"
+            "  ● [15:40:01] agentsec watch running\n"
+            "────────────────────────────────────────────────────────────────────────────────\n"
+            "esc to cancel                  Gemini Neon · high · ⚑ 1 needs you · alt+[ agents\n"
+        )
+        st1 = self.proj.project(q1_screen, engine="agy")
+        self.assertEqual(st1["status"], "waiting_permission")
+        dlg1 = st1["prompt_dialog"]
+        assert dlg1 is not None
+        self.assertEqual(dlg1["kind"], "question")
+        self.assertEqual(dlg1["question_index"], 1)
+        self.assertEqual(dlg1["question_total"], 2)
+        self.assertEqual(dlg1["selected_index"], 1)
+        self.assertTrue(dlg1["can_next"])
+        self.assertEqual(
+            dlg1["options"][0]["label"],
+            "(Recommended) Redis cluster with automatic failover and write-through invalidation across all edge nodes",
+        )
+        self.assertEqual(dlg1["options"][0]["keys"], "Up Enter")
+        self.assertEqual(dlg1["options"][1]["label"], "In-memory LRU only")
+        self.assertTrue(dlg1["options"][1]["checked"])
+        self.assertEqual(dlg1["options"][1]["keys"], "Enter")
+        self.assertEqual(dlg1["options"][2]["keys"], "Down Enter")
+
+        # Q2/2 multi-select with checkboxes
+        q2_screen = (
+            "Question\n"
+            "────────────────────────────────────────────────────────────────────────────────\n"
+            "\n"
+            "Question 2/2: Select metrics to export\n"
+            "\n"
+            "  1. [x] Latency histogram\n"
+            "> 2. [x] Cache hit ratio\n"
+            "  3. [ ] Memory pressure\n"
+            "  4. Write-in...\n"
+            "\n"
+            "  ↑/↓ Navigate · ← Back · space Toggle · enter Submit All · esc Skip\n"
+            "esc to cancel                  Gemini Neon · high · ⚑ 1 needs you · alt+[ agents\n"
+        )
+        st2 = self.proj.project(q2_screen, engine="agy")
+        self.assertEqual(st2["status"], "waiting_permission")
+        dlg2 = st2["prompt_dialog"]
+        assert dlg2 is not None
+        self.assertEqual(dlg2["kind"], "question")
+        self.assertTrue(dlg2["is_multi_select"])
+        self.assertTrue(dlg2["can_back"])
+        self.assertEqual(dlg2["question_index"], 2)
+        self.assertEqual(dlg2["question_total"], 2)
+        self.assertEqual([o["checked"] for o in dlg2["options"][:3]], [True, True, False])
+        self.assertEqual(dlg2["options"][0]["keys"], "Up Enter")
+        self.assertEqual(dlg2["options"][2]["keys"], "Down Enter")
+
+        # Active Write-in input mode (`Your answer:`)
+        wi_screen = (
+            "Question 1/2: Which caching layer should we enable for the API?\n"
+            "\n"
+            "  1. (Recommended) Redis cluster\n"
+            "  2. In-memory LRU only\n"
+            "> 3. Write-in...\n"
+            "\n"
+            "  Your answer: Custom hybrid\n"
+            "\n"
+            "  enter Submit · esc Back\n"
+            "esc to cancel                  Gemini Neon · high\n"
+        )
+        st_wi = self.proj.project(wi_screen, engine="agy")
+        self.assertEqual(st_wi["status"], "waiting_permission")
+        dlg_wi = st_wi["prompt_dialog"]
+        assert dlg_wi is not None
+        self.assertEqual(dlg_wi["kind"], "question")
+        self.assertTrue(dlg_wi["write_in_active"])
+        self.assertEqual(dlg_wi["write_in_draft"], "Custom hybrid")
+        self.assertEqual(dlg_wi["write_in_index"], 2)
+
+    def test_claude_ask_user_question_and_anti_false_positives(self) -> None:
+        cc_ask = (
+            "────────────────────────────────────────\n"
+            "How should users authenticate?\n"
+            "❯ 1. OAuth 2.0 (Recommended)\n"
+            "     Standard OAuth flow with PKCE\n"
+            "  2. API Key\n"
+            "     Simple bearer token\n"
+            "  3. Type something.\n"
+            "Enter to select · ↑/↓ to navigate · Esc to cancel\n"
+        )
+        st_cc = self.proj.project(cc_ask, engine="claude")
+        self.assertEqual(st_cc["status"], "waiting_permission")
+        dlg_cc = st_cc["prompt_dialog"]
+        assert dlg_cc is not None
+        self.assertEqual(dlg_cc["kind"], "question")
+        self.assertEqual(dlg_cc["title"], "How should users authenticate?")
+        self.assertTrue(dlg_cc["options"][0]["recommended"])
+        self.assertEqual(dlg_cc["options"][0]["description"], "Standard OAuth flow with PKCE")
+        self.assertTrue(dlg_cc["options"][2]["is_write_in"])
+        self.assertEqual(dlg_cc["options"][1]["keys"], "Down Enter")
+
+        # Normal agy thinking screen with `esc to cancel` MUST NOT trigger ask_question dialog
+        agy_busy = (
+            "● Checking implementation...\n"
+            "⣾ Working...\n"
+            "────────────────────────────────────────────────────────────────────────────────\n"
+            ">\n"
+            "────────────────────────────────────────────────────────────────────────────────\n"
+            "esc to cancel                  Gemini Neon · high\n"
+        )
+        st_busy = self.proj.project(agy_busy, engine="agy")
+        self.assertEqual(st_busy["status"], "thinking")
+        self.assertIsNone(st_busy["prompt_dialog"])
+
+        # Quoted Question 1/1 in scrollback above idle input box MUST NOT trigger dialog
+        quoted_ask = (
+            "● Earlier the terminal rendered:\n"
+            "Question 1/1: Should we enable cron?\n"
+            "> 1. Yes\n"
+            "  2. Write-in...\n"
+            "  ↑/↓ Navigate · enter Select · esc Skip\n"
+            "────────────────────────────────────────────────────────────────────────────────\n"
+            "> \x1b[90mAuto mode: edits & safe commands auto-approved (shift+tab to cycle)\x1b[0m\n"
+            "────────────────────────────────────────────────────────────────────────────────\n"
+            "auto · Gemini 4 Neon (High) │ ctx 12%\n"
+        )
+        st_quoted = self.proj.project(quoted_ask, engine="agy")
+        self.assertEqual(st_quoted["status"], "idle")
+        self.assertIsNone(st_quoted["prompt_dialog"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -192,6 +192,23 @@
 
   "permission.bannerAria": "Bannière d'approbation de permission",
 
+  "askDialog.ariaLabel": "Boîte de dialogue de question interactive",
+  "askDialog.badge": "Question",
+  "askDialog.progressAria": "Question {current} sur {total}",
+  "askDialog.multiSelectHint": "Choix multiple",
+  "askDialog.submitting": "Envoi en cours...",
+  "askDialog.back": "Précédent",
+  "askDialog.skip": "Ignorer (Esc)",
+  "askDialog.skipAria": "Ignorer ou annuler cette question",
+  "askDialog.recommended": "Recommandé",
+  "askDialog.writeInPlaceholder": "Réponse personnalisée (Write-in...)",
+  "askDialog.writeInAria": "Champ de réponse personnalisée",
+  "askDialog.writeInSubmit": "Envoyer",
+  "askDialog.writeInSubmitAria": "Envoyer la réponse personnalisée",
+  "askDialog.selectedCount": "{count} sélectionné(s)",
+  "askDialog.submitAll": "Valider",
+  "askDialog.submitNext": "Valider et continuer",
+
   "stream.emptyBeforeKbd": "Aucun historique structuré. Envoyez un message ci-dessous ou appuyez sur",
   "stream.emptyAfterKbd": "pour ouvrir le tiroir terminal natif.",
   "stream.authorSystem": "Système",
@@ -731,6 +748,7 @@
   "toast.copiedAttachCmd": "Commande copiée : {cmd}",
   "toast.noServerConnected": "Aucun serveur disponible connecté",
   "notify.approvalTitle": "Approbation requise : {session}",
+  "notify.questionTitle": "Choix requis : {session}",
 
   "bootstrap.ariaLabel": "État du démarrage automatique local",
   "bootstrap.title": "Préparation de l'espace local",

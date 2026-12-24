@@ -192,6 +192,23 @@
 
   "permission.bannerAria": "Permission approval banner",
 
+  "askDialog.ariaLabel": "Interactive question dialog",
+  "askDialog.badge": "Question",
+  "askDialog.progressAria": "Question {current} of {total}",
+  "askDialog.multiSelectHint": "Multi-select",
+  "askDialog.submitting": "Submitting...",
+  "askDialog.back": "Back",
+  "askDialog.skip": "Skip (Esc)",
+  "askDialog.skipAria": "Skip or cancel this question",
+  "askDialog.recommended": "Recommended",
+  "askDialog.writeInPlaceholder": "Write a custom reply (Write-in...)",
+  "askDialog.writeInAria": "Custom reply input",
+  "askDialog.writeInSubmit": "Send reply",
+  "askDialog.writeInSubmitAria": "Send custom reply",
+  "askDialog.selectedCount": "{count} selected",
+  "askDialog.submitAll": "Submit",
+  "askDialog.submitNext": "Confirm & Next",
+
   "stream.emptyBeforeKbd": "No structured conversation yet. Send a message below or press",
   "stream.emptyAfterKbd": "to open the native terminal drawer.",
   "stream.authorSystem": "System",
@@ -731,6 +748,7 @@
   "toast.copiedAttachCmd": "Copied attach command: {cmd}",
   "toast.noServerConnected": "No available server connected",
   "notify.approvalTitle": "Approval needed: {session}",
+  "notify.questionTitle": "Input needed: {session}",
 
   "bootstrap.ariaLabel": "Local service auto-bootstrap status",
   "bootstrap.title": "Preparing local workbench",
