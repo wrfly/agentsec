@@ -63,8 +63,10 @@ export interface PendingReplyEntry {
 
 const clientsRegistry = new Map<string, DaemonClient>();
 const wsUnsubs = new Map<string, () => void>();
+const pendingReplyTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const attachmentPreviewRegistry = new Map<string, string>();
 let optimisticTurnCounter = 0;
+let lastPendingReplySentAt = 0;
 let bootstrapBridgeUnsub: (() => void) | null = null;
 let navigateBridgeUnsub: (() => void) | null = null;
 
@@ -72,13 +74,46 @@ export const OPTIMISTIC_TURN_PREFIX = 'optimistic-user-';
 const OPTIMISTIC_TURN_TTL_MS = 20_000;
 export const PENDING_REPLY_TTL_MS = 20_000;
 
+function clearPendingReplyTimer(key: string): void {
+  const timer = pendingReplyTimers.get(key);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    pendingReplyTimers.delete(key);
+  }
+}
+
+function clearPendingReplyTimersForServer(serverId: string): void {
+  const prefix = `${serverId}::`;
+  for (const key of Array.from(pendingReplyTimers.keys())) {
+    if (key.startsWith(prefix)) {
+      clearPendingReplyTimer(key);
+    }
+  }
+}
+
+export function clearAllPendingReplyTimers(): void {
+  for (const timer of pendingReplyTimers.values()) {
+    clearTimeout(timer);
+  }
+  pendingReplyTimers.clear();
+}
+
+export function getActivePendingReplyTimerCount(): number {
+  return pendingReplyTimers.size;
+}
+
 const NON_THINKING_SESSION_STATUSES = new Set([
   'done',
   'shelved',
   'exited',
+  'closed',
+  'archived',
   'failed',
   'error',
+  'api_error',
   'blocked',
+  'stuck',
+  'waiting',
   'waiting_permission',
 ]);
 
@@ -86,9 +121,15 @@ const NON_THINKING_RAW_STATES = new Set([
   'DONE',
   'SHELVED',
   'EXITED',
+  'CLOSED',
+  'ARCHIVED',
   'FAILED',
   'ERROR',
+  'API_ERROR',
   'BLOCKED',
+  'STUCK',
+  'WAITING',
+  'NEED_DECISION',
   'WAITING_PERMISSION',
 ]);
 
@@ -159,6 +200,7 @@ export function shouldShowThinkingBubble(input: ThinkingBubbleInput): boolean {
 
   const tailTurn = turns && turns.length > 0 ? turns[turns.length - 1] : undefined;
   if (
+    pendingReply === undefined &&
     tailTurn &&
     tailTurn.role === 'user' &&
     tailTurn.turn_id.startsWith(OPTIMISTIC_TURN_PREFIX)
@@ -167,8 +209,8 @@ export function shouldShowThinkingBubble(input: ThinkingBubbleInput): boolean {
   }
 
   if (sessionStatus === 'running') {
-    if (!tuiStatus) return true;
     if (session?.has_pty === false) return true;
+    if (!tuiStatus && session?.has_pty !== true) return true;
   }
 
   return false;
@@ -197,6 +239,7 @@ function omitPendingReplyKey(
   map: Record<string, PendingReplyEntry>,
   key: string,
 ): Record<string, PendingReplyEntry> {
+  clearPendingReplyTimer(key);
   if (!(key in map)) return map;
   const next = { ...map };
   delete next[key];
@@ -612,6 +655,7 @@ function cleanupAllClients(): void {
   }
   wsUnsubs.clear();
   clientsRegistry.clear();
+  clearAllPendingReplyTimers();
 }
 
 export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
@@ -1173,6 +1217,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         servers: {},
         serverOrder: [],
         turnsCache: {},
+        pendingReplyBySession: {},
         inspectorCache: {},
         fileCache: {},
       });
@@ -1356,6 +1401,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     wsUnsubs.get(serverId)?.();
     wsUnsubs.delete(serverId);
     clientsRegistry.delete(serverId);
+    clearPendingReplyTimersForServer(serverId);
     await bridge.disconnectServer(serverId);
     await bridge.removeServer(serverId);
 
@@ -1795,12 +1841,66 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const baselineAssistantTurnId = getLastAssistantTurnId(
       get().turnsCache[key]?.turns,
     );
+    const nowMs = Math.max(Date.now(), lastPendingReplySentAt + 1);
+    lastPendingReplySentAt = nowMs;
 
-    const sendRes = await client.sendMessage(activeSessionName, {
-      text: cleanText,
-      attachments: attList.length > 0 ? attList : undefined,
-      force: opts?.force,
-    });
+    const schedulePendingTimeout = () => {
+      clearPendingReplyTimer(key);
+      const timer = setTimeout(() => {
+        pendingReplyTimers.delete(key);
+        set((s) => {
+          const cur = s.pendingReplyBySession[key];
+          if (!cur || cur.sentAt !== nowMs) return s;
+          return {
+            pendingReplyBySession: omitPendingReplyKey(s.pendingReplyBySession, key),
+          };
+        });
+      }, PENDING_REPLY_TTL_MS);
+      pendingReplyTimers.set(key, timer);
+    };
+
+    // Enter optimistic pending-reply state immediately before network round-trip
+    // (critical for remote SSH or synchronous DirectSecretary sends)
+    set((s) => ({
+      pendingReplyBySession: {
+        ...s.pendingReplyBySession,
+        [key]: {
+          sentAt: nowMs,
+          baselineAssistantTurnId,
+          sawActiveTui: false,
+        },
+      },
+    }));
+    schedulePendingTimeout();
+
+    let sendRes: { ok: boolean; via?: string; attachments?: string[]; reply?: string };
+    try {
+      sendRes = await client.sendMessage(activeSessionName, {
+        text: cleanText,
+        attachments: attList.length > 0 ? attList : undefined,
+        force: opts?.force,
+      });
+    } catch (err) {
+      set((s) => {
+        const cur = s.pendingReplyBySession[key];
+        if (!cur || cur.sentAt !== nowMs) return s;
+        return {
+          pendingReplyBySession: omitPendingReplyKey(s.pendingReplyBySession, key),
+        };
+      });
+      throw err;
+    }
+
+    if (sendRes && sendRes.ok === false) {
+      set((s) => {
+        const cur = s.pendingReplyBySession[key];
+        if (!cur || cur.sentAt !== nowMs) return s;
+        return {
+          pendingReplyBySession: omitPendingReplyKey(s.pendingReplyBySession, key),
+        };
+      });
+      return;
+    }
 
     const resolvedFromServer = Array.isArray(sendRes?.attachments)
       ? sendRes.attachments.filter(Boolean)
@@ -1822,8 +1922,19 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         : '';
     const optimisticMd = `${cleanText}${attBlock}`.trim();
 
+    const latestAssistantAfterSend = getLastAssistantTurnId(
+      get().turnsCache[key]?.turns,
+    );
+    const hasSyncReply =
+      typeof sendRes?.reply === 'string' && sendRes.reply.trim().length > 0;
+    const alreadyRepliedDuringSend =
+      hasSyncReply ||
+      Boolean(
+        latestAssistantAfterSend &&
+          latestAssistantAfterSend !== baselineAssistantTurnId,
+      );
+
     if (optimisticMd) {
-      const nowMs = Date.now();
       optimisticTurnCounter += 1;
       const optTurn: Turn = {
         turn_id: `${OPTIMISTIC_TURN_PREFIX}${nowMs}-${optimisticTurnCounter}`,
@@ -1839,28 +1950,18 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         ],
       };
 
-      const latestAssistantAfterSend = getLastAssistantTurnId(
-        get().turnsCache[key]?.turns,
-      );
-      const alreadyRepliedDuringSend = Boolean(
-        latestAssistantAfterSend &&
-          latestAssistantAfterSend !== baselineAssistantTurnId,
-      );
-
       set((s) => {
         const existing = s.turnsCache[key];
         const curTurns = existing?.turns ?? [];
         const tail = curTurns[curTurns.length - 1];
-        const nextPendingReplyBySession = alreadyRepliedDuringSend
-          ? s.pendingReplyBySession
-          : {
-              ...s.pendingReplyBySession,
-              [key]: {
-                sentAt: nowMs,
-                baselineAssistantTurnId,
-                sawActiveTui: false,
-              },
-            };
+        const curPending = s.pendingReplyBySession[key];
+        let nextPendingReplyBySession = s.pendingReplyBySession;
+        if (alreadyRepliedDuringSend && curPending?.sentAt === nowMs) {
+          nextPendingReplyBySession = omitPendingReplyKey(
+            s.pendingReplyBySession,
+            key,
+          );
+        }
 
         if (
           tail &&
@@ -1890,18 +1991,6 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         };
       });
 
-      if (!alreadyRepliedDuringSend) {
-        setTimeout(() => {
-          set((s) => {
-            const cur = s.pendingReplyBySession[key];
-            if (!cur || cur.sentAt !== nowMs) return s;
-            return {
-              pendingReplyBySession: omitPendingReplyKey(s.pendingReplyBySession, key),
-            };
-          });
-        }, PENDING_REPLY_TTL_MS);
-      }
-
       setTimeout(() => {
         const activeClient = clientsRegistry.get(selectedServerId);
         if (!activeClient) return;
@@ -1928,6 +2017,14 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           })
           .catch(() => {});
       }, 650);
+    } else if (alreadyRepliedDuringSend) {
+      set((s) => {
+        const curPending = s.pendingReplyBySession[key];
+        if (!curPending || curPending.sentAt !== nowMs) return s;
+        return {
+          pendingReplyBySession: omitPendingReplyKey(s.pendingReplyBySession, key),
+        };
+      });
     }
   },
 
@@ -2143,6 +2240,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           await client.controlSession(sessionName, 'close');
           closedCount += 1;
           touchedServers.add(serverId);
+          const closedKey = sessionCacheKey(serverId, sessionName);
+          set((s) => ({
+            pendingReplyBySession: omitPendingReplyKey(
+              s.pendingReplyBySession,
+              closedKey,
+            ),
+          }));
         } catch {
           // continue closing remaining done workers
         }

@@ -4230,6 +4230,7 @@ button {
   gap: 8px;
   padding: 8px 13px;
   min-height: 36px;
+  user-select: none;
 }
 
 .thinking-dots {

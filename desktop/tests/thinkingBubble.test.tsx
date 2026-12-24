@@ -7,6 +7,9 @@ import { useI18nStore, type BuiltinLocaleId } from '../src/i18n';
 import { useReviewStore } from '../src/review/reviewStore';
 import {
   OPTIMISTIC_TURN_PREFIX,
+  PENDING_REPLY_TTL_MS,
+  clearAllPendingReplyTimers,
+  getActivePendingReplyTimerCount,
   getDaemonClient,
   sessionCacheKey,
   shouldShowThinkingBubble,
@@ -110,6 +113,7 @@ function seedSessionStore(opts: {
 describe('Dynamic Thinking Chat Bubble', () => {
   beforeEach(() => {
     localStorage.clear();
+    clearAllPendingReplyTimers();
     useI18nStore.getState().resetI18nState();
     useReviewStore.getState().resetAll();
     useWorkbenchStore.setState({
@@ -121,6 +125,8 @@ describe('Dynamic Thinking Chat Bubble', () => {
   });
 
   afterEach(() => {
+    clearAllPendingReplyTimers();
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -211,13 +217,17 @@ describe('Dynamic Thinking Chat Bubble', () => {
         }),
       ).toBe(false);
 
-      // Terminal / inactive / blocked statuses must NEVER show even if stale TUI/pending flags exist
+      // Terminal / inactive / blocked / WAITING statuses must NEVER show even if stale TUI/pending flags exist
       const blockedOrStopped: string[] = [
         'done',
         'shelved',
         'exited',
+        'closed',
+        'archived',
         'failed',
         'blocked',
+        'stuck',
+        'waiting',
         'waiting_permission',
       ];
       for (const st of blockedOrStopped) {
@@ -230,6 +240,54 @@ describe('Dynamic Thinking Chat Bubble', () => {
           `status=${st} must never show thinking bubble`,
         ).toBe(false);
       }
+
+      // WAITING raw_state (e.g. worker waiting on background CI / gh run watch) must NEVER show
+      expect(
+        shouldShowThinkingBubble({
+          session: makeSession({
+            name: 'w-ci',
+            role: 'worker',
+            status: 'running',
+            raw_state: 'WAITING',
+            has_pty: true,
+          }),
+          tuiState: { status: 'tool', active_tool: 'gh run watch' },
+          pendingReply: false,
+        }),
+      ).toBe(false);
+
+      // Switching to a PTY-backed running worker before tuiState loads must NOT flash a thinking bubble
+      expect(
+        shouldShowThinkingBubble({
+          session: makeSession({
+            name: 'w-pty-loading',
+            role: 'worker',
+            status: 'running',
+            has_pty: true,
+          }),
+          tuiState: undefined,
+          pendingReply: false,
+        }),
+      ).toBe(false);
+
+      // Once pendingReply is explicitly false (cleared by interrupt / TTL / active->idle),
+      // an unflushed optimistic user turn at tail must NOT resurrect the thinking bubble
+      expect(
+        shouldShowThinkingBubble({
+          session: makeSession({ status: 'idle', has_pty: true }),
+          tuiState: { status: 'idle' },
+          pendingReply: false,
+          turns: [
+            ...makeTurns(),
+            {
+              turn_id: `${OPTIMISTIC_TURN_PREFIX}1735000000000-9`,
+              role: 'user',
+              timestamp: '2026-12-24T14:01:00Z',
+              blocks: [{ block_index: 0, type: 'markdown', raw_markdown: '已中断的消息' }],
+            },
+          ],
+        }),
+      ).toBe(false);
 
       // Permission prompt dialog / error TUI state must never show
       expect(
@@ -573,6 +631,192 @@ describe('Dynamic Thinking Chat Bubble', () => {
       expect(css).toMatch(
         /@media\s*\(prefers-reduced-motion:\s*reduce\)[\s\S]*\.thinking-dot\s*\{[\s\S]*animation:\s*none;/,
       );
+    });
+
+    it('clears pendingReplyBySession and cancels its 20s timer on send failure, interrupt, reply, and server removal', async () => {
+      await useWorkbenchStore.getState().enterDemoMode();
+      const serverId = useWorkbenchStore.getState().selectedServerId;
+      const key = sessionCacheKey(serverId, 'secretary');
+      const client = getDaemonClient(serverId)!;
+
+      // 1. In-flight send sets pendingReply immediately, and rejection clears it + cancels timer
+      let rejectSend!: (err: Error) => void;
+      vi.spyOn(client, 'sendMessage').mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectSend = reject;
+          }),
+      );
+
+      const failingSendPromise = useWorkbenchStore
+        .getState()
+        .sendMessage('这条消息会触发 409/网络失败');
+
+      expect(useWorkbenchStore.getState().pendingReplyBySession[key]).toBeDefined();
+      expect(getActivePendingReplyTimerCount()).toBe(1);
+
+      rejectSend(new Error('HTTP 409 draft conflict'));
+      await expect(failingSendPromise).rejects.toThrow('HTTP 409 draft conflict');
+      expect(useWorkbenchStore.getState().pendingReplyBySession[key]).toBeUndefined();
+      expect(getActivePendingReplyTimerCount()).toBe(0);
+
+      // 2. Non-throwing { ok: false } response also clears pendingReply + timer
+      vi.spyOn(client, 'sendMessage').mockResolvedValueOnce({ ok: false, via: 'tmux' });
+      await useWorkbenchStore.getState().sendMessage('被拒绝注入的消息');
+      expect(useWorkbenchStore.getState().pendingReplyBySession[key]).toBeUndefined();
+      expect(getActivePendingReplyTimerCount()).toBe(0);
+
+      // 3. Synchronous DirectSecretary reply clears pendingReply + timer immediately
+      vi.spyOn(client, 'sendMessage').mockResolvedValueOnce({
+        ok: true,
+        via: 'direct_secretary',
+        reply: '已完成同步回复',
+      } as unknown as { ok: boolean; via?: string });
+      await useWorkbenchStore.getState().sendMessage('同步回复测试');
+      expect(useWorkbenchStore.getState().pendingReplyBySession[key]).toBeUndefined();
+      expect(getActivePendingReplyTimerCount()).toBe(0);
+
+      // 4. Interrupt clears pendingReply, cancels timer, and hides bubble even if optimistic turn wasn't flushed yet
+      vi.spyOn(client, 'sendMessage').mockResolvedValueOnce({ ok: true, via: 'tmux' });
+      vi.spyOn(client, 'controlSession').mockResolvedValueOnce({ ok: true });
+      await useWorkbenchStore.getState().sendMessage('稍后会被 interrupt');
+      expect(useWorkbenchStore.getState().pendingReplyBySession[key]).toBeDefined();
+      expect(getActivePendingReplyTimerCount()).toBe(1);
+
+      const turnsWithOpt = useWorkbenchStore.getState().turnsCache[key]?.turns ?? [];
+      expect(
+        turnsWithOpt[turnsWithOpt.length - 1]?.turn_id.startsWith(OPTIMISTIC_TURN_PREFIX),
+      ).toBe(true);
+
+      const { rerender, unmount } = render(
+        <StreamView serverId={serverId} sessionName="secretary" turns={turnsWithOpt} />,
+      );
+      expect(screen.getByTestId('thinking-bubble')).toBeInTheDocument();
+
+      await act(async () => {
+        await useWorkbenchStore.getState().controlSession('interrupt');
+      });
+      expect(useWorkbenchStore.getState().pendingReplyBySession[key]).toBeUndefined();
+      expect(getActivePendingReplyTimerCount()).toBe(0);
+      rerender(
+        <StreamView serverId={serverId} sessionName="secretary" turns={turnsWithOpt} />,
+      );
+      expect(screen.queryByTestId('thinking-bubble')).not.toBeInTheDocument();
+      unmount();
+
+      // 5. Removing a server cleans up both pendingReplyBySession and its timer
+      vi.spyOn(client, 'sendMessage').mockResolvedValueOnce({ ok: true, via: 'tmux' });
+      await useWorkbenchStore.getState().sendMessage('移除服务器前发送');
+      expect(getActivePendingReplyTimerCount()).toBe(1);
+      await useWorkbenchStore.getState().removeServer(serverId);
+      expect(useWorkbenchStore.getState().pendingReplyBySession[key]).toBeUndefined();
+      expect(getActivePendingReplyTimerCount()).toBe(0);
+    });
+
+    it('handles agy secretary lifecycle reliably even when session.status stays stale running after TUI returns idle', () => {
+      const turns = makeTurns();
+      const { serverId } = seedSessionStore({
+        session: makeSession({
+          name: 'secretary',
+          role: 'secretary',
+          engine: 'agy',
+          status: 'idle',
+          has_pty: true,
+        }),
+        tuiState: { status: 'idle' },
+        turns,
+      });
+
+      const { rerender } = render(
+        <StreamView serverId={serverId} sessionName="secretary" turns={turns} />,
+      );
+      expect(screen.queryByTestId('thinking-bubble')).not.toBeInTheDocument();
+
+      // agy secretary becomes busy: state.updated reports status='running' and tui.state reports 'thinking'
+      act(() => {
+        const curState = useWorkbenchStore.getState().servers[serverId].state!;
+        useWorkbenchStore.getState().handleWsEvent(serverId, {
+          type: 'state.updated',
+          payload: {
+            state: {
+              ...curState,
+              sessions: curState.sessions.map((s) =>
+                s.name === 'secretary' ? { ...s, status: 'running' as const } : s,
+              ),
+            },
+          },
+        });
+        useWorkbenchStore.getState().handleWsEvent(serverId, {
+          type: 'tui.state',
+          session: 'secretary',
+          payload: { tui_state: { status: 'thinking' } },
+        });
+      });
+      expect(screen.getByTestId('thinking-bubble')).toBeInTheDocument();
+
+      // agy finishes turn: reply arrives and tui.state returns idle, while session.status stays stale 'running'
+      const replyTurn: Turn = {
+        turn_id: 'a-agy-2',
+        role: 'assistant',
+        author: 'secretary',
+        timestamp: '14:00:25',
+        blocks: [{ block_index: 0, type: 'markdown', raw_markdown: '已检查完毕。' }],
+      };
+      act(() => {
+        useWorkbenchStore.getState().handleWsEvent(serverId, {
+          type: 'turn.appended',
+          session: 'secretary',
+          payload: { turn: replyTurn },
+        });
+        useWorkbenchStore.getState().handleWsEvent(serverId, {
+          type: 'tui.state',
+          session: 'secretary',
+          payload: { tui_state: { status: 'idle' } },
+        });
+      });
+      rerender(
+        <StreamView
+          serverId={serverId}
+          sessionName="secretary"
+          turns={[...turns, replyTurn]}
+        />,
+      );
+      expect(screen.queryByTestId('thinking-bubble')).not.toBeInTheDocument();
+    });
+
+    it('clears pendingReplyBySession automatically when 20s TTL expires and hides bubble', async () => {
+      vi.useFakeTimers();
+      await useWorkbenchStore.getState().enterDemoMode();
+      const serverId = useWorkbenchStore.getState().selectedServerId;
+      const key = sessionCacheKey(serverId, 'secretary');
+      const client = getDaemonClient(serverId)!;
+      vi.spyOn(client, 'sendMessage').mockResolvedValue({ ok: true, via: 'tmux' });
+      vi.spyOn(client, 'getSessionTurns').mockImplementation(async () => ({
+        ...(useWorkbenchStore.getState().turnsCache[key] ?? {
+          session: 'secretary',
+          engine: 'agy',
+          turns: [],
+          tui_state: { status: 'idle' },
+        }),
+      }));
+
+      await act(async () => {
+        await useWorkbenchStore.getState().sendMessage('测试 20s TTL 超时清理');
+      });
+      const turnsAfterSend = useWorkbenchStore.getState().turnsCache[key]?.turns ?? [];
+      render(
+        <StreamView serverId={serverId} sessionName="secretary" turns={turnsAfterSend} />,
+      );
+      expect(screen.getByTestId('thinking-bubble')).toBeInTheDocument();
+      expect(getActivePendingReplyTimerCount()).toBe(1);
+
+      act(() => {
+        vi.advanceTimersByTime(PENDING_REPLY_TTL_MS + 50);
+      });
+
+      expect(useWorkbenchStore.getState().pendingReplyBySession[key]).toBeUndefined();
+      expect(getActivePendingReplyTimerCount()).toBe(0);
+      expect(screen.queryByTestId('thinking-bubble')).not.toBeInTheDocument();
     });
   });
 });
