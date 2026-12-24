@@ -12,6 +12,8 @@ import type {
   MemoryQueryParams,
   EngineModelCatalog,
   ModelsCatalogResponse,
+  ParseReminderRequest,
+  ParseReminderResponse,
   ReminderItem,
   ReviewDraft,
   ReviewSubmitPayload,
@@ -1737,10 +1739,11 @@ export class MockServerAdapter implements DaemonClient {
     const target = (req.target || 'secretary').trim();
     const text = req.text.trim();
     const every = req.every?.trim() || undefined;
-    if (!rawWhen || !text) {
+    const cron = req.cron?.trim() || undefined;
+    if ((!rawWhen && !cron) || !text) {
       throw new Error('触发时间和提醒内容不能为空');
     }
-    let resolvedWhen = rawWhen;
+    let resolvedWhen = rawWhen || new Date(Date.now() + 3_600_000).toISOString();
     const rel = rawWhen.match(/^\+(\d+)([smhd])$/);
     if (rel) {
       const mult =
@@ -1765,6 +1768,7 @@ export class MockServerAdapter implements DaemonClient {
       target,
       text,
       ...(every ? { every } : {}),
+      ...(cron ? { cron } : {}),
     };
     this.data.state.reminders = [...this.data.state.reminders, reminder];
     this.emit({
@@ -1772,6 +1776,141 @@ export class MockServerAdapter implements DaemonClient {
       payload: { state: structuredClone(this.data.state) },
     });
     return { ok: true, id, reminder: structuredClone(reminder) };
+  }
+
+  async parseReminder(
+    req: ParseReminderRequest,
+    opts?: { signal?: AbortSignal },
+  ): Promise<ParseReminderResponse> {
+    if (opts?.signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    const raw = (req.text || '').trim();
+    const now = req.now_iso ? new Date(req.now_iso) : new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const fmt = (d: Date) =>
+      `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+
+    if (!raw) {
+      return { ok: false, reason: '请输入提醒内容', error_code: 'empty_input' };
+    }
+
+    // Weekday cron: 每个工作日...
+    const wdMatch = /每(?:个)?工作日(?:早上|上午|下午|晚上)?(\d{1,2})点(?:(\d{1,2})分|半)?\s*(.+)/.exec(raw);
+    if (wdMatch) {
+      let h = Number(wdMatch[1]);
+      const m = wdMatch[2] ? Number(wdMatch[2]) : raw.includes('半') ? 30 : 0;
+      if ((raw.includes('下午') || raw.includes('晚上')) && h < 12) h += 12;
+      const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, h, m, 0, 0);
+      while (d.getDay() === 0 || d.getDay() === 6) d.setDate(d.getDate() + 1);
+      return {
+        ok: true,
+        when: fmt(d),
+        every: '',
+        cron: `${m} ${h} * * 1-5`,
+        target: 'secretary',
+        text: wdMatch[3].replace(/^提醒(?:我)?/, '').trim() || raw,
+        source: 'llm',
+        model: 'demo-light',
+      };
+    }
+
+    // Month-end cron: 每月底...
+    const monthEndMatch = /每月底(?:早上|上午|下午|晚上)?(?:(\d{1,2})点)?\s*(.+)/.exec(raw);
+    if (monthEndMatch) {
+      const h = monthEndMatch[1] ? Number(monthEndMatch[1]) : 9;
+      const lastDay = new Date(now.getFullYear(), now.getMonth() + 1, 0, h, 0, 0, 0);
+      if (lastDay.getTime() <= now.getTime()) {
+        lastDay.setMonth(lastDay.getMonth() + 2, 0);
+      }
+      return {
+        ok: true,
+        when: fmt(lastDay),
+        every: '',
+        cron: `0 ${h} L * *`,
+        target: 'secretary',
+        text: monthEndMatch[2].replace(/^提醒(?:我)?/, '').trim() || raw,
+        source: 'llm',
+        model: 'demo-light',
+      };
+    }
+
+    // Multi-weekday cron: 每周一三五...
+    const mwfMatch = /每周一[、, ]*三[、, ]*五(?:早上|上午|下午|晚上)?(\d{1,2})点\s*(.+)/.exec(raw);
+    if (mwfMatch) {
+      let h = Number(mwfMatch[1]);
+      if ((raw.includes('下午') || raw.includes('晚上')) && h < 12) h += 12;
+      const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, h, 0, 0, 0);
+      while (![1, 3, 5].includes(d.getDay())) d.setDate(d.getDate() + 1);
+      return {
+        ok: true,
+        when: fmt(d),
+        every: '',
+        cron: `0 ${h} * * 1,3,5`,
+        target: 'secretary',
+        text: mwfMatch[2].replace(/^提醒(?:我)?/, '').trim() || raw,
+        source: 'llm',
+        model: 'demo-light',
+      };
+    }
+
+    // Inverted Chinese relative: 提醒我30分钟后喝水
+    const invRel = /^提醒我(\d+)分钟后(.+)$/.exec(raw);
+    if (invRel) {
+      const d = new Date(now.getTime() + Number(invRel[1]) * 60_000);
+      return {
+        ok: true,
+        when: fmt(d),
+        every: '',
+        cron: '',
+        target: 'secretary',
+        text: invRel[2].trim(),
+        source: 'llm',
+        model: 'demo-light',
+      };
+    }
+
+    // Next month Nth: 下个月5号...
+    const nextMonthMatch = /^下个?月(\d{1,2})[号日]\s*(.+)$/.exec(raw);
+    if (nextMonthMatch) {
+      const d = new Date(now.getFullYear(), now.getMonth() + 1, Number(nextMonthMatch[1]), 9, 0, 0, 0);
+      return {
+        ok: true,
+        when: fmt(d),
+        every: '',
+        cron: '',
+        target: 'secretary',
+        text: nextMonthMatch[2].trim(),
+        source: 'llm',
+        model: 'demo-light',
+      };
+    }
+
+    // English next Wednesday 3pm ...
+    const enNextWed = /^next\s+wednesday\s+(\d{1,2})(am|pm)?\s+(.+)$/i.exec(raw);
+    if (enNextWed) {
+      let h = Number(enNextWed[1]);
+      if (enNextWed[2]?.toLowerCase() === 'pm' && h < 12) h += 12;
+      const nowMon = (now.getDay() + 6) % 7;
+      const offset = 7 - nowMon + 2; // next week's Wednesday
+      const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset, h, 0, 0, 0);
+      return {
+        ok: true,
+        when: fmt(d),
+        every: '',
+        cron: '',
+        target: 'secretary',
+        text: enNextWed[3].trim(),
+        source: 'llm',
+        model: 'demo-light',
+      };
+    }
+
+    return {
+      ok: false,
+      reason: '未能识别触发时间，可展开「微调」手动指定时间或 Cron',
+      error_code: 'unparseable',
+    };
   }
 
   async cancelReminder(rid: string): Promise<{ ok: boolean; id?: string }> {

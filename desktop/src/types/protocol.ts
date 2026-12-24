@@ -142,6 +142,7 @@ export interface ReminderItem {
   target: string;
   text: string;
   every?: string;
+  cron?: string;
   status?: string;
 }
 
@@ -150,6 +151,26 @@ export interface CreateReminderRequest {
   target: string;
   text: string;
   every?: string;
+  cron?: string;
+}
+
+export interface ParseReminderRequest {
+  text: string;
+  now_iso?: string;
+  tz?: string;
+}
+
+export interface ParseReminderResponse {
+  ok: boolean;
+  when?: string;
+  every?: string;
+  cron?: string;
+  target?: string;
+  text?: string;
+  reason?: string;
+  error_code?: string;
+  source?: string;
+  model?: string;
 }
 
 export interface CostQuotaSummary {

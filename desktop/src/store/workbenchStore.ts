@@ -20,6 +20,8 @@ import type {
   MemoryBriefResponse,
   MemoryListResponse,
   MemoryQueryParams,
+  ParseReminderRequest,
+  ParseReminderResponse,
   ServerProfile,
   ServerRuntimeEntry,
   SessionCommandsResponse,
@@ -675,6 +677,11 @@ interface WorkbenchState {
   decideQueueItem: (serverId: string, num: number, answer: string) => Promise<void>;
   completeNotice: (serverId: string, num: number) => Promise<void>;
   createReminder: (serverId: string, req: CreateReminderRequest) => Promise<void>;
+  parseReminder: (
+    serverId: string,
+    req: ParseReminderRequest,
+    opts?: { signal?: AbortSignal },
+  ) => Promise<ParseReminderResponse>;
   cancelReminder: (serverId: string, rid: string) => Promise<void>;
   uploadAttachment: (req: AttachmentUploadRequest) => Promise<UploadedAttachment>;
   fetchMemory: (serverId: string, params?: MemoryQueryParams) => Promise<MemoryListResponse>;
@@ -2651,6 +2658,18 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       get().showToast(t('toast.reminderCreateFailed', { error: msg }), 'error');
       throw err;
     }
+  },
+
+  async parseReminder(serverId, req, opts) {
+    const client = clientsRegistry.get(serverId);
+    if (!client || typeof client.parseReminder !== 'function') {
+      return {
+        ok: false,
+        reason: t('inspector.reminderNoServerError'),
+        error_code: 'client_unavailable',
+      };
+    }
+    return client.parseReminder(req, opts);
   },
 
   async cancelReminder(serverId, rid) {

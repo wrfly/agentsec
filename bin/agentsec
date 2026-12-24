@@ -14,8 +14,8 @@ Commands (the secretary calls these; you mostly only run `agentsec`):
                                     --agent: claude (default) or one of agents/*.py: cursor, codex, ttadk, ark, ferry;
                                     --for: the worker that delegated it, named in its reports)
   agentsec report NAME < report.txt     an external agent's worker's report to the secretary
-  agentsec remind WHEN TARGET TEXT [--every 1d]   a scheduled task (定时任务): wakes the secretary at WHEN
-                                    (+30m, 09:05Z, 17:05, ISO) with TEXT for TARGET (a worker or `secretary`); --list [--all], --cancel ID
+  agentsec remind WHEN TARGET TEXT [--every 1d | --cron "0 9 * * 1-5"]   a scheduled task (定时任务): wakes the secretary at WHEN
+                                    (+30m, 09:05Z, 17:05, ISO, or `auto` with --cron) with TEXT for TARGET (a worker or `secretary`); --list [--all], --cancel ID
   agentsec queue add [--asked|--later] TEXT   a decision queue item with the next number (printed: #N);
                                     --asked: in 待答 (asked, waiting), --later: in 搁置 (put off)
   agentsec queue move N backlog|todo|doing|done|ideas [--note T]   item #N to 搁置 / 待问 / 待答 / 已处理 / 记录
@@ -120,6 +120,11 @@ PROMPTS = REPO / "prompts"
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
+from core.cron_expr import (  # noqa: E402
+    next_cron_time,
+    normalize_cron,
+    parse_cron,
+)
 from core.host import (  # noqa: E402
     SessionHandle,
     SessionHost,
@@ -830,6 +835,8 @@ DEFAULT_CONFIG = {
     "agy_overnight_ctx_warn_tokens": AGY_OVERNIGHT_CTX_WARN_DEFAULT,  # soft reminder on first wake after midnight if ctx >= this; 0: off
     "history_index_recent": 50,       # max recent main-task entries kept in top-level history/INDEX.md hot window
     "history_summary_max": 80,        # max characters for summary in history index lines (0: unlimited)
+    "reminder_parse_model": None,     # optional model override for POST /api/reminders/parse lightweight LLM fallback
+    "reminder_parse_cmd": None,       # optional argv/command override for POST /api/reminders/parse
     "language": None,                 # what the panes, status and queue say: "zh", "en"; None = see lang()
 }
 TERMINAL = {"DONE", "FAILED", "BLOCKED", "NEED_DECISION"}
@@ -2358,7 +2365,8 @@ def reminders_blocks(cols):
     blocks = []
     for r in pending:
         t = dt.datetime.fromisoformat(r["due"]).astimezone()
-        every = [(DIM, " " + show_every(r["every"]))] if r.get("every") else []
+        rep = show_repeat(r)
+        every = [(DIM, " " + rep)] if rep else []
         segs = [(DIM, f"{t:%m-%d %H:%M}"), *every, ("", " "), (CYAN, r["target"]), ("", "  "),
                 ("", " ".join(r["text"].split()))]
         lines = wrap(segs, cols, cols - 2)
@@ -11425,6 +11433,14 @@ def show_every(secs):
     return tr(f"每 {secs}s", f"every {secs}s")
 
 
+def show_repeat(r):
+    if r.get("cron"):
+        return f"cron {r['cron']}"
+    if r.get("every"):
+        return show_every(r["every"])
+    return ""
+
+
 def show_time(iso):
     t = dt.datetime.fromisoformat(iso)
     return f"{t.astimezone():%m-%d %H:%M}" + paren(f"{t.astimezone(dt.timezone.utc):%H:%MZ}").rstrip()
@@ -11563,7 +11579,7 @@ def cmd_remind(args):
             return
         rows = [("id", *tr(("时间", "重复", "给", "状态", "内容"), ("when", "repeat", "for", "status", "text")))]
         for r in sorted(items, key=by_due):
-            rows.append((r["id"], show_time(r["due"]), show_every(r["every"]) if r.get("every") else "",
+            rows.append((r["id"], show_time(r["due"]), show_repeat(r),
                          r["target"], tr({"pending": "未到点", "fired": "已发", "cancelled": "已取消"},
                                         {"pending": "pending", "fired": "fired", "cancelled": "cancelled"})[r["status"]],
                          r["text"][:60]))
@@ -11572,12 +11588,20 @@ def cmd_remind(args):
     if len(args.words) < 3:
         sys.exit("usage: agentsec remind WHEN TARGET TEXT...   (TARGET: a worker name, or `secretary`)")
     when, target, text = args.words[0], args.words[1], " ".join(args.words[2:]).strip()
+    cron_raw = getattr(args, "cron", None)
+    if args.every and cron_raw:
+        sys.exit("cannot combine --every and --cron; use one recurrence mode")
+    now_t = dt.datetime.now().astimezone()
     try:
-        due = parse_when(when)
         every = parse_every(args.every) if args.every else None
+        cron_expr = normalize_cron(cron_raw) if cron_raw else None
+        if cron_expr and when.strip().lower() in ("auto", "next"):
+            due = next_cron_time(cron_expr, now_t)
+        else:
+            due = parse_when(when, at=now_t)
     except ValueError as e:
         sys.exit(str(e))
-    if due < dt.datetime.now().astimezone() - dt.timedelta(seconds=30):
+    if due < now_t - dt.timedelta(seconds=30):
         sys.exit(f"{when!r} is {show_time(due.isoformat())}, already past")
     workers = read_registry()[1]
     with reminders() as data:
@@ -11585,10 +11609,13 @@ def cmd_remind(args):
         data["next_id"] += 1
         created = {"id": rid, "due": due.isoformat(timespec="seconds"), "target": target, "text": text,
                    "every": every, "status": "pending", "created_at": now()}
+        if cron_expr:
+            created["cron"] = cron_expr
         data["items"].append(created)
     note = "" if target in workers or target == "secretary" else tr(f"（注意：{target} 现在不是 worker）",
                                                                      f" (note: {target} is not a worker now)")
-    repeat = tr(f"起，{show_every(every)}", f" on, {show_every(every)}") if every else ""
+    rep = show_repeat(created)
+    repeat = tr(f"起，{rep}", f" on, {rep}") if rep else ""
     print(tr(f"{rid}: {show_time(due.isoformat())}{repeat} 叫醒秘书，给 {target}：{text}{note}",
              f"{rid}: {show_time(due.isoformat())}{repeat} wakes the secretary, for {target}: {text}{note}"))
     for advice in plugin_remind_check(created):
@@ -11636,6 +11663,15 @@ def fire_due_reminders():
                     when += step
                 occurrence["due"] = when.isoformat(timespec="seconds")
                 r.update(due=(when + step).isoformat(timespec="seconds"), last_fired=now())
+            elif r.get("cron"):
+                try:
+                    anchor = max(when, cutoff).astimezone(when.tzinfo or cutoff.tzinfo)
+                    nxt = next_cron_time(r["cron"], anchor)
+                except ValueError:
+                    r.update(status="fired", done_at=now())
+                else:
+                    occurrence["due"] = when.isoformat(timespec="seconds")
+                    r.update(due=nxt.isoformat(timespec="seconds"), last_fired=now())
             else:
                 r.update(status="fired", done_at=now())
             outbox.append(occurrence)
@@ -11649,7 +11685,7 @@ def fire_due_reminders():
                                   if (x["id"], x["due"]) != (r["id"], r["due"])]
                 for x in data["items"]:
                     if x["id"] == r["id"]:
-                        x["result"] = f"{now()} {how}" if x.get("every") else how
+                        x["result"] = f"{now()} {how}" if (x.get("every") or x.get("cron")) else how
             lifecycle_note(f"{now()} {r['id']} → {r['target']}: {how}")
         except Exception as e:
             # Keep trying the others. The checker reports the failure and retries the outbox
@@ -11932,7 +11968,7 @@ def print_reminders(limit=None):
         if shown:
             rows = [("id", *tr(("时间", "重复", "给", "内容"), ("when", "repeat", "for", "text")))]
             for r in shown:
-                rows.append((r["id"], show_time(r["due"]), show_every(r["every"]) if r.get("every") else "",
+                rows.append((r["id"], show_time(r["due"]), show_repeat(r),
                              r["target"], r["text"][:60]))
             print_rows(rows)
 
@@ -17079,7 +17115,8 @@ def main():
     s = sub.add_parser("remind"); s.add_argument("words", nargs="*")
     s.add_argument("--list", action="store_true"); s.add_argument("--all", action="store_true")
     s.add_argument("--cancel"); s.add_argument("--move", nargs=2, metavar=("ID", "WHEN"))
-    s.add_argument("--every", metavar="PERIOD"); s.set_defaults(fn=cmd_remind)
+    s.add_argument("--every", metavar="PERIOD"); s.add_argument("--cron", metavar="EXPR")
+    s.set_defaults(fn=cmd_remind)
     s = sub.add_parser("watchdog"); s.add_argument("--repair", action="store_true"); s.set_defaults(fn=cmd_watchdog)
     s = sub.add_parser(
         "watch",
