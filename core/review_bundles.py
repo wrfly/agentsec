@@ -282,9 +282,13 @@ def format_review_markdown(
         lines.append(f"### #{idx} {_format_anchor_location(anchor)}")
         if exact:
             lines.append(_format_blockquote(exact))
+            if comment or att_ids:
+                lines.append("")
         if comment:
             lines.append(f"**批注/指令**：{comment}")
         if att_ids:
+            if comment:
+                lines.append("")
             resolved = [_resolve_attachment_path(aid, attachments_map) for aid in att_ids]
             lines.append("**附图/附件**：")
             for rp in resolved:

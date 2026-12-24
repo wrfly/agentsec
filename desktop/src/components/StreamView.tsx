@@ -6,17 +6,24 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  FileCode2,
+  FileText,
   GitFork,
   Image as ImageIcon,
   ListTree,
   Loader2,
   Maximize2,
+  Paperclip,
   Wrench,
   X,
   XCircle,
 } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { buildCommentAnchor, getDomRangeTextOffsets } from '../review/anchoring';
+import {
+  parseBatchReviewTurn,
+  type ParsedBatchReviewMessage,
+} from '../review/batchReviewParser';
 import {
   applyCssReviewHighlights,
   clearCssReviewHighlights,
@@ -218,6 +225,7 @@ export function extractMeaningfulOutlineHeadings(turns: Turn[]): OutlineHeadingI
   const items: OutlineHeadingItem[] = [];
   for (const t of turns) {
     if (t.role === 'system') continue;
+    if (t.role === 'user' && parseBatchReviewTurn(t)) continue;
     let lastHeadingInTurn = '';
     for (const b of t.blocks) {
       if (b.type === 'tool_group' || b.type === 'report') continue;
@@ -465,6 +473,161 @@ interface LightboxState {
   filename: string;
   rawPath: string;
 }
+
+const LONG_QUOTE_CHAR_LIMIT = 240;
+const LONG_QUOTE_LINE_LIMIT = 4;
+
+const BatchReviewQuoteBlock: React.FC<{ quote: string }> = ({ quote }) => {
+  const { t } = useI18n();
+  const [expanded, setExpanded] = useState(false);
+  const isLong =
+    quote.length > LONG_QUOTE_CHAR_LIMIT ||
+    quote.split('\n').length > LONG_QUOTE_LINE_LIMIT;
+
+  return (
+    <blockquote
+      className="batch-review-quote"
+      data-testid="batch-review-quote"
+    >
+      <div
+        className={`batch-review-quote-text${isLong && !expanded ? ' is-clamped' : ''}`}
+      >
+        {quote}
+      </div>
+      {isLong && (
+        <button
+          type="button"
+          className="batch-review-quote-toggle"
+          onClick={() => setExpanded((v) => !v)}
+        >
+          {expanded
+            ? t('stream.batchReviewCollapseQuote')
+            : t('stream.batchReviewExpandQuote')}
+        </button>
+      )}
+    </blockquote>
+  );
+};
+
+const BatchReviewBubble: React.FC<{
+  parsed: ParsedBatchReviewMessage;
+  serverId: string;
+  onPreviewImage: (src: string, filename: string, rawPath: string) => void;
+}> = ({ parsed, serverId, onPreviewImage }) => {
+  const { t } = useI18n();
+  const showIndex = parsed.items.length > 1;
+
+  return (
+    <div className="batch-review-bubble" data-testid="batch-review-bubble">
+      {parsed.routeMode === 'via_secretary' && parsed.originSession && (
+        <div className="batch-review-origin" data-testid="batch-review-origin">
+          {t('stream.batchReviewFrom', { session: parsed.originSession })}
+        </div>
+      )}
+
+      {parsed.items.map((item, idx) => {
+        const fileBadge = item.fileName
+          ? item.lineRange
+            ? `${item.fileName} ${item.lineRange}`
+            : item.fileName
+          : '';
+        const imagePaths = item.attachments.filter((p) => isLocalOrDataImageRef(p));
+        const otherFiles = item.attachments.filter((p) => !isLocalOrDataImageRef(p));
+
+        return (
+          <div
+            key={`${item.index}-${idx}`}
+            className="batch-review-item"
+            data-testid="batch-review-item"
+          >
+            {(showIndex || fileBadge) && (
+              <div className="batch-review-item-meta">
+                {showIndex && (
+                  <span
+                    className="batch-review-index mono"
+                    data-testid="batch-review-index"
+                  >
+                    #{item.index}
+                  </span>
+                )}
+                {fileBadge && (
+                  <span
+                    className="batch-review-source-file mono"
+                    title={item.filePath || item.fileName}
+                    data-testid="batch-review-source-file"
+                  >
+                    {item.sourceType === 'git_diff' ? (
+                      <FileCode2 size={11} style={{ flexShrink: 0 }} />
+                    ) : (
+                      <FileText size={11} style={{ flexShrink: 0 }} />
+                    )}
+                    <span>{fileBadge}</span>
+                  </span>
+                )}
+              </div>
+            )}
+
+            {item.quote && <BatchReviewQuoteBlock quote={item.quote} />}
+
+            {item.comment && (
+              <div
+                className="batch-review-comment"
+                data-testid="batch-review-comment"
+              >
+                <MarkdownRenderer markdown={item.comment} />
+              </div>
+            )}
+
+            {imagePaths.length > 0 && (
+              <div className="chat-image-gallery" data-testid="chat-image-gallery">
+                {imagePaths.map((imgPath) => (
+                  <ChatImageThumb
+                    key={imgPath}
+                    serverId={serverId}
+                    imagePath={imgPath}
+                    onPreview={onPreviewImage}
+                  />
+                ))}
+              </div>
+            )}
+
+            {otherFiles.length > 0 && (
+              <div className="batch-review-attachment-chips">
+                {otherFiles.map((filePath) => (
+                  <span
+                    key={filePath}
+                    className="batch-review-file-chip mono"
+                    title={filePath}
+                  >
+                    <Paperclip size={11} style={{ flexShrink: 0 }} />
+                    <span>{getFileBasename(filePath)}</span>
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        );
+      })}
+
+      {parsed.remainingCount && parsed.remainingCount > 0 && (
+        <div className="batch-review-more" data-testid="batch-review-more">
+          {t('stream.batchReviewMoreItems', { count: parsed.remainingCount })}
+        </div>
+      )}
+
+      {parsed.summaryNote && (
+        <div className="batch-review-summary" data-testid="batch-review-summary">
+          <div className="batch-review-summary-label">
+            {t('stream.batchReviewSummary')}
+          </div>
+          <div className="batch-review-summary-body">
+            <MarkdownRenderer markdown={parsed.summaryNote} />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
 
 interface StreamViewProps {
   serverId: string;
@@ -730,13 +893,15 @@ export const StreamView: React.FC<StreamViewProps> = ({
               turn,
               annotatedBlockIndices,
             );
+            const parsedBatchReview =
+              turn.role === 'user' ? parseBatchReviewTurn(turn) : null;
 
             return (
               <div key={turn.turn_id} className={`turn-row ${turn.role}`}>
                 <article
                   className={`turn-card ${turn.role}${
                     isToolOnly ? ' turn-card-tool-only' : ''
-                  }`}
+                  }${parsedBatchReview ? ' turn-card-batch-review' : ''}`}
                 >
                   {isSystem && (
                     <div className="turn-header">
@@ -753,7 +918,15 @@ export const StreamView: React.FC<StreamViewProps> = ({
                     </div>
                   )}
 
-                  {turn.blocks.map((block) => {
+                  {parsedBatchReview ? (
+                    <BatchReviewBubble
+                      parsed={parsedBatchReview}
+                      serverId={serverId}
+                      onPreviewImage={(src, filename, rawPath) =>
+                        setLightbox({ src, filename, rawPath })
+                      }
+                    />
+                  ) : turn.blocks.map((block) => {
                     const key = `${turn.turn_id}::${block.block_index}`;
                     const domId = `block-${turn.turn_id}-${block.block_index}`;
                     const blockAnnotations = streamItems.filter(

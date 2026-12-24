@@ -211,6 +211,11 @@
   "stream.lightboxClose": "Close (Esc)",
   "stream.askImmediatelyPrompt": "Regarding \"{quote}\", please elaborate:",
   "stream.thinkingBubble": "Thinking...",
+  "stream.batchReviewFrom": "From {session}",
+  "stream.batchReviewSummary": "Summary",
+  "stream.batchReviewExpandQuote": "Show full quote",
+  "stream.batchReviewCollapseQuote": "Collapse quote",
+  "stream.batchReviewMoreItems": "+{count} more annotations",
 
   "composer.draftConflictMessage": "Unsent draft detected in target terminal; injection paused to prevent mixing.",
   "composer.draftConflictToast": "Unsent draft found in terminal input; confirm force send if needed",
