@@ -28,6 +28,8 @@ export interface ParsedBatchReviewMessage {
 }
 
 const HEADER_RE = /^\s*\[(?:BatchReview\s+[^\]]+|agentsec\s+划词批注[^\]]*)\](.*)$/i;
+const BATCH_REVIEW_HEADING_RE =
+  /^(?:批注\s*)?#\d+\s+(?:`?(?:turn|report_file|git_diff|tmux_capture_block)`?\b|·)/i;
 const ORIGIN_SESSION_RE = /^\s*-\s*原会话\s*[:：]\s*`?([^`\n]+?)`?\s*$/;
 const ITEM_HEAD_RE = /^\s*###\s+(?:批注\s*)?#(\d+)\b(.*)$/;
 const SUMMARY_HEAD_RE = /^\s*###\s+(?:总体补充|Summary|补充说明)\s*$/i;
@@ -450,6 +452,29 @@ export function parseBatchReviewText(rawText: string): ParsedBatchReviewMessage 
     ...(summaryNote ? { summaryNote } : {}),
     ...(remainingCount && remainingCount > 0 ? { remainingCount } : {}),
   };
+}
+
+/**
+ * Returns true if a heading string is an internal `BatchReview` protocol heading
+ * (e.g. ``#1 `turn` · turn `agy-step-285` block #1``) that must never appear in TOC/Outline.
+ */
+export function isBatchReviewHeading(heading: string): boolean {
+  const trimmed = String(heading || '').trim();
+  if (!trimmed) return false;
+  return BATCH_REVIEW_HEADING_RE.test(trimmed) || HEADER_RE.test(trimmed);
+}
+
+/**
+ * Returns true if a `Turn` looks like a `BatchReview` message (even if partial or malformed).
+ */
+export function isBatchReviewTurn(turn: Turn): boolean {
+  const blocks = turn.blocks ?? [];
+  for (const block of blocks) {
+    const raw = String(block.raw_markdown || '').trim();
+    if (!raw) continue;
+    return HEADER_RE.test(raw);
+  }
+  return false;
 }
 
 /**

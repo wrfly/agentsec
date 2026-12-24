@@ -21,6 +21,8 @@ import {
 import { useI18n } from '../i18n';
 import { buildCommentAnchor, getDomRangeTextOffsets } from '../review/anchoring';
 import {
+  isBatchReviewHeading,
+  isBatchReviewTurn,
   parseBatchReviewTurn,
   type ParsedBatchReviewMessage,
 } from '../review/batchReviewParser';
@@ -218,19 +220,20 @@ function getFileBasename(filePath: string): string {
 }
 
 /**
- * Extract deduplicated ATX section headings from conversation turns,
- * ignoring system/report noise and consecutive blocks sharing the same heading.
+ * Extract deduplicated ATX section headings from assistant conversation turns,
+ * ignoring user/system/report/tool turns and any BatchReview protocol headings.
  */
 export function extractMeaningfulOutlineHeadings(turns: Turn[]): OutlineHeadingItem[] {
   const items: OutlineHeadingItem[] = [];
   for (const t of turns) {
-    if (t.role === 'system') continue;
-    if (t.role === 'user' && parseBatchReviewTurn(t)) continue;
+    if (t.role !== 'assistant') continue;
+    if (isBatchReviewTurn(t)) continue;
     let lastHeadingInTurn = '';
     for (const b of t.blocks) {
       if (b.type === 'tool_group' || b.type === 'report') continue;
       const heading = (b.section_heading || '').trim();
       if (!heading || heading === lastHeadingInTurn) continue;
+      if (isBatchReviewHeading(heading)) continue;
       lastHeadingInTurn = heading;
       items.push({
         id: `block-${t.turn_id}-${b.block_index}`,

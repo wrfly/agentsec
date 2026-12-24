@@ -3,6 +3,7 @@ import { fireEvent, render, screen, within } from '@testing-library/react';
 import {
   StreamView,
   extractMeaningfulOutlineHeadings,
+  shouldDisplayOutline,
 } from '../src/components/StreamView';
 import {
   parseBatchReviewText,
@@ -282,6 +283,147 @@ describe('BatchReview parser and StreamView bubble rendering', () => {
     const toggleBtn = screen.getByRole('button', { name: '展开引用' });
     fireEvent.click(toggleBtn);
     expect(screen.getByRole('button', { name: '收起引用' })).toBeInTheDocument();
+  });
+
+  it('never populates or shows Section Outline (章节目录) for multiple BatchReview messages', () => {
+    const batchReviewTurns: Turn[] = [
+      {
+        turn_id: 'u-br-1',
+        role: 'user',
+        timestamp: '15:10:00',
+        blocks: [
+          {
+            block_index: 0,
+            type: 'markdown',
+            section_heading: '',
+            raw_markdown:
+              '[BatchReview rev-20261224T151000Z-11111111] 划词批注反馈（目标：`secretary`，共 1 条）',
+          },
+          {
+            block_index: 1,
+            type: 'markdown',
+            section_heading: '#1 `turn` · turn `agy-step-285` block #1',
+            raw_markdown: '### #1 `turn` · turn `agy-step-285` block #1',
+          },
+          {
+            block_index: 2,
+            type: 'markdown',
+            section_heading: '#1 `turn` · turn `agy-step-285` block #1',
+            raw_markdown: '> 旧格式引用一\n**批注/指令**：第一条批注',
+          },
+        ],
+      },
+      {
+        turn_id: 'u-br-2',
+        role: 'user',
+        timestamp: '15:12:00',
+        blocks: [
+          {
+            block_index: 0,
+            type: 'markdown',
+            section_heading: '',
+            raw_markdown:
+              '[BatchReview rev-20261224T151200Z-22222222] 划词批注反馈（目标：`secretary`，共 2 条）',
+          },
+          {
+            block_index: 1,
+            type: 'markdown',
+            section_heading: '#1 `turn` · turn `agy-step-290` block #1',
+            raw_markdown: '### #1 `turn` · turn `agy-step-290` block #1',
+          },
+          {
+            block_index: 2,
+            type: 'markdown',
+            section_heading: '#1 `turn` · turn `agy-step-290` block #1',
+            raw_markdown: '> 新格式引用一',
+          },
+          {
+            block_index: 3,
+            type: 'markdown',
+            section_heading: '#1 `turn` · turn `agy-step-290` block #1',
+            raw_markdown: '**批注/指令**：第二条批注',
+          },
+          {
+            block_index: 4,
+            type: 'markdown',
+            section_heading: '#2 `report_file` · `/repo/spec.md` L10-L20',
+            raw_markdown: '### #2 `report_file` · `/repo/spec.md` L10-L20',
+          },
+          {
+            block_index: 5,
+            type: 'markdown',
+            section_heading: '#2 `report_file` · `/repo/spec.md` L10-L20',
+            raw_markdown: '> Spec quote\n\n**批注/指令**：第三条批注',
+          },
+          {
+            block_index: 6,
+            type: 'markdown',
+            section_heading: '总体补充',
+            raw_markdown: '### 总体补充\n\n请一起处理',
+          },
+        ],
+      },
+      {
+        // Even a malformed/partial BatchReview user turn with heading must never enter TOC
+        turn_id: 'u-br-partial',
+        role: 'user',
+        timestamp: '15:13:00',
+        blocks: [
+          {
+            block_index: 0,
+            type: 'markdown',
+            section_heading: '#1 `turn` · turn `agy-step-300` block #2',
+            raw_markdown: '[BatchReview rev-partial]\n\n### #1 `turn` · turn `agy-step-300` block #2',
+          },
+        ],
+      },
+    ];
+
+    const extracted = extractMeaningfulOutlineHeadings(batchReviewTurns);
+    expect(extracted).toEqual([]);
+    expect(shouldDisplayOutline(extracted)).toBe(false);
+
+    const { rerender } = render(
+      <StreamView serverId="srv-1" sessionName="secretary" turns={batchReviewTurns} />,
+    );
+    expect(screen.queryByLabelText('章节大纲')).not.toBeInTheDocument();
+    expect(screen.queryByText('章节目录')).not.toBeInTheDocument();
+
+    // When an assistant reply DOES have real section headings, TOC only lists assistant headings
+    const withAssistantTurn: Turn[] = [
+      ...batchReviewTurns,
+      {
+        turn_id: 'a-structured',
+        role: 'assistant',
+        timestamp: '15:14:00',
+        blocks: [
+          {
+            block_index: 0,
+            type: 'markdown',
+            section_heading: '修订方案',
+            raw_markdown: '## 修订方案\n\n已按批注调整。',
+          },
+          {
+            block_index: 1,
+            type: 'markdown',
+            section_heading: '验证结果',
+            raw_markdown: '## 验证结果\n\n全部通过。',
+          },
+        ],
+      },
+    ];
+    const mixedHeadings = extractMeaningfulOutlineHeadings(withAssistantTurn);
+    expect(mixedHeadings.map((h) => h.label)).toEqual(['修订方案', '验证结果']);
+    expect(shouldDisplayOutline(mixedHeadings)).toBe(true);
+
+    rerender(
+      <StreamView serverId="srv-1" sessionName="secretary" turns={withAssistantTurn} />,
+    );
+    const toc = screen.getByLabelText('章节大纲');
+    expect(toc.textContent).toContain('修订方案');
+    expect(toc.textContent).toContain('验证结果');
+    expect(toc.textContent).not.toContain('agy-step-');
+    expect(toc.textContent).not.toContain('#1');
   });
 
   it('leaves ordinary user messages and assistant turns completely untouched', () => {
