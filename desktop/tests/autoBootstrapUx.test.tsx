@@ -359,4 +359,109 @@ describe('Desktop auto-bootstrap zero-friction renderer UX', () => {
     });
     expect(screen.queryByText('tmux not installed')).not.toBeInTheDocument();
   });
+
+  it('syncs immediately to in-flight main-process bootstrap phase on renderer mount', async () => {
+    let resolveBoot!: (state: LocalBootstrapState) => void;
+    const bootPromise = new Promise<LocalBootstrapState>((resolve) => {
+      resolveBoot = resolve;
+    });
+
+    const { bridge } = createFakeElectronBridge({
+      getBootstrapState: vi.fn(async (): Promise<LocalBootstrapState> => ({
+        phase: 'starting_secretary',
+        daemonRunning: true,
+        secretaryRunning: false,
+        daemonUrl: 'http://127.0.0.1:17830',
+        daemonPort: 17830,
+        token: 'fresh-token-abc',
+        updatedAt: Date.now(),
+      })),
+      bootstrapLocal: vi.fn(() => bootPromise),
+    });
+    window.desktopBridge = bridge;
+    globalThis.fetch = createMockDaemonFetch('fresh-token-abc') as unknown as typeof fetch;
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('正在拉起秘书会话...')).toBeInTheDocument();
+    });
+
+    resolveBoot({
+      phase: 'ready',
+      daemonRunning: true,
+      secretaryRunning: true,
+      daemonUrl: 'http://127.0.0.1:17830',
+      daemonPort: 17830,
+      token: 'fresh-token-abc',
+      updatedAt: Date.now(),
+    });
+
+    await waitFor(() => {
+      expect(useWorkbenchStore.getState().servers.local?.connectionStatus).toBe('connected');
+    });
+  });
+
+  it('skips local bootstrap for remote-only configs and clears bootstrap state once a remote server connects', async () => {
+    const remoteProfile: ServerProfile = {
+      id: 'remote-prod',
+      name: 'Prod Box',
+      kind: 'direct_url',
+      url: 'http://127.0.0.1:18888',
+      token: 'remote-tok',
+      autoConnect: true,
+    };
+    const localProfile: ServerProfile = {
+      id: 'local',
+      name: 'Local Daemon',
+      kind: 'local',
+      url: 'http://127.0.0.1:17830',
+      token: '',
+      autoConnect: true,
+    };
+
+    // Case 1: local fails, remote connects -> localBootstrap cleared so later disconnect doesn't resurrect overlay
+    const { bridge } = createFakeElectronBridge({
+      listServers: vi.fn(async () => [localProfile, remoteProfile]),
+      bootstrapLocal: vi.fn(async (): Promise<LocalBootstrapState> => ({
+        phase: 'error',
+        daemonRunning: false,
+        secretaryRunning: false,
+        daemonUrl: 'http://127.0.0.1:17830',
+        daemonPort: 17830,
+        token: '',
+        error: 'local unavailable',
+        updatedAt: Date.now(),
+      })),
+      connectServer: vi.fn(async (profile) => ({
+        serverId: profile.id,
+        connected: true,
+        localUrl: profile.url || 'http://127.0.0.1:18888',
+        wsBaseUrl: 'ws://127.0.0.1:18888',
+        token: profile.token || 'remote-tok',
+      })),
+    });
+    window.desktopBridge = bridge;
+    globalThis.fetch = createMockDaemonFetch('remote-tok') as unknown as typeof fetch;
+
+    render(<App />);
+
+    await waitFor(() => {
+      const s = useWorkbenchStore.getState();
+      expect(s.servers['remote-prod']?.connectionStatus).toBe('connected');
+      expect(s.localBootstrap).toBeNull();
+    });
+
+    // Simulate transient WS disconnect on remote server: stale local error overlay must NOT reappear
+    useWorkbenchStore.setState((s) => ({
+      servers: {
+        ...s.servers,
+        'remote-prod': {
+          ...s.servers['remote-prod'],
+          connectionStatus: 'disconnected',
+        },
+      },
+    }));
+    expect(screen.queryByLabelText('本机服务自动启动状态')).not.toBeInTheDocument();
+  });
 });

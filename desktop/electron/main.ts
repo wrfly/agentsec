@@ -226,7 +226,7 @@ function registerIpcHandlers(): void {
       }
       if (profile.kind === 'local') {
         const local = detectLocalDaemon();
-        const url = (local.found ? local.url : '') || profile.url || local.url;
+        const url = ((local.found ? local.url : '') || profile.url || local.url).replace(/\/+$/, '');
         const token = local.token || profile.token || '';
         registerLoopbackOrigin(url, profile.id);
         const wsBaseUrl = url.replace(/^http/i, 'ws');

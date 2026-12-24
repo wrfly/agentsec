@@ -5,7 +5,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildAugmentedPath,
   buildBootstrapEnv,
+  isAgentSecRunProcess,
   LocalBootstrapManager,
+  redactSensitiveLogText,
   resolveAgentSecBinary,
   type DetachedLaunchHandle,
   type HttpJsonResponse,
@@ -480,5 +482,71 @@ describe('LocalBootstrapManager idempotency, cold start, token refresh & fault t
     expect(res2.phase).toBe('error');
     expect(res2.error).toContain('exit code 1');
     expect(res2.detail).toContain('tmux: command not found');
+  });
+
+  it('rejects non-agentsec PIDs in run.pid (reboot PID reuse) and redacts tokens from log tails', () => {
+    // Current vitest worker PID is alive, yet is not an `agentsec run` process
+    if (process.platform === 'linux' || process.platform === 'darwin') {
+      expect(isAgentSecRunProcess(process.pid, process.platform)).toBe(false);
+    }
+    expect(
+      redactSensitiveLogText(
+        'cockpit: http://127.0.0.1:17830/?token=secret-abc_123\nAuthorization: Bearer top.secret.jwt',
+      ),
+    ).toBe('cockpit: http://127.0.0.1:17830/?token=[REDACTED]\nAuthorization: Bearer [REDACTED]');
+  });
+
+  it('preserves config.json fallback daemon URL when daemon.json points to a stale port', async () => {
+    const home = makeTempDir('agentsec-stale-port-');
+    const agentsecHome = path.join(home, '.agentsec');
+    fs.mkdirSync(agentsecHome, { recursive: true });
+    fs.writeFileSync(
+      path.join(agentsecHome, 'config.json'),
+      JSON.stringify({ daemon_host: '127.0.0.1', daemon_port: 18999 }),
+    );
+    // Stale daemon.json on dead port 17830
+    fs.writeFileSync(
+      path.join(agentsecHome, 'daemon.json'),
+      JSON.stringify({ port: 17830, url: 'http://127.0.0.1:17830', pid: 999999 }),
+    );
+    fs.writeFileSync(path.join(agentsecHome, 'daemon.token'), 'tok-fallback-8999\n');
+
+    const seenStateUrls: string[] = [];
+    const spawnDetached = vi.fn();
+    const manager = new LocalBootstrapManager({
+      homeDir: home,
+      env: {},
+      resolveBinary: () => '/opt/bin/agentsec',
+      spawnDetached,
+      probeTmuxSecretary: () => false,
+      sleep: async () => {},
+      httpGetJson: async (url): Promise<HttpJsonResponse> => {
+        if (url === 'http://127.0.0.1:18999/api/health') {
+          return { ok: true, status: 200, body: { ok: true } };
+        }
+        if (url.endsWith('/api/state')) {
+          seenStateUrls.push(url);
+          if (url === 'http://127.0.0.1:18999/api/state') {
+            return {
+              ok: true,
+              status: 200,
+              body: {
+                secretary: { runtime: 'external' },
+                sessions: [{ name: 'secretary', has_pty: true }],
+              },
+            };
+          }
+        }
+        return { ok: false, status: 0, body: null };
+      },
+    });
+
+    const result = await manager.ensureReady();
+    expect(result.phase).toBe('ready');
+    expect(result.daemonUrl).toBe('http://127.0.0.1:18999');
+    expect(result.daemonPort).toBe(18999);
+    expect(result.token).toBe('tok-fallback-8999');
+    expect(seenStateUrls).toEqual(['http://127.0.0.1:18999/api/state']);
+    expect(spawnDetached).not.toHaveBeenCalled();
   });
 });

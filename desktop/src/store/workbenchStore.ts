@@ -537,9 +537,25 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
         let localBoot: LocalBootstrapState | null = null;
         if (wantsLocalAutoConnect && typeof bridge.bootstrapLocal === 'function') {
+          let initialBoot: LocalBootstrapState | null = null;
+          if (typeof bridge.getBootstrapState === 'function') {
+            try {
+              const cur = await bridge.getBootstrapState();
+              if (
+                cur &&
+                (cur.phase === 'checking' ||
+                  cur.phase === 'starting_daemon' ||
+                  cur.phase === 'starting_secretary')
+              ) {
+                initialBoot = cur;
+              }
+            } catch {
+              // ignore state query error and fall back to checking
+            }
+          }
           set({
             mode: 'live',
-            localBootstrap: {
+            localBootstrap: initialBoot ?? {
               phase: 'checking',
               daemonRunning: false,
               secretaryRunning: false,
@@ -605,6 +621,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         }
 
         if (anyConnected) {
+          set({ localBootstrap: null });
           if (connectedLocalId) {
             const localEntry = get().servers[connectedLocalId];
             const secSess =
@@ -943,6 +960,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
     set({
       mode: 'live',
+      localBootstrap: null,
       servers: nextServers,
       serverOrder: nextOrder,
       activeServerId: targetActiveServerId,
@@ -1047,6 +1065,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
       set((state) => ({
         mode: 'live',
+        localBootstrap:
+          state.localBootstrap &&
+          (state.localBootstrap.phase === 'error' ||
+            state.localBootstrap.phase === 'ready')
+            ? null
+            : state.localBootstrap,
         servers: {
           ...state.servers,
           [profile.id]: {

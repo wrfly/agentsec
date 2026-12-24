@@ -309,10 +309,16 @@ export function isSystemdUserScopeAvailable(
   return cachedSystemdRunAvailable;
 }
 
+export function redactSensitiveLogText(content: string): string {
+  return content
+    .replace(/([?&]token=)[^\s&'"<>]+/gi, '$1[REDACTED]')
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[REDACTED]');
+}
+
 function readTailSafe(filePath: string, maxChars = 1200): string {
   try {
     if (!fs.existsSync(filePath)) return '';
-    const content = fs.readFileSync(filePath, 'utf8').trim();
+    const content = redactSensitiveLogText(fs.readFileSync(filePath, 'utf8').trim());
     if (content.length <= maxChars) return content;
     return content.slice(content.length - maxChars).trim();
   } catch {
@@ -337,6 +343,13 @@ export function defaultSpawnDetached(
   let logFd: number | null = null;
   try {
     logFd = fs.openSync(logFilePath, 'w', 0o600);
+    if (platform !== 'win32') {
+      try {
+        fs.fchmodSync(logFd, 0o600);
+      } catch {
+        // ignore unsupported fs fchmod
+      }
+    }
   } catch {
     logFd = null;
   }
@@ -361,8 +374,8 @@ export function defaultSpawnDetached(
     child.once('error', (err) => {
       spawnError = err;
     });
-    child.once('exit', (code) => {
-      exitCode = code ?? 0;
+    child.once('exit', (code, signal) => {
+      exitCode = code !== null ? code : signal ? -1 : 0;
     });
     // Completely decouple child from Electron process exit lifecycle.
     child.unref();
@@ -432,6 +445,66 @@ function defaultIsProcessAlive(pid: number): boolean {
   } catch {
     return false;
   }
+}
+
+function argvMatchesAgentSecRun(argv: string[]): boolean {
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (token === 'agentsec' || token.endsWith('/agentsec')) {
+      return i + 1 < argv.length && argv[i + 1] === 'run';
+    }
+  }
+  return false;
+}
+
+/**
+ * Verify that `pid` is alive AND actually belongs to `agentsec run` (not a zombie or a
+ * reused PID after machine reboot/crash), mirroring `is_agentsec_run` in `bin/agentsec`.
+ */
+export function isAgentSecRunProcess(
+  pid: number,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (!defaultIsProcessAlive(pid)) return false;
+
+  if (platform === 'linux') {
+    try {
+      const statRaw = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const closeParen = statRaw.lastIndexOf(')');
+      if (closeParen >= 0) {
+        const state = statRaw.slice(closeParen + 1).trim().split(/\s+/)[0];
+        if (state === 'Z') return false;
+      }
+    } catch {
+      if (fs.existsSync('/proc/self')) return false;
+    }
+    try {
+      const cmdRaw = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+      const argv = cmdRaw.split('\0').filter(Boolean);
+      return argvMatchesAgentSecRun(argv);
+    } catch {
+      return !fs.existsSync('/proc/self');
+    }
+  }
+
+  if (platform === 'darwin') {
+    try {
+      const res = spawnSync('ps', ['-p', String(pid), '-o', 'args='], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 1000,
+      });
+      if (res.status === 0 && res.stdout) {
+        const argv = res.stdout.trim().split(/\s+/).filter(Boolean);
+        return argvMatchesAgentSecRun(argv);
+      }
+      return false;
+    } catch {
+      return true;
+    }
+  }
+
+  return true;
 }
 
 function readLiveRunPid(
@@ -512,7 +585,8 @@ export class LocalBootstrapManager {
       ((cmd, args, env, logFile) =>
         defaultSpawnDetached(cmd, args, env, logFile, this.platform));
     this.probeTmux = deps.probeTmuxSecretary ?? defaultProbeTmuxSecretary;
-    this.isProcessAlive = deps.isProcessAlive ?? defaultIsProcessAlive;
+    this.isProcessAlive =
+      deps.isProcessAlive ?? ((pid) => isAgentSecRunProcess(pid, this.platform));
     this.sleepFn =
       deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.nowFn = deps.now ?? (() => Date.now());
@@ -636,6 +710,19 @@ export class LocalBootstrapManager {
     const cleanEnv = buildBootstrapEnv(this.env, this.homeDir, agentsecBin, this.platform);
 
     // 1. Check / start local daemon
+    let fallbackEndpoint: { url: string; port: number } | null = null;
+    const refreshLocal = (): LocalDaemonInfo => {
+      const fresh = this.detectLocal(this.homeDir, this.env);
+      if (fallbackEndpoint && fresh.url !== fallbackEndpoint.url) {
+        return {
+          ...fresh,
+          url: fallbackEndpoint.url,
+          port: fallbackEndpoint.port,
+        };
+      }
+      return fresh;
+    };
+
     let daemonHealthy = await this.isDaemonHealthy(local.url);
     if (!daemonHealthy) {
       // Also check configured port if daemon.json pointed at a stale port
@@ -643,6 +730,7 @@ export class LocalBootstrapManager {
       if (cfgUrl !== local.url) {
         daemonHealthy = await this.isDaemonHealthy(cfgUrl);
         if (daemonHealthy) {
+          fallbackEndpoint = { url: cfgUrl, port: cfg.daemonPort };
           local = { ...local, url: cfgUrl, port: cfg.daemonPort };
         }
       }
@@ -729,7 +817,7 @@ export class LocalBootstrapManager {
     }
 
     // Re-read fresh daemon info & token once daemon is confirmed healthy
-    local = this.detectLocal(this.homeDir, this.env);
+    local = refreshLocal();
 
     // 2. Check / start local secretary session (strictly idempotent)
     let secretaryRunning = await this.isSecretaryRunning(
@@ -839,7 +927,7 @@ export class LocalBootstrapManager {
     }
 
     // Final refresh to ensure latest token & daemon URL are exposed to renderer
-    local = this.detectLocal(this.homeDir, this.env);
+    local = refreshLocal();
     return this.emit({
       phase: 'ready',
       daemonRunning: true,
