@@ -27,6 +27,8 @@ import { formatCircledNumber, makeDraftKey, useReviewStore } from '../review/rev
 import {
   getCachedAttachmentPreview,
   getDaemonClient,
+  sessionCacheKey,
+  shouldShowThinkingBubble,
   useWorkbenchStore,
 } from '../store/workbenchStore';
 import type { Turn, TurnBlock } from '../types/protocol';
@@ -267,6 +269,21 @@ function hasActiveDomTextSelection(): boolean {
   return Boolean(sel && !sel.isCollapsed && sel.toString().trim().length > 0);
 }
 
+function prefersReducedMotion(): boolean {
+  try {
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    ) {
+      return true;
+    }
+  } catch {
+    // ignore matchMedia errors in non-browser environments
+  }
+  return false;
+}
+
 const ChatImageThumb: React.FC<{
   serverId: string;
   imagePath: string;
@@ -445,6 +462,24 @@ export const StreamView: React.FC<StreamViewProps> = ({
   const { t } = useI18n();
   const { outlineOpen, toggleOutline, sendMessage, uploadAttachment } =
     useWorkbenchStore();
+  const sessionKey = sessionCacheKey(serverId, sessionName);
+  const sessionMeta = useWorkbenchStore((s) =>
+    s.servers[serverId]?.state?.sessions.find((sess) => sess.name === sessionName),
+  );
+  const tuiState = useWorkbenchStore((s) => s.turnsCache[sessionKey]?.tui_state);
+  const hasPendingReply = useWorkbenchStore((s) =>
+    Boolean(s.pendingReplyBySession[sessionKey]),
+  );
+  const showThinking = useMemo(
+    () =>
+      shouldShowThinkingBubble({
+        session: sessionMeta,
+        tuiState,
+        turns,
+        pendingReply: hasPendingReply,
+      }),
+    [sessionMeta, tuiState, turns, hasPendingReply],
+  );
   const drafts = useReviewStore((s) => s.drafts);
   const focusedItemId = useReviewStore((s) => s.focusedItemId);
   const focusNonce = useReviewStore((s) => s.focusNonce);
@@ -460,14 +495,14 @@ export const StreamView: React.FC<StreamViewProps> = ({
   const scrollPaneRef = useRef<HTMLDivElement | null>(null);
   const initialScrolledSessionRef = useRef<string | null>(null);
   const isNearBottomRef = useRef<boolean>(true);
+  const prevTurnsRef = useRef<Turn[]>(turns);
+  const prevShowThinkingRef = useRef<boolean>(showThinking);
   const [showJumpBottom, setShowJumpBottom] = useState(false);
   const [lightbox, setLightbox] = useState<LightboxState | null>(null);
 
   const blockElsRef = useRef<Map<string, HTMLElement>>(new Map());
   const resolvedRef = useRef<Map<string, ResolvedHighlightEntry>>(new Map());
   const [pendingSelection, setPendingSelection] = useState<PendingSelection | null>(null);
-
-  const sessionKey = `${serverId}::${sessionName}`;
 
   const setBlockRef = useCallback((key: string, el: HTMLElement | null) => {
     if (el) blockElsRef.current.set(key, el);
@@ -513,15 +548,23 @@ export const StreamView: React.FC<StreamViewProps> = ({
     setShowJumpBottom(false);
     setPendingSelection(null);
     setLightbox(null);
-    if (turns.length === 0) {
+    prevTurnsRef.current = turns;
+    prevShowThinkingRef.current = showThinking;
+    if (turns.length === 0 && !showThinking) {
       initialScrolledSessionRef.current = null;
     }
   }, [sessionKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Auto-scroll to bottom on initial session load / switch, and smart follow-scroll on new turns
+  // Auto-scroll to bottom on initial session load / switch, smart follow-scroll on new turns
+  // and smooth stick-to-bottom when the dynamic thinking bubble appears
   useEffect(() => {
+    const turnsChanged = prevTurnsRef.current !== turns;
+    const thinkingAppeared = !prevShowThinkingRef.current && showThinking;
+    prevTurnsRef.current = turns;
+    prevShowThinkingRef.current = showThinking;
+
     const el = scrollPaneRef.current;
-    if (!el || turns.length === 0) return;
+    if (!el || (turns.length === 0 && !showThinking)) return;
 
     if (initialScrolledSessionRef.current !== sessionKey) {
       el.scrollTop = el.scrollHeight;
@@ -537,12 +580,21 @@ export const StreamView: React.FC<StreamViewProps> = ({
     }
 
     if (isNearBottomRef.current) {
-      el.scrollTop = el.scrollHeight;
+      if (
+        thinkingAppeared &&
+        !turnsChanged &&
+        typeof el.scrollTo === 'function' &&
+        !prefersReducedMotion()
+      ) {
+        el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+      } else {
+        el.scrollTop = el.scrollHeight;
+      }
       setShowJumpBottom(false);
-    } else {
+    } else if (turnsChanged) {
       setShowJumpBottom(true);
     }
-  }, [sessionKey, turns, pendingSelection]);
+  }, [sessionKey, turns, showThinking, pendingSelection]);
 
   // Apply Chromium CSS Custom Highlights API (zero DOM mutation)
   useEffect(() => {
@@ -637,12 +689,13 @@ export const StreamView: React.FC<StreamViewProps> = ({
         onScroll={handleScroll}
         onMouseUp={handleMouseUp}
       >
-        {turns.length === 0 ? (
+        {turns.length === 0 && !showThinking ? (
           <div style={{ color: 'var(--text-muted)', padding: '32px 0', textAlign: 'center' }}>
             {t('stream.emptyBeforeKbd')} <span className="kbd">⌘J</span> {t('stream.emptyAfterKbd')}
           </div>
         ) : (
-          turns.map((turn) => {
+          <>
+            {turns.map((turn) => {
             const localTime = formatTurnLocalTime(turn.timestamp);
             const isSystem = turn.role === 'system';
             const annotatedBlockIndices = new Set(
@@ -808,7 +861,29 @@ export const StreamView: React.FC<StreamViewProps> = ({
                 )}
               </div>
             );
-          })
+          })}
+
+            {showThinking && (
+              <div
+                className="turn-row assistant thinking-bubble-row"
+                data-testid="thinking-bubble"
+                role="status"
+                aria-live="polite"
+                aria-atomic="true"
+              >
+                <div className="turn-card assistant thinking-bubble-card">
+                  <span className="thinking-dots" aria-hidden="true">
+                    <span className="thinking-dot" />
+                    <span className="thinking-dot" />
+                    <span className="thinking-dot" />
+                  </span>
+                  <span className="thinking-bubble-label">
+                    {t('stream.thinkingBubble')}
+                  </span>
+                </div>
+              </div>
+            )}
+          </>
         )}
       </div>
 
