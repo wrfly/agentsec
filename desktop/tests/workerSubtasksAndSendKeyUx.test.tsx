@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { App } from '../src/App';
@@ -374,5 +376,81 @@ describe('Configurable Send Shortcut (Default Enter + IME Guard) & Worker Sub-Ta
     expect(
       within(sidebar).getByRole('button', { name: /^as-tmux-cc-parser\b/ }),
     ).toBeInTheDocument();
+  });
+
+  it('aligns ComposerBar attach button, textarea, and send button to a consistent 38px control height and auto-grows cleanly across lines', async () => {
+    const sendSpy = vi.fn().mockResolvedValue(undefined);
+    useWorkbenchStore.setState({
+      sendShortcut: 'enter',
+      sendMessage: sendSpy,
+    });
+
+    const { container, rerender, unmount } = render(<ComposerBar sessionName="secretary" />);
+    const row = container.querySelector('.composer-row') as HTMLElement;
+    const attachBtn = screen.getByRole('button', { name: '添加附件' });
+    const textarea = screen.getByPlaceholderText(/发消息给 secretary/) as HTMLTextAreaElement;
+    const sendBtn = screen.getByRole('button', { name: '发送' });
+
+    expect(row).toBeTruthy();
+    expect(attachBtn).toHaveClass('composer-attach-btn');
+    expect(textarea).toHaveClass('composer-textarea');
+    expect(sendBtn).toHaveClass('composer-send-btn');
+
+    // Initial single-line height is strictly 38px (matching both 38px side buttons) with hidden overflow
+    expect(textarea.style.height).toBe('38px');
+    expect(textarea.style.overflowY).toBe('hidden');
+
+    // Simulate multiline content (e.g. 3 lines -> scrollHeight 76 + 2px border = 78px)
+    let mockScrollHeight = 76;
+    let mockClientWidth = 600;
+    Object.defineProperty(textarea, 'scrollHeight', {
+      configurable: true,
+      get: () => mockScrollHeight,
+    });
+    Object.defineProperty(textarea, 'clientWidth', {
+      configurable: true,
+      get: () => mockClientWidth,
+    });
+    fireEvent.change(textarea, { target: { value: 'line 1\nline 2\nline 3' } });
+    expect(textarea.style.height).toBe('78px');
+    expect(textarea.style.overflowY).toBe('hidden');
+
+    // Window resize narrows container causing text to wrap taller without text changing
+    mockClientWidth = 320;
+    mockScrollHeight = 96;
+    fireEvent(window, new Event('resize'));
+    expect(textarea.style.height).toBe('98px');
+
+    // Oversized content is clamped at max-height 120px and enables vertical scrolling
+    mockScrollHeight = 260;
+    fireEvent.change(textarea, { target: { value: 'a\nb\nc\nd\ne\nf\ng\nh' } });
+    expect(textarea.style.height).toBe('120px');
+    expect(textarea.style.overflowY).toBe('auto');
+
+    // Clearing after send resets height back to 38px
+    mockScrollHeight = 36;
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    await waitFor(() => {
+      expect(sendSpy).toHaveBeenCalledTimes(1);
+      expect(textarea.style.height).toBe('38px');
+      expect(textarea.style.overflowY).toBe('hidden');
+    });
+
+    // Switching session re-syncs height cleanly back to 38px even after manual vertical resize
+    textarea.style.height = '104px';
+    rerender(<ComposerBar sessionName="worker-alpha" />);
+    expect(textarea.style.height).toBe('38px');
+
+    // Verify theme.css defines matching 38px heights and bottom-aligned flex row so single-line & multiline stay aligned
+    const css = fs.readFileSync(
+      path.resolve(__dirname, '../src/styles/theme.css'),
+      'utf-8',
+    );
+    expect(css).toMatch(/\.composer-row\s*\{[^}]*align-items:\s*flex-end;/s);
+    expect(css).toMatch(/\.composer-attach-btn\s*\{[^}]*width:\s*38px;[^}]*height:\s*38px;/s);
+    expect(css).toMatch(/\.composer-textarea\s*\{[^}]*min-height:\s*38px;[^}]*padding:\s*8px 10px;[^}]*line-height:\s*20px;/s);
+    expect(css).toMatch(/\.composer-send-btn\s*\{[^}]*height:\s*38px;/s);
+
+    unmount();
   });
 });

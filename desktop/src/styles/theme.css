@@ -1824,8 +1824,18 @@ button {
   gap: 8px;
 }
 
+.composer-attach-btn {
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border-radius: 8px;
+  flex-shrink: 0;
+}
+
 .composer-textarea {
   flex: 1;
+  display: block;
+  margin: 0;
   min-height: 38px;
   max-height: 120px;
   resize: vertical;
@@ -1835,6 +1845,8 @@ button {
   background: var(--bg-canvas);
   color: var(--text-primary);
   font-size: 13px;
+  line-height: 20px;
+  overflow-y: auto;
 }
 
 .composer-textarea:focus {
@@ -1846,6 +1858,13 @@ button {
   display: inline-flex;
   align-items: center;
   flex-shrink: 0;
+}
+
+.composer-send-btn {
+  height: 38px;
+  padding: 0 14px;
+  border-radius: 8px;
+  line-height: 1;
 }
 
 .composer-footer-row {

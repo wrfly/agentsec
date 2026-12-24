@@ -361,6 +361,29 @@ class EventQueue(EventsBase):
                       {"AGENTSEC_SECRETARY": "1"})
         self.assertEqual([e["status"] for e in self.records()], ["acked"])
 
+    def test_secretary_hooks_fallback_to_recorded_session_id_when_conversation_id_omitted(self):
+        # cmd_watch falls back to agy-secretary.json session_id when ANTIGRAVITY_CONVERSATION_ID
+        # is unset; secretary PreInvocation/Stop hooks must do the same so events are always
+        # claimed and acked instead of stuck as delivered and redelivered later.
+        self.cs.update_agy_secretary_state(session_id="sec-recorded-9", status="idle")
+        self.cs.raise_alert("desktop msg without hook conv id")
+        ev, _ = self.cs.pending_events()
+        self.cs.take_event(ev, who=None, conv="sec-recorded-9", via="watch", flushed=True, turn_claimed=False)
+
+        self.run_hook(
+            self.cs.hook_agy_secretary_prompt,
+            {"invocationNum": 0, "initialNumSteps": 40, "lastUserInput": "wake"},
+            {"AGENTSEC_SECRETARY": "1"},
+        )
+        self.assertEqual(self.cs._turn_claimed_ids("sec-recorded-9"), [ev["id"]])
+
+        self.run_hook(
+            self.cs.hook_agy_secretary_stop,
+            {"terminationReason": "COMPLETED"},
+            {"AGENTSEC_SECRETARY": "1"},
+        )
+        self.assertEqual([e["status"] for e in self.records()], ["acked"])
+
     def test_claimed_event_without_stop_is_requeued_and_delivered_by_armed_watch(self):
         # Turn 1 claims an event (turn_claimed=True, events-turn.json recorded), then dies without
         # reaching Stop while a live watch holds events-watch.lock. Turn 2's first_in_turn must
