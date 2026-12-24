@@ -953,6 +953,30 @@ class TmuxControlBridge:
         quoted_keys = " ".join(tmux_quote(str(k)) for k in keys)
         self.send_command(f"send-keys -t {tmux_quote(tgt)} -- {quoted_keys}", timeout=timeout)
 
+    def send_literal(
+        self,
+        target: str,
+        text: str,
+        *,
+        submit: bool = True,
+        submit_delay: float = 0.08,
+        timeout: float = 5.0,
+    ) -> None:
+        """Type literal single-line text via `send-keys -l` (without bracketed paste)
+        so interactive CLI slash commands (e.g. `/compact`, `/voice`) execute natively."""
+        tgt = str(target or "").strip()
+        if not tgt:
+            raise ValueError("send_literal target must not be empty")
+        if text:
+            self.send_command(
+                f"send-keys -l -t {tmux_quote(tgt)} -- {tmux_quote(text)}",
+                timeout=timeout,
+            )
+        if submit:
+            if submit_delay > 0:
+                time.sleep(submit_delay)
+            self.send_keys(tgt, "Enter", timeout=timeout)
+
     def _set_buffer_chunked(self, buf_name: str, text: str, *, timeout: float = 5.0) -> None:
         """Populate a named tmux paste buffer atomically over the control stream."""
         chunks = [text[i:i + _BUF_CHUNK_SIZE] for i in range(0, len(text), _BUF_CHUNK_SIZE)] or [""]
