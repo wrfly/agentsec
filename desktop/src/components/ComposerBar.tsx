@@ -402,6 +402,11 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
   const syncTextareaHeight = useCallback(() => {
     const el = textareaRef.current;
     if (!el) return;
+    if (!el.value) {
+      el.style.height = '36px';
+      el.style.overflowY = 'hidden';
+      return;
+    }
     el.style.height = '0px';
     const computed = window.getComputedStyle(el);
     const borderY =

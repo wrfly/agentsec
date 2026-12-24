@@ -48,7 +48,7 @@ describe('Configurable Send Shortcut (Default Enter + IME Guard) & Worker Sub-Ta
     const { unmount } = render(<ComposerBar sessionName="worker-alpha" />);
 
     const textarea = screen.getByPlaceholderText(
-      /发消息给 worker-alpha（Enter 发送 · Shift\+Enter 换行/,
+      '发消息给 worker-alpha',
     ) as HTMLTextAreaElement;
     const sendBtn = screen.getByRole('button', { name: '发送' });
 
@@ -82,13 +82,13 @@ describe('Configurable Send Shortcut (Default Enter + IME Guard) & Worker Sub-Ta
       expect(sendSpy).toHaveBeenCalledWith('zhongwen', [], undefined);
     });
 
-    // 6. Switch to mod_enter -> persists to localStorage and updates placeholder & send tooltip
+    // 6. Switch to mod_enter -> persists to localStorage and keeps concise placeholder while updating send tooltip
     act(() => {
       useWorkbenchStore.getState().setSendShortcut('mod_enter');
     });
     expect(localStorage.getItem(SEND_SHORTCUT_STORAGE_KEY)).toBe('mod_enter');
     expect(
-      screen.getByPlaceholderText(/发消息给 worker-alpha（Ctrl\/⌘\+Enter 发送 · Enter 换行/),
+      screen.getByPlaceholderText('发消息给 worker-alpha'),
     ).toBeInTheDocument();
     expect(sendBtn).toHaveAttribute(
       'title',
@@ -130,11 +130,9 @@ describe('Configurable Send Shortcut (Default Enter + IME Guard) & Worker Sub-Ta
       expect(screen.getByRole('heading', { name: '并行战线总览' })).toBeInTheDocument();
     });
 
-    // Default ComposerBar placeholder & send tooltip reflect Enter; no redundant footer hint row
+    // Default ComposerBar shows concise placeholder & send tooltip reflects Enter; no redundant footer hint row
     expect(screen.queryByTestId('composer-shortcut-hint')).not.toBeInTheDocument();
-    expect(
-      screen.getByPlaceholderText(/Enter 发送 · Shift\+Enter 换行/),
-    ).toBeInTheDocument();
+    expect(screen.getByPlaceholderText('发消息给 secretary')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '发送' })).toHaveAttribute(
       'title',
       '发送消息（Enter 发送，Shift+Enter 换行）',
@@ -162,9 +160,7 @@ describe('Configurable Send Shortcut (Default Enter + IME Guard) & Worker Sub-Ta
     fireEvent.click(modEnterRadio);
     expect(modEnterRadio).toHaveAttribute('aria-checked', 'true');
     expect(localStorage.getItem(SEND_SHORTCUT_STORAGE_KEY)).toBe('mod_enter');
-    expect(
-      screen.getByPlaceholderText(/Ctrl\/⌘\+Enter 发送 · Enter 换行/),
-    ).toBeInTheDocument();
+    expect(screen.getByPlaceholderText('发消息给 secretary')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '发送' })).toHaveAttribute(
       'title',
       '发送消息（Ctrl/⌘+Enter 发送，Enter 换行）',
@@ -182,9 +178,7 @@ describe('Configurable Send Shortcut (Default Enter + IME Guard) & Worker Sub-Ta
       within(appGroup).getByRole('radio', { name: 'Enter 发送 / Shift+Enter 换行' }),
     );
     expect(localStorage.getItem(SEND_SHORTCUT_STORAGE_KEY)).toBe('enter');
-    expect(
-      screen.getByPlaceholderText(/Enter 发送 · Shift\+Enter 换行/),
-    ).toBeInTheDocument();
+    expect(screen.getByPlaceholderText('发消息给 secretary')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '发送' })).toHaveAttribute(
       'title',
       '发送消息（Enter 发送，Shift+Enter 换行）',

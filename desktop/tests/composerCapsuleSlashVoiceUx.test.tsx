@@ -1,8 +1,11 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ComposerBar } from '../src/components/ComposerBar';
 import { SettingsModal } from '../src/components/SettingsModal';
 import { StreamView } from '../src/components/StreamView';
+import { useI18nStore } from '../src/i18n';
 import {
   DEFAULT_VOICE_SETTINGS_PUBLIC,
   sessionCacheKey,
@@ -17,6 +20,7 @@ describe('Gemini-Style Capsule Composer, Slash Commands, Background Event Filter
 
   beforeEach(() => {
     localStorage.clear();
+    useI18nStore.getState().resetI18nState();
     useWorkbenchStore.setState({
       mode: 'live',
       selectedServerId: 'local',
@@ -555,5 +559,122 @@ describe('Gemini-Style Capsule Composer, Slash Commands, Background Event Filter
       expect(anchor.style.getPropertyValue('--composer-popover-max-h')).toBe('192px');
       expect(anchor.style.getPropertyValue('--composer-popover-max-w')).toBe('320px');
     });
+  });
+
+  it('renders concise single-line placeholder across all 4 built-in locales and keeps empty textarea strictly single-line even in narrow viewports', async () => {
+    const sendSpy = vi.fn().mockResolvedValue(undefined);
+    useWorkbenchStore.setState({ sendMessage: sendSpy });
+
+    const cases: Array<{ locale: 'zh-CN' | 'en' | 'fr' | 'ru'; expected: string }> = [
+      { locale: 'zh-CN', expected: '发消息给 secretary' },
+      { locale: 'en', expected: 'Message secretary' },
+      { locale: 'fr', expected: 'Écrire à secretary' },
+      { locale: 'ru', expected: 'Написать secretary' },
+    ];
+
+    const { rerender, unmount } = render(<ComposerBar sessionName="secretary" />);
+
+    for (const { locale, expected } of cases) {
+      act(() => {
+        useI18nStore.getState().setLocale(locale);
+      });
+      for (const shortcut of ['enter', 'mod_enter'] as const) {
+        act(() => {
+          useWorkbenchStore.setState({ sendShortcut: shortcut });
+        });
+        const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+        expect(textarea.placeholder).toBe(expected);
+        expect(textarea.placeholder).not.toMatch(/Shift\+Enter|Ctrl\/⌘|粘贴|paste|coller|вставка/i);
+      }
+    }
+
+    // Even when a narrow viewport, long session name, or long custom locale placeholder
+    // would cause scrollHeight > 36 while empty, empty composer textarea stays locked to 36px
+    const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+    let mockScrollHeight = 72;
+    let mockClientWidth = 240;
+    Object.defineProperty(textarea, 'scrollHeight', {
+      configurable: true,
+      get: () => mockScrollHeight,
+    });
+    Object.defineProperty(textarea, 'clientWidth', {
+      configurable: true,
+      get: () => mockClientWidth,
+    });
+
+    rerender(<ComposerBar sessionName="as-very-long-worker-session-name-that-could-wrap" />);
+    expect(textarea.style.height).toBe('36px');
+    expect(textarea.style.overflowY).toBe('hidden');
+
+    act(() => {
+      useI18nStore.setState({
+        locale: 'custom-verbose',
+        customPacks: {
+          'custom-verbose': {
+            id: 'custom-verbose',
+            name: 'Verbose Custom',
+            baseLocale: 'en',
+            messages: {
+              'composer.placeholderEnter':
+                'A very long custom locale placeholder for {session} that would wrap onto multiple lines if not locked to single-line',
+              'composer.placeholderModEnter':
+                'A very long custom locale placeholder for {session} that would wrap onto multiple lines if not locked to single-line',
+            },
+            updatedAt: '2026-12-24T00:00:00Z',
+          },
+        },
+      });
+    });
+    expect(textarea.placeholder).toContain('as-very-long-worker-session-name-that-could-wrap');
+    expect(textarea.style.height).toBe('36px');
+    expect(textarea.style.overflowY).toBe('hidden');
+
+    mockClientWidth = 180;
+    fireEvent(window, new Event('resize'));
+    expect(textarea.style.height).toBe('36px');
+    expect(textarea.style.overflowY).toBe('hidden');
+
+    // Non-empty multiline text expands naturally, clamps to 160px with auto scroll on long paste,
+    // and collapses back to 36px with hidden overflow after sending clears the input
+    fireEvent.change(textarea, { target: { value: 'line 1\nline 2' } });
+    expect(textarea.style.height).toBe('74px');
+    expect(textarea.style.overflowY).toBe('hidden');
+
+    mockScrollHeight = 240;
+    fireEvent.change(textarea, {
+      target: { value: Array.from({ length: 12 }, (_, i) => `pasted line ${i + 1}`).join('\n') },
+    });
+    expect(textarea.style.height).toBe('160px');
+    expect(textarea.style.overflowY).toBe('auto');
+
+    act(() => {
+      useWorkbenchStore.setState({ sendShortcut: 'enter' });
+    });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    await waitFor(() => {
+      expect(sendSpy).toHaveBeenCalledTimes(1);
+      expect(textarea.value).toBe('');
+      expect(textarea.style.height).toBe('36px');
+      expect(textarea.style.overflowY).toBe('hidden');
+    });
+
+    // CSS guarantees single-line ellipsis truncation for ::placeholder and initial 36px height
+    // without collapsing the shared SelectionAnnotationOverlay multi-line textarea
+    const css = fs.readFileSync(
+      path.resolve(__dirname, '../src/styles/theme.css'),
+      'utf-8',
+    );
+    expect(css).toMatch(/\.composer-textarea\s*\{[^}]*height:\s*36px;[^}]*min-height:\s*36px;/s);
+    expect(css).toMatch(
+      /\.composer-textarea::placeholder\s*\{[^}]*white-space:\s*nowrap;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;/s,
+    );
+    expect(css).toMatch(
+      /\.composer-textarea\.selection-popover-textarea\s*\{[^}]*height:\s*auto;[^}]*min-height:\s*52px;[^}]*overflow-y:\s*auto;[^}]*resize:\s*vertical;/s,
+    );
+    expect(css).toMatch(
+      /\.composer-textarea\.selection-popover-textarea::placeholder\s*\{[^}]*white-space:\s*normal;/s,
+    );
+
+    unmount();
   });
 });
