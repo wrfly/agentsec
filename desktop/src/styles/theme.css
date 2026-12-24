@@ -3428,6 +3428,7 @@ button {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  -webkit-app-region: no-drag;
 }
 
 .chrome-menu-theme-row {

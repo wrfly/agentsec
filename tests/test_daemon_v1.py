@@ -946,6 +946,66 @@ class TestDaemonV1TurnsTuiActionAndInspector(unittest.TestCase):
         finally:
             sec_rep.unlink(missing_ok=True)
 
+        # Verify _flat_report_belongs_to_session edge cases: worker names containing -report / -report-,
+        # special chars (._-), case sensitivity, uppercase .MD, empty suffixes, and prefix collisions.
+        belongs = AgentSecDaemon._flat_report_belongs_to_session
+        self.assertTrue(belongs("fix-report-bug.md", "fix-report-bug"))
+        self.assertTrue(belongs("fix-report-bug-report.md", "fix-report-bug"))
+        self.assertTrue(belongs("fix-report-bug-report-1001.md", "fix-report-bug"))
+        self.assertFalse(belongs("fix-report-bug-report-1001.md", "fix"))
+        self.assertTrue(belongs("my-report.md", "my-report"))
+        self.assertTrue(belongs("my-report-report.md", "my-report"))
+        self.assertTrue(belongs("my-report-report-2002.md", "my-report"))
+        self.assertFalse(belongs("my-report-report-2002.md", "my"))
+        self.assertTrue(belongs("v1.2_worker-a-report-9.MD", "v1.2_worker-a"))
+        self.assertFalse(belongs("V1.2_worker-a-report-9.md", "v1.2_worker-a"))
+        self.assertFalse(belongs("w-claude-report-.md", "w-claude"))
+        self.assertFalse(belongs("w-claude-sub-report-1.md", "w-claude"))
+
+        # Worker sees its own per-session reports/<name>/ and work/<name>/ subdirs, while symlinks
+        # targeting other workers' directories/files or outside allowed roots are strictly blocked.
+        w_rep_dir = self.home / "reports" / "w-claude"
+        w_work_dir = self.home / "work" / "w-claude"
+        w_rep_dir.mkdir(parents=True, exist_ok=True)
+        w_work_dir.mkdir(parents=True, exist_ok=True)
+        (w_rep_dir / "nested.md").write_text("# Nested Report\n", encoding="utf-8")
+        (w_work_dir / "workplan.md").write_text("# Workplan\n", encoding="utf-8")
+        flat_symlink = self.home / "reports" / "w-claude-report-symlink.md"
+        nested_symlink = w_rep_dir / "escaped.md"
+        sec_dir_symlink = self.home / "reports" / "secretary"
+        try:
+            flat_symlink.symlink_to(self.home / "reports" / "other-worker-report-1003.md")
+            nested_symlink.symlink_to(self.home / "work" / "other-worker" / "scratch.md")
+            sec_dir_symlink.symlink_to(self.home / "work" / "other-worker")
+
+            code, _, w_insp_scoped = _http_req(f"{self.base}/api/sessions/w-claude/inspector", token=self.token)
+            self.assertEqual(code, 200)
+            self.assertEqual(
+                {r["title"] for r in w_insp_scoped["reports"]},
+                {"Claude Worker Report", "Repo Local Notes", "Nested Report", "Workplan"},
+            )
+
+            # Secretary reports/secretary symlink pointing to other-worker MUST be ignored
+            code, _, sec_insp_sym = _http_req(f"{self.base}/api/sessions/secretary/inspector", token=self.token)
+            self.assertEqual(code, 200)
+            self.assertEqual(sec_insp_sym["reports"], [])
+
+            # max_files cap on _collect_session_report_files returns bounded newest entries
+            capped = self.daemon._collect_session_report_files(
+                "w-claude",
+                workdir=str(self.repo_dir),
+                is_secretary=False,
+                allowed_roots=self.daemon._allowed_file_roots(),
+                max_files=2,
+            )
+            self.assertEqual(len(capped), 2)
+        finally:
+            flat_symlink.unlink(missing_ok=True)
+            nested_symlink.unlink(missing_ok=True)
+            sec_dir_symlink.unlink(missing_ok=True)
+            shutil.rmtree(w_rep_dir, ignore_errors=True)
+            shutil.rmtree(w_work_dir, ignore_errors=True)
+
         # Allowed read under <home>/reports (direct file endpoint stays allowlisted)
         rep_path = str(self.home / "reports" / "arch.md")
         code, _, fdata = _http_req(

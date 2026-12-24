@@ -204,7 +204,11 @@ describe('Electron windowControls, Electron 43+ Wayland CSD & frameless config',
     expect(getRuleBody('.window-titlebar-right')).toContain('-webkit-app-region: no-drag');
     expect(getRuleBody('.window-titlebar-more-btn')).toContain('-webkit-app-region: no-drag');
     expect(getRuleBody('.window-titlebar-controls')).toContain('-webkit-app-region: no-drag');
-    expect(getRuleBody('.chrome-more-popover')).toContain('right: 0');
+    const morePopoverRule = getRuleBody('.chrome-more-popover');
+    expect(morePopoverRule).toContain('right: 0');
+    expect(morePopoverRule).toContain('z-index: 140');
+    expect(morePopoverRule).toContain('overflow-y: auto');
+    expect(morePopoverRule).toContain('-webkit-app-region: no-drag');
     expect(getRuleBody('.topbar')).toContain('-webkit-app-region: no-drag');
   });
 
