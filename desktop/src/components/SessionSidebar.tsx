@@ -469,18 +469,21 @@ export const SessionSidebar: React.FC = () => {
               />
             )}
             <span className={`status-dot ${effectiveStatus}`} />
-            <span>{item.session.name}</span>
+            <span className="session-name-text" title={item.session.name}>
+              {item.session.name}
+            </span>
             {item.session.role === 'secretary' && (
-              <span className="tag">{t('sidebar.secretaryTag')}</span>
+              <span className="tag session-badge">{t('sidebar.secretaryTag')}</span>
             )}
           </span>
           {item.session.pending_dialog ? (
-            <span className="tag warn" title={t('sidebar.approvalTitle')}>
-              <ShieldAlert size={11} style={{ verticalAlign: -1 }} /> {t('sidebar.approvalTag')}
+            <span className="tag warn session-badge" title={t('sidebar.approvalTitle')}>
+              <ShieldAlert size={11} style={{ flexShrink: 0 }} />
+              <span>{t('sidebar.approvalTag')}</span>
             </span>
           ) : item.session.status === 'done' ||
             item.session.raw_state?.toUpperCase() === 'DONE' ? (
-            <span className="tag ok" title={t('sidebar.doneTitle')}>
+            <span className="tag ok session-badge" title={t('sidebar.doneTitle')}>
               DONE
             </span>
           ) : null}

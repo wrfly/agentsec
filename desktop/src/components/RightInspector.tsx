@@ -775,10 +775,9 @@ export const RightInspector: React.FC = () => {
                     </div>
                   )}
 
-                  <div style={{ display: 'flex', gap: 5 }}>
+                  <div className="decision-custom-row">
                     <input
-                      className="input"
-                      style={{ fontSize: 12, padding: '4px 7px' }}
+                      className="input decision-custom-input"
                       placeholder={t('inspector.decisionInputPlaceholder')}
                       value={customAnswers[key] || ''}
                       onChange={(e) =>
@@ -792,7 +791,7 @@ export const RightInspector: React.FC = () => {
                     />
                     <button
                       type="button"
-                      className="btn btn-sm btn-primary"
+                      className="btn btn-sm btn-primary decision-submit-btn"
                       onClick={() =>
                         void handleCustomDecide(serverId, item.number, key).catch(() => {})
                       }
@@ -810,12 +809,17 @@ export const RightInspector: React.FC = () => {
       {/* Dive into Workers: Steps, Internal Subtasks & Sub-Worker Tree (non-secretary workers only) */}
       {!isSecretaryWindow && (inspector || hasWorkerDetails) && (
         <section className="inspector-section" data-testid="worker-subtasks-inspector">
-          <div className="inspector-heading">
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-              <GitFork size={13} style={{ color: 'var(--accent)' }} />
+          <div className="inspector-heading worker-inspector-heading">
+            <span className="worker-inspector-title">
+              <GitFork size={13} style={{ color: 'var(--accent)', flexShrink: 0 }} />
               <span>{t('inspector.stepsTitle')}</span>
             </span>
-            <span className="mono">{activeSessionName}</span>
+            <span
+              className="mono worker-inspector-session-name"
+              title={activeSessionName}
+            >
+              {activeSessionName}
+            </span>
           </div>
 
           {(activeSessionMeta &&
@@ -1129,7 +1133,28 @@ export const RightInspector: React.FC = () => {
         </div>
 
         {reminderFormOpen && (
-          <form className="reminder-form" onSubmit={(e) => void handleCreateReminder(e)}>
+          <form
+            className="reminder-form"
+            onSubmit={(e) => void handleCreateReminder(e)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                if (
+                  e.defaultPrevented ||
+                  e.nativeEvent.isComposing ||
+                  e.keyCode === 229 ||
+                  (typeof document !== 'undefined' &&
+                    document.querySelector('[aria-modal="true"]'))
+                ) {
+                  return;
+                }
+                e.preventDefault();
+                e.stopPropagation();
+                cancelPendingAiParse();
+                setReminderFormOpen(false);
+                setRemError('');
+              }
+            }}
+          >
             <input
               className="input"
               style={{ fontSize: 12, padding: '6px 8px' }}
@@ -1191,8 +1216,8 @@ export const RightInspector: React.FC = () => {
                 <span>{t('inspector.reminderAiPending')}</span>
                 <button
                   type="button"
-                  className="btn btn-sm"
-                  style={{ flexShrink: 0, padding: '2px 7px', fontSize: 11 }}
+                  className="btn btn-sm reminder-action-btn"
+                  style={{ padding: '2px 7px', fontSize: 11 }}
                   onClick={() => void triggerAiParse(trimmedRemInput)}
                 >
                   <Sparkles size={10} />
@@ -1293,27 +1318,29 @@ export const RightInspector: React.FC = () => {
               </div>
             )}
 
-            <div className="sidebar-title-row">
-              <button
-                type="button"
-                className="btn btn-sm btn-ghost"
-                aria-expanded={remShowOverride}
-                onClick={() => setRemShowOverride((v) => !v)}
-                style={{ padding: '2px 5px', fontSize: 11 }}
-              >
-                <SlidersHorizontal size={11} />
-                <span>
-                  {remShowOverride
-                    ? t('inspector.reminderToggleOverrideClose')
-                    : t('inspector.reminderToggleOverrideOpen')}
-                </span>
-              </button>
-
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+            <div className="reminder-form-footer" data-testid="reminder-form-footer">
+              <div className="reminder-form-override-row">
                 <button
                   type="button"
-                  className="btn btn-sm"
+                  className="btn btn-sm btn-ghost reminder-override-toggle-btn"
+                  aria-expanded={remShowOverride}
+                  onClick={() => setRemShowOverride((v) => !v)}
+                >
+                  <SlidersHorizontal size={11} />
+                  <span>
+                    {remShowOverride
+                      ? t('inspector.reminderToggleOverrideClose')
+                      : t('inspector.reminderToggleOverrideOpen')}
+                  </span>
+                </button>
+              </div>
+
+              <div className="reminder-form-actions" data-testid="reminder-form-actions">
+                <button
+                  type="button"
+                  className="btn btn-sm reminder-action-btn"
                   onClick={() => {
+                    cancelPendingAiParse();
                     setReminderFormOpen(false);
                     setRemError('');
                   }}
@@ -1322,7 +1349,7 @@ export const RightInspector: React.FC = () => {
                 </button>
                 <button
                   type="submit"
-                  className="btn btn-sm btn-primary"
+                  className="btn btn-sm btn-primary reminder-action-btn"
                   disabled={!canSubmitReminder}
                 >
                   {remSubmitting

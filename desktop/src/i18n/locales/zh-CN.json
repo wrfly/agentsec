@@ -357,6 +357,7 @@
   "metrics.ctxTooltip": "上下文占用：{used} / {window} ({pct})",
   "metrics.ctxTooltipPctOnly": "上下文占用：{pct}",
   "metrics.cacheBadge": "命中 {pct}",
+  "metrics.todayCacheBadge": "今日命中 {pct}",
   "metrics.cacheTooltip": "缓存命中率：{pct} · {detail}",
   "metrics.cacheTooltipPctOnly": "缓存命中率：{pct}",
   "metrics.tokenBreakdown": "缓存读 {read} · 输入 {input} · 缓存写 {write} · 输出 {output}",

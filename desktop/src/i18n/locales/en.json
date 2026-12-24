@@ -357,6 +357,7 @@
   "metrics.ctxTooltip": "Context usage: {used} / {window} ({pct})",
   "metrics.ctxTooltipPctOnly": "Context usage: {pct}",
   "metrics.cacheBadge": "Cache {pct}",
+  "metrics.todayCacheBadge": "Today {pct}",
   "metrics.cacheTooltip": "Cache hit rate: {pct} · {detail}",
   "metrics.cacheTooltipPctOnly": "Cache hit rate: {pct}",
   "metrics.tokenBreakdown": "cache read {read} · input {input} · cache write {write} · output {output}",

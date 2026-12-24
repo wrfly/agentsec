@@ -69,6 +69,7 @@ export const BottomStatusBar: React.FC = () => {
     commandPaletteOpen,
     addServerModalOpen,
     simModalOpen,
+    modelPickerOpen,
     selectServer,
     renameServer,
     refreshAllServers,
@@ -93,7 +94,8 @@ export const BottomStatusBar: React.FC = () => {
     settingsModalOpen ||
     commandPaletteOpen ||
     addServerModalOpen ||
-    simModalOpen;
+    simModalOpen ||
+    modelPickerOpen;
 
   // Never keep the upward server popover floating above an open modal/drawer
   useEffect(() => {
@@ -369,7 +371,7 @@ export const BottomStatusBar: React.FC = () => {
       Number.isFinite(cost.cache_hit_rate)
     ) {
       parts.push(
-        t('metrics.cacheBadge', { pct: formatMetricPct(cost.cache_hit_rate) }),
+        t('metrics.todayCacheBadge', { pct: formatMetricPct(cost.cache_hit_rate) }),
       );
     }
     if (cost.agy_5h_used_pct !== undefined) {
@@ -755,8 +757,13 @@ export const BottomStatusBar: React.FC = () => {
                     cost.cache_hit_rate,
                   )}`}
                   data-testid="statusbar-today-cache"
+                  title={`${t('inspector.todayCacheHit')}: ${buildCacheHitTooltip(t, {
+                    cache_hit_rate: cost.cache_hit_rate,
+                    tokens_total: cost.tokens_today,
+                    token_breakdown: cost.token_breakdown_today,
+                  })}`}
                 >
-                  {t('metrics.cacheBadge', {
+                  {t('metrics.todayCacheBadge', {
                     pct: formatMetricPct(cost.cache_hit_rate),
                   })}
                 </span>

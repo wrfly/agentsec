@@ -223,7 +223,7 @@ describe('Model × Thinking Level 2D Matrix Picker', () => {
     expect(onSelectModel).toHaveBeenLastCalledWith('my-custom-model-v2');
 
     // Verify theme.css enforces white-space: nowrap & flex-shrink: 0 on submit button so "切换" never wraps into 2 lines,
-    // higher specificity for popover width over .chrome-more-popover (264px), and shrinkable/wrappable tier container
+    // widened popover width min(460px, calc(100vw - 24px)), and single-row nowrap tier container
     const css = fs.readFileSync(
       path.resolve(__dirname, '../src/styles/theme.css'),
       'utf-8',
@@ -232,10 +232,10 @@ describe('Model × Thinking Level 2D Matrix Picker', () => {
       /\.model-picker-submit-btn\s*\{[^}]*white-space:\s*nowrap;[^}]*flex-shrink:\s*0;/s,
     );
     expect(css).toMatch(
-      /\.chrome-more-popover\.model-picker-popover\s*\{[^}]*width:\s*3\d\dpx;[^}]*max-width:\s*calc\(100vw - 24px\);/s,
+      /\.chrome-more-popover\.model-picker-popover\s*\{[^}]*width:\s*min\(460px,\s*calc\(100vw - 24px\)\);[^}]*max-width:\s*calc\(100vw - 24px\);/s,
     );
     const tiersRule = css.match(/\.model-grid-tiers\s*\{[^}]*\}/s)?.[0] ?? '';
-    expect(tiersRule).toMatch(/flex-wrap:\s*wrap;/);
-    expect(tiersRule).not.toMatch(/flex-shrink:\s*0;/);
+    expect(tiersRule).toMatch(/flex-wrap:\s*nowrap;/);
+    expect(tiersRule).toMatch(/flex-shrink:\s*0;/);
   });
 });

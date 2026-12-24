@@ -535,29 +535,32 @@ describe('Gemini-Style Capsule Composer, Slash Commands, Background Event Filter
     expect(stopTrackSpy2).toHaveBeenCalledTimes(1);
   });
 
-  it('clamps upward ModelPickerPopover max-height and max-width to available viewport space above composer', async () => {
-    const { container } = render(<ComposerBar sessionName="secretary" />);
-    const anchor = container.querySelector('.composer-capsule-anchor') as HTMLElement;
-    vi.spyOn(anchor, 'getBoundingClientRect').mockReturnValue({
+  it('clamps upward ModelPickerPopover max-height and viewport position via fixed portal above trigger', async () => {
+    render(<ComposerBar sessionName="secretary" />);
+    const capsule = screen.getByTestId('composer-capsule');
+    const trigger = within(capsule).getByRole('button', { name: '切换模型' });
+    vi.spyOn(trigger, 'getBoundingClientRect').mockReturnValue({
       top: 260,
-      bottom: 310,
-      left: 20,
+      bottom: 292,
+      left: 220,
       right: 340,
-      width: 320,
-      height: 50,
-      x: 20,
+      width: 120,
+      height: 32,
+      x: 220,
       y: 260,
       toJSON: () => ({}),
     });
 
-    const capsule = screen.getByTestId('composer-capsule');
-    fireEvent.click(within(capsule).getByRole('button', { name: '切换模型' }));
+    fireEvent.click(trigger);
 
     await waitFor(() => {
-      expect(screen.getByRole('menu', { name: '切换模型菜单' })).toBeInTheDocument();
-      // 260 - 68 = 192px max-height so popover never clips past topbar/viewport
-      expect(anchor.style.getPropertyValue('--composer-popover-max-h')).toBe('192px');
-      expect(anchor.style.getPropertyValue('--composer-popover-max-w')).toBe('320px');
+      const menu = screen.getByRole('menu', { name: '切换模型菜单' });
+      expect(menu).toBeInTheDocument();
+      // Fixed portal: 260 - 48 = 212px max-height so popover never clips past titlebar/triage bar,
+      // and left is clamped >= 12px so narrow windows never clip the left edge
+      expect(menu.style.position).toBe('fixed');
+      expect(menu.style.maxHeight).toBe('212px');
+      expect(Number.parseInt(menu.style.left, 10)).toBeGreaterThanOrEqual(12);
     });
   });
 

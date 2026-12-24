@@ -137,6 +137,13 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ markdown }) 
           pre({ children }) {
             return <>{children}</>;
           },
+          table({ children, ...rest }) {
+            return (
+              <div className="md-table-wrap">
+                <table {...rest}>{children}</table>
+              </div>
+            );
+          },
           a({ href, children }) {
             const trimmedHref = (href ?? '').trim();
             const isInPageHash = trimmedHref.startsWith('#') && trimmedHref.length > 1;

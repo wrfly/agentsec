@@ -38,7 +38,7 @@ interface SelectionAnnotationOverlayProps {
 const TOP_SAFE_MARGIN = 54;
 const BOTTOM_STATUSBAR_MARGIN = 36; // 28px bottom status bar + 8px breathing gap
 const EDGE_MARGIN = 16;
-const DEFAULT_POPOVER_WIDTH = 356;
+const DEFAULT_POPOVER_WIDTH = 384;
 
 function copyViaLegacyExecCommand(text: string): boolean {
   if (typeof document === 'undefined' || !document.body) return false;

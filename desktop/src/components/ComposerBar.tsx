@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
   ArrowUp,
@@ -30,7 +31,11 @@ import {
   extractFilesFromDrop,
   uploadAttachmentList,
 } from '../utils/attachments';
-import { ModelPickerPopover } from './ModelPickerPopover';
+import {
+  ModelPickerPopover,
+  computeModelPickerPopoverPosition,
+  type ModelPickerPopoverPosition,
+} from './ModelPickerPopover';
 
 export const LEGACY_FALLBACK_MODELS: Record<string, ModelCatalogItem[]> = {
   agy: [
@@ -191,6 +196,12 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
     commandsCache,
     loadingModels,
     modelPickerOpen,
+    terminalMode,
+    memoryInsightsOpen,
+    settingsModalOpen,
+    commandPaletteOpen,
+    addServerModalOpen,
+    simModalOpen,
     sendShortcut,
     voiceSettings,
     voiceActiveBySession,
@@ -224,6 +235,8 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const capsuleAnchorRef = useRef<HTMLDivElement | null>(null);
   const modelWrapRef = useRef<HTMLDivElement | null>(null);
+  const modelTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const modelPopoverRef = useRef<HTMLDivElement | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
@@ -232,6 +245,8 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
     maxHeight?: number;
     maxWidth?: number;
   }>({});
+  const [modelPopoverPos, setModelPopoverPos] =
+    useState<ModelPickerPopoverPosition | null>(null);
 
   const cacheKey = sessionCacheKey(selectedServerId, sessionName);
   const serverEntry = servers[selectedServerId];
@@ -297,6 +312,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
   }, [slashMatch, rawSlashCommands]);
 
   const slashMenuOpen =
+    !modelPickerOpen &&
     Boolean(slashMatch) &&
     slashDismissedFor !== text &&
     filteredSlashCommands.length > 0;
@@ -318,15 +334,35 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
     }
   }, [slashMatch, selectedServerId, sessionName, cacheKey, commandsCache, fetchSessionCommands]);
 
+  const anyModalOverlayOpen =
+    memoryInsightsOpen ||
+    settingsModalOpen ||
+    commandPaletteOpen ||
+    addServerModalOpen ||
+    simModalOpen;
+
+  useEffect(() => {
+    if (anyModalOverlayOpen && modelPickerOpen) {
+      setModelPickerOpen(false);
+    }
+  }, [anyModalOverlayOpen, modelPickerOpen, setModelPickerOpen]);
+
   useEffect(() => {
     if (!modelPickerOpen) return;
     const onMouseDown = (e: MouseEvent) => {
-      if (modelWrapRef.current && !modelWrapRef.current.contains(e.target as Node)) {
-        setModelPickerOpen(false);
+      const target = e.target as Node;
+      if (
+        (modelWrapRef.current && modelWrapRef.current.contains(target)) ||
+        (modelPopoverRef.current && modelPopoverRef.current.contains(target))
+      ) {
+        return;
       }
+      setModelPickerOpen(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+        e.preventDefault();
         e.stopPropagation();
         setModelPickerOpen(false);
       }
@@ -345,7 +381,40 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
   }, [modelPickerOpen, selectedServerId, normCatalogEngine, fetchEngineModels]);
 
   useLayoutEffect(() => {
-    if (!modelPickerOpen && !slashMenuOpen) {
+    if (!modelPickerOpen) {
+      setModelPopoverPos(null);
+      return;
+    }
+    const updatePosition = () => {
+      const triggerEl = modelTriggerRef.current ?? modelWrapRef.current;
+      if (!triggerEl) return;
+      const rect = triggerEl.getBoundingClientRect();
+      setModelPopoverPos(
+        computeModelPickerPopoverPosition(
+          rect,
+          window.innerWidth,
+          window.innerHeight,
+        ),
+      );
+    };
+    updatePosition();
+    window.addEventListener('resize', updatePosition);
+    window.addEventListener('scroll', updatePosition, true);
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(updatePosition);
+      if (capsuleAnchorRef.current) observer.observe(capsuleAnchorRef.current);
+      if (modelTriggerRef.current) observer.observe(modelTriggerRef.current);
+    }
+    return () => {
+      window.removeEventListener('resize', updatePosition);
+      window.removeEventListener('scroll', updatePosition, true);
+      observer?.disconnect();
+    };
+  }, [modelPickerOpen, terminalMode]);
+
+  useLayoutEffect(() => {
+    if (!slashMenuOpen) {
       setPopoverBounds({});
       return;
     }
@@ -359,7 +428,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
         next.maxHeight = Math.max(160, Math.min(420, Math.floor(rect.top - 68)));
       }
       if (rect.width > 0) {
-        next.maxWidth = Math.max(240, Math.min(368, Math.floor(rect.width)));
+        next.maxWidth = Math.max(240, Math.min(460, Math.floor(rect.width)));
       }
       setPopoverBounds(next);
     };
@@ -368,7 +437,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
     return () => {
       window.removeEventListener('resize', updateBounds);
     };
-  }, [modelPickerOpen, slashMenuOpen]);
+  }, [slashMenuOpen]);
 
   const stopMediaTracks = useCallback(() => {
     if (mediaStreamRef.current) {
@@ -1092,6 +1161,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
                 data-no-window-dblclick="true"
               >
                 <button
+                  ref={modelTriggerRef}
                   type="button"
                   className={`composer-model-btn ${modelPickerOpen ? 'active' : ''}`}
                   aria-label={t('topbar.modelSwitchAria')}
@@ -1107,22 +1177,44 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
                   <ChevronDown size={12} style={{ flexShrink: 0, opacity: 0.72 }} />
                 </button>
 
-                {modelPickerOpen && (
-                  <ModelPickerPopover
-                    activeEngine={activeEngine}
-                    activeModel={activeModel}
-                    models={allEngineModels}
-                    loading={loadingModels}
-                    hasDynamicCatalog={Boolean(dynamicCatalog)}
-                    switching={switchingModel}
-                    onRefresh={() =>
-                      void fetchEngineModels(selectedServerId, normCatalogEngine, {
-                        refresh: true,
-                      })
-                    }
-                    onSelectModel={(modelId) => void handleSelectModel(modelId)}
-                  />
-                )}
+                {modelPickerOpen &&
+                  (() => {
+                    const pos =
+                      modelPopoverPos ??
+                      computeModelPickerPopoverPosition(
+                        { top: 0, right: 0, bottom: 0, left: 0, width: 0, height: 0 },
+                        typeof window !== 'undefined' ? window.innerWidth : 1200,
+                        typeof window !== 'undefined' ? window.innerHeight : 800,
+                      );
+                    const popoverNode = (
+                      <ModelPickerPopover
+                        popoverRef={modelPopoverRef}
+                        popoverClassName="model-picker-popover-fixed"
+                        popoverStyle={{
+                          position: 'fixed',
+                          left: `${pos.left}px`,
+                          bottom: `${pos.bottom}px`,
+                          width: `${pos.width}px`,
+                          maxHeight: `${pos.maxHeight}px`,
+                        }}
+                        activeEngine={activeEngine}
+                        activeModel={activeModel}
+                        models={allEngineModels}
+                        loading={loadingModels}
+                        hasDynamicCatalog={Boolean(dynamicCatalog)}
+                        switching={switchingModel}
+                        onRefresh={() =>
+                          void fetchEngineModels(selectedServerId, normCatalogEngine, {
+                            refresh: true,
+                          })
+                        }
+                        onSelectModel={(modelId) => void handleSelectModel(modelId)}
+                      />
+                    );
+                    return typeof document !== 'undefined' && document.body
+                      ? createPortal(popoverNode, document.body)
+                      : popoverNode;
+                  })()}
               </div>
 
               {/* Voice Dictation Mic Button (hidden by default until enabled in Settings) */}

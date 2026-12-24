@@ -77,6 +77,7 @@ describe('BottomStatusBar & Left ServerRail Removal UX', () => {
     const backdropRule = getRuleBody('.modal-backdrop');
     expect(backdropRule).toContain('bottom: 24px');
     const drawerRule = getRuleBody('.drawer-backdrop');
+    expect(drawerRule).toContain('top: var(--titlebar-height, 36px)');
     expect(drawerRule).toContain('bottom: 24px');
     const popoverRule = getRuleBody('.statusbar-server-popover');
     expect(popoverRule).toContain('overflow: hidden');
@@ -85,7 +86,9 @@ describe('BottomStatusBar & Left ServerRail Removal UX', () => {
     expect(popoverListRule).toContain('flex: 1 1 auto');
     expect(popoverListRule).toContain('overscroll-behavior: contain');
     const toastRule = getRuleBody('.toast');
-    expect(toastRule).toContain('bottom: 34px');
+    expect(toastRule).toContain('top: calc(var(--titlebar-height, 36px) + 56px)');
+    expect(toastRule).toContain('max-width: min(520px, calc(100vw - 32px))');
+    expect(toastRule).toContain('overflow-wrap: anywhere');
   });
 
   it('opens upward server switcher popover with all-servers/single-server switch, inline rename, add remote server, and outside/Esc close', async () => {

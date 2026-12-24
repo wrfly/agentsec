@@ -536,7 +536,7 @@ export const MemoryInsightsDrawer: React.FC = () => {
 
   return (
     <div
-      className="drawer-backdrop"
+      className="drawer-backdrop memory-insights-backdrop"
       role="dialog"
       aria-modal="true"
       aria-label={t('memory.drawerAria')}
@@ -764,11 +764,15 @@ export const MemoryInsightsDrawer: React.FC = () => {
                                     #{tag}
                                   </span>
                                 ))}
-                                {item.score !== undefined && (
-                                  <span className="tag ok mono">
-                                    {t('memory.scoreTag', { score: Number(item.score).toFixed(2) })}
-                                  </span>
-                                )}
+                                {queryText.trim().length > 0 &&
+                                  item.score !== undefined &&
+                                  item.score !== null &&
+                                  Number.isFinite(Number(item.score)) &&
+                                  Number(item.score) > 0 && (
+                                    <span className="tag ok mono" data-testid="memory-score-badge">
+                                      {t('memory.scoreTag', { score: Number(item.score).toFixed(2) })}
+                                    </span>
+                                  )}
                               </div>
                             </button>
                           );
