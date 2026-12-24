@@ -170,7 +170,6 @@
 
   "stream.emptyBeforeKbd": "Aucun historique structuré. Envoyez un message ci-dessous ou appuyez sur",
   "stream.emptyAfterKbd": "pour ouvrir le tiroir terminal natif.",
-  "stream.authorYou": "Vous",
   "stream.authorSystem": "Système",
   "stream.toolGroupTitle": "Appels d'outils ({count})",
   "stream.toolSubtaskBadge": "{count} sous-tâche(s)",

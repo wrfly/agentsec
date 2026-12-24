@@ -191,8 +191,28 @@ describe('Secretary Chat Persistence, Local Time, Image Lightbox, 3-Role Bubbles
     expect(okBtn).toBeInTheDocument();
 
     // Chat alignment classes distinguish user (right), assistant (left), and tool group
-    expect(document.querySelector('.turn-row.user .turn-card.user')).not.toBeNull();
-    expect(document.querySelector('.turn-row.assistant .turn-card.assistant')).not.toBeNull();
+    const userRow = document.querySelector('.turn-row.user') as HTMLElement | null;
+    const assistantRow = document.querySelector('.turn-row.assistant') as HTMLElement | null;
+    expect(userRow?.querySelector('.turn-card.user')).not.toBeNull();
+    expect(assistantRow?.querySelector('.turn-card.assistant')).not.toBeNull();
+
+    // 1-on-1 chat bubbles hide redundant sender name labels ("You" / "secretary") while keeping timestamps
+    expect(userRow?.querySelector('.turn-author')).toBeNull();
+    expect(userRow?.querySelector('.turn-header')).toBeNull();
+    expect(assistantRow?.querySelector('.turn-author')).toBeNull();
+    expect(assistantRow?.querySelector('.turn-header')).toBeNull();
+    expect(screen.queryByText('You')).not.toBeInTheDocument();
+    expect(screen.queryByText('secretary')).not.toBeInTheDocument();
+
+    const userTime = userRow?.querySelector('time.turn-time.turn-time-outside');
+    const assistantTime = assistantRow?.querySelector('time.turn-time.turn-time-outside');
+    expect(userTime).not.toBeNull();
+    expect(userTime?.getAttribute('dateTime')).toBe('2026-12-23T15:16:42Z');
+    expect(userTime?.textContent?.trim()).not.toBe('');
+    expect(assistantTime).not.toBeNull();
+    expect(assistantTime?.getAttribute('dateTime')).toBe('2026-12-23T15:17:27Z');
+    expect(assistantTime?.textContent?.trim()).not.toBe('');
+
     const toolGroup = screen.getByTestId('tool-group-block');
     expect(toolGroup).toHaveTextContent('执行工具（1 项）');
 
@@ -213,6 +233,57 @@ describe('Secretary Chat Persistence, Local Time, Image Lightbox, 3-Role Bubbles
     const brokenImg = within(brokenBtn).getByRole('img', { name: 'shot_broken.png' });
     fireEvent.error(brokenImg);
     expect(screen.getByTestId('chat-image-fallback')).toHaveTextContent('shot_broken.png');
+  });
+
+  it('hides sender labels for worker 1-on-1 chats, omits empty timestamps, and retains system notice badge', async () => {
+    await useWorkbenchStore.getState().enterDemoMode();
+    const serverId = useWorkbenchStore.getState().selectedServerId;
+
+    const turns: Turn[] = [
+      {
+        turn_id: 'u-1',
+        role: 'user',
+        timestamp: '',
+        blocks: [{ block_index: 0, type: 'markdown', raw_markdown: '收到' }],
+      },
+      {
+        turn_id: 'a-1',
+        role: 'assistant',
+        author: 'worker-alpha',
+        timestamp: '10:20:30',
+        blocks: [{ block_index: 0, type: 'markdown', raw_markdown: '已完成修复' }],
+      },
+      {
+        turn_id: 's-1',
+        role: 'system',
+        timestamp: '10:20:35',
+        blocks: [{ block_index: 0, type: 'markdown', raw_markdown: '会话已重新连接' }],
+      },
+    ];
+
+    render(<StreamView serverId={serverId} sessionName="worker-alpha" turns={turns} />);
+
+    const userRow = document.querySelector('.turn-row.user') as HTMLElement;
+    expect(userRow.querySelector('.turn-header')).toBeNull();
+    expect(userRow.querySelector('.turn-author')).toBeNull();
+    expect(userRow.querySelector('time.turn-time')).toBeNull();
+
+    const assistantRow = document.querySelector('.turn-row.assistant') as HTMLElement;
+    expect(assistantRow.querySelector('.turn-header')).toBeNull();
+    expect(assistantRow.querySelector('.turn-author')).toBeNull();
+    expect(screen.queryByText('worker-alpha')).not.toBeInTheDocument();
+    expect(assistantRow.querySelector('time.turn-time.turn-time-outside')).toHaveTextContent(
+      '10:20:30',
+    );
+
+    const systemRow = document.querySelector('.turn-row.system') as HTMLElement;
+    expect(systemRow.querySelector('.turn-card.system .turn-header .turn-author')).toHaveTextContent(
+      'System',
+    );
+    expect(systemRow.querySelector('.turn-card.system .turn-header time.turn-time')).toHaveTextContent(
+      '10:20:35',
+    );
+    expect(systemRow.querySelector('time.turn-time-outside')).toBeNull();
   });
 
   it('keeps optimistic user messages visible across polls before transcript flush and deduplicates on arrival', () => {
