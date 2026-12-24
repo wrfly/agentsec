@@ -70,14 +70,14 @@ describe('BottomStatusBar & Left ServerRail Removal UX', () => {
 
     expect(getRuleBody('.server-rail')).toBe('');
     const barRule = getRuleBody('.bottom-statusbar');
-    expect(barRule).toContain('height: 28px');
+    expect(barRule).toContain('height: 24px');
     expect(barRule).toContain('flex-shrink: 0');
     expect(barRule).toContain('z-index: 115');
 
     const backdropRule = getRuleBody('.modal-backdrop');
-    expect(backdropRule).toContain('bottom: 28px');
+    expect(backdropRule).toContain('bottom: 24px');
     const drawerRule = getRuleBody('.drawer-backdrop');
-    expect(drawerRule).toContain('bottom: 28px');
+    expect(drawerRule).toContain('bottom: 24px');
     const popoverRule = getRuleBody('.statusbar-server-popover');
     expect(popoverRule).toContain('overflow: hidden');
     expect(popoverRule).toContain('max-width: calc(100vw - 16px)');
@@ -85,7 +85,7 @@ describe('BottomStatusBar & Left ServerRail Removal UX', () => {
     expect(popoverListRule).toContain('flex: 1 1 auto');
     expect(popoverListRule).toContain('overscroll-behavior: contain');
     const toastRule = getRuleBody('.toast');
-    expect(toastRule).toContain('bottom: 38px');
+    expect(toastRule).toContain('bottom: 34px');
   });
 
   it('opens upward server switcher popover with all-servers/single-server switch, inline rename, add remote server, and outside/Esc close', async () => {
@@ -103,8 +103,8 @@ describe('BottomStatusBar & Left ServerRail Removal UX', () => {
     const popover = screen.getByTestId('statusbar-server-popover');
     expect(popover).toBeInTheDocument();
 
-    // Lists All Servers + individual demo servers with connection statuses
-    expect(within(popover).getByRole('button', { name: 'All Servers' })).toBeInTheDocument();
+    // Lists All Servers (localized) + individual demo servers with connection statuses
+    expect(within(popover).getByRole('button', { name: '全部服务器' })).toBeInTheDocument();
     expect(within(popover).getAllByText('已连接').length).toBeGreaterThanOrEqual(2);
 
     const firstServerId = useWorkbenchStore.getState().serverOrder[0];
@@ -144,7 +144,7 @@ describe('BottomStatusBar & Left ServerRail Removal UX', () => {
     // Reopen popover and switch back to All Servers
     fireEvent.click(screen.getByTestId('statusbar-server-trigger'));
     const popover2 = screen.getByTestId('statusbar-server-popover');
-    fireEvent.click(within(popover2).getByRole('button', { name: 'All Servers' }));
+    fireEvent.click(within(popover2).getByRole('button', { name: '全部服务器' }));
     expect(useWorkbenchStore.getState().activeServerId).toBe('all');
     expect(screen.getByTestId('statusbar-server-trigger')).toHaveTextContent(/全部 \(2\)/);
 

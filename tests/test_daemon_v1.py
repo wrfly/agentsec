@@ -645,8 +645,34 @@ class TestDaemonV1TurnsTuiActionAndInspector(unittest.TestCase):
         subprocess.run(["git", "-C", str(self.repo_dir), "add", "app.py"], check=True)
         subprocess.run(["git", "-C", str(self.repo_dir), "commit", "-q", "-m", "init"], check=True)
         (self.repo_dir / "app.py").write_text("print('v2')\n# updated\n", encoding="utf-8")
-        # Create a report .md and a secret .env inside repo_dir
+        # Seed owned reports, unrelated global/other-worker reports, and secrets for ownership & security checks
+        (self.home / "reports" / "w-claude-report-1001.md").write_text(
+            "# Claude Worker Report\n\nOwned by w-claude.\n",
+            encoding="utf-8",
+        )
+        (self.home / "reports" / "w-claude-sub-report-1002.md").write_text(
+            "# Prefix Collision Report\n\nOwned by w-claude-sub, not w-claude.\n",
+            encoding="utf-8",
+        )
+        (self.home / "reports" / "other-worker-report-1003.md").write_text(
+            "# Other Worker Report\n\nMust never leak into w-claude or secretary.\n",
+            encoding="utf-8",
+        )
+        (self.home / "reports" / "user-communication-and-attention.md").write_text(
+            "# User Insights\n\nGlobal insights file.\n",
+            encoding="utf-8",
+        )
         (self.home / "reports" / "arch.md").write_text("# Architecture Notes\n\nDetails here.\n", encoding="utf-8")
+        (self.home / "work" / "other-worker").mkdir(parents=True, exist_ok=True)
+        (self.home / "work" / "other-worker" / "scratch.md").write_text(
+            "# Other Workdir Report\n\nNot for w-claude.\n",
+            encoding="utf-8",
+        )
+        (self.repo_dir / "worker-notes.md").write_text(
+            "# Repo Local Notes\n\nInside w-claude workdir.\n",
+            encoding="utf-8",
+        )
+        (self.home / "queue.md").write_text("## 待决定\n", encoding="utf-8")
         (self.repo_dir / ".env").write_text("API_KEY=super-secret\n", encoding="utf-8")
         (self.repo_dir / "secrets").mkdir(exist_ok=True)
         (self.repo_dir / "secrets" / "cred.txt").write_text("top-secret\n", encoding="utf-8")
@@ -899,9 +925,28 @@ class TestDaemonV1TurnsTuiActionAndInspector(unittest.TestCase):
         self.assertTrue(insp["git_diff"]["is_git_repo"])
         self.assertEqual(len(insp["git_diff"]["files"]), 1)
         self.assertEqual(insp["git_diff"]["files"][0]["path"], "app.py")
-        self.assertTrue(any(r["title"] == "Architecture Notes" for r in insp["reports"]))
 
-        # Allowed read under <home>/reports
+        # Worker inspector returns ONLY reports owned by w-claude (its own report file + own workdir .md),
+        # strictly excluding unowned global reports, prefix-colliding workers, and other workers' reports.
+        w_report_titles = {r["title"] for r in insp["reports"]}
+        self.assertEqual(w_report_titles, {"Claude Worker Report", "Repo Local Notes"})
+
+        # Secretary has written NO reports of its own -> MUST return empty [] (never dumps historical worker reports or queue.md!)
+        code, _, sec_insp = _http_req(f"{self.base}/api/sessions/secretary/inspector", token=self.token)
+        self.assertEqual(code, 200)
+        self.assertEqual(sec_insp["reports"], [])
+
+        # If secretary explicitly writes its own report under reports/secretary-report-*.md, ONLY that report appears
+        sec_rep = self.home / "reports" / "secretary-report-2001.md"
+        sec_rep.write_text("# Secretary Daily Brief\n\nWritten by secretary.\n", encoding="utf-8")
+        try:
+            code, _, sec_insp2 = _http_req(f"{self.base}/api/sessions/secretary/inspector", token=self.token)
+            self.assertEqual(code, 200)
+            self.assertEqual([r["title"] for r in sec_insp2["reports"]], ["Secretary Daily Brief"])
+        finally:
+            sec_rep.unlink(missing_ok=True)
+
+        # Allowed read under <home>/reports (direct file endpoint stays allowlisted)
         rep_path = str(self.home / "reports" / "arch.md")
         code, _, fdata = _http_req(
             f"{self.base}/api/files/content?path={urllib.parse.quote(rep_path)}",

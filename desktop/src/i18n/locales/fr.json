@@ -219,9 +219,6 @@
   "composer.placeholderModEnter": "Message à {session} (Ctrl/⌘+Enter envoyer · Enter saut de ligne · coller/déposer)",
   "composer.sendTitleEnter": "Envoyer le message (Enter pour envoyer, Shift+Enter pour aller à la ligne)",
   "composer.sendTitleModEnter": "Envoyer le message (Ctrl/⌘+Enter pour envoyer, Enter pour aller à la ligne)",
-  "composer.hintEnter": "Enter envoyer · Shift+Enter ligne",
-  "composer.hintModEnter": "Ctrl/⌘+Enter envoyer · Enter ligne",
-  "composer.hintConfigTitle": "Modifier le raccourci d'envoi dans les paramètres",
   "composer.send": "Envoyer",
 
   "terminal.ariaLabel": "Tiroir terminal PTY natif",

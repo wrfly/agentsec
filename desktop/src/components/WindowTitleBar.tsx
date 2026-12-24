@@ -4,6 +4,7 @@ import { getDesktopBridge } from '../api/bridge';
 import { useI18n } from '../i18n';
 import { formatShortServerName, useWorkbenchStore } from '../store/workbenchStore';
 import { handleTitlebarDoubleClick } from '../utils/windowTitlebar';
+import { SessionMoreMenu } from './SessionMoreMenu';
 
 interface WindowTitleBarProps {
   onMaximizedChange?: (maximized: boolean) => void;
@@ -150,40 +151,47 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
         aria-hidden="true"
       />
 
-      {!isMac && (
-        <div
-          className="window-titlebar-controls"
-          data-no-window-dblclick="true"
-        >
-          <button
-            type="button"
-            className="window-ctrl-btn"
-            aria-label={t('titlebar.minimizeAria')}
-            title={t('titlebar.minimize')}
-            onClick={handleMinimize}
+      <div
+        className="window-titlebar-right"
+        data-no-window-dblclick="true"
+      >
+        <SessionMoreMenu variant="titlebar" />
+
+        {!isMac && (
+          <div
+            className="window-titlebar-controls"
+            data-no-window-dblclick="true"
           >
-            <Minus size={13} />
-          </button>
-          <button
-            type="button"
-            className="window-ctrl-btn"
-            aria-label={maximized ? t('titlebar.restoreAria') : t('titlebar.maximizeAria')}
-            title={maximized ? t('titlebar.restore') : t('titlebar.maximize')}
-            onClick={handleToggleMaximizeButton}
-          >
-            {maximized ? <RestoreIcon /> : <Square size={11} />}
-          </button>
-          <button
-            type="button"
-            className="window-ctrl-btn close"
-            aria-label={t('titlebar.closeAria')}
-            title={t('titlebar.close')}
-            onClick={handleClose}
-          >
-            <X size={13} />
-          </button>
-        </div>
-      )}
+            <button
+              type="button"
+              className="window-ctrl-btn"
+              aria-label={t('titlebar.minimizeAria')}
+              title={t('titlebar.minimize')}
+              onClick={handleMinimize}
+            >
+              <Minus size={13} />
+            </button>
+            <button
+              type="button"
+              className="window-ctrl-btn"
+              aria-label={maximized ? t('titlebar.restoreAria') : t('titlebar.maximizeAria')}
+              title={maximized ? t('titlebar.restore') : t('titlebar.maximize')}
+              onClick={handleToggleMaximizeButton}
+            >
+              {maximized ? <RestoreIcon /> : <Square size={11} />}
+            </button>
+            <button
+              type="button"
+              className="window-ctrl-btn close"
+              aria-label={t('titlebar.closeAria')}
+              title={t('titlebar.close')}
+              onClick={handleClose}
+            >
+              <X size={13} />
+            </button>
+          </div>
+        )}
+      </div>
     </div>
   );
 };
