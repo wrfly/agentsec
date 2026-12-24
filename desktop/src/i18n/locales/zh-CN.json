@@ -206,6 +206,7 @@
   "stream.lightboxCloseAria": "关闭图片预览",
   "stream.lightboxClose": "关闭 (Esc)",
   "stream.askImmediatelyPrompt": "针对引用「{quote}」，请进一步说明：",
+  "stream.thinkingBubble": "正在思考...",
 
   "composer.draftConflictMessage": "目标终端内有未发送的草稿，为避免误拼已暂缓注入。",
   "composer.draftConflictToast": "终端输入框中存在未发送草稿，请确认是否强制发送",

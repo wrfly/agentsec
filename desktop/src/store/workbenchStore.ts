@@ -55,6 +55,12 @@ export interface ToastMessage {
   kind: 'info' | 'success' | 'error';
 }
 
+export interface PendingReplyEntry {
+  sentAt: number;
+  baselineAssistantTurnId: string | null;
+  sawActiveTui: boolean;
+}
+
 const clientsRegistry = new Map<string, DaemonClient>();
 const wsUnsubs = new Map<string, () => void>();
 const attachmentPreviewRegistry = new Map<string, string>();
@@ -64,6 +70,168 @@ let navigateBridgeUnsub: (() => void) | null = null;
 
 export const OPTIMISTIC_TURN_PREFIX = 'optimistic-user-';
 const OPTIMISTIC_TURN_TTL_MS = 20_000;
+export const PENDING_REPLY_TTL_MS = 20_000;
+
+const NON_THINKING_SESSION_STATUSES = new Set([
+  'done',
+  'shelved',
+  'exited',
+  'failed',
+  'error',
+  'blocked',
+  'waiting_permission',
+]);
+
+const NON_THINKING_RAW_STATES = new Set([
+  'DONE',
+  'SHELVED',
+  'EXITED',
+  'FAILED',
+  'ERROR',
+  'BLOCKED',
+  'WAITING_PERMISSION',
+]);
+
+const NON_THINKING_TUI_STATUSES = new Set([
+  'waiting_permission',
+  'error',
+  'failed',
+  'blocked',
+  'done',
+  'shelved',
+  'exited',
+]);
+
+export const ACTIVE_TUI_THINKING_STATUSES = new Set([
+  'thinking',
+  'tool',
+  'tool_running',
+  'streaming',
+  'running',
+  'typing',
+  'busy',
+]);
+
+export interface ThinkingBubbleInput {
+  session?: SessionSummary | null;
+  tuiState?: TuiState | null;
+  turns?: Turn[];
+  pendingReply?: boolean;
+}
+
+/**
+ * Determine whether the animated "Thinking..." chat bubble should be displayed
+ * at the bottom of the message stream for a session.
+ *
+ * Never shown when the session is idle/done/shelved/failed/blocked or waiting
+ * on a permission/prompt dialog. Shown smoothly while the agent is actively
+ * thinking/streaming/calling tools, or during the optimistic waiting window
+ * right after the user sends a message before the reply arrives.
+ */
+export function shouldShowThinkingBubble(input: ThinkingBubbleInput): boolean {
+  const { session, tuiState, turns, pendingReply } = input;
+
+  if (tuiState?.prompt_dialog || session?.prompt_dialog || session?.pending_dialog) {
+    return false;
+  }
+
+  const tuiStatus = String(tuiState?.status ?? '').trim().toLowerCase();
+  if (tuiStatus && NON_THINKING_TUI_STATUSES.has(tuiStatus)) {
+    return false;
+  }
+
+  const sessionStatus = String(session?.status ?? '').trim().toLowerCase();
+  const rawState = String(session?.raw_state ?? '').trim().toUpperCase();
+  if (
+    NON_THINKING_SESSION_STATUSES.has(sessionStatus) ||
+    NON_THINKING_RAW_STATES.has(rawState)
+  ) {
+    return false;
+  }
+
+  if (ACTIVE_TUI_THINKING_STATUSES.has(tuiStatus)) {
+    return true;
+  }
+
+  if (pendingReply) {
+    return true;
+  }
+
+  const tailTurn = turns && turns.length > 0 ? turns[turns.length - 1] : undefined;
+  if (
+    tailTurn &&
+    tailTurn.role === 'user' &&
+    tailTurn.turn_id.startsWith(OPTIMISTIC_TURN_PREFIX)
+  ) {
+    return true;
+  }
+
+  if (sessionStatus === 'running') {
+    if (!tuiStatus) return true;
+    if (session?.has_pty === false) return true;
+  }
+
+  return false;
+}
+
+function getLastAssistantTurnId(turns: Turn[] | undefined): string | null {
+  if (!turns || turns.length === 0) return null;
+  for (let i = turns.length - 1; i >= 0; i -= 1) {
+    if (turns[i].role === 'assistant') {
+      return turns[i].turn_id;
+    }
+  }
+  return null;
+}
+
+function hasRunningToolCall(turn: Turn | undefined): boolean {
+  if (!turn || turn.role !== 'assistant') return false;
+  return (turn.blocks ?? []).some(
+    (b) =>
+      b.type === 'tool_group' &&
+      (b.tool_calls ?? []).some((tc) => tc.status === 'running'),
+  );
+}
+
+function omitPendingReplyKey(
+  map: Record<string, PendingReplyEntry>,
+  key: string,
+): Record<string, PendingReplyEntry> {
+  if (!(key in map)) return map;
+  const next = { ...map };
+  delete next[key];
+  return next;
+}
+
+function reconcilePendingReplyAfterTurnsFetch(
+  map: Record<string, PendingReplyEntry>,
+  key: string,
+  resp: SessionTurnsResponse,
+): Record<string, PendingReplyEntry> {
+  const pending = map[key];
+  if (!pending) return map;
+
+  const tuiStatus = String(resp.tui_state?.status ?? '').trim().toLowerCase();
+  if (resp.tui_state?.prompt_dialog || NON_THINKING_TUI_STATUSES.has(tuiStatus)) {
+    return omitPendingReplyKey(map, key);
+  }
+  if (ACTIVE_TUI_THINKING_STATUSES.has(tuiStatus)) {
+    if (pending.sawActiveTui) return map;
+    return {
+      ...map,
+      [key]: { ...pending, sawActiveTui: true },
+    };
+  }
+  const latestAssistantId = getLastAssistantTurnId(resp.turns);
+  const lastTurn = resp.turns.length > 0 ? resp.turns[resp.turns.length - 1] : undefined;
+  const hasNewCompletedAssistantReply =
+    Boolean(latestAssistantId && latestAssistantId !== pending.baselineAssistantTurnId) &&
+    !hasRunningToolCall(lastTurn);
+  if (hasNewCompletedAssistantReply || (tuiStatus === 'idle' && pending.sawActiveTui)) {
+    return omitPendingReplyKey(map, key);
+  }
+  return map;
+}
 
 export function registerAttachmentPreview(filePath: string, dataUrl?: string): void {
   const p = String(filePath || '').trim();
@@ -332,6 +500,7 @@ interface WorkbenchState {
   helpModalOpen: boolean;
   helpModalTab: HelpModalTab;
   turnsCache: Record<string, SessionTurnsResponse>;
+  pendingReplyBySession: Record<string, PendingReplyEntry>;
   inspectorCache: Record<string, SessionInspector>;
   fileCache: Record<string, FileContentResponse>;
   modelsCatalogCache: Record<string, EngineModelCatalog>;
@@ -477,6 +646,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   helpModalOpen: false,
   helpModalTab: 'shortcuts',
   turnsCache: {},
+  pendingReplyBySession: {},
   inspectorCache: {},
   fileCache: {},
   modelsCatalogCache: {},
@@ -810,6 +980,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       viewTab: 'stream',
       selectedReportPath: null,
       turnsCache: {},
+      pendingReplyBySession: {},
       inspectorCache: {},
       fileCache: {},
       modelsCatalogCache: {},
@@ -967,6 +1138,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       viewTab: 'stream',
       selectedReportPath: null,
       turnsCache: {},
+      pendingReplyBySession: {},
       inspectorCache: {},
       fileCache: {},
       modelsCatalogCache: {},
@@ -1191,9 +1363,17 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const nextServers = { ...state.servers };
       delete nextServers[serverId];
       const nextOrder = state.serverOrder.filter((id) => id !== serverId);
+      const prefix = `${serverId}::`;
+      let nextPending = state.pendingReplyBySession;
+      for (const k of Object.keys(state.pendingReplyBySession)) {
+        if (k.startsWith(prefix)) {
+          nextPending = omitPendingReplyKey(nextPending, k);
+        }
+      }
       return {
         servers: nextServers,
         serverOrder: nextOrder,
+        pendingReplyBySession: nextPending,
         activeServerId:
           state.activeServerId === serverId ? 'all' : state.activeServerId,
       };
@@ -1252,11 +1432,18 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       set((state) => {
         const prevTurns = state.turnsCache[key]?.turns ?? [];
         const mergedTurns = reconcileOptimisticTurns(turns.turns, prevTurns);
+        const nextTurnsResp =
+          mergedTurns === turns.turns ? turns : { ...turns, turns: mergedTurns };
         return {
           turnsCache: {
             ...state.turnsCache,
-            [key]: mergedTurns === turns.turns ? turns : { ...turns, turns: mergedTurns },
+            [key]: nextTurnsResp,
           },
+          pendingReplyBySession: reconcilePendingReplyAfterTurnsFetch(
+            state.pendingReplyBySession,
+            key,
+            nextTurnsResp,
+          ),
           inspectorCache: { ...state.inspectorCache, [key]: mergedInspector },
           loadingSession: false,
         };
@@ -1604,6 +1791,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       }
     }
 
+    const key = sessionCacheKey(selectedServerId, activeSessionName);
+    const baselineAssistantTurnId = getLastAssistantTurnId(
+      get().turnsCache[key]?.turns,
+    );
+
     const sendRes = await client.sendMessage(activeSessionName, {
       text: cleanText,
       attachments: attList.length > 0 ? attList : undefined,
@@ -1618,7 +1810,6 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       if (preview) registerAttachmentPreview(p, preview);
     });
 
-    const key = sessionCacheKey(selectedServerId, activeSessionName);
     const attPaths =
       resolvedFromServer.length > 0
         ? resolvedFromServer
@@ -1648,17 +1839,38 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         ],
       };
 
+      const latestAssistantAfterSend = getLastAssistantTurnId(
+        get().turnsCache[key]?.turns,
+      );
+      const alreadyRepliedDuringSend = Boolean(
+        latestAssistantAfterSend &&
+          latestAssistantAfterSend !== baselineAssistantTurnId,
+      );
+
       set((s) => {
         const existing = s.turnsCache[key];
         const curTurns = existing?.turns ?? [];
         const tail = curTurns[curTurns.length - 1];
+        const nextPendingReplyBySession = alreadyRepliedDuringSend
+          ? s.pendingReplyBySession
+          : {
+              ...s.pendingReplyBySession,
+              [key]: {
+                sentAt: nowMs,
+                baselineAssistantTurnId,
+                sawActiveTui: false,
+              },
+            };
+
         if (
           tail &&
           tail.role === 'user' &&
           !tail.turn_id.startsWith(OPTIMISTIC_TURN_PREFIX) &&
           (!cleanText || normalizeTurnCoreText(tail) === cleanText.replace(/\s+/g, ' '))
         ) {
-          return s;
+          return nextPendingReplyBySession === s.pendingReplyBySession
+            ? s
+            : { pendingReplyBySession: nextPendingReplyBySession };
         }
         const baseResp: SessionTurnsResponse = existing ?? {
           session: activeSessionName,
@@ -1674,8 +1886,21 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
               turns: [...curTurns, optTurn],
             },
           },
+          pendingReplyBySession: nextPendingReplyBySession,
         };
       });
+
+      if (!alreadyRepliedDuringSend) {
+        setTimeout(() => {
+          set((s) => {
+            const cur = s.pendingReplyBySession[key];
+            if (!cur || cur.sentAt !== nowMs) return s;
+            return {
+              pendingReplyBySession: omitPendingReplyKey(s.pendingReplyBySession, key),
+            };
+          });
+        }, PENDING_REPLY_TTL_MS);
+      }
 
       setTimeout(() => {
         const activeClient = clientsRegistry.get(selectedServerId);
@@ -1686,11 +1911,18 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             set((s) => {
               const prev = s.turnsCache[key]?.turns ?? [];
               const merged = reconcileOptimisticTurns(fresh.turns, prev);
+              const nextTurnsResp =
+                merged === fresh.turns ? fresh : { ...fresh, turns: merged };
               return {
                 turnsCache: {
                   ...s.turnsCache,
-                  [key]: merged === fresh.turns ? fresh : { ...fresh, turns: merged },
+                  [key]: nextTurnsResp,
                 },
+                pendingReplyBySession: reconcilePendingReplyAfterTurnsFetch(
+                  s.pendingReplyBySession,
+                  key,
+                  nextTurnsResp,
+                ),
               };
             });
           })
@@ -1739,6 +1971,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const client = clientsRegistry.get(selectedServerId);
     if (!client) return;
     await client.controlSession(activeSessionName, action, extra);
+    if (action === 'interrupt' || action === 'shelve' || action === 'close') {
+      const key = sessionCacheKey(selectedServerId, activeSessionName);
+      set((s) => ({
+        pendingReplyBySession: omitPendingReplyKey(s.pendingReplyBySession, key),
+      }));
+    }
     get().showToast(t('toast.controlExecuted', { action }), 'info');
   },
 
@@ -2127,10 +2365,26 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         if (!entry) return s;
         // Keep cached inspector children in sync when new delegated sub-workers appear/update
         let nextInspectorCache = s.inspectorCache;
+        let nextPendingReplyBySession = s.pendingReplyBySession;
         const sessions = nextState.sessions ?? [];
         for (const sess of sessions) {
+          const skey = sessionCacheKey(serverId, sess.name);
+          const sessStatus = String(sess.status ?? '').trim().toLowerCase();
+          const sessRaw = String(sess.raw_state ?? '').trim().toUpperCase();
+          if (
+            skey in nextPendingReplyBySession &&
+            (sess.pending_dialog ||
+              Boolean(sess.prompt_dialog) ||
+              NON_THINKING_SESSION_STATUSES.has(sessStatus) ||
+              NON_THINKING_RAW_STATES.has(sessRaw))
+          ) {
+            nextPendingReplyBySession = omitPendingReplyKey(
+              nextPendingReplyBySession,
+              skey,
+            );
+          }
           if (sess.role === 'secretary' || sess.name === 'secretary') continue;
-          const ikey = sessionCacheKey(serverId, sess.name);
+          const ikey = skey;
           const existingInsp = s.inspectorCache[ikey];
           if (!existingInsp) continue;
           const derivedChildren = sessions
@@ -2161,6 +2415,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             [serverId]: { ...entry, state: nextState },
           },
           inspectorCache: nextInspectorCache,
+          pendingReplyBySession: nextPendingReplyBySession,
         };
       });
       return;
@@ -2283,11 +2538,25 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           idx >= 0
             ? baseTurns.map((t, i) => (i === idx ? turn : t))
             : [...baseTurns, turn];
+        let nextPendingReplyBySession = s.pendingReplyBySession;
+        const pending = s.pendingReplyBySession[key];
+        if (
+          pending &&
+          turn.role === 'assistant' &&
+          turn.turn_id !== pending.baselineAssistantTurnId &&
+          !hasRunningToolCall(turn)
+        ) {
+          nextPendingReplyBySession = omitPendingReplyKey(
+            s.pendingReplyBySession,
+            key,
+          );
+        }
         return {
           turnsCache: {
             ...s.turnsCache,
             [key]: { ...existing, turns: nextTurns },
           },
+          pendingReplyBySession: nextPendingReplyBySession,
         };
       });
       return;
@@ -2342,9 +2611,41 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           };
         }
 
+        let nextPendingReplyBySession = s.pendingReplyBySession;
+        const pending = s.pendingReplyBySession[key];
+        if (pending) {
+          const effStatus = String(
+            nextTui?.status ?? (dialog ? 'waiting_permission' : ''),
+          )
+            .trim()
+            .toLowerCase();
+          if (
+            Boolean(nextTui?.prompt_dialog || dialog) ||
+            NON_THINKING_TUI_STATUSES.has(effStatus)
+          ) {
+            nextPendingReplyBySession = omitPendingReplyKey(
+              s.pendingReplyBySession,
+              key,
+            );
+          } else if (ACTIVE_TUI_THINKING_STATUSES.has(effStatus)) {
+            if (!pending.sawActiveTui) {
+              nextPendingReplyBySession = {
+                ...s.pendingReplyBySession,
+                [key]: { ...pending, sawActiveTui: true },
+              };
+            }
+          } else if (effStatus === 'idle' && pending.sawActiveTui) {
+            nextPendingReplyBySession = omitPendingReplyKey(
+              s.pendingReplyBySession,
+              key,
+            );
+          }
+        }
+
         return {
           turnsCache: nextTurnsCache,
           servers: nextServers,
+          pendingReplyBySession: nextPendingReplyBySession,
         };
       });
       if (event.type === 'tui.dialog' && dialog) {

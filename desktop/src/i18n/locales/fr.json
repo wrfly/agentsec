@@ -206,6 +206,7 @@
   "stream.lightboxCloseAria": "Fermer l'aperçu d'image",
   "stream.lightboxClose": "Fermer (Esc)",
   "stream.askImmediatelyPrompt": "À propos de « {quote} », pouvez-vous préciser :",
+  "stream.thinkingBubble": "Réflexion en cours...",
 
   "composer.draftConflictMessage": "Un brouillon non envoyé existe dans le terminal cible ; injection mise en pause.",
   "composer.draftConflictToast": "Brouillon détecté dans le terminal ; confirmez l'envoi forcé si besoin",
