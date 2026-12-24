@@ -561,7 +561,10 @@ describe('Gemini-Style Capsule Composer, Slash Commands, Background Event Filter
     });
   });
 
-  it('renders concise single-line placeholder across all 4 built-in locales and keeps empty textarea strictly single-line even in narrow viewports', () => {
+  it('renders concise single-line placeholder across all 4 built-in locales and keeps empty textarea strictly single-line even in narrow viewports', async () => {
+    const sendSpy = vi.fn().mockResolvedValue(undefined);
+    useWorkbenchStore.setState({ sendMessage: sendSpy });
+
     const cases: Array<{ locale: 'zh-CN' | 'en' | 'fr' | 'ru'; expected: string }> = [
       { locale: 'zh-CN', expected: '发消息给 secretary' },
       { locale: 'en', expected: 'Message secretary' },
@@ -585,8 +588,8 @@ describe('Gemini-Style Capsule Composer, Slash Commands, Background Event Filter
       }
     }
 
-    // Even when a narrow viewport or long session name would cause scrollHeight > 36 while empty,
-    // empty composer textarea stays locked to single-line 36px height with hidden overflow
+    // Even when a narrow viewport, long session name, or long custom locale placeholder
+    // would cause scrollHeight > 36 while empty, empty composer textarea stays locked to 36px
     const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
     let mockScrollHeight = 72;
     let mockClientWidth = 240;
@@ -603,20 +606,60 @@ describe('Gemini-Style Capsule Composer, Slash Commands, Background Event Filter
     expect(textarea.style.height).toBe('36px');
     expect(textarea.style.overflowY).toBe('hidden');
 
+    act(() => {
+      useI18nStore.setState({
+        locale: 'custom-verbose',
+        customPacks: {
+          'custom-verbose': {
+            id: 'custom-verbose',
+            name: 'Verbose Custom',
+            baseLocale: 'en',
+            messages: {
+              'composer.placeholderEnter':
+                'A very long custom locale placeholder for {session} that would wrap onto multiple lines if not locked to single-line',
+              'composer.placeholderModEnter':
+                'A very long custom locale placeholder for {session} that would wrap onto multiple lines if not locked to single-line',
+            },
+            updatedAt: '2026-12-24T00:00:00Z',
+          },
+        },
+      });
+    });
+    expect(textarea.placeholder).toContain('as-very-long-worker-session-name-that-could-wrap');
+    expect(textarea.style.height).toBe('36px');
+    expect(textarea.style.overflowY).toBe('hidden');
+
     mockClientWidth = 180;
     fireEvent(window, new Event('resize'));
     expect(textarea.style.height).toBe('36px');
     expect(textarea.style.overflowY).toBe('hidden');
 
-    // Non-empty multiline text still expands naturally and collapses back to 36px once cleared
+    // Non-empty multiline text expands naturally, clamps to 160px with auto scroll on long paste,
+    // and collapses back to 36px with hidden overflow after sending clears the input
     fireEvent.change(textarea, { target: { value: 'line 1\nline 2' } });
     expect(textarea.style.height).toBe('74px');
-
-    fireEvent.change(textarea, { target: { value: '' } });
-    expect(textarea.style.height).toBe('36px');
     expect(textarea.style.overflowY).toBe('hidden');
 
+    mockScrollHeight = 240;
+    fireEvent.change(textarea, {
+      target: { value: Array.from({ length: 12 }, (_, i) => `pasted line ${i + 1}`).join('\n') },
+    });
+    expect(textarea.style.height).toBe('160px');
+    expect(textarea.style.overflowY).toBe('auto');
+
+    act(() => {
+      useWorkbenchStore.setState({ sendShortcut: 'enter' });
+    });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    await waitFor(() => {
+      expect(sendSpy).toHaveBeenCalledTimes(1);
+      expect(textarea.value).toBe('');
+      expect(textarea.style.height).toBe('36px');
+      expect(textarea.style.overflowY).toBe('hidden');
+    });
+
     // CSS guarantees single-line ellipsis truncation for ::placeholder and initial 36px height
+    // without collapsing the shared SelectionAnnotationOverlay multi-line textarea
     const css = fs.readFileSync(
       path.resolve(__dirname, '../src/styles/theme.css'),
       'utf-8',
@@ -624,6 +667,12 @@ describe('Gemini-Style Capsule Composer, Slash Commands, Background Event Filter
     expect(css).toMatch(/\.composer-textarea\s*\{[^}]*height:\s*36px;[^}]*min-height:\s*36px;/s);
     expect(css).toMatch(
       /\.composer-textarea::placeholder\s*\{[^}]*white-space:\s*nowrap;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;/s,
+    );
+    expect(css).toMatch(
+      /\.composer-textarea\.selection-popover-textarea\s*\{[^}]*height:\s*auto;[^}]*min-height:\s*52px;[^}]*overflow-y:\s*auto;[^}]*resize:\s*vertical;/s,
+    );
+    expect(css).toMatch(
+      /\.composer-textarea\.selection-popover-textarea::placeholder\s*\{[^}]*white-space:\s*normal;/s,
     );
 
     unmount();

@@ -2250,13 +2250,21 @@ button {
   color: var(--green);
 }
 
-.selection-popover-textarea {
+.composer-textarea.selection-popover-textarea {
+  height: auto;
   min-height: 52px;
   max-height: 140px;
   padding: 6px 8px;
   font-size: 12.5px;
   line-height: 1.45;
+  overflow-y: auto;
   resize: vertical;
+}
+
+.composer-textarea.selection-popover-textarea::placeholder {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
 }
 
 .selection-popover-footer {
