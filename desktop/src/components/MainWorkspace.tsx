@@ -41,6 +41,7 @@ import {
 import type { ModelCatalogItem } from '../types/protocol';
 import { handleTitlebarDoubleClick } from '../utils/windowTitlebar';
 import { AttentionTriageBar } from './AttentionTriageBar';
+import { BootstrapStatusOverlay } from './BootstrapStatusOverlay';
 import { ComposerBar } from './ComposerBar';
 import { GitDiffView } from './GitDiffView';
 import { PermissionBanner } from './PermissionBanner';
@@ -907,6 +908,7 @@ export const MainWorkspace: React.FC = () => {
       {/* Main Content + Optional Split Terminal */}
       <div className={`workspace-body ${terminalMode === 'split' ? 'split' : ''}`}>
         <div className="content-column">
+          <BootstrapStatusOverlay />
           {viewTab === 'stream' && (
             <StreamView
               serverId={selectedServerId}

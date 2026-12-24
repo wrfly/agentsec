@@ -1,6 +1,7 @@
 import type {
   ClipboardImageResult,
   DesktopBridge,
+  LocalBootstrapState,
   LocalDaemonInfo,
   NativeNotificationPayload,
   NavigatePayload,
@@ -69,6 +70,31 @@ function createBrowserFallbackBridge(): DesktopBridge {
         port: 17830,
         token: '',
       };
+    },
+    async bootstrapLocal(): Promise<LocalBootstrapState> {
+      return {
+        phase: 'idle',
+        daemonRunning: false,
+        secretaryRunning: false,
+        daemonUrl: 'http://127.0.0.1:17830',
+        daemonPort: 17830,
+        token: '',
+        updatedAt: Date.now(),
+      };
+    },
+    async getBootstrapState(): Promise<LocalBootstrapState> {
+      return {
+        phase: 'idle',
+        daemonRunning: false,
+        secretaryRunning: false,
+        daemonUrl: 'http://127.0.0.1:17830',
+        daemonPort: 17830,
+        token: '',
+        updatedAt: Date.now(),
+      };
+    },
+    onBootstrapStateChange() {
+      return () => {};
     },
     async importSshConfig(): Promise<SshHostEntry[]> {
       return [];

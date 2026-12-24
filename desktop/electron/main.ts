@@ -10,6 +10,7 @@ import {
   session,
   shell,
 } from 'electron';
+import { LocalBootstrapManager } from './localBootstrap';
 import {
   handleWebContentsNavigation,
   isSafeExternalHttpUrl,
@@ -20,6 +21,7 @@ import { detectLocalDaemon, ServerConfigStore } from './serverStore';
 import { SshTunnelManager } from './sshTunnelManager';
 import type {
   ClipboardImageResult,
+  LocalBootstrapState,
   NativeNotificationPayload,
   PickedFileAttachment,
   ServerConnectionResult,
@@ -43,6 +45,16 @@ const tunnelManager = new SshTunnelManager({
 });
 let serverStore: ServerConfigStore | null = null;
 let mainWindow: BrowserWindow | null = null;
+const localBootstrap = new LocalBootstrapManager({
+  onStateChange: (state: LocalBootstrapState) => {
+    if (state.daemonUrl) {
+      registerLoopbackOrigin(state.daemonUrl);
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('bootstrap:state-changed', state);
+    }
+  },
+});
 
 function registerLoopbackOrigin(urlString: string, serverId?: string): void {
   if (serverId) {
@@ -190,6 +202,16 @@ function registerIpcHandlers(): void {
     return info;
   });
 
+  ipcMain.handle('bootstrap:ensure', async (): Promise<LocalBootstrapState> => {
+    const state = await localBootstrap.ensureReady();
+    if (state.daemonUrl) registerLoopbackOrigin(state.daemonUrl);
+    return state;
+  });
+
+  ipcMain.handle('bootstrap:state', (): LocalBootstrapState => {
+    return localBootstrap.getState();
+  });
+
   ipcMain.handle('servers:importSshConfig', () => {
     return SshTunnelManager.listImportedSshHosts();
   });
@@ -204,8 +226,8 @@ function registerIpcHandlers(): void {
       }
       if (profile.kind === 'local') {
         const local = detectLocalDaemon();
-        const url = profile.url || local.url;
-        const token = profile.token || local.token;
+        const url = (local.found ? local.url : '') || profile.url || local.url;
+        const token = local.token || profile.token || '';
         registerLoopbackOrigin(url, profile.id);
         const wsBaseUrl = url.replace(/^http/i, 'ws');
         return {
@@ -361,9 +383,22 @@ function registerIpcHandlers(): void {
 
 void app.whenReady().then(() => {
   serverStore = new ServerConfigStore(app.getPath('userData'));
+  const initialLocal = detectLocalDaemon();
+  if (initialLocal.url) {
+    registerLoopbackOrigin(initialLocal.url);
+  }
   setupLoopbackOriginRewrite();
   registerIpcHandlers();
   mainWindow = createWindow();
+  // Kick off idempotent local daemon + secretary bootstrap immediately in parallel with renderer load
+  // whenever local auto-connect is enabled (the default on fresh installs).
+  const initialProfiles = serverStore.list();
+  const shouldAutoBootstrap =
+    initialProfiles.length === 0 ||
+    initialProfiles.some((p) => p.kind === 'local' && p.autoConnect !== false);
+  if (shouldAutoBootstrap) {
+    void localBootstrap.ensureReady();
+  }
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
@@ -379,5 +414,6 @@ app.on('window-all-closed', () => {
 });
 
 app.on('before-quit', () => {
+  // Only close Electron-owned SSH tunnels; never stop background local daemon or secretary tmux session.
   tunnelManager.disconnectAll();
 });

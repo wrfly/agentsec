@@ -665,5 +665,20 @@
   "toast.reviewSubmitted": "Отправлено замечаний ({count}) в {target}",
   "toast.copiedAttachCmd": "Команда скопирована: {cmd}",
   "toast.noServerConnected": "Нет активного подключения к серверу",
-  "notify.approvalTitle": "Требуется одобрение: {session}"
+  "notify.approvalTitle": "Требуется одобрение: {session}",
+
+  "bootstrap.ariaLabel": "Статус автозапуска локальных сервисов",
+  "bootstrap.title": "Подготовка локальной среды",
+  "bootstrap.phaseChecking": "Проверка локальных сервисов...",
+  "bootstrap.phaseStartingDaemon": "Запуск локального Daemon...",
+  "bootstrap.phaseStartingSecretary": "Запуск сессии секретаря...",
+  "bootstrap.phaseError": "Не удалось запустить локальные сервисы",
+  "bootstrap.subtitle": "После готовности приложение автоматически подключится и откроет сессию секретаря.",
+  "bootstrap.stepCheck": "Проверка локального Daemon и окружения",
+  "bootstrap.stepDaemon": "Запуск локального сервиса Daemon",
+  "bootstrap.stepSecretary": "Запуск сессии секретаря (secretary)",
+  "bootstrap.errorFallback": "Произошла ошибка при автозапуске локальных сервисов. Проверьте зависимости или конфигурацию и повторите попытку.",
+  "bootstrap.connectAfterReadyFailed": "Локальные сервисы запущены, но подключение не удалось. Повторите попытку.",
+  "bootstrap.retry": "Повторить запуск",
+  "bootstrap.openDemo": "Открыть офлайн-демо"
 }
