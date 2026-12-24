@@ -10,6 +10,7 @@ import {
   COLLAPSED_STATUS_GROUPS_STORAGE_KEY,
   SessionSidebar,
 } from '../src/components/SessionSidebar';
+import { useI18nStore } from '../src/i18n';
 import { useReviewStore } from '../src/review/reviewStore';
 import {
   SERVER_ALIASES_STORAGE_KEY,
@@ -80,6 +81,7 @@ function getRenderedStatusGroupOrder(container: HTMLElement): string[] {
 describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secretary Right Inspector', () => {
   beforeEach(() => {
     localStorage.clear();
+    useI18nStore.getState().resetI18nState();
     useReviewStore.getState().resetAll();
     delete window.desktopBridge;
     useWorkbenchStore.setState({
@@ -95,6 +97,7 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
   });
 
   afterEach(() => {
+    useI18nStore.getState().resetI18nState();
     vi.restoreAllMocks();
     delete window.desktopBridge;
   });
@@ -572,35 +575,56 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
     });
 
     const topbar = document.querySelector('header.topbar') as HTMLElement;
-    expect(screen.getByLabelText('项目与会话列表')).toBeInTheDocument();
-    expect(screen.getByLabelText('秘书与下钻工作台')).toBeInTheDocument();
+    const sidebar = screen.getByLabelText('项目与会话列表');
+    const rightInspector = screen.getByLabelText('秘书与下钻工作台');
+    expect(sidebar).toBeInTheDocument();
+    expect(rightInspector).toBeInTheDocument();
 
-    // Collapse left sidebar via topbar button -> persisted
-    fireEvent.click(within(topbar).getByRole('button', { name: '收起左侧会话栏' }));
+    // Left sidebar expanded: strictly 1 collapse button total (inside SessionSidebar, 0 in MainWorkspace topbar)
+    expect(screen.getAllByRole('button', { name: '收起左侧会话栏' })).toHaveLength(1);
+    expect(within(sidebar).getByRole('button', { name: '收起左侧会话栏' })).toBeInTheDocument();
+    expect(within(topbar).queryByRole('button', { name: '收起左侧会话栏' })).not.toBeInTheDocument();
+    expect(within(topbar).queryByRole('button', { name: '展开左侧会话栏' })).not.toBeInTheDocument();
+
+    // Right inspector expanded: strictly 1 collapse button total (in MainWorkspace topbar, 0 inside RightInspector)
+    expect(screen.getAllByRole('button', { name: '收起右侧信息栏' })).toHaveLength(1);
+    expect(within(topbar).getByRole('button', { name: '收起右侧信息栏' })).toBeInTheDocument();
+    expect(within(rightInspector).queryByRole('button', { name: /右侧信息栏/ })).not.toBeInTheDocument();
+
+    // Collapse left sidebar via sidebar header button -> persisted, and topbar now reveals single expand button
+    fireEvent.click(within(sidebar).getByRole('button', { name: '收起左侧会话栏' }));
     expect(screen.queryByLabelText('项目与会话列表')).not.toBeInTheDocument();
     expect(localStorage.getItem('agentsec.desktop.left_sidebar')).toBe('false');
+    expect(screen.queryByRole('button', { name: '收起左侧会话栏' })).not.toBeInTheDocument();
+    const expandLeftBtn = within(topbar).getByRole('button', { name: '展开左侧会话栏' });
+    expect(expandLeftBtn).toBeInTheDocument();
 
-    // Re-expand left sidebar via Ctrl+B shortcut -> persisted
+    // Clicking topbar expand button restores SessionSidebar and removes topbar button again (no duplicate!)
+    fireEvent.click(expandLeftBtn);
+    expect(screen.getByLabelText('项目与会话列表')).toBeInTheDocument();
+    expect(localStorage.getItem('agentsec.desktop.left_sidebar')).toBe('true');
+    expect(screen.getAllByRole('button', { name: '收起左侧会话栏' })).toHaveLength(1);
+    expect(within(topbar).queryByRole('button', { name: /左侧会话栏/ })).not.toBeInTheDocument();
+
+    // Collapse & re-expand left sidebar via Ctrl+B shortcut -> persisted
+    fireEvent.keyDown(window, { key: 'b', ctrlKey: true });
+    expect(screen.queryByLabelText('项目与会话列表')).not.toBeInTheDocument();
+    expect(within(topbar).getByRole('button', { name: '展开左侧会话栏' })).toBeInTheDocument();
     fireEvent.keyDown(window, { key: 'b', ctrlKey: true });
     expect(screen.getByLabelText('项目与会话列表')).toBeInTheDocument();
     expect(localStorage.getItem('agentsec.desktop.left_sidebar')).toBe('true');
 
-    // Collapse left sidebar from sidebar header button too
-    const sidebar = screen.getByLabelText('项目与会话列表');
-    fireEvent.click(within(sidebar).getByRole('button', { name: '收起左侧会话栏' }));
-    expect(screen.queryByLabelText('项目与会话列表')).not.toBeInTheDocument();
-    fireEvent.click(within(topbar).getByRole('button', { name: '展开左侧会话栏' }));
-    expect(screen.getByLabelText('项目与会话列表')).toBeInTheDocument();
-
-    // Collapse right inspector via topbar button -> persisted
+    // Collapse right inspector via topbar button -> persisted, single button switches to expand
     fireEvent.click(within(topbar).getByRole('button', { name: '收起右侧信息栏' }));
     expect(screen.queryByLabelText('秘书与下钻工作台')).not.toBeInTheDocument();
     expect(localStorage.getItem('agentsec.desktop.right_inspector')).toBe('false');
+    expect(screen.getAllByRole('button', { name: '展开右侧信息栏' })).toHaveLength(1);
 
     // Re-expand right inspector via Ctrl+Shift+B shortcut -> persisted
     fireEvent.keyDown(window, { key: 'b', ctrlKey: true, shiftKey: true });
     expect(screen.getByLabelText('秘书与下钻工作台')).toBeInTheDocument();
     expect(localStorage.getItem('agentsec.desktop.right_inspector')).toBe('true');
+    expect(screen.getAllByRole('button', { name: '收起右侧信息栏' })).toHaveLength(1);
 
     // 3. Report list sidebar collapses/expands and persists across remount
     fireEvent.click(within(topbar).getByRole('tab', { name: /报告/ }));
@@ -638,5 +662,57 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
     expect(localStorage.getItem(REPORT_LIST_OPEN_STORAGE_KEY)).toBe('true');
     expect(screen.queryByText(/\+00:00/)).not.toBeInTheDocument();
     unmount();
+  });
+
+  it('localizes the SessionSidebar "All Servers" heading across all 4 built-in locales', () => {
+    useWorkbenchStore.setState({
+      mode: 'live',
+      activeServerId: 'all',
+      selectedServerId: 'srv-1',
+      activeSessionName: 'secretary',
+      serverOrder: ['srv-1'],
+      servers: {
+        'srv-1': {
+          profile: { id: 'srv-1', name: 'syd', kind: 'local' },
+          connectionStatus: 'connected',
+          state: {
+            server: {
+              server_id: 'srv-1',
+              hostname: 'syd-box',
+              platform: 'linux',
+              version: 'v1',
+              home: '/home/dev/.agentsec',
+            },
+            sessions: [makeSession({ name: 'secretary', role: 'secretary', status: 'idle' })],
+            decisions: [],
+            todos: [],
+            reminders: [],
+            updated_at: '2026-12-24T00:00:00Z',
+          },
+        },
+      },
+    });
+
+    const { container } = render(<SessionSidebar />);
+    const titleEl = () => container.querySelector('.sidebar-title') as HTMLElement;
+
+    // Default zh-CN renders localized Chinese instead of hardcoded English "All Servers"
+    expect(titleEl()).toHaveTextContent('全部服务器');
+    expect(titleEl().textContent).not.toContain('All Servers');
+
+    act(() => {
+      useI18nStore.getState().setLocale('en');
+    });
+    expect(titleEl()).toHaveTextContent('All Servers');
+
+    act(() => {
+      useI18nStore.getState().setLocale('fr');
+    });
+    expect(titleEl()).toHaveTextContent('Tous les serveurs');
+
+    act(() => {
+      useI18nStore.getState().setLocale('ru');
+    });
+    expect(titleEl()).toHaveTextContent('Все серверы');
   });
 });

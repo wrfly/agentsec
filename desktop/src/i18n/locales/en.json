@@ -219,9 +219,6 @@
   "composer.placeholderModEnter": "Message {session} (Ctrl/⌘+Enter to send · Enter newline · paste/drop files)",
   "composer.sendTitleEnter": "Send message (Enter to send, Shift+Enter for newline)",
   "composer.sendTitleModEnter": "Send message (Ctrl/⌘+Enter to send, Enter for newline)",
-  "composer.hintEnter": "Enter send · Shift+Enter newline",
-  "composer.hintModEnter": "Ctrl/⌘+Enter send · Enter newline",
-  "composer.hintConfigTitle": "Change send shortcut in Settings",
   "composer.send": "Send",
 
   "terminal.ariaLabel": "Native PTY Terminal Drawer",

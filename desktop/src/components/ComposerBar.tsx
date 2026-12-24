@@ -21,7 +21,6 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
     sendShortcut,
     sendMessage,
     uploadAttachment,
-    openSettingsModal,
     showToast,
   } = useWorkbenchStore();
   const [text, setText] = useState('');
@@ -285,19 +284,6 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
             <span>{t('composer.send')}</span>
           </button>
         </div>
-      </div>
-
-      <div className="composer-footer-row">
-        <span
-          className="composer-shortcut-hint"
-          data-testid="composer-shortcut-hint"
-          title={t('composer.hintConfigTitle')}
-          onClick={() => openSettingsModal('shortcuts')}
-        >
-          {sendShortcut === 'enter'
-            ? t('composer.hintEnter')
-            : t('composer.hintModEnter')}
-        </span>
       </div>
     </div>
   );

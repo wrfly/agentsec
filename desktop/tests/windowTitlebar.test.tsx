@@ -201,7 +201,14 @@ describe('Electron windowControls, Electron 43+ Wayland CSD & frameless config',
 
     expect(getRuleBody('.window-titlebar-brand')).toContain('-webkit-app-region: no-drag');
     expect(getRuleBody('.window-titlebar-drag')).toContain('-webkit-app-region: drag');
+    expect(getRuleBody('.window-titlebar-right')).toContain('-webkit-app-region: no-drag');
+    expect(getRuleBody('.window-titlebar-more-btn')).toContain('-webkit-app-region: no-drag');
     expect(getRuleBody('.window-titlebar-controls')).toContain('-webkit-app-region: no-drag');
+    const morePopoverRule = getRuleBody('.chrome-more-popover');
+    expect(morePopoverRule).toContain('right: 0');
+    expect(morePopoverRule).toContain('z-index: 140');
+    expect(morePopoverRule).toContain('overflow-y: auto');
+    expect(morePopoverRule).toContain('-webkit-app-region: no-drag');
     expect(getRuleBody('.topbar')).toContain('-webkit-app-region: no-drag');
   });
 
@@ -269,7 +276,10 @@ describe('Titlebar & Topbar double-click maximize and Electron window controls',
     const termBtn = topbarScope.getByRole('button', { name: '切换终端面板' });
     fireEvent.doubleClick(termBtn, { button: 0 });
 
-    const moreBtn = topbarScope.getByRole('button', { name: '更多与设置' });
+    // In Electron mode, "⋮" menu lives in WindowTitleBar (far right of window), NOT in MainWorkspace topbar
+    expect(topbarScope.queryByRole('button', { name: '更多与设置' })).not.toBeInTheDocument();
+    const titlebar = screen.getByTestId('window-titlebar');
+    const moreBtn = within(titlebar).getByRole('button', { name: '更多与设置' });
     fireEvent.doubleClick(moreBtn, { button: 0 });
 
     const diffTab = topbarScope.getByRole('tab', { name: /Diff/ });
@@ -290,8 +300,22 @@ describe('Titlebar & Topbar double-click maximize and Electron window controls',
     const brandZone = screen.getByTestId('window-titlebar-brand');
     const dragGrip = screen.getByTestId('window-titlebar-drag');
 
-    // Settings gear button must NOT exist in the window titlebar (lives in BottomStatusBar)
-    expect(within(titlebar).queryByRole('button', { name: /设置/ })).not.toBeInTheDocument();
+    // Standalone Settings gear button must NOT exist in the window titlebar (lives in BottomStatusBar),
+    // while Chrome-style "⋮" menu button sits at the far right of WindowTitleBar immediately left of "- □ ×".
+    expect(within(titlebar).queryByRole('button', { name: '设置' })).not.toBeInTheDocument();
+    const titlebarMoreBtn = within(titlebar).getByRole('button', { name: '更多与设置' });
+    expect(screen.getAllByRole('button', { name: '更多与设置' })).toHaveLength(1);
+    const titlebarControls = titlebar.querySelector('.window-titlebar-controls') as HTMLElement;
+    expect(
+      titlebarMoreBtn.compareDocumentPosition(titlebarControls) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    // Clicking "⋮" in WindowTitleBar opens the right-aligned menu and stays anchored whether right inspector is open or collapsed
+    fireEvent.click(titlebarMoreBtn);
+    expect(screen.getByRole('menu', { name: '更多操作与设置菜单' })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('menu', { name: '更多操作与设置菜单' })).not.toBeInTheDocument();
 
     // Architectural invariant: pure `-webkit-app-region: drag` grip has NO dead React onDoubleClick
     // (Chromium 150 handles HTCAPTION double-click natively; jsdom must not rely on drag dblclick).
@@ -366,6 +390,8 @@ describe('Titlebar & Topbar double-click maximize and Electron window controls',
     expect(screen.queryByRole('button', { name: '最小化窗口' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '最大化窗口' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '关闭窗口' })).not.toBeInTheDocument();
+    // "⋮" menu button remains accessible at the far right of WindowTitleBar on macOS
+    expect(within(titlebar).getByRole('button', { name: '更多与设置' })).toBeInTheDocument();
 
     // Non-drag brand area still toggles maximize via IPC on macOS
     fireEvent.doubleClick(screen.getByTestId('window-titlebar-brand'), { button: 0 });
@@ -383,11 +409,24 @@ describe('Titlebar & Topbar double-click maximize and Electron window controls',
     });
   });
 
-  it('does not render Electron window titlebar in pure browser mode', async () => {
+  it('does not render Electron window titlebar in pure browser mode and keeps "⋮" menu at far right of window', async () => {
     render(<App />);
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: '并行战线总览' })).toBeInTheDocument();
     });
     expect(screen.queryByTestId('window-titlebar')).not.toBeInTheDocument();
+
+    // When RightInspector is open in Web mode, "⋮" sits at the top-right of RightInspector (far right of window)
+    const rightInspector = screen.getByLabelText('秘书与下钻工作台');
+    const topbar = document.querySelector('header.topbar') as HTMLElement;
+    expect(screen.getAllByRole('button', { name: '更多与设置' })).toHaveLength(1);
+    expect(within(rightInspector).getByRole('button', { name: '更多与设置' })).toBeInTheDocument();
+    expect(within(topbar).queryByRole('button', { name: '更多与设置' })).not.toBeInTheDocument();
+
+    // When RightInspector is collapsed in Web mode, "⋮" moves to the far right of MainWorkspace topbar
+    fireEvent.click(within(topbar).getByRole('button', { name: '收起右侧信息栏' }));
+    expect(screen.queryByLabelText('秘书与下钻工作台')).not.toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: '更多与设置' })).toHaveLength(1);
+    expect(within(topbar).getByRole('button', { name: '更多与设置' })).toBeInTheDocument();
   });
 });

@@ -219,9 +219,6 @@
   "composer.placeholderModEnter": "Сообщение для {session} (Ctrl/⌘+Enter отправка · Enter перенос · вставка/файлы)",
   "composer.sendTitleEnter": "Отправить сообщение (Enter — отправка, Shift+Enter — перенос строки)",
   "composer.sendTitleModEnter": "Отправить сообщение (Ctrl/⌘+Enter — отправка, Enter — перенос строки)",
-  "composer.hintEnter": "Enter отправка · Shift+Enter перенос",
-  "composer.hintModEnter": "Ctrl/⌘+Enter отправка · Enter перенос",
-  "composer.hintConfigTitle": "Изменить клавишу отправки в настройках",
   "composer.send": "Отправить",
 
   "terminal.ariaLabel": "Встроенный PTY-терминал",

@@ -51,10 +51,10 @@ describe('Configurable Send Shortcut (Default Enter + IME Guard) & Worker Sub-Ta
       /发消息给 worker-alpha（Enter 发送 · Shift\+Enter 换行/,
     ) as HTMLTextAreaElement;
     const sendBtn = screen.getByRole('button', { name: '发送' });
-    const hint = screen.getByTestId('composer-shortcut-hint');
 
+    // Redundant bottom shortcut hint row is removed to keep composer compact
+    expect(screen.queryByTestId('composer-shortcut-hint')).not.toBeInTheDocument();
     expect(sendBtn).toHaveAttribute('title', '发送消息（Enter 发送，Shift+Enter 换行）');
-    expect(hint).toHaveTextContent('Enter 发送 · Shift+Enter 换行');
 
     // 1. IME composition via native isComposing -> Enter must NOT send
     fireEvent.change(textarea, { target: { value: 'zhongwen' } });
@@ -82,7 +82,7 @@ describe('Configurable Send Shortcut (Default Enter + IME Guard) & Worker Sub-Ta
       expect(sendSpy).toHaveBeenCalledWith('zhongwen', [], undefined);
     });
 
-    // 6. Switch to mod_enter -> persists to localStorage and updates placeholder, tooltip, and hint
+    // 6. Switch to mod_enter -> persists to localStorage and updates placeholder & send tooltip
     act(() => {
       useWorkbenchStore.getState().setSendShortcut('mod_enter');
     });
@@ -94,7 +94,6 @@ describe('Configurable Send Shortcut (Default Enter + IME Guard) & Worker Sub-Ta
       'title',
       '发送消息（Ctrl/⌘+Enter 发送，Enter 换行）',
     );
-    expect(hint).toHaveTextContent('Ctrl/⌘+Enter 发送 · Enter 换行');
 
     // Plain Enter must NOT send in mod_enter mode
     sendSpy.mockClear();
@@ -131,13 +130,18 @@ describe('Configurable Send Shortcut (Default Enter + IME Guard) & Worker Sub-Ta
       expect(screen.getByRole('heading', { name: '并行战线总览' })).toBeInTheDocument();
     });
 
-    // Default ComposerBar hint is Enter
-    expect(screen.getByTestId('composer-shortcut-hint')).toHaveTextContent(
-      'Enter 发送 · Shift+Enter 换行',
+    // Default ComposerBar placeholder & send tooltip reflect Enter; no redundant footer hint row
+    expect(screen.queryByTestId('composer-shortcut-hint')).not.toBeInTheDocument();
+    expect(
+      screen.getByPlaceholderText(/Enter 发送 · Shift\+Enter 换行/),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '发送' })).toHaveAttribute(
+      'title',
+      '发送消息（Enter 发送，Shift+Enter 换行）',
     );
 
-    // Click shortcut hint -> opens Settings directly on Shortcuts tab
-    fireEvent.click(screen.getByTestId('composer-shortcut-hint'));
+    // Press F1 -> opens Settings directly on Shortcuts tab
+    fireEvent.keyDown(window, { key: 'F1' });
     const dialog = await screen.findByRole('dialog', { name: '设置中心' });
     expect(within(dialog).getByRole('tab', { name: '快捷键' })).toHaveAttribute(
       'aria-selected',
@@ -158,8 +162,12 @@ describe('Configurable Send Shortcut (Default Enter + IME Guard) & Worker Sub-Ta
     fireEvent.click(modEnterRadio);
     expect(modEnterRadio).toHaveAttribute('aria-checked', 'true');
     expect(localStorage.getItem(SEND_SHORTCUT_STORAGE_KEY)).toBe('mod_enter');
-    expect(screen.getByTestId('composer-shortcut-hint')).toHaveTextContent(
-      'Ctrl/⌘+Enter 发送 · Enter 换行',
+    expect(
+      screen.getByPlaceholderText(/Ctrl\/⌘\+Enter 发送 · Enter 换行/),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '发送' })).toHaveAttribute(
+      'title',
+      '发送消息（Ctrl/⌘+Enter 发送，Enter 换行）',
     );
 
     // Also reflected inside Appearance tab
@@ -174,8 +182,12 @@ describe('Configurable Send Shortcut (Default Enter + IME Guard) & Worker Sub-Ta
       within(appGroup).getByRole('radio', { name: 'Enter 发送 / Shift+Enter 换行' }),
     );
     expect(localStorage.getItem(SEND_SHORTCUT_STORAGE_KEY)).toBe('enter');
-    expect(screen.getByTestId('composer-shortcut-hint')).toHaveTextContent(
-      'Enter 发送 · Shift+Enter 换行',
+    expect(
+      screen.getByPlaceholderText(/Enter 发送 · Shift\+Enter 换行/),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '发送' })).toHaveAttribute(
+      'title',
+      '发送消息（Enter 发送，Shift+Enter 换行）',
     );
   });
 
@@ -440,14 +452,17 @@ describe('Configurable Send Shortcut (Default Enter + IME Guard) & Worker Sub-Ta
     rerender(<ComposerBar sessionName="worker-alpha" />);
     expect(textarea.style.height).toBe('38px');
 
-    // Verify theme.css defines matching 38px heights and bottom-aligned flex row so single-line & multiline stay aligned
+    // Verify theme.css defines compact composer-bar padding, matching 38px heights, and removes dead hint row
     const css = fs.readFileSync(
       path.resolve(__dirname, '../src/styles/theme.css'),
       'utf-8',
     );
+    expect(css).toMatch(/\.composer-bar\s*\{[^}]*padding:\s*6px 12px;/s);
+    expect(css).not.toContain('.composer-footer-row');
+    expect(css).not.toContain('.composer-shortcut-hint');
     expect(css).toMatch(/\.composer-row\s*\{[^}]*align-items:\s*flex-end;/s);
     expect(css).toMatch(/\.composer-attach-btn\s*\{[^}]*width:\s*38px;[^}]*height:\s*38px;/s);
-    expect(css).toMatch(/\.composer-textarea\s*\{[^}]*min-height:\s*38px;[^}]*padding:\s*8px 10px;[^}]*line-height:\s*20px;/s);
+    expect(css).toMatch(/\.composer-textarea\s*\{[^}]*min-height:\s*38px;[^}]*resize:\s*none;[^}]*padding:\s*8px 10px;[^}]*line-height:\s*20px;/s);
     expect(css).toMatch(/\.composer-send-btn\s*\{[^}]*height:\s*38px;/s);
 
     unmount();

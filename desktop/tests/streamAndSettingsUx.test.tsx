@@ -216,7 +216,7 @@ describe('StreamView Auto-Scroll, Smart Outline & Modern Chrome-Style Settings U
       );
     });
 
-    const moreBtn = within(topbar).getByRole('button', { name: '更多与设置' });
+    const moreBtn = screen.getByRole('button', { name: '更多与设置' });
     fireEvent.click(moreBtn);
     const menu = screen.getByRole('menu', { name: '更多操作与设置菜单' });
     expect(within(menu).queryByRole('menuitem', { name: /派发新 Worker/ })).not.toBeInTheDocument();
@@ -390,11 +390,13 @@ describe('StreamView Auto-Scroll, Smart Outline & Modern Chrome-Style Settings U
       expect(useWorkbenchStore.getState().mode).toBe('live');
     });
 
-    // Left vertical ServerRail is removed; Settings & Memory live in BottomStatusBar (not in WindowTitleBar)
+    // Left vertical ServerRail is removed; Settings & Memory live in BottomStatusBar (not as standalone buttons in WindowTitleBar),
+    // while "⋮" menu button sits at the far right of WindowTitleBar.
     expect(document.querySelector('.server-rail')).toBeNull();
     const statusbar = screen.getByTestId('bottom-statusbar');
     const titlebar = screen.getByTestId('window-titlebar');
-    expect(within(titlebar).queryByRole('button', { name: /设置/ })).not.toBeInTheDocument();
+    expect(within(titlebar).queryByRole('button', { name: '设置' })).not.toBeInTheDocument();
+    expect(within(titlebar).getByRole('button', { name: '更多与设置' })).toBeInTheDocument();
     expect(within(statusbar).getByRole('button', { name: '设置' })).toBeInTheDocument();
     expect(within(statusbar).queryByRole('button', { name: '模拟演练' })).not.toBeInTheDocument();
 
