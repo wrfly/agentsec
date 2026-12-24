@@ -144,6 +144,10 @@
   "topbar.modelRefreshTitle": "重新探测服务器引擎模型列表",
   "topbar.modelLoading": "正在加载 {engine} 模型列表...",
   "topbar.modelDefaultOption": "默认 (default)",
+  "topbar.modelGridModelCol": "模型",
+  "topbar.modelGridThinkingCol": "思考等级",
+  "topbar.modelSwitchFamilyTitle": "点击切换至 {model}",
+  "topbar.modelFilterEmpty": "无匹配预设，可直接点击「切换」应用自定义模型",
   "topbar.modelCustomAria": "自定义模型名",
   "topbar.modelCustomPlaceholder": "筛选或输入自定义模型名...",
   "topbar.terminalToggleAria": "切换终端面板",
@@ -206,6 +210,7 @@
   "stream.lightboxCloseAria": "关闭图片预览",
   "stream.lightboxClose": "关闭 (Esc)",
   "stream.askImmediatelyPrompt": "针对引用「{quote}」，请进一步说明：",
+  "stream.thinkingBubble": "正在思考...",
 
   "composer.draftConflictMessage": "目标终端内有未发送的草稿，为避免误拼已暂缓注入。",
   "composer.draftConflictToast": "终端输入框中存在未发送草稿，请确认是否强制发送",

@@ -593,16 +593,20 @@ def _map_worker_status(meta: Mapping[str, Any], *, alive: bool, has_dialog: bool
     if has_dialog:
         return "needs_attention"
     raw = str(meta.get("status") or meta.get("state") or "").strip().lower()
-    discuss = bool(meta.get("discuss")) or str(meta.get("mode") or "").strip().lower() == "discuss"
     if raw in ("shelved",):
         return "shelved"
     if raw in ("closed", "archived", "exited"):
         return "exited"
-    if raw in ("need_decision", "waiting", "blocked", "stuck", "error", "failed", "needs_attention"):
+    if raw == "waiting_permission":
+        return "waiting_permission"
+    if bool(meta.get("needs_user")):
         return "needs_attention"
+    if raw in ("need_decision", "blocked", "stuck", "error", "api_error", "failed", "needs_attention"):
+        return "needs_attention"
+    discuss = bool(meta.get("discuss")) or str(meta.get("mode") or "").strip().lower() == "discuss"
     if discuss:
         return "discussing"
-    if raw in ("starting", "working", "running", "active"):
+    if raw in ("starting", "working", "running", "active", "progress", "waiting"):
         return "running"
     if raw in ("done", "idle"):
         return "idle"
@@ -3442,6 +3446,11 @@ class AgentSecDaemon:
                 "summary": str(meta.get("last_summary") or meta.get("shelved_note") or meta.get("task") or "")[:200],
                 "ssh_attach_cmd": attach_cmd,
             }
+            raw_state_val = str(meta.get("status") or meta.get("state") or "").strip()
+            if raw_state_val:
+                entry["raw_state"] = raw_state_val
+            if bool(meta.get("needs_user")):
+                entry["needs_user"] = True
             sub_counts = self._last_subtask_counts.get(name)
             if sub_counts and sub_counts[0] > 0:
                 entry["subtask_count"] = sub_counts[0]

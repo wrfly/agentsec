@@ -494,8 +494,8 @@ export const RightInspector: React.FC = () => {
         </section>
       )}
 
-      {/* Dive into Workers: Steps, Internal Subtasks & Sub-Worker Tree */}
-      {(inspector || hasWorkerDetails) && (
+      {/* Dive into Workers: Steps, Internal Subtasks & Sub-Worker Tree (non-secretary workers only) */}
+      {!isSecretaryWindow && (inspector || hasWorkerDetails) && (
         <section className="inspector-section" data-testid="worker-subtasks-inspector">
           <div className="inspector-heading">
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
