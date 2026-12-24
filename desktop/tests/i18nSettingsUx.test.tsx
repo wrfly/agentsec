@@ -23,7 +23,7 @@ describe('Desktop 4-language i18n & Settings Language Management UX', () => {
     await screen.findByRole('heading', { name: '并行战线总览' });
     expect(document.documentElement.lang).toBe('zh-CN');
 
-    // Open Settings modal via ServerRail button
+    // Open Settings modal via BottomStatusBar button
     fireEvent.click(screen.getByRole('button', { name: '设置' }));
     const dialog = await screen.findByRole('dialog', { name: '设置中心' });
     const langSelect = within(dialog).getByLabelText('界面语言选择') as HTMLSelectElement;

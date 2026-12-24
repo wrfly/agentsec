@@ -87,7 +87,6 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
       focusOnly: false,
       settingsModalOpen: false,
       settingsTab: 'appearance',
-      serverRailOpen: true,
       leftSidebarOpen: true,
       rightInspectorOpen: true,
       memoryInsightsOpen: false,
@@ -485,13 +484,16 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
       );
     });
 
-    // ServerRail and Topbar & WindowTitleBar reflect renamed servers immediately
-    const rail = screen.getByLabelText('服务器列表');
-    expect(within(rail).getByRole('button', { name: '服务器 我的主力本' })).toBeInTheDocument();
-    expect(within(rail).getByRole('button', { name: '服务器 东京训练机' })).toBeInTheDocument();
+    // BottomStatusBar server popover, Sidebar, and Topbar reflect renamed servers immediately
+    const serverTrigger = screen.getByTestId('statusbar-server-trigger');
+    fireEvent.click(serverTrigger);
+    const serverPopover = screen.getByTestId('statusbar-server-popover');
+    expect(within(serverPopover).getByRole('button', { name: '服务器 我的主力本' })).toBeInTheDocument();
+    expect(within(serverPopover).getByRole('button', { name: '服务器 东京训练机' })).toBeInTheDocument();
 
-    // Select "我的主力本" -> sidebar title & topbar breadcrumb sync live
-    fireEvent.click(within(rail).getByRole('button', { name: '服务器 我的主力本' }));
+    // Select "我的主力本" -> sidebar title, topbar breadcrumb & bottom status bar capsule sync live
+    fireEvent.click(within(serverPopover).getByRole('button', { name: '服务器 我的主力本' }));
+    expect(screen.getByTestId('statusbar-server-trigger')).toHaveTextContent('我的主力本');
     const sidebar = screen.getByLabelText('项目与会话列表');
     expect(within(sidebar).getByText('我的主力本')).toBeInTheDocument();
     const topbar = document.querySelector('header.topbar') as HTMLElement;

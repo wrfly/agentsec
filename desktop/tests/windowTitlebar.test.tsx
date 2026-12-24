@@ -290,7 +290,7 @@ describe('Titlebar & Topbar double-click maximize and Electron window controls',
     const brandZone = screen.getByTestId('window-titlebar-brand');
     const dragGrip = screen.getByTestId('window-titlebar-drag');
 
-    // Settings gear button must NOT exist in the window titlebar (lives exclusively in bottom-left ServerRail)
+    // Settings gear button must NOT exist in the window titlebar (lives in BottomStatusBar)
     expect(within(titlebar).queryByRole('button', { name: /设置/ })).not.toBeInTheDocument();
 
     // Architectural invariant: pure `-webkit-app-region: drag` grip has NO dead React onDoubleClick

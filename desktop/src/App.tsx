@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { AddServerModal } from './components/AddServerModal';
+import { BottomStatusBar } from './components/BottomStatusBar';
 import { CommandPalette } from './components/CommandPalette';
 import { MainWorkspace } from './components/MainWorkspace';
 import { MemoryInsightsDrawer } from './components/MemoryInsightsDrawer';
@@ -8,7 +9,6 @@ import {
   hasWorkerInspectorDetails,
   isSecretaryActiveSession,
 } from './components/RightInspector';
-import { ServerRail } from './components/ServerRail';
 import { SessionSidebar } from './components/SessionSidebar';
 import { SettingsModal } from './components/SettingsModal';
 import { SimSandboxModal } from './components/SimSandboxModal';
@@ -22,7 +22,6 @@ export const App: React.FC = () => {
     theme,
     themePreference,
     toast,
-    serverRailOpen,
     leftSidebarOpen,
     rightInspectorOpen,
     servers,
@@ -175,7 +174,6 @@ export const App: React.FC = () => {
       }));
 
   const gridCols = [
-    serverRailOpen ? '56px' : '',
     leftSidebarOpen ? '264px' : '',
     'minmax(0, 1fr)',
     showRightInspector ? '316px' : '',
@@ -194,7 +192,6 @@ export const App: React.FC = () => {
         data-theme={theme}
         style={{ gridTemplateColumns: gridCols }}
       >
-        {serverRailOpen && <ServerRail />}
         {leftSidebarOpen && <SessionSidebar />}
         <MainWorkspace />
         {showRightInspector && <RightInspector />}
@@ -211,6 +208,7 @@ export const App: React.FC = () => {
           </div>
         )}
       </div>
+      <BottomStatusBar />
     </div>
   );
 };

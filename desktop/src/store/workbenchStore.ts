@@ -317,7 +317,6 @@ interface WorkbenchState {
   theme: ThemeMode;
   themePreference: ThemePreference;
   outlineOpen: boolean;
-  serverRailOpen: boolean;
   leftSidebarOpen: boolean;
   rightInspectorOpen: boolean;
   focusOnly: boolean;
@@ -369,8 +368,6 @@ interface WorkbenchState {
   setThemePreference: (pref: ThemePreference) => void;
   toggleOutline: () => void;
   setOutlineOpen: (open: boolean) => void;
-  toggleServerRail: () => void;
-  setServerRailOpen: (open: boolean) => void;
   toggleLeftSidebar: () => void;
   setLeftSidebarOpen: (open: boolean) => void;
   toggleRightInspector: () => void;
@@ -464,7 +461,6 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   themePreference: getInitialThemePreference(),
   theme: resolveTheme(getInitialThemePreference()),
   outlineOpen: readBoolPref('agentsec.desktop.outline', true),
-  serverRailOpen: readBoolPref('agentsec.desktop.server_rail', true),
   leftSidebarOpen: readBoolPref('agentsec.desktop.left_sidebar', true),
   rightInspectorOpen: readBoolPref('agentsec.desktop.right_inspector', true),
   focusOnly: false,
@@ -1393,19 +1389,6 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   setOutlineOpen(open) {
     writePref('agentsec.desktop.outline', String(open));
     set({ outlineOpen: open });
-  },
-
-  toggleServerRail() {
-    set((state) => {
-      const next = !state.serverRailOpen;
-      writePref('agentsec.desktop.server_rail', String(next));
-      return { serverRailOpen: next };
-    });
-  },
-
-  setServerRailOpen(open) {
-    writePref('agentsec.desktop.server_rail', String(open));
-    set({ serverRailOpen: open });
   },
 
   toggleLeftSidebar() {

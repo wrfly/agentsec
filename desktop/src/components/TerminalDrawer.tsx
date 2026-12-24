@@ -38,7 +38,10 @@ function readInitialDrawerHeight(): number {
 function clampDrawerHeight(h: number): number {
   const winCap =
     typeof window !== 'undefined' && window.innerHeight > 300
-      ? Math.max(MIN_DRAWER_HEIGHT, Math.floor(window.innerHeight * 0.75))
+      ? Math.max(
+          MIN_DRAWER_HEIGHT,
+          Math.min(Math.floor(window.innerHeight * 0.7), window.innerHeight - 160),
+        )
       : MAX_DRAWER_HEIGHT;
   return Math.max(MIN_DRAWER_HEIGHT, Math.min(Math.min(MAX_DRAWER_HEIGHT, winCap), Math.round(h)));
 }
