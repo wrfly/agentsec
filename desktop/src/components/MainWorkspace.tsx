@@ -9,7 +9,6 @@ import {
   Loader2,
   MessageSquare,
   PanelLeftOpen,
-  PanelRightClose,
   PanelRightOpen,
   RefreshCw,
   Terminal,
@@ -528,28 +527,16 @@ export const MainWorkspace: React.FC = () => {
             <Terminal size={14} />
           </button>
 
-          {canShowRightInspector && (
+          {canShowRightInspector && !rightInspectorOpen && (
             <button
               type="button"
               className="btn btn-sm btn-ghost icon-only-btn"
-              aria-label={
-                rightInspectorOpen
-                  ? t('topbar.rightCollapseAria')
-                  : t('topbar.rightExpandAria')
-              }
-              aria-pressed={rightInspectorOpen}
-              title={
-                rightInspectorOpen
-                  ? t('topbar.rightCollapseTitle')
-                  : t('topbar.rightExpandTitle')
-              }
+              aria-label={t('topbar.rightExpandAria')}
+              aria-pressed={false}
+              title={t('topbar.rightExpandTitle')}
               onClick={toggleRightInspector}
             >
-              {rightInspectorOpen ? (
-                <PanelRightClose size={14} />
-              ) : (
-                <PanelRightOpen size={14} />
-              )}
+              <PanelRightOpen size={14} />
             </button>
           )}
 

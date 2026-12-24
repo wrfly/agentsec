@@ -870,8 +870,7 @@ button {
 .group-heading {
   font-size: 11px;
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.01em;
   color: var(--text-muted);
   padding: 8px 6px 4px;
   display: flex;
@@ -950,7 +949,6 @@ button {
 .group-search-hint {
   font-size: 9.5px;
   font-weight: 500;
-  text-transform: none;
   letter-spacing: 0;
   padding: 0 5px;
   border-radius: 99px;
@@ -1430,7 +1428,6 @@ button {
 .toc-title {
   font-size: 11px;
   font-weight: 600;
-  text-transform: uppercase;
   color: var(--text-muted);
   margin-bottom: 8px;
 }
@@ -1513,6 +1510,14 @@ button {
   background: var(--chat-assistant-bg);
   border: 1px solid var(--chat-assistant-border);
   border-radius: 14px 14px 14px 4px;
+}
+
+.turn-card.assistant.turn-card-tool-only {
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 0;
+  box-shadow: none;
 }
 
 .turn-card.system {
@@ -2426,19 +2431,49 @@ button {
   background: var(--bg-surface);
   border-left: 1px solid var(--border-subtle);
   min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.inspector-topbar {
+  height: 48px;
+  min-height: 48px;
+  flex-shrink: 0;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.inspector-topbar-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.inspector-topbar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.inspector-body {
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
   padding: 12px;
   display: flex;
   flex-direction: column;
   gap: 14px;
-}
-
-.inspector-web-more-row {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  margin-top: -4px;
-  margin-bottom: -6px;
 }
 
 .inspector-section {
@@ -2454,8 +2489,7 @@ button {
 .inspector-heading {
   font-size: 11.5px;
   font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.01em;
   color: var(--text-secondary);
   display: flex;
   align-items: center;
@@ -2523,6 +2557,7 @@ button {
   align-items: center;
   gap: 5px;
   min-width: 0;
+  flex: 1 1 auto;
   font-size: 12px;
   font-weight: 600;
   color: var(--text-primary);
@@ -2532,6 +2567,12 @@ button {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.subtask-card-top .tag,
+.subtask-kind-tag {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .subtask-card-detail {

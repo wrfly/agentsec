@@ -223,6 +223,42 @@ export function shouldDisplayOutline(headings: OutlineHeadingItem[]): boolean {
   return distinct.size >= 2;
 }
 
+/**
+ * Returns true when an assistant turn contains at least one tool block and NO visible
+ * text/markdown, code, image, or annotated reply blocks, so it renders directly without
+ * an extra outer green assistant chat bubble wrapper.
+ */
+export function isToolOnlyAssistantTurn(
+  turn: Turn,
+  annotatedBlockIndices?: ReadonlySet<number>,
+): boolean {
+  if (turn.role !== 'assistant') return false;
+  let hasToolBlock = false;
+  for (const block of turn.blocks) {
+    const blockType = String(block.type || '');
+    if (
+      blockType === 'tool_group' ||
+      blockType === 'tool_call' ||
+      blockType === 'tool_result'
+    ) {
+      hasToolBlock = true;
+      continue;
+    }
+    if (blockType === 'code') {
+      return false;
+    }
+    const { cleanMarkdown, imagePaths } = extractBlockImages(block.raw_markdown);
+    if (
+      cleanMarkdown ||
+      imagePaths.length > 0 ||
+      Boolean(annotatedBlockIndices?.has(block.block_index))
+    ) {
+      return false;
+    }
+  }
+  return hasToolBlock;
+}
+
 function hasActiveDomTextSelection(): boolean {
   if (typeof window === 'undefined' || typeof window.getSelection !== 'function') {
     return false;
@@ -609,10 +645,24 @@ export const StreamView: React.FC<StreamViewProps> = ({
           turns.map((turn) => {
             const localTime = formatTurnLocalTime(turn.timestamp);
             const isSystem = turn.role === 'system';
+            const annotatedBlockIndices = new Set(
+              streamItems
+                .filter((i) => i.anchor.turn_id === turn.turn_id)
+                .map((i) => i.anchor.block_index)
+                .filter((idx): idx is number => typeof idx === 'number'),
+            );
+            const isToolOnly = isToolOnlyAssistantTurn(
+              turn,
+              annotatedBlockIndices,
+            );
 
             return (
               <div key={turn.turn_id} className={`turn-row ${turn.role}`}>
-                <article className={`turn-card ${turn.role}`}>
+                <article
+                  className={`turn-card ${turn.role}${
+                    isToolOnly ? ' turn-card-tool-only' : ''
+                  }`}
+                >
                   {isSystem && (
                     <div className="turn-header">
                       <span className="turn-author">{t('stream.authorSystem')}</span>

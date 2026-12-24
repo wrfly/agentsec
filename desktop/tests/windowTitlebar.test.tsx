@@ -424,8 +424,10 @@ describe('Titlebar & Topbar double-click maximize and Electron window controls',
     expect(within(topbar).queryByRole('button', { name: '更多与设置' })).not.toBeInTheDocument();
 
     // When RightInspector is collapsed in Web mode, "⋮" moves to the far right of MainWorkspace topbar
-    fireEvent.click(within(topbar).getByRole('button', { name: '收起右侧信息栏' }));
+    expect(within(topbar).queryByRole('button', { name: /右侧信息栏/ })).not.toBeInTheDocument();
+    fireEvent.click(within(rightInspector).getByRole('button', { name: '收起右侧信息栏' }));
     expect(screen.queryByLabelText('秘书与下钻工作台')).not.toBeInTheDocument();
+    expect(within(topbar).getByRole('button', { name: '展开右侧信息栏' })).toBeInTheDocument();
     expect(screen.getAllByRole('button', { name: '更多与设置' })).toHaveLength(1);
     expect(within(topbar).getByRole('button', { name: '更多与设置' })).toBeInTheDocument();
   });
