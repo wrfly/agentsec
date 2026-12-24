@@ -91,6 +91,24 @@ describe('i18n built-in 4-language packs integrity', () => {
 
     expect(missingRefs).toEqual([]);
   });
+
+  it('keeps composer placeholder keys concise and single-line across all 4 built-in locales', () => {
+    const placeholderKeys = [
+      'composer.placeholder',
+      'composer.placeholderEnter',
+      'composer.placeholderModEnter',
+    ];
+    for (const id of localeIds) {
+      for (const key of placeholderKeys) {
+        const val = BUILTIN_MESSAGES[id][key];
+        expect(val, `${id}:${key}`).toContain('{session}');
+        expect(val.length, `${id}:${key} should stay concise`).toBeLessThanOrEqual(24);
+        expect(val, `${id}:${key} should not include parenthetical shortcut hints`).not.toMatch(
+          /[()（）·]/,
+        );
+      }
+    }
+  });
 });
 
 describe('i18n interpolation, fallback chain, and import/export helpers', () => {
