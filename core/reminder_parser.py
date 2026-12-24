@@ -79,11 +79,13 @@ _AGY_MODEL_CACHE_TTL = 300.0
 
 
 def _clean_subprocess_env() -> dict[str, str]:
-    """Strip agentsec/nested-session env vars so helper CLIs never trigger hooks or guards."""
+    """Strip agentsec/antigravity/nested-session env vars so helper CLIs never trigger hooks or guards."""
     return {
         k: v
         for k, v in os.environ.items()
-        if not k.startswith("AGENTSEC_") and k != "CLAUDECODE"
+        if not k.startswith("AGENTSEC_")
+        and not k.startswith("ANTIGRAVITY_")
+        and k != "CLAUDECODE"
     }
 
 

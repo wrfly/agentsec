@@ -291,7 +291,17 @@ class ReminderParserUnitTests(unittest.TestCase):
         injected_input = "下周三去检查发布日志; $(rm -rf /) && --model evil"
         with mock.patch("core.reminder_parser.shutil.which", side_effect=lambda x: "/usr/bin/agy" if x == "agy" else None), \
              mock.patch("core.reminder_parser.subprocess.run", side_effect=fake_run), \
-             mock.patch.dict(os.environ, {"AGENTSEC_WORKER": "as-test", "AGENTSEC_HOME": "/tmp/fake"}):
+             mock.patch.dict(
+                 os.environ,
+                 {
+                     "AGENTSEC_WORKER": "as-test",
+                     "AGENTSEC_HOME": "/tmp/fake",
+                     "AGENTSEC_BRIDGE_SOCK": "/tmp/fake/bridge.sock",
+                     "ANTIGRAVITY_SOURCE_METADATA": '{"conversationId":"parent"}',
+                     "ANTIGRAVITY_AGENTAPI_EXE": "/usr/bin/agy",
+                     "CLAUDECODE": "1",
+                 },
+             ):
             res = parse_reminder_with_llm(
                 injected_input,
                 now_iso=self.now_iso,
@@ -315,6 +325,10 @@ class ReminderParserUnitTests(unittest.TestCase):
         self.assertIn("--disable-slash-commands", argv)
         self.assertNotIn("AGENTSEC_WORKER", kwargs["env"])
         self.assertNotIn("AGENTSEC_HOME", kwargs["env"])
+        self.assertNotIn("AGENTSEC_BRIDGE_SOCK", kwargs["env"])
+        self.assertNotIn("ANTIGRAVITY_SOURCE_METADATA", kwargs["env"])
+        self.assertNotIn("ANTIGRAVITY_AGENTAPI_EXE", kwargs["env"])
+        self.assertNotIn("CLAUDECODE", kwargs["env"])
         self.assertIn("agentsec-remparse-", kwargs["cwd"])
         # User input never became a separate flag token
         self.assertFalse(any(a == "evil" for a in argv))
