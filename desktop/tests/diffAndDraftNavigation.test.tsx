@@ -91,9 +91,8 @@ describe('GitDiffView duplicate lines, data-line anchoring, scroll focus, DraftT
     );
 
     const annotateBtns = screen.getAllByTitle('批注此行');
-    // Line 5 (index 4) is the SECOND "+    return None"
+    // Line 5 (index 4) is the SECOND "+    return None" -> opens composer directly
     fireEvent.click(annotateBtns[4]);
-    fireEvent.click(screen.getByRole('button', { name: '批注' }));
     fireEvent.change(screen.getByPlaceholderText(/输入批注意见/), {
       target: { value: '第二个分支应返回错误码' },
     });
@@ -158,7 +157,6 @@ describe('GitDiffView duplicate lines, data-line anchoring, scroll focus, DraftT
     } as unknown as Selection);
 
     fireEvent.mouseUp(container.querySelector('.diff-patch')!);
-    fireEvent.click(screen.getByRole('button', { name: '批注' }));
     fireEvent.change(screen.getByPlaceholderText(/输入批注意见/), {
       target: { value: '跨两行批注' },
     });

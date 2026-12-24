@@ -580,7 +580,12 @@ export const StreamView: React.FC<StreamViewProps> = ({
         });
         setPendingSelection({
           anchor,
-          rect: { top: rect.top || 120, left: rect.left || 240 },
+          rect: {
+            top: rect.top || 120,
+            left: rect.left || 240,
+            bottom: rect.bottom || (rect.top || 120) + 20,
+          },
+          range: typeof range.cloneRange === 'function' ? range.cloneRange() : range,
         });
         return;
       }

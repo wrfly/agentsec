@@ -74,6 +74,11 @@ export const GitDiffView: React.FC<GitDiffViewProps> = ({
   }, [files, selectedFilePath]);
 
   const activeFile = files.find((f) => f.path === selectedFilePath) ?? files[0];
+
+  useEffect(() => {
+    setPendingSelection(null);
+  }, [serverId, sessionName, activeFile?.path]);
+
   const draft = drafts[makeDraftKey(serverId, sessionName)];
   const diffItems = useMemo(
     () =>
@@ -154,7 +159,8 @@ export const GitDiffView: React.FC<GitDiffViewProps> = ({
 
   const handleMouseUp = () => {
     const sel = window.getSelection();
-    if (!sel || sel.isCollapsed || !patchRef.current) return;
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0 || !patchRef.current) return;
+    if (!sel.toString().trim()) return;
     const range = sel.getRangeAt(0);
     if (!patchRef.current.contains(range.commonAncestorContainer)) return;
 
@@ -192,7 +198,12 @@ export const GitDiffView: React.FC<GitDiffViewProps> = ({
     });
     setPendingSelection({
       anchor,
-      rect: { top: rect.top || 120, left: rect.left || 240 },
+      rect: {
+        top: rect.top || 120,
+        left: rect.left || 240,
+        bottom: rect.bottom || (rect.top || 120) + 20,
+      },
+      range: typeof range.cloneRange === 'function' ? range.cloneRange() : range,
     });
   };
 
@@ -216,7 +227,11 @@ export const GitDiffView: React.FC<GitDiffViewProps> = ({
     });
     setPendingSelection({
       anchor,
-      rect: { top: rect.top, left: Math.max(240, rect.left - 240) },
+      rect: {
+        top: rect.top,
+        left: Math.max(240, rect.left - 240),
+        bottom: rect.bottom || rect.top + 20,
+      },
     });
   };
 

@@ -157,7 +157,7 @@ export const SettingsModal: React.FC = () => {
         title: t('shortcuts.groupCompose'),
         items: [
           { keys: t('shortcuts.composeSelectKey'), desc: t('shortcuts.composeSelect') },
-          { keys: 'C', desc: t('shortcuts.composeC') },
+          { keys: 'Ctrl / ⌘ + C', desc: t('shortcuts.composeCopySelected') },
           { keys: 'Ctrl / ⌘ + V', desc: t('shortcuts.composePaste') },
           { keys: t('shortcuts.composeDropKey'), desc: t('shortcuts.composeDrop') },
           {

@@ -59,15 +59,13 @@ describe('AgentSec Desktop Workbench UI', () => {
       expect(screen.getAllByText('core/review_api.py').length).toBeGreaterThanOrEqual(1);
     });
 
-    // Click quick annotate button on a diff line
+    // Click quick annotate button on a diff line -> opens annotation composer directly
     const annotateBtns = screen.getAllByTitle('批注此行');
     fireEvent.click(annotateBtns[2]);
 
-    // Click "批注" in floating toolbar (only single annotate button exists)
-    fireEvent.click(screen.getByRole('button', { name: '批注' }));
-
-    // Enter comment and add to draft tray
+    // Enter comment directly (no intermediate "批注" button click required) and add to draft tray
     const textarea = screen.getByPlaceholderText(/输入批注意见/);
+    expect(textarea).toHaveFocus();
     fireEvent.change(textarea, { target: { value: '请补充空列表边界处理' } });
     fireEvent.click(screen.getByRole('button', { name: '加入批注草稿箱' }));
 
