@@ -3,15 +3,34 @@ import type {
   DesktopBridge,
   LocalBootstrapState,
   LocalDaemonInfo,
+  LocalVoiceDetection,
   NativeNotificationPayload,
   NavigatePayload,
   PickedFileAttachment,
   ServerConnectionResult,
   ServerProfile,
   SshHostEntry,
+  VoiceSettingsPublic,
+  VoiceSettingsUpdate,
+  VoiceTranscribeRequest,
+  VoiceTranscribeResult,
 } from '../types/protocol';
 
 const STORAGE_KEY = 'agentsec.desktop.servers.v1';
+const VOICE_STORAGE_KEY = 'agentsec.desktop.voice.v1';
+
+const DEFAULT_WEB_VOICE_SETTINGS: VoiceSettingsPublic = {
+  enabled: false,
+  mode: 'local',
+  language: 'auto',
+  localModel: 'small',
+  localEndpoint: '',
+  localCommand: '',
+  apiEndpoint: 'https://api.openai.com/v1/audio/transcriptions',
+  apiModel: 'whisper-1',
+  hasApiKey: false,
+  apiKeyMask: '',
+};
 
 function createBrowserFallbackBridge(): DesktopBridge {
   const listeners = new Set<(payload: NavigatePayload) => void>();
@@ -35,6 +54,82 @@ function createBrowserFallbackBridge(): DesktopBridge {
     } catch {
       // ignore
     }
+  };
+
+  const loadWebVoiceSettings = (): VoiceSettingsPublic => {
+    try {
+      const raw = localStorage.getItem(VOICE_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<VoiceSettingsPublic>;
+        if (parsed && typeof parsed === 'object') {
+          return {
+            ...DEFAULT_WEB_VOICE_SETTINGS,
+            ...parsed,
+            enabled: Boolean(parsed.enabled),
+            mode:
+              parsed.mode === 'api' || parsed.mode === 'cli' || parsed.mode === 'local'
+                ? parsed.mode
+                : 'local',
+          };
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return { ...DEFAULT_WEB_VOICE_SETTINGS };
+  };
+
+  const saveWebVoiceSettings = (update: VoiceSettingsUpdate): VoiceSettingsPublic => {
+    const cur = loadWebVoiceSettings();
+    const next: VoiceSettingsPublic = {
+      enabled: typeof update.enabled === 'boolean' ? update.enabled : cur.enabled,
+      mode:
+        update.mode === 'api' || update.mode === 'cli' || update.mode === 'local'
+          ? update.mode
+          : cur.mode,
+      language:
+        typeof update.language === 'string' && update.language.trim()
+          ? update.language.trim()
+          : cur.language,
+      localModel:
+        typeof update.localModel === 'string' && update.localModel.trim()
+          ? update.localModel.trim()
+          : cur.localModel,
+      localEndpoint:
+        typeof update.localEndpoint === 'string'
+          ? update.localEndpoint.trim()
+          : cur.localEndpoint,
+      localCommand:
+        typeof update.localCommand === 'string'
+          ? update.localCommand.trim()
+          : cur.localCommand,
+      apiEndpoint:
+        typeof update.apiEndpoint === 'string' && update.apiEndpoint.trim()
+          ? update.apiEndpoint.trim()
+          : cur.apiEndpoint,
+      apiModel:
+        typeof update.apiModel === 'string' && update.apiModel.trim()
+          ? update.apiModel.trim()
+          : cur.apiModel,
+      hasApiKey:
+        typeof update.apiKey === 'string'
+          ? update.apiKey.trim().length > 0
+          : cur.hasApiKey,
+      apiKeyMask:
+        typeof update.apiKey === 'string'
+          ? update.apiKey.trim().length > 8
+            ? `${update.apiKey.trim().slice(0, 3)}••••${update.apiKey.trim().slice(-4)}`
+            : update.apiKey.trim()
+              ? '••••'
+              : ''
+          : cur.apiKeyMask,
+    };
+    try {
+      localStorage.setItem(VOICE_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+    return next;
   };
 
   return {
@@ -176,6 +271,26 @@ function createBrowserFallbackBridge(): DesktopBridge {
     },
     onWindowMaximizedChange() {
       return () => {};
+    },
+    async getVoiceSettings(): Promise<VoiceSettingsPublic> {
+      return loadWebVoiceSettings();
+    },
+    async saveVoiceSettings(update: VoiceSettingsUpdate): Promise<VoiceSettingsPublic> {
+      return saveWebVoiceSettings(update);
+    },
+    async detectLocalVoice(): Promise<LocalVoiceDetection> {
+      return {
+        available: false,
+        backends: [],
+        hint: 'Local speech-to-text detection requires the Electron desktop app.',
+      };
+    },
+    async transcribeVoice(_req: VoiceTranscribeRequest): Promise<VoiceTranscribeResult> {
+      return {
+        ok: false,
+        error:
+          'Audio transcription requires the Electron desktop app (or switch Voice Dictation to Local CLI /voice mode).',
+      };
     },
   };
 }

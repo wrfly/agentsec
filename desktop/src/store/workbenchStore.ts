@@ -22,10 +22,12 @@ import type {
   MemoryQueryParams,
   ServerProfile,
   ServerRuntimeEntry,
+  SessionCommandsResponse,
   SessionInspector,
   SessionStatus,
   SessionSummary,
   SessionTurnsResponse,
+  SessionVoiceResponse,
   SimRunRequest,
   SimRunResponse,
   SpawnSessionRequest,
@@ -33,6 +35,8 @@ import type {
   TuiState,
   Turn,
   UploadedAttachment,
+  VoiceSettingsPublic,
+  VoiceSettingsUpdate,
   WorkerControlAction,
   WorkerStep,
   WorkerSubtask,
@@ -47,7 +51,20 @@ export type ThemePreference = 'dark' | 'light' | 'system';
 export type SendShortcutMode = 'enter' | 'mod_enter';
 export type MemoryInsightsTab = 'memory' | 'insights';
 export type HelpModalTab = 'shortcuts' | 'guide' | 'about';
-export type SettingsTab = 'appearance' | 'servers' | 'shortcuts' | 'about';
+export type SettingsTab = 'appearance' | 'voice' | 'servers' | 'shortcuts' | 'about';
+
+export const DEFAULT_VOICE_SETTINGS_PUBLIC: VoiceSettingsPublic = {
+  enabled: false,
+  mode: 'local',
+  language: 'auto',
+  localModel: 'small',
+  localEndpoint: '',
+  localCommand: '',
+  apiEndpoint: 'https://api.openai.com/v1/audio/transcriptions',
+  apiModel: 'whisper-1',
+  hasApiKey: false,
+  apiKeyMask: '',
+};
 
 export interface BreadcrumbItem {
   serverId: string;
@@ -552,6 +569,9 @@ interface WorkbenchState {
   inspectorCache: Record<string, SessionInspector>;
   fileCache: Record<string, FileContentResponse>;
   modelsCatalogCache: Record<string, EngineModelCatalog>;
+  commandsCache: Record<string, SessionCommandsResponse>;
+  voiceSettings: VoiceSettingsPublic;
+  voiceActiveBySession: Record<string, boolean>;
   loadingModels: boolean;
   loadingSession: boolean;
   localBootstrap: LocalBootstrapState | null;
@@ -632,6 +652,17 @@ interface WorkbenchState {
     engine?: string,
     opts?: { refresh?: boolean },
   ) => Promise<EngineModelCatalog | null>;
+  fetchSessionCommands: (
+    serverId: string,
+    sessionName: string,
+  ) => Promise<SessionCommandsResponse | null>;
+  loadVoiceSettings: () => Promise<VoiceSettingsPublic>;
+  updateVoiceSettings: (update: VoiceSettingsUpdate) => Promise<VoiceSettingsPublic>;
+  toggleCliVoice: (opts?: {
+    action?: 'start' | 'stop' | 'toggle' | 'mute';
+    mode?: 'default' | 'dictate' | 'live';
+    force?: boolean;
+  }) => Promise<SessionVoiceResponse | null>;
   closeDoneWorkers: () => Promise<number>;
   spawnSession: (req: SpawnSessionRequest) => Promise<void>;
   decideQueueItem: (serverId: string, num: number, answer: string) => Promise<void>;
@@ -699,6 +730,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   inspectorCache: {},
   fileCache: {},
   modelsCatalogCache: {},
+  commandsCache: {},
+  voiceSettings: { ...DEFAULT_VOICE_SETTINGS_PUBLIC },
+  voiceActiveBySession: {},
   loadingModels: false,
   loadingSession: false,
   localBootstrap: null,
@@ -719,6 +753,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   async bootstrap(opts) {
+    void get().loadVoiceSettings();
     if (opts?.forceDemo) {
       set({ localBootstrap: null });
       await get().enterDemoMode();
@@ -1878,7 +1913,17 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }));
     schedulePendingTimeout();
 
-    let sendRes: { ok: boolean; via?: string; attachments?: string[]; reply?: string };
+    let sendRes: {
+      ok: boolean;
+      via?: string;
+      delivery?: string;
+      slash_command?: string;
+      command?: string;
+      attachments?: string[];
+      reply?: string;
+      reason?: string;
+      error?: string;
+    };
     try {
       sendRes = await client.sendMessage(activeSessionName, {
         text: cleanText,
@@ -1904,6 +1949,39 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           pendingReplyBySession: omitPendingReplyKey(s.pendingReplyBySession, key),
         };
       });
+      return;
+    }
+
+    if (sendRes?.delivery === 'tmux_slash' || sendRes?.delivery === 'model_control') {
+      set((s) => {
+        const cur = s.pendingReplyBySession[key];
+        if (!cur || cur.sentAt !== nowMs) return s;
+        return {
+          pendingReplyBySession: omitPendingReplyKey(s.pendingReplyBySession, key),
+        };
+      });
+      const cmdLabel = sendRes.command || sendRes.slash_command || cleanText;
+      get().showToast(t('composer.slashExecutedToast', { command: cmdLabel }), 'success');
+      if (sendRes.delivery === 'model_control') {
+        void client
+          .getState()
+          .then((fresh) => {
+            set((s) => {
+              const entry = s.servers[selectedServerId];
+              if (!entry) return s;
+              return {
+                servers: {
+                  ...s.servers,
+                  [selectedServerId]: { ...entry, state: fresh },
+                },
+              };
+            });
+          })
+          .catch(() => {});
+      }
+      setTimeout(() => {
+        void get().refreshActiveSession();
+      }, 450);
       return;
     }
 
@@ -2199,6 +2277,88 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       set({ loadingModels: false });
       return cached ?? null;
     }
+  },
+
+  async fetchSessionCommands(serverId, sessionName) {
+    const client = clientsRegistry.get(serverId);
+    const key = sessionCacheKey(serverId, sessionName);
+    if (!client || typeof client.getSessionCommands !== 'function') {
+      return get().commandsCache[key] ?? null;
+    }
+    try {
+      const resp = await client.getSessionCommands(sessionName);
+      set((s) => ({
+        commandsCache: {
+          ...s.commandsCache,
+          [key]: resp,
+        },
+        voiceActiveBySession: {
+          ...s.voiceActiveBySession,
+          [key]: Boolean(resp.voice_active),
+        },
+      }));
+      return resp;
+    } catch {
+      return get().commandsCache[key] ?? null;
+    }
+  },
+
+  async loadVoiceSettings() {
+    const bridge = getDesktopBridge();
+    if (typeof bridge.getVoiceSettings !== 'function') {
+      return get().voiceSettings;
+    }
+    try {
+      const loaded = await bridge.getVoiceSettings();
+      if (loaded) {
+        set({ voiceSettings: loaded });
+        return loaded;
+      }
+    } catch {
+      // ignore
+    }
+    return get().voiceSettings;
+  },
+
+  async updateVoiceSettings(update) {
+    const bridge = getDesktopBridge();
+    if (typeof bridge.saveVoiceSettings === 'function') {
+      const saved = await bridge.saveVoiceSettings(update);
+      set({ voiceSettings: saved });
+      return saved;
+    }
+    const next: VoiceSettingsPublic = {
+      ...get().voiceSettings,
+      ...(typeof update.enabled === 'boolean' ? { enabled: update.enabled } : {}),
+      ...(update.mode ? { mode: update.mode } : {}),
+      ...(update.language ? { language: update.language } : {}),
+      ...(update.localModel ? { localModel: update.localModel } : {}),
+      ...(update.localEndpoint !== undefined ? { localEndpoint: update.localEndpoint } : {}),
+      ...(update.localCommand !== undefined ? { localCommand: update.localCommand } : {}),
+      ...(update.apiEndpoint ? { apiEndpoint: update.apiEndpoint } : {}),
+      ...(update.apiModel ? { apiModel: update.apiModel } : {}),
+    };
+    set({ voiceSettings: next });
+    return next;
+  },
+
+  async toggleCliVoice(opts) {
+    const { selectedServerId, activeSessionName } = get();
+    const client = clientsRegistry.get(selectedServerId);
+    if (!client || typeof client.triggerSessionVoice !== 'function') {
+      return null;
+    }
+    const key = sessionCacheKey(selectedServerId, activeSessionName);
+    const res = await client.triggerSessionVoice(activeSessionName, opts);
+    if (res && typeof res.active === 'boolean') {
+      set((s) => ({
+        voiceActiveBySession: {
+          ...s.voiceActiveBySession,
+          [key]: Boolean(res.active),
+        },
+      }));
+    }
+    return res;
   },
 
   async closeDoneWorkers() {
@@ -2771,6 +2931,17 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           sessionName,
         });
       }
+      return;
+    }
+
+    if (event.type === 'voice.state' && sessionName) {
+      const key = sessionCacheKey(serverId, sessionName);
+      set((s) => ({
+        voiceActiveBySession: {
+          ...s.voiceActiveBySession,
+          [key]: Boolean(payload.active),
+        },
+      }));
       return;
     }
 

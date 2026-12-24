@@ -17,8 +17,10 @@ import type {
   ReviewSubmitPayload,
   ServerInfo,
   ServerProfile,
+  SessionCommandsResponse,
   SessionInspector,
   SessionTurnsResponse,
+  SessionVoiceResponse,
   SimRunRequest,
   SimRunResponse,
   SpawnSessionRequest,
@@ -1285,7 +1287,36 @@ export class MockServerAdapter implements DaemonClient {
   async sendMessage(
     sessionName: string,
     payload: { text: string; attachments?: UploadedAttachment[]; force?: boolean },
-  ): Promise<{ ok: boolean; via?: string }> {
+  ): Promise<{
+    ok: boolean;
+    via?: string;
+    delivery?: string;
+    slash_command?: string;
+    command?: string;
+  }> {
+    const clean = String(payload.text || '').trim();
+    if (!payload.attachments?.length && /^\/[a-z][a-z0-9_-]*(?:\s|$)/i.test(clean)) {
+      const baseCmd = clean.split(/\s+/, 1)[0].toLowerCase();
+      if (baseCmd === '/model' && clean.length > baseCmd.length) {
+        const targetModel = clean.slice(baseCmd.length).trim();
+        await this.controlSession(sessionName, 'model', { model: targetModel });
+        return {
+          ok: true,
+          via: 'mock',
+          delivery: 'model_control',
+          slash_command: '/model',
+          command: clean,
+        };
+      }
+      return {
+        ok: true,
+        via: 'mock_tmux',
+        delivery: 'tmux_slash',
+        slash_command: baseCmd,
+        command: clean,
+      };
+    }
+
     const target = this.data.turnsBySession[sessionName] ?? {
       session: sessionName,
       engine: 'claude',
@@ -1328,6 +1359,88 @@ export class MockServerAdapter implements DaemonClient {
     target.turns.push(replyTurn);
     this.emit({ type: 'turn.appended', session: sessionName, payload: { turn: replyTurn } });
     return { ok: true };
+  }
+
+  private voiceActiveBySession = new Map<string, boolean>();
+
+  async getSessionCommands(sessionName: string): Promise<SessionCommandsResponse> {
+    const sess = this.data.state.sessions.find((s) => s.name === sessionName);
+    const engine = String(sess?.engine || 'claude').toLowerCase();
+    const isRemote = Boolean(sess?.host);
+    const voiceSupported = (engine === 'agy' || engine === 'claude') && !isRemote;
+    const baseCommands =
+      engine === 'agy'
+        ? [
+            { command: '/compact', usage: '/compact', description: 'Compact conversation context', category: 'context', supports_args: false },
+            { command: '/clear', usage: '/clear', description: 'Clear conversation and start fresh', category: 'context', supports_args: false },
+            { command: '/model', usage: '/model <name>', description: 'Switch active session model', category: 'model', supports_args: true },
+            { command: '/voice', usage: '/voice', description: 'Start native voice input', category: 'voice', supports_args: true },
+            { command: '/voice dictate', usage: '/voice dictate', description: 'Start microphone dictation', category: 'voice', supports_args: false },
+            { command: '/voice live', usage: '/voice live', description: 'Start live voice call', category: 'voice', supports_args: false },
+            { command: '/voice stop', usage: '/voice stop', description: 'Stop active voice input', category: 'voice', supports_args: false },
+            { command: '/status', usage: '/status', description: 'Show session status', category: 'info', supports_args: false },
+            { command: '/help', usage: '/help', description: 'Show CLI help', category: 'info', supports_args: false },
+          ]
+        : engine === 'codex'
+          ? [
+              { command: '/compact', usage: '/compact', description: 'Compact conversation context', category: 'context', supports_args: false },
+              { command: '/clear', usage: '/clear', description: 'Clear conversation', category: 'context', supports_args: false },
+              { command: '/model', usage: '/model <name>', description: 'Switch active session model', category: 'model', supports_args: true },
+              { command: '/status', usage: '/status', description: 'Show session status', category: 'info', supports_args: false },
+              { command: '/review', usage: '/review', description: 'Review workspace changes', category: 'workflow', supports_args: true },
+              { command: '/diff', usage: '/diff', description: 'Show git diff', category: 'workflow', supports_args: false },
+              { command: '/help', usage: '/help', description: 'Show CLI help', category: 'info', supports_args: false },
+            ]
+          : [
+              { command: '/compact', usage: '/compact', description: 'Compact conversation context', category: 'context', supports_args: true },
+              { command: '/clear', usage: '/clear', description: 'Clear conversation history', category: 'context', supports_args: false },
+              { command: '/model', usage: '/model <name>', description: 'Switch active session model', category: 'model', supports_args: true },
+              { command: '/voice', usage: '/voice', description: 'Toggle native voice dictation', category: 'voice', supports_args: false },
+              { command: '/status', usage: '/status', description: 'Show session status', category: 'info', supports_args: false },
+              { command: '/cost', usage: '/cost', description: 'Show token usage and cost', category: 'info', supports_args: false },
+              { command: '/review', usage: '/review', description: 'Review current changes', category: 'workflow', supports_args: true },
+              { command: '/help', usage: '/help', description: 'Show CLI help', category: 'info', supports_args: false },
+            ];
+    return {
+      session: sessionName,
+      engine,
+      voice_supported: voiceSupported,
+      voice_active: Boolean(this.voiceActiveBySession.get(sessionName)),
+      voice_mode: engine === 'agy' ? 'default' : 'dictate',
+      commands: isRemote ? baseCommands.filter((c) => c.category !== 'voice') : baseCommands,
+    };
+  }
+
+  async triggerSessionVoice(
+    sessionName: string,
+    payload?: {
+      action?: 'start' | 'stop' | 'toggle' | 'mute';
+      mode?: 'default' | 'dictate' | 'live';
+      force?: boolean;
+    },
+  ): Promise<SessionVoiceResponse> {
+    const sess = this.data.state.sessions.find((s) => s.name === sessionName);
+    const engine = String(sess?.engine || 'claude').toLowerCase();
+    const prev = Boolean(this.voiceActiveBySession.get(sessionName));
+    const act = payload?.action ?? 'toggle';
+    const nextActive = act === 'start' ? true : act === 'stop' ? false : !prev;
+    this.voiceActiveBySession.set(sessionName, nextActive);
+    const cmd = nextActive ? '/voice' : engine === 'agy' ? '/voice stop' : '/voice';
+    this.emit({
+      type: 'voice.state',
+      session: sessionName,
+      payload: { session: sessionName, active: nextActive, mode: payload?.mode || 'default', engine },
+    });
+    return {
+      ok: true,
+      session: sessionName,
+      engine,
+      active: nextActive,
+      mode: payload?.mode || 'default',
+      command: cmd,
+      delivery: 'tmux_slash',
+      via: 'mock_tmux',
+    };
   }
 
   async sendTuiAction(sessionName: string, keys: string[]): Promise<{ ok: boolean }> {

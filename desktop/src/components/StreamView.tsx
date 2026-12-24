@@ -522,15 +522,10 @@ export const StreamView: React.FC<StreamViewProps> = ({
   const resolvedRef = useRef<Map<string, ResolvedHighlightEntry>>(new Map());
   const [pendingSelection, setPendingSelection] = useState<PendingSelection | null>(null);
 
-<<<<<<< HEAD
-  const sessionKey = `${serverId}::${sessionName}`;
   const visibleTurns = useMemo(
     () => turns.filter((turn) => !isInternalBackgroundSystemTurn(turn)),
     [turns],
   );
-
-=======
->>>>>>> origin/main
   const setBlockRef = useCallback((key: string, el: HTMLElement | null) => {
     if (el) blockElsRef.current.set(key, el);
     else blockElsRef.current.delete(key);

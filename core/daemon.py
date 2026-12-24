@@ -4811,7 +4811,7 @@ class AgentSecDaemon:
                         "active": True,
                         "mode": mode,
                         "engine": eng,
-                        "updated_at": _now_iso(),
+                        "updated_at": _utc_now_iso(),
                     }
                     active = True
                 else:
@@ -4825,7 +4825,7 @@ class AgentSecDaemon:
                         "active": True,
                         "mode": mode,
                         "engine": eng,
-                        "updated_at": _now_iso(),
+                        "updated_at": _utc_now_iso(),
                     }
                 else:
                     self._voice_active_sessions.pop(session_name, None)
@@ -5089,7 +5089,7 @@ class AgentSecDaemon:
                     "active": True,
                     "mode": final_mode,
                     "engine": engine,
-                    "updated_at": _now_iso(),
+                    "updated_at": _utc_now_iso(),
                 }
         elif effective_act == "stop":
             final_active = False
