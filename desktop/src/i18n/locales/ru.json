@@ -357,6 +357,7 @@
   "metrics.ctxTooltip": "Контекст: {used} / {window} ({pct})",
   "metrics.ctxTooltipPctOnly": "Контекст: {pct}",
   "metrics.cacheBadge": "Кэш {pct}",
+  "metrics.todayCacheBadge": "Сег. {pct}",
   "metrics.cacheTooltip": "Попадания в кэш: {pct} · {detail}",
   "metrics.cacheTooltipPctOnly": "Попадания в кэш: {pct}",
   "metrics.tokenBreakdown": "чтение кэша {read} · вход {input} · запись кэша {write} · выход {output}",

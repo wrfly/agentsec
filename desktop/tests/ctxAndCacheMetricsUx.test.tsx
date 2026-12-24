@@ -183,20 +183,31 @@ describe('Desktop Context & Cache Hit Rate UI', () => {
     expect(sbSessionCache).toHaveTextContent('命中 92%');
 
     const sbTodayCache = screen.getByTestId('statusbar-today-cache');
-    expect(sbTodayCache).toHaveTextContent('命中 89%');
+    expect(sbTodayCache).toHaveTextContent('今日命中 89%');
+    expect(sbTodayCache.getAttribute('title')).toContain('今日缓存命中');
 
     const inspectorTodayCache = screen.getByTestId('inspector-today-cache');
     expect(inspectorTodayCache).toHaveTextContent('今日缓存命中');
     expect(inspectorTodayCache).toHaveTextContent('89%');
     expect(inspectorTodayCache).toHaveTextContent('2.6M tok');
 
-    // Switch locale to English -> labels localize cleanly
+    // Switch locale to English -> labels localize cleanly and distinguish session vs today cache hit
     useI18nStore.getState().setLocale('en');
     await waitFor(() => {
       expect(screen.getByTestId('topbar-cache-badge')).toHaveTextContent('Cache 92%');
     });
-    expect(screen.getByTestId('statusbar-today-cache')).toHaveTextContent('Cache 89%');
+    expect(screen.getByTestId('statusbar-today-cache')).toHaveTextContent('Today 89%');
     expect(screen.getByTestId('inspector-today-cache')).toHaveTextContent("Today's cache hit");
+
+    // Verify French & Russian also clearly distinguish today's global cache hit
+    useI18nStore.getState().setLocale('fr');
+    await waitFor(() => {
+      expect(screen.getByTestId('statusbar-today-cache')).toHaveTextContent('Auj. 89%');
+    });
+    useI18nStore.getState().setLocale('ru');
+    await waitFor(() => {
+      expect(screen.getByTestId('statusbar-today-cache')).toHaveTextContent('Сег. 89%');
+    });
   });
 
   it('applies amber (>=75%) and red (>=90%) alert styles for high context usage', async () => {

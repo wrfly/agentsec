@@ -1824,6 +1824,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       commandPaletteOpen: false,
       addServerModalOpen: false,
       simModalOpen: false,
+      modelPickerOpen: false,
     });
   },
 

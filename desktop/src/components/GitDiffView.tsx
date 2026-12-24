@@ -16,6 +16,21 @@ import {
   type PendingSelection,
 } from './SelectionAnnotationOverlay';
 
+export function splitDiffFilePath(rawPath: string): {
+  fileName: string;
+  dirPath: string;
+} {
+  const normalized = (rawPath || '').replace(/\\/g, '/');
+  const lastSlash = normalized.lastIndexOf('/');
+  if (lastSlash < 0) {
+    return { fileName: normalized, dirPath: '' };
+  }
+  return {
+    fileName: normalized.slice(lastSlash + 1) || normalized,
+    dirPath: normalized.slice(0, lastSlash),
+  };
+}
+
 export function computeLineOffsetInPatch(lines: string[], lineIdx: number): number {
   let offset = 0;
   for (let i = 0; i < lineIdx && i < lines.length; i += 1) {
@@ -241,33 +256,32 @@ export const GitDiffView: React.FC<GitDiffViewProps> = ({
         <div className="group-heading">
           <span>{t('diff.changedFiles', { count: files.length })}</span>
         </div>
-        {files.map((f) => (
-          <button
-            key={f.path}
-            type="button"
-            className={`diff-file-btn ${f.path === activeFile.path ? 'active' : ''}`}
-            onClick={() => setSelectedFilePath(f.path)}
-          >
-            <span
-              className="mono"
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 5,
-                fontSize: 11.5,
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-              }}
+        {files.map((f) => {
+          const { fileName, dirPath } = splitDiffFilePath(f.path);
+          return (
+            <button
+              key={f.path}
+              type="button"
+              className={`diff-file-btn ${f.path === activeFile.path ? 'active' : ''}`}
+              title={f.path}
+              onClick={() => setSelectedFilePath(f.path)}
             >
-              <FileCode2 size={12} />
-              <span>{f.path}</span>
-            </span>
-            <span className="mono" style={{ fontSize: 10.5 }}>
-              <span style={{ color: 'var(--green)', marginRight: 6 }}>+{f.additions}</span>
-              <span style={{ color: 'var(--red)' }}>-{f.deletions}</span>
-            </span>
-          </button>
-        ))}
+              <span className="diff-file-primary">
+                <FileCode2 size={12} className="diff-file-icon" aria-hidden="true" />
+                <span className="diff-file-name mono">{fileName}</span>
+                <span className="diff-file-stats mono">
+                  <span style={{ color: 'var(--green)' }}>+{f.additions}</span>
+                  <span style={{ color: 'var(--red)' }}>-{f.deletions}</span>
+                </span>
+              </span>
+              {dirPath && (
+                <span className="diff-file-dir mono" title={f.path}>
+                  {dirPath}
+                </span>
+              )}
+            </button>
+          );
+        })}
       </div>
 
       <div className="diff-patch" onMouseUp={handleMouseUp}>

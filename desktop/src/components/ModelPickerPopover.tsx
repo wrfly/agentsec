@@ -183,6 +183,39 @@ export function pickFamilyDefaultVariant(
   return group.variants[0];
 }
 
+export interface ModelPickerPopoverPosition {
+  width: number;
+  left: number;
+  bottom: number;
+  maxHeight: number;
+}
+
+export function computeModelPickerPopoverPosition(
+  rect: Pick<DOMRect, 'top' | 'right' | 'bottom' | 'left' | 'width' | 'height'>,
+  viewportWidth: number,
+  viewportHeight: number,
+): ModelPickerPopoverPosition {
+  const vw = viewportWidth > 0 ? viewportWidth : 1200;
+  const vh = viewportHeight > 0 ? viewportHeight : 800;
+  const width = Math.min(460, Math.max(240, vw - 24));
+  const hasValidRect =
+    rect.width > 0 || rect.height > 0 || rect.top > 0 || rect.right > 0;
+
+  if (!hasValidRect) {
+    return {
+      width,
+      left: Math.max(12, vw - width - 12),
+      bottom: 56,
+      maxHeight: Math.max(180, Math.min(440, vh - 96)),
+    };
+  }
+
+  const left = Math.max(12, Math.min(rect.right - width, vw - width - 12));
+  const bottom = Math.max(12, vh - rect.top + 8);
+  const maxHeight = Math.max(180, Math.min(440, Math.floor(rect.top - 48)));
+  return { width, left, bottom, maxHeight };
+}
+
 export interface ModelPickerPopoverProps {
   activeEngine: string;
   activeModel: string;
@@ -192,6 +225,9 @@ export interface ModelPickerPopoverProps {
   switching: boolean;
   onRefresh: () => void;
   onSelectModel: (modelId: string) => void;
+  popoverRef?: React.Ref<HTMLDivElement>;
+  popoverStyle?: React.CSSProperties;
+  popoverClassName?: string;
 }
 
 export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
@@ -203,6 +239,9 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
   switching,
   onRefresh,
   onSelectModel,
+  popoverRef,
+  popoverStyle,
+  popoverClassName,
 }) => {
   const { t } = useI18n();
   const [customModelInput, setCustomModelInput] = useState('');
@@ -233,7 +272,11 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
 
   return (
     <div
-      className="chrome-more-popover model-picker-popover"
+      ref={popoverRef}
+      className={`chrome-more-popover model-picker-popover${
+        popoverClassName ? ` ${popoverClassName}` : ''
+      }`}
+      style={popoverStyle}
       role="menu"
       aria-label={t('topbar.modelMenuAria')}
     >
