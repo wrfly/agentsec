@@ -462,4 +462,128 @@ describe('BatchReview parser and StreamView bubble rendering', () => {
     expect(screen.queryByTestId('batch-review-bubble')).not.toBeInTheDocument();
     expect(screen.getByText(/这是普通用户消息/)).toBeInTheDocument();
   });
+
+  it('safely renders special Markdown/HTML characters without XSS or misparsing', () => {
+    const xssTurn: Turn = {
+      turn_id: 'u-batch-xss',
+      role: 'user',
+      timestamp: '17:20:00',
+      blocks: [
+        {
+          block_index: 0,
+          type: 'markdown',
+          raw_markdown: [
+            '[BatchReview rev-20261224T172000Z-feedface] 划词批注反馈（目标：`worker-sec`，共 1 条）',
+            '',
+            '### #1 `report_file` · `/repo/sec.md` L1-L5 · sha256:nonhex.token',
+            '> <script>alert(1)</script> & <img src=x onerror=alert(1)>',
+            '> **批注/指令**：quoted literal not a comment',
+            '>',
+            '> ### #2 quoted heading not a split',
+            '',
+            '**批注/指令**：过滤 `<img src=x onerror=alert(2)>` 与 [bad](javascript:alert(3))，参考：',
+            '```ts',
+            '### #2 fake heading inside fenced code',
+            'const html = "<script>evil()</script>";',
+            '```',
+          ].join('\n'),
+        },
+      ],
+    };
+
+    const parsed = parseBatchReviewTurn(xssTurn);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.items).toHaveLength(1);
+    expect(parsed?.items[0].fileName).toBe('sec.md');
+    expect(parsed?.items[0].quote).toContain('<script>alert(1)</script>');
+    expect(parsed?.items[0].quote).toContain('**批注/指令**：quoted literal not a comment');
+    expect(parsed?.items[0].quote).toContain('### #2 quoted heading not a split');
+    expect(parsed?.items[0].comment).toContain('### #2 fake heading inside fenced code');
+
+    const { container } = render(
+      <StreamView serverId="srv-1" sessionName="worker-sec" turns={[xssTurn]} />,
+    );
+    const bubble = screen.getByTestId('batch-review-bubble');
+    expect(container.querySelector('script')).toBeNull();
+    expect(container.querySelector('img')).toBeNull();
+    expect(within(bubble).getByTestId('batch-review-quote').textContent).toContain(
+      '<script>alert(1)</script>',
+    );
+    expect(bubble.textContent).not.toContain('sha256:');
+    expect(bubble.textContent).not.toContain('nonhex.token');
+  });
+
+  it('preserves pipe characters in spilled >32 KiB compact summaries and renders via_secretary spill cleanly', () => {
+    const spilledViaSecTurn: Turn = {
+      turn_id: 'u-batch-spilled-sec',
+      role: 'user',
+      timestamp: '17:25:00',
+      blocks: [
+        {
+          block_index: 0,
+          type: 'markdown',
+          raw_markdown: [
+            '[BatchReview rev-20261224T172500Z-1234abcd] 用户批注转交秘书统筹（共 5 条）',
+            '- 原会话：`worker-pipe`',
+            '- 涉及文件：',
+            '  - `/repo/pipeline.sh`',
+            '- 处理要求：请根据下方批注统筹处理。',
+          ].join('\n'),
+        },
+        {
+          block_index: 1,
+          type: 'markdown',
+          raw_markdown:
+            '> 完整批注单共 42000 bytes（超过终端内联上限），已落盘至：`/state/reviews-inline/rev-20261224T172500Z-1234abcd.md`',
+        },
+        {
+          block_index: 2,
+          type: 'markdown',
+          section_heading: '前 2 条摘要（共 5 条）',
+          raw_markdown: '#### 前 2 条摘要（共 5 条）',
+        },
+        {
+          block_index: 3,
+          type: 'markdown',
+          section_heading: '前 2 条摘要（共 5 条）',
+          raw_markdown: [
+            '- #1 `git_diff` · `/repo/pipeline.sh` L8-L12 | 引用: "cat a.txt | grep foo | wc -l" | 指令: 改成 grep -c foo a.txt | 保持简洁',
+            '- #2 `turn` · turn `agy-step-77` block #2 | 引用: "col1 | col2" | 指令: 补全表头',
+            '- … 以及其余 3 条批注，详见 `/state/reviews-inline/rev-20261224T172500Z-1234abcd.md`',
+          ].join('\n'),
+        },
+        {
+          block_index: 4,
+          type: 'markdown',
+          section_heading: '前 2 条摘要（共 5 条）',
+          raw_markdown: '**总体补充**：请统筹分派',
+        },
+      ],
+    };
+
+    const parsed = parseBatchReviewTurn(spilledViaSecTurn);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.routeMode).toBe('via_secretary');
+    expect(parsed?.originSession).toBe('worker-pipe');
+    expect(parsed?.items).toHaveLength(2);
+    expect(parsed?.items[0].quote).toBe('cat a.txt | grep foo | wc -l');
+    expect(parsed?.items[0].comment).toBe('改成 grep -c foo a.txt | 保持简洁');
+    expect(parsed?.items[1].quote).toBe('col1 | col2');
+    expect(parsed?.remainingCount).toBe(3);
+    expect(parsed?.summaryNote).toBe('请统筹分派');
+
+    expect(extractMeaningfulOutlineHeadings([spilledViaSecTurn])).toEqual([]);
+
+    render(
+      <StreamView serverId="srv-1" sessionName="secretary" turns={[spilledViaSecTurn]} />,
+    );
+    const bubble = screen.getByTestId('batch-review-bubble');
+    expect(within(bubble).getByTestId('batch-review-origin').textContent).toBe(
+      '来自 worker-pipe',
+    );
+    expect(within(bubble).getByTestId('batch-review-more').textContent).toBe('另有 3 条批注');
+    expect(bubble.textContent).not.toContain('rev-20261224T172500Z-1234abcd');
+    expect(bubble.textContent).not.toContain('agy-step-77');
+    expect(bubble.textContent).not.toContain('block #2');
+  });
 });

@@ -102,7 +102,7 @@ function parseAnchorLocation(rawLocation: string): {
   let sectionHeading: string | undefined;
 
   for (const seg of segments) {
-    if (/^sha256:[0-9a-f]+$/i.test(seg)) continue;
+    if (/^sha256:\S+$/i.test(seg)) continue;
     if (/^turn\s+/i.test(seg)) continue;
     if (/^block\s+#\d+/i.test(seg)) continue;
 
@@ -156,22 +156,23 @@ function parseCompactBulletItem(index: number, rest: string): ParsedBatchReviewI
   let quote = '';
   let comment = '';
   const attachments: string[] = [];
+  let activeField: 'loc' | 'quote' | 'comment' | 'att' = 'loc';
 
   for (let i = 0; i < parts.length; i += 1) {
     const part = parts[i].trim();
     if (!part) continue;
     if (part.startsWith('引用:')) {
-      quote = part
-        .slice('引用:'.length)
-        .trim()
-        .replace(/^"(.*)"$/, '$1');
+      activeField = 'quote';
+      quote = part.slice('引用:'.length).trim();
       continue;
     }
     if (part.startsWith('指令:')) {
+      activeField = 'comment';
       comment = part.slice('指令:'.length).trim();
       continue;
     }
     if (part.startsWith('附件:')) {
+      activeField = 'att';
       const rawAtts = part.slice('附件:'.length).trim();
       for (const token of rawAtts.split(/\s*,\s*/)) {
         const clean = stripBackticks(token);
@@ -181,13 +182,18 @@ function parseCompactBulletItem(index: number, rest: string): ParsedBatchReviewI
     }
     if (i === 0) {
       rawLoc = part;
-    } else if (!comment) {
-      comment = part;
+      activeField = 'loc';
+    } else if (activeField === 'quote') {
+      quote = quote ? `${quote} | ${part}` : part;
+    } else if (activeField === 'loc') {
+      rawLoc = rawLoc ? `${rawLoc} | ${part}` : part;
     } else {
-      comment += ` | ${part}`;
+      activeField = 'comment';
+      comment = comment ? `${comment} | ${part}` : part;
     }
   }
 
+  quote = quote.replace(/^"(.*)"$/, '$1');
   const loc = parseAnchorLocation(rawLoc);
   return {
     index,
@@ -378,6 +384,11 @@ export function parseBatchReviewText(rawText: string): ParsedBatchReviewMessage 
 
     if (curSection === 'after_quote') {
       if (!trimmed) continue;
+      if (trimmed.startsWith('>')) {
+        curSection = 'quote';
+        curQuoteLines.push('', line.replace(/^\s*>\s?/, ''));
+        continue;
+      }
       if (ATTACHMENTS_HEAD_RE.test(trimmed)) {
         curSection = 'attachments';
         continue;

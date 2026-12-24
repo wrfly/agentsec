@@ -501,6 +501,7 @@ const BatchReviewQuoteBlock: React.FC<{ quote: string }> = ({ quote }) => {
         <button
           type="button"
           className="batch-review-quote-toggle"
+          aria-expanded={expanded}
           onClick={() => setExpanded((v) => !v)}
         >
           {expanded
