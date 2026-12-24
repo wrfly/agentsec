@@ -114,7 +114,7 @@ desktop/
 │   ├── api/                  # 统一 Daemon v1 HTTP/WS 客户端 + MockServerAdapter
 │   ├── review/               # W3C TextQuoteSelector 抗漂移锚点 + CSS.highlights + 草稿箱 Store
 │   ├── store/                # 全局工作台状态管理（多服、下钻栈、实时 WS 事件）
-│   ├── components/           # ServerRail、SessionSidebar、MainWorkspace、Diff/Report/Terminal、RightInspector
+│   ├── components/           # BottomStatusBar、SessionSidebar、MainWorkspace、Diff/Report/Terminal、RightInspector
 │   ├── styles/theme.css      # 深/浅双主题 Design Tokens 与 ::highlight(agentsec-review) 样式
 │   └── types/protocol.ts     # Daemon v1 完整协议类型定义
 ├── scripts/build-electron.mjs# esbuild 主进程/Preload 构建脚本

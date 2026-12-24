@@ -54,6 +54,9 @@ export const BottomStatusBar: React.FC = () => {
     theme,
     memoryInsightsOpen,
     settingsModalOpen,
+    commandPaletteOpen,
+    addServerModalOpen,
+    simModalOpen,
     selectServer,
     renameServer,
     refreshAllServers,
@@ -62,6 +65,7 @@ export const BottomStatusBar: React.FC = () => {
     setMemoryInsightsOpen,
     openSettingsModal,
     setSettingsModalOpen,
+    closeAllOverlays,
     toggleTheme,
   } = useWorkbenchStore();
 
@@ -69,7 +73,29 @@ export const BottomStatusBar: React.FC = () => {
   const [renamingServerId, setRenamingServerId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const popoverWrapRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
+
+  const anyOverlayOpen =
+    memoryInsightsOpen ||
+    settingsModalOpen ||
+    commandPaletteOpen ||
+    addServerModalOpen ||
+    simModalOpen;
+
+  // Never keep the upward server popover floating above an open modal/drawer
+  useEffect(() => {
+    if (anyOverlayOpen && serverMenuOpen) {
+      setServerMenuOpen(false);
+    }
+  }, [anyOverlayOpen, serverMenuOpen]);
+
+  useEffect(() => {
+    if (renamingServerId && !servers[renamingServerId]) {
+      setRenamingServerId(null);
+      setRenameDraft('');
+    }
+  }, [renamingServerId, servers]);
 
   useEffect(() => {
     if (renamingServerId) {
@@ -103,6 +129,7 @@ export const BottomStatusBar: React.FC = () => {
           setRenameDraft('');
         } else {
           setServerMenuOpen(false);
+          triggerRef.current?.focus();
         }
       }
     };
@@ -144,34 +171,45 @@ export const BottomStatusBar: React.FC = () => {
     [serverOrder, servers],
   );
 
+  const isMultiServerAllView =
+    activeServerId === 'all' && serverOrder.length > 1;
+
+  const singleStatusEntry =
+    activeServerId === 'all'
+      ? servers[serverOrder[0]]
+      : currentServerEntry;
+
   const capsuleDotColor = useMemo(() => {
-    if (activeServerId !== 'all') {
-      return getServerDotColor(currentServerEntry);
-    }
     if (serverOrder.length === 0) return 'var(--text-muted)';
+    if (!isMultiServerAllView) {
+      return getServerDotColor(singleStatusEntry);
+    }
     if (connectedCount === serverOrder.length) return 'var(--green)';
     if (connectedCount > 0 || connectingCount > 0) return 'var(--amber)';
     return 'var(--red)';
   }, [
-    activeServerId,
-    currentServerEntry,
+    isMultiServerAllView,
+    singleStatusEntry,
     serverOrder.length,
     connectedCount,
     connectingCount,
   ]);
 
   const capsuleLabel = useMemo(() => {
-    if (activeServerId === 'all') {
+    if (serverOrder.length === 0) {
+      return t('statusbar.noServer');
+    }
+    if (isMultiServerAllView) {
       return t('statusbar.allServersCapsule', { count: serverOrder.length });
     }
-    if (currentServerEntry) {
+    if (singleStatusEntry) {
       return (
-        formatShortServerName(currentServerEntry.profile.name) ||
-        currentServerEntry.profile.name
+        formatShortServerName(singleStatusEntry.profile.name) ||
+        singleStatusEntry.profile.name
       );
     }
     return t('statusbar.noServer');
-  }, [activeServerId, currentServerEntry, serverOrder.length, t]);
+  }, [isMultiServerAllView, singleStatusEntry, serverOrder.length, t]);
 
   const capsulePending =
     activeServerId === 'all'
@@ -185,10 +223,53 @@ export const BottomStatusBar: React.FC = () => {
     return t('statusbar.connDisconnected');
   };
 
-  const singleStatusEntry =
-    activeServerId === 'all'
-      ? servers[serverOrder[0]]
-      : currentServerEntry;
+  const connStatusClass = useMemo(() => {
+    if (isMultiServerAllView) {
+      if (connectedCount === serverOrder.length) return 'connected';
+      if (connectedCount > 0 || connectingCount > 0) return 'connecting';
+      return 'disconnected';
+    }
+    return singleStatusEntry?.connectionStatus ?? 'disconnected';
+  }, [
+    isMultiServerAllView,
+    connectedCount,
+    connectingCount,
+    serverOrder.length,
+    singleStatusEntry?.connectionStatus,
+  ]);
+
+  const connStatusText = useMemo(() => {
+    if (isMultiServerAllView) {
+      if (connectedCount === 0 && connectingCount > 0) {
+        return t('statusbar.connConnecting');
+      }
+      return t('statusbar.connectedRatio', {
+        connected: connectedCount,
+        total: serverOrder.length,
+      });
+    }
+    return connStatusLabel(singleStatusEntry?.connectionStatus);
+  }, [
+    isMultiServerAllView,
+    connectedCount,
+    connectingCount,
+    serverOrder.length,
+    singleStatusEntry?.connectionStatus,
+    t,
+  ]);
+
+  const connErrorTooltip = useMemo(() => {
+    if (isMultiServerAllView) {
+      const errs = serverOrder
+        .map((id) => {
+          const entry = servers[id];
+          return entry?.error ? `${entry.profile.name}: ${entry.error}` : '';
+        })
+        .filter(Boolean);
+      return errs.length > 0 ? errs.join(' · ') : undefined;
+    }
+    return singleStatusEntry?.error || undefined;
+  }, [isMultiServerAllView, serverOrder, servers, singleStatusEntry?.error]);
 
   const { workerCount, runningCount, attentionCount } = useMemo(() => {
     let totalWorkers = 0;
@@ -256,9 +337,10 @@ export const BottomStatusBar: React.FC = () => {
   };
 
   const commitRenameServer = async (serverId: string) => {
-    await renameServer(serverId, renameDraft);
+    const draft = renameDraft;
     setRenamingServerId(null);
     setRenameDraft('');
+    await renameServer(serverId, draft);
   };
 
   const handleSelectServer = (targetId: string) => {
@@ -276,14 +358,25 @@ export const BottomStatusBar: React.FC = () => {
       <div className="statusbar-left">
         <div ref={popoverWrapRef} className="statusbar-server-wrap">
           <button
+            ref={triggerRef}
             type="button"
             className={`statusbar-server-trigger ${serverMenuOpen ? 'active' : ''}`}
             data-testid="statusbar-server-trigger"
             aria-label={t('statusbar.serverSwitcherAria')}
             aria-haspopup="dialog"
             aria-expanded={serverMenuOpen}
+            aria-controls={serverMenuOpen ? 'statusbar-server-popover' : undefined}
             title={t('statusbar.serverSwitcherTitle', { name: capsuleLabel })}
-            onClick={() => setServerMenuOpen((open) => !open)}
+            onClick={() => {
+              if (!serverMenuOpen) {
+                if (anyOverlayOpen) {
+                  closeAllOverlays();
+                }
+                setServerMenuOpen(true);
+              } else {
+                setServerMenuOpen(false);
+              }
+            }}
           >
             <span
               className="statusbar-dot"
@@ -303,6 +396,7 @@ export const BottomStatusBar: React.FC = () => {
 
           {serverMenuOpen && (
             <div
+              id="statusbar-server-popover"
               className="statusbar-server-popover"
               role="dialog"
               aria-label={t('statusbar.serverMenuAria')}
@@ -382,6 +476,7 @@ export const BottomStatusBar: React.FC = () => {
                             value={renameDraft}
                             onChange={(e) => setRenameDraft(e.target.value)}
                             onKeyDown={(e) => {
+                              if (e.nativeEvent.isComposing) return;
                               if (e.key === 'Enter') {
                                 e.preventDefault();
                                 e.stopPropagation();
@@ -517,31 +612,16 @@ export const BottomStatusBar: React.FC = () => {
           </span>
         ) : serverOrder.length > 0 ? (
           <span
-            className={`statusbar-item conn-${
-              activeServerId === 'all' && serverOrder.length > 1
-                ? connectedCount === serverOrder.length
-                  ? 'connected'
-                  : connectedCount > 0
-                    ? 'connecting'
-                    : 'disconnected'
-                : singleStatusEntry?.connectionStatus ?? 'disconnected'
-            }`}
+            className={`statusbar-item conn-${connStatusClass}`}
             data-testid="statusbar-conn-status"
-            title={singleStatusEntry?.error || undefined}
+            title={connErrorTooltip}
           >
             <span
               className="statusbar-dot"
               style={{ background: capsuleDotColor }}
               aria-hidden="true"
             />
-            <span>
-              {activeServerId === 'all' && serverOrder.length > 1
-                ? t('statusbar.connectedRatio', {
-                    connected: connectedCount,
-                    total: serverOrder.length,
-                  })
-                : connStatusLabel(singleStatusEntry?.connectionStatus)}
-            </span>
+            <span>{connStatusText}</span>
           </span>
         ) : null}
 

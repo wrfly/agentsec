@@ -293,6 +293,12 @@ button {
   color: var(--accent);
 }
 
+.statusbar-server-trigger:focus-visible,
+.statusbar-btn:focus-visible {
+  outline: 1.5px solid var(--accent);
+  outline-offset: -1px;
+}
+
 .statusbar-server-label {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -348,6 +354,7 @@ button {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  overflow: hidden;
   color: var(--text-primary);
 }
 
@@ -356,6 +363,7 @@ button {
   align-items: center;
   justify-content: space-between;
   padding: 2px 6px 4px;
+  flex-shrink: 0;
 }
 
 .statusbar-popover-title {
@@ -380,9 +388,15 @@ button {
   display: flex;
   flex-direction: column;
   gap: 3px;
+  flex: 1 1 auto;
   overflow-y: auto;
+  overscroll-behavior: contain;
   min-height: 0;
   max-height: 240px;
+}
+
+.statusbar-server-popover > .statusbar-server-row {
+  flex-shrink: 0;
 }
 
 .statusbar-server-row {
@@ -513,6 +527,7 @@ button {
 
 .statusbar-add-server-btn {
   width: 100%;
+  flex-shrink: 0;
   border: none;
   background: transparent;
   color: var(--accent);
@@ -3466,13 +3481,13 @@ button {
 
 .settings-modal-backdrop {
   align-items: center;
-  padding: 24px 16px;
+  padding: 44px 16px 16px;
 }
 
 .settings-center-card {
   width: 720px;
-  height: min(600px, calc(100vh - 64px));
-  max-height: calc(100vh - 64px);
+  height: min(600px, calc(100vh - 96px));
+  max-height: calc(100vh - 96px);
   padding: 0;
   gap: 0;
   overflow: hidden;

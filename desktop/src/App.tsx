@@ -37,6 +37,7 @@ export const App: React.FC = () => {
     bootstrap,
     setThemePreference,
     setCommandPaletteOpen,
+    setAddServerModalOpen,
     openSettingsModal,
     setSettingsModalOpen,
     toggleTerminalDrawer,
@@ -124,6 +125,8 @@ export const App: React.FC = () => {
         ) {
           if (settingsModalOpen) {
             setSettingsModalOpen(false);
+          } else if (addServerModalOpen) {
+            setAddServerModalOpen(false);
           }
           return;
         }
@@ -149,6 +152,7 @@ export const App: React.FC = () => {
     simModalOpen,
     settingsModalOpen,
     setCommandPaletteOpen,
+    setAddServerModalOpen,
     openSettingsModal,
     setSettingsModalOpen,
     toggleTerminalDrawer,
