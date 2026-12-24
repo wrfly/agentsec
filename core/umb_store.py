@@ -192,6 +192,7 @@ class UmbSqliteStore:
         delegator_of_target: Optional[str] = None,
         allow_peer: bool = False,
         ring: bool = True,
+        legacy_file_id: Optional[int] = None,
     ) -> dict[str, Any]:
         """Persist one event in SQLite WAL, deduplicate, ring doorbell, and notify subscribers."""
         if enforce_acl:
@@ -219,6 +220,15 @@ class UmbSqliteStore:
         with self._lock:
             conn = self._connect()
             try:
+                # Atomic dedup with legacy `events/NNNNNN.json` when linked by legacy_file_id
+                if legacy_file_id is not None:
+                    by_legacy = conn.execute(
+                        "SELECT * FROM events WHERE target = ? AND legacy_file_id = ? LIMIT 1",
+                        (target, int(legacy_file_id)),
+                    ).fetchone()
+                    if by_legacy is not None:
+                        return self._row_to_envelope(by_legacy)
+
                 # Dedup matching existing record_event semantics:
                 # - keyed events never re-fire once recorded (even if acked)
                 # - unkeyed events dedup while status in ('new', 'delivered')
@@ -234,30 +244,58 @@ class UmbSqliteStore:
                         (target, fp),
                     ).fetchone()
                 if dup is not None:
+                    if legacy_file_id is not None and dup["legacy_file_id"] is None:
+                        try:
+                            conn.execute(
+                                "UPDATE events SET legacy_file_id = ? WHERE id = ?",
+                                (int(legacy_file_id), int(dup["id"])),
+                            )
+                            conn.commit()
+                        except sqlite3.IntegrityError:
+                            conn.rollback()
+                            by_legacy = conn.execute(
+                                "SELECT * FROM events WHERE target = ? AND legacy_file_id = ? LIMIT 1",
+                                (target, int(legacy_file_id)),
+                            ).fetchone()
+                            if by_legacy is not None:
+                                return self._row_to_envelope(by_legacy)
+                        dup = conn.execute("SELECT * FROM events WHERE id = ?", (int(dup["id"]),)).fetchone()
                     return self._row_to_envelope(dup)
 
-                cur = conn.execute(
-                    """
-                    INSERT INTO events (
-                        target, source, kind, subtype, priority, wake_policy, fp,
-                        status, summary, text, payload_ref, conv_id, retry_count,
-                        created_at, meta_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'new', '', ?, NULL, ?, 0, ?, ?)
-                    """,
-                    (
-                        target,
-                        source,
-                        kind,
-                        subtype,
-                        priority,
-                        wake_policy,
-                        fp,
-                        str(text),
-                        conv_id,
-                        created_at,
-                        meta_json,
-                    ),
-                )
+                try:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO events (
+                            target, source, kind, subtype, priority, wake_policy, fp,
+                            status, summary, text, payload_ref, conv_id, retry_count,
+                            created_at, legacy_file_id, meta_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'new', '', ?, NULL, ?, 0, ?, ?, ?)
+                        """,
+                        (
+                            target,
+                            source,
+                            kind,
+                            subtype,
+                            priority,
+                            wake_policy,
+                            fp,
+                            str(text),
+                            conv_id,
+                            created_at,
+                            int(legacy_file_id) if legacy_file_id is not None else None,
+                            meta_json,
+                        ),
+                    )
+                except sqlite3.IntegrityError:
+                    conn.rollback()
+                    if legacy_file_id is not None:
+                        by_legacy = conn.execute(
+                            "SELECT * FROM events WHERE target = ? AND legacy_file_id = ? LIMIT 1",
+                            (target, int(legacy_file_id)),
+                        ).fetchone()
+                        if by_legacy is not None:
+                            return self._row_to_envelope(by_legacy)
+                    raise
                 ev_id = int(cur.lastrowid)
                 inline_text, payload_ref, summary = offload_large_payload(
                     str(text),
@@ -397,6 +435,7 @@ class UmbSqliteStore:
         if not ev_dir.is_dir():
             return 0
         imported = 0
+        updated = 0
         files = sorted(p for p in ev_dir.glob("*.json") if p.stem.isdigit())
         if not files:
             return 0
@@ -412,11 +451,38 @@ class UmbSqliteStore:
                     if not isinstance(rec, dict):
                         continue
                     ev_target = str(rec.get("to") or target)
+                    rec_status = str(rec.get("status") or "new")
+                    rec_delivered_at = rec.get("delivered_at")
+                    rec_acked_at = rec.get("acked_at")
+                    rec_conv = str(rec.get("conv") or rec.get("conv_id") or "")
+                    rec_retry = int(rec.get("retry_count") or 0)
                     exists = conn.execute(
-                        "SELECT 1 FROM events WHERE target = ? AND legacy_file_id = ?",
+                        "SELECT id, status, delivered_at, acked_at, conv_id, retry_count "
+                        "FROM events WHERE target = ? AND legacy_file_id = ?",
                         (ev_target, legacy_id),
                     ).fetchone()
                     if exists is not None:
+                        eff_conv = rec_conv or str(exists["conv_id"] or "")
+                        if (
+                            exists["status"] != rec_status
+                            or exists["delivered_at"] != rec_delivered_at
+                            or exists["acked_at"] != rec_acked_at
+                            or exists["conv_id"] != eff_conv
+                            or int(exists["retry_count"] or 0) != rec_retry
+                        ):
+                            conn.execute(
+                                "UPDATE events SET status = ?, delivered_at = ?, acked_at = ?, "
+                                "conv_id = ?, retry_count = ? WHERE id = ?",
+                                (
+                                    rec_status,
+                                    rec_delivered_at,
+                                    rec_acked_at,
+                                    eff_conv,
+                                    rec_retry,
+                                    int(exists["id"]),
+                                ),
+                            )
+                            updated += 1
                         continue
                     text = str(rec.get("text") or "")
                     first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
@@ -436,21 +502,21 @@ class UmbSqliteStore:
                             str(rec.get("priority") or "normal"),
                             str(rec.get("wake_policy") or "coalesce"),
                             str(rec.get("fp") or _fingerprint(text)),
-                            str(rec.get("status") or "new"),
+                            rec_status,
                             str(rec.get("summary") or first_line[:200]),
                             text,
                             rec.get("payload_ref"),
-                            str(rec.get("conv") or rec.get("conv_id") or ""),
-                            int(rec.get("retry_count") or 0),
+                            rec_conv,
+                            rec_retry,
                             str(rec.get("at") or _utc_now_iso()),
-                            rec.get("delivered_at"),
-                            rec.get("acked_at"),
+                            rec_delivered_at,
+                            rec_acked_at,
                             legacy_id,
                         ),
                     )
                     if cur.rowcount > 0:
                         imported += 1
-                if imported:
+                if imported or updated:
                     conn.commit()
             finally:
                 conn.close()

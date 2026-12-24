@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { AlertTriangle, ImagePlus, Paperclip, Send, X } from 'lucide-react';
 import { getDesktopBridge } from '../api/bridge';
 import { DaemonHttpError } from '../api/client';
@@ -29,10 +29,54 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
   const [sending, setSending] = useState(false);
   const [draftConflict, setDraftConflict] = useState(false);
   const isComposingRef = useRef(false);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const syncTextareaHeight = useCallback(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = '0px';
+    const computed = window.getComputedStyle(el);
+    const borderY =
+      (parseFloat(computed.borderTopWidth) || 0) +
+      (parseFloat(computed.borderBottomWidth) || 0);
+    const rawHeight = el.scrollHeight > 0 ? el.scrollHeight + borderY : 38;
+    const nextHeight = Math.min(120, Math.max(38, Math.ceil(rawHeight)));
+    el.style.height = `${nextHeight}px`;
+    el.style.overflowY = rawHeight > 120 ? 'auto' : 'hidden';
+  }, []);
 
   useEffect(() => {
     setDraftConflict(false);
   }, [sessionName]);
+
+  useLayoutEffect(() => {
+    syncTextareaHeight();
+  }, [text, sessionName, syncTextareaHeight]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    let lastWidth = el.clientWidth;
+    const handleResize = () => {
+      const nextWidth = el.clientWidth;
+      if (nextWidth !== lastWidth) {
+        lastWidth = nextWidth;
+        syncTextareaHeight();
+      }
+    };
+    window.addEventListener('resize', handleResize);
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(() => {
+        handleResize();
+      });
+      observer.observe(el);
+    }
+    return () => {
+      window.removeEventListener('resize', handleResize);
+      observer?.disconnect();
+    };
+  }, [syncTextareaHeight]);
 
   const handleSend = async (force = false) => {
     if (sending || (!text.trim() && attachments.length === 0)) return;
@@ -175,7 +219,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
       <div className="composer-row">
         <button
           type="button"
-          className="btn btn-ghost"
+          className="btn btn-ghost composer-attach-btn"
           title={t('composer.addAttachmentTitle')}
           aria-label={t('composer.addAttachmentAria')}
           onClick={() => void handlePickFiles()}
@@ -184,6 +228,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
         </button>
 
         <textarea
+          ref={textareaRef}
           className="composer-textarea"
           rows={1}
           placeholder={
@@ -227,7 +272,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
         <div className="composer-send-group">
           <button
             type="button"
-            className="btn btn-primary"
+            className="btn btn-primary composer-send-btn"
             title={
               sendShortcut === 'enter'
                 ? t('composer.sendTitleEnter')

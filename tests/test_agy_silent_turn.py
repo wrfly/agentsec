@@ -423,6 +423,113 @@ class AgySilentTurnTests(AgyBase):
         self.assertIn("·", prompt)
         self.assertIn("--no-wait", prompt)
 
+    def test_post_invocation_terminate_acks_claimed_events_and_prevents_watch_redelivery(self):
+        """When PostInvocation terminates a turn silently (`terminationBehavior: terminate`),
+        claimed events must be acked immediately so skipping Stop or emitting a trailing
+        USER_CANCELED Stop can never leave them `delivered` and cause `agentsec watch` to
+        redeliver them on a later turn, while unclaimed mid-turn watch deliveries stay intact."""
+        self.cs._watcher_armed_for = lambda who, conv="": True
+        self.cs._wait_watcher_armed = lambda conv, timeout=0.3: True
+        self.cs.agy_user_turn = lambda data, st: (False, {})
+        self.cs.ensure_reminder_checker = lambda: None
+        conv = "conv-ack-term"
+        os.environ["ANTIGRAVITY_CONVERSATION_ID"] = conv
+
+        # Two desktop watch messages delivered to this turn
+        id1 = int(self.cs.record_event("[agentsec] 用户从桌面端发来的消息：\n问题", kind="message"))
+        id2 = int(self.cs.record_event("[agentsec] 用户从桌面端发来的消息：\n没对齐", kind="message"))
+        for eid in (id1, id2):
+            ev = self.cs.read_event(self.cs.events_root(None) / f"{eid:06d}.json")
+            self.cs.take_event(ev, who=None, conv=conv, via="watch", flushed=True, turn_claimed=False)
+
+        # Turn claims both events in PreInvocation
+        self._run_hook(self.cs.hook_agy_secretary_prompt, {
+            "conversationId": conv,
+            "rootConversationId": conv,
+            "invocationNum": 0,
+            "initialNumSteps": 10,
+            "lastUserInput": "",
+        })
+        self.assertEqual(self.cs._turn_claimed_ids(conv), sorted([id1, id2]))
+
+        # A third message arrives via watch AFTER PreInvocation (unclaimed, meant for the next turn)
+        id3 = int(self.cs.record_event("[agentsec] 用户从桌面端发来的消息：\n第三条", kind="message"))
+        ev3 = self.cs.read_event(self.cs.events_root(None) / f"{id3:06d}.json")
+        self.cs.take_event(ev3, who=None, conv=conv, via="watch", flushed=True, turn_claimed=False)
+
+        # Secretary finishes with `agentsec silent` -> PostInvocation terminates silently
+        self.cs.cmd_silent(SimpleNamespace())
+        res = self._run_hook(self.cs.hook_agy_secretary_post_invocation, {
+            "conversationId": conv,
+            "rootConversationId": conv,
+        })
+        self.assertEqual(res, {"terminationBehavior": "terminate"})
+        self.assertEqual(self.cs.read_agy_secretary_state().get("status"), "idle")
+
+        # Claimed events id1 & id2 MUST already be acked; unclaimed id3 MUST remain delivered
+        r1 = self.cs.read_event(self.cs.events_root(None) / f"{id1:06d}.json")
+        r2 = self.cs.read_event(self.cs.events_root(None) / f"{id2:06d}.json")
+        r3 = self.cs.read_event(self.cs.events_root(None) / f"{id3:06d}.json")
+        self.assertEqual(r1.get("status"), "acked")
+        self.assertEqual(r2.get("status"), "acked")
+        self.assertEqual(r3.get("status"), "delivered")
+        self.assertTrue(r3.get("turn_released_at"))
+
+        # Even if a trailing Stop fires with COMPLETED or USER_CANCELED, id1/id2 stay acked and id3 is NOT wrongly acked
+        self._run_hook(self.cs.hook_agy_secretary_stop, {
+            "conversationId": conv,
+            "rootConversationId": conv,
+            "terminationReason": "COMPLETED",
+        })
+        self.assertEqual(self.cs.read_event(self.cs.events_root(None) / f"{id1:06d}.json").get("status"), "acked")
+        self.assertEqual(self.cs.read_event(self.cs.events_root(None) / f"{id2:06d}.json").get("status"), "acked")
+        self.assertEqual(self.cs.read_event(self.cs.events_root(None) / f"{id3:06d}.json").get("status"), "delivered")
+
+        # Next turn opens: id1/id2 must NOT be requeued; id3 is claimed cleanly
+        self._run_hook(self.cs.hook_agy_secretary_prompt, {
+            "conversationId": conv,
+            "rootConversationId": conv,
+            "invocationNum": 0,
+            "initialNumSteps": 20,
+            "lastUserInput": "",
+        })
+        self.assertEqual(self.cs.pending_events()[1], 0)
+        self.assertEqual(self.cs._turn_claimed_ids(conv), [id3])
+
+    def test_silent_terminate_and_trailing_stop_clean_empty_turn_when_conv_id_omitted(self):
+        """When neither env nor hook payload carries conversationId, cmd_silent, PostInvocation,
+        and trailing Stop must all consistently fall back to recorded session_id — including
+        clearing the empty-turn sentinel `{recorded: []}` left by keep_empty_turn=True."""
+        self.cs._watcher_armed_for = lambda who, conv="": True
+        self.cs._wait_watcher_armed = lambda conv, timeout=0.3: True
+        self.cs.agy_user_turn = lambda data, st: (False, {})
+        self.cs.ensure_reminder_checker = lambda: None
+        conv = "sec-fallback-silent"
+        self.cs.update_agy_secretary_state(session_id=conv, status="idle")
+        os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+        os.environ.pop("ANTIGRAVITY_ROOT_CONVERSATION_ID", None)
+
+        id1 = int(self.cs.record_event("[agentsec] 用户从桌面端发来的消息：\n无conv测试", kind="message"))
+        ev1 = self.cs.read_event(self.cs.events_root(None) / f"{id1:06d}.json")
+        self.cs.take_event(ev1, who=None, conv=conv, via="watch", flushed=True, turn_claimed=False)
+
+        self._run_hook(self.cs.hook_agy_secretary_prompt, {
+            "invocationNum": 0,
+            "initialNumSteps": 10,
+            "lastUserInput": "",
+        })
+        self.assertEqual(self.cs._turn_claimed_ids(conv), [id1])
+
+        self.cs.cmd_silent(SimpleNamespace())
+        res = self._run_hook(self.cs.hook_agy_secretary_post_invocation, {})
+        self.assertEqual(res, {"terminationBehavior": "terminate"})
+        self.assertEqual(self.cs.read_event(self.cs.events_root(None) / f"{id1:06d}.json").get("status"), "acked")
+        self.assertIn(conv, self.cs._read_turn_events(None))
+
+        # Trailing Stop with no conversationId must still resolve `conv` via `{conv: []}` and pop it cleanly
+        self._run_hook(self.cs.hook_agy_secretary_stop, {"terminationReason": "COMPLETED"})
+        self.assertNotIn(conv, self.cs._read_turn_events(None))
+
 
 class StuckOnDialogAndNoWaitTests(AgyBase):
     def test_stuck_on_dialog_early_returns_when_agy_screen_up_and_skips_remote_list_panes(self):
