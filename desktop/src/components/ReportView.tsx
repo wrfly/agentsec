@@ -145,7 +145,8 @@ export const ReportView: React.FC<ReportViewProps> = ({
 
   const handleMouseUp = () => {
     const sel = window.getSelection();
-    if (!sel || sel.isCollapsed || !contentRef.current || !activePath) return;
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0 || !contentRef.current || !activePath) return;
+    if (!sel.toString().trim()) return;
     const range = sel.getRangeAt(0);
     const offsets = getDomRangeTextOffsets(contentRef.current, range);
     if (!offsets) return;
@@ -159,7 +160,12 @@ export const ReportView: React.FC<ReportViewProps> = ({
     });
     setPendingSelection({
       anchor,
-      rect: { top: rect.top || 120, left: rect.left || 240 },
+      rect: {
+        top: rect.top || 120,
+        left: rect.left || 240,
+        bottom: rect.bottom || (rect.top || 120) + 20,
+      },
+      range: typeof range.cloneRange === 'function' ? range.cloneRange() : range,
     });
   };
 

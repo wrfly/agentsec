@@ -74,6 +74,11 @@
   text-underline-offset: 2px;
 }
 
+::highlight(agentsec-selection-pending) {
+  background-color: var(--highlight-active-bg);
+  color: inherit;
+}
+
 * {
   box-sizing: border-box;
 }
@@ -2030,7 +2035,7 @@ button {
   opacity: 1;
 }
 
-/* Selection Floating Toolbar */
+/* Selection Floating Annotation Composer */
 .selection-popover {
   position: fixed;
   z-index: 80;
@@ -2042,6 +2047,88 @@ button {
   background: var(--bg-surface);
   border: 1px solid var(--border-strong);
   box-shadow: var(--shadow-popover);
+}
+
+.selection-popover-composer {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: 8px 10px;
+}
+
+.selection-popover-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.selection-popover-quote {
+  flex: 1;
+  min-width: 0;
+  max-width: 266px;
+  background: var(--highlight-bg);
+  border-left: 2px solid var(--amber);
+  color: var(--text-primary);
+  padding: 2px 6px;
+}
+
+.selection-popover-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.selection-popover-icon-btn {
+  padding: 2px 4px;
+  min-width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+}
+
+.selection-popover-icon-btn.is-copied {
+  color: var(--green);
+}
+
+.selection-popover-textarea {
+  min-height: 52px;
+  max-height: 140px;
+  padding: 6px 8px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  resize: vertical;
+}
+
+.selection-popover-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.selection-popover-hint {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.selection-popover-hint.is-copied {
+  color: var(--green);
+  font-weight: 500;
+}
+
+.selection-popover-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 /* Permission Banner */

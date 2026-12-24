@@ -499,7 +499,7 @@ describe('StreamView Auto-Scroll, Smart Outline & Modern Chrome-Style Settings U
     expect(formatQuotaResetTime('')).toBe('');
   });
 
-  it('shows only a single "批注" button in SelectionAnnotationOverlay and dismisses it immediately on scroll/resize', () => {
+  it('opens and focuses the inline annotation composer directly on selection without an intermediate button', () => {
     const onDismiss = vi.fn();
     const onAddAnnotation = vi.fn();
     const pending = {
@@ -507,10 +507,10 @@ describe('StreamView Auto-Scroll, Smart Outline & Modern Chrome-Style Settings U
         source_type: 'turn' as const,
         quote: { exact: 'selected snippet', prefix: '', suffix: '' },
       },
-      rect: { top: 200, left: 300 },
+      rect: { top: 200, left: 300, bottom: 220 },
     };
 
-    const { rerender } = render(
+    render(
       <SelectionAnnotationOverlay
         pending={pending}
         onDismiss={onDismiss}
@@ -519,37 +519,24 @@ describe('StreamView Auto-Scroll, Smart Outline & Modern Chrome-Style Settings U
       />,
     );
 
-    const toolbar = screen.getByRole('toolbar', { name: '划词批注工具栏' });
-    const buttons = within(toolbar).getAllByRole('button');
-    expect(buttons).toHaveLength(1);
-    expect(buttons[0]).toHaveTextContent('批注');
-    expect(within(toolbar).queryByText(/立即单问/)).not.toBeInTheDocument();
-    expect(within(toolbar).queryByText(/复制引用/)).not.toBeInTheDocument();
+    // No intermediate toolbar or extra "批注" button click
+    expect(screen.queryByRole('toolbar')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '批注' })).not.toBeInTheDocument();
 
-    // Capture-phase scroll on any scrollable child immediately dismisses the floating button
+    const dialog = screen.getByRole('dialog', { name: '划词批注输入框' });
+    expect(dialog).toHaveTextContent('「selected snippet」');
+    const textarea = within(dialog).getByPlaceholderText(/输入批注意见/);
+    expect(textarea).toHaveFocus();
+
+    // Scrolling while composer is open must NOT discard the active composer
     const scrollTarget = document.createElement('div');
     document.body.appendChild(scrollTarget);
     fireEvent.scroll(scrollTarget);
-    expect(onDismiss).toHaveBeenCalledTimes(1);
-
-    // Resize also dismisses the floating button
-    fireEvent(window, new Event('resize'));
-    expect(onDismiss).toHaveBeenCalledTimes(2);
-
-    // Once user clicks "批注" to enter composing mode, scroll must NOT dismiss the open comment composer
-    onDismiss.mockClear();
-    rerender(
-      <SelectionAnnotationOverlay
-        pending={{ ...pending }}
-        onDismiss={onDismiss}
-        onAddAnnotation={onAddAnnotation}
-        onUploadAttachment={vi.fn()}
-      />,
-    );
-    fireEvent.click(screen.getByRole('button', { name: '批注' }));
-    expect(screen.getByPlaceholderText(/输入批注意见/)).toBeInTheDocument();
-    fireEvent.scroll(scrollTarget);
     expect(onDismiss).not.toHaveBeenCalled();
+
+    // Clicking outside dismisses the composer
+    fireEvent.mouseDown(scrollTarget);
+    expect(onDismiss).toHaveBeenCalledTimes(1);
 
     document.body.removeChild(scrollTarget);
   });

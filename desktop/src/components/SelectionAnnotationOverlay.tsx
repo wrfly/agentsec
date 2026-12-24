@@ -1,7 +1,11 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { MessageSquarePlus, Paperclip, X } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Check, Copy, Paperclip, X } from 'lucide-react';
 import { getDesktopBridge } from '../api/bridge';
 import { useI18n } from '../i18n';
+import {
+  applyPendingSelectionHighlight,
+  clearPendingSelectionHighlight,
+} from '../review/highlights';
 import type { CommentAnchor, UploadedAttachment } from '../types/protocol';
 import {
   extractFilesFromClipboard,
@@ -11,7 +15,8 @@ import {
 
 export interface PendingSelection {
   anchor: CommentAnchor;
-  rect: { top: number; left: number };
+  rect: { top: number; left: number; bottom?: number };
+  range?: Range;
 }
 
 interface SelectionAnnotationOverlayProps {
@@ -30,6 +35,36 @@ interface SelectionAnnotationOverlayProps {
   }) => Promise<UploadedAttachment>;
 }
 
+async function copyQuoteTextToClipboard(text: string): Promise<boolean> {
+  if (!text) return false;
+  const bridge = getDesktopBridge();
+  if (bridge.isElectron && typeof bridge.writeClipboardText === 'function') {
+    try {
+      await bridge.writeClipboardText(text);
+      return true;
+    } catch {
+      // Fall through to browser Clipboard API
+    }
+  }
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to bridge fallback
+    }
+  }
+  if (typeof bridge.writeClipboardText === 'function') {
+    try {
+      await bridge.writeClipboardText(text);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 export const SelectionAnnotationOverlay: React.FC<SelectionAnnotationOverlayProps> = ({
   pending,
   onDismiss,
@@ -37,55 +72,112 @@ export const SelectionAnnotationOverlay: React.FC<SelectionAnnotationOverlayProp
   onUploadAttachment,
 }) => {
   const { t } = useI18n();
-  const [composing, setComposing] = useState(false);
   const [commentText, setCommentText] = useState('');
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
+  const [copied, setCopied] = useState(false);
+  const popoverRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const isComposingRef = useRef(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearCopyTimer = useCallback(() => {
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
-    setComposing(false);
+    return () => {
+      clearCopyTimer();
+    };
+  }, [clearCopyTimer]);
+
+  // Reset input state and immediately focus textarea whenever a new selection opens
+  useEffect(() => {
     setCommentText('');
     setAttachments([]);
+    setCopied(false);
+    isComposingRef.current = false;
+    clearCopyTimer();
+
+    if (!pending) return;
+
+    const el = textareaRef.current;
+    if (el) {
+      el.focus({ preventScroll: true });
+    }
+  }, [pending, clearCopyTimer]);
+
+  // Preserve visual highlight of the selected text in the document while textarea holds focus
+  useEffect(() => {
+    applyPendingSelectionHighlight(pending?.range);
+    return () => {
+      clearPendingSelectionHighlight();
+    };
   }, [pending]);
 
+  // Global Escape (capture phase so parent breadcrumb Esc does not fire) + outside mousedown dismiss
   useEffect(() => {
-    if (!pending || composing) return;
+    if (!pending) return;
+
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key.toLowerCase() === 'c' && !e.metaKey && !e.ctrlKey && !e.altKey) {
-        e.preventDefault();
-        setComposing(true);
-        setTimeout(() => textareaRef.current?.focus(), 10);
-      } else if (e.key === 'Escape') {
-        onDismiss();
-      }
-    };
-    const onViewportChange = () => {
+      if (e.key !== 'Escape') return;
+      if (isComposingRef.current || e.isComposing || e.keyCode === 229) return;
+      e.preventDefault();
+      e.stopPropagation();
       onDismiss();
     };
-    window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('scroll', onViewportChange, { capture: true, passive: true });
-    window.addEventListener('resize', onViewportChange, { passive: true });
-    return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('scroll', onViewportChange, { capture: true });
-      window.removeEventListener('resize', onViewportChange);
+
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (popoverRef.current && target && popoverRef.current.contains(target)) {
+        return;
+      }
+      onDismiss();
     };
-  }, [pending, composing, onDismiss]);
+
+    window.addEventListener('keydown', onKeyDown, true);
+    document.addEventListener('mousedown', onMouseDown, true);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      document.removeEventListener('mousedown', onMouseDown, true);
+    };
+  }, [pending, onDismiss]);
 
   if (!pending) return null;
 
+  const quoteExact = pending.anchor.quote.exact;
   const viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1200;
-  const maxRightOffset = composing ? 380 : 120;
-  const left = Math.max(16, Math.min(pending.rect.left, viewportWidth - maxRightOffset));
-  const top = Math.max(54, pending.rect.top - (composing ? 170 : 44));
+  const viewportHeight = typeof window !== 'undefined' ? window.innerHeight : 800;
+  const popoverWidth = 356;
+  const estimatedHeight = 152;
+  const left = Math.max(16, Math.min(pending.rect.left, viewportWidth - popoverWidth - 16));
+  const preferAboveTop = pending.rect.top - estimatedHeight - 10;
+  const fallbackBelowTop = (pending.rect.bottom ?? pending.rect.top + 22) + 8;
+  const top =
+    preferAboveTop >= 54
+      ? preferAboveTop
+      : Math.max(54, Math.min(fallbackBelowTop, viewportHeight - estimatedHeight - 16));
 
   const handleSave = () => {
     if (!commentText.trim()) return;
     onAddAnnotation(pending.anchor, commentText.trim(), attachments);
-    setComposing(false);
     setCommentText('');
     setAttachments([]);
+    setCopied(false);
     onDismiss();
+  };
+
+  const handleCopyQuote = async () => {
+    const ok = await copyQuoteTextToClipboard(quoteExact);
+    if (!ok) return;
+    setCopied(true);
+    clearCopyTimer();
+    copyTimerRef.current = setTimeout(() => {
+      setCopied(false);
+      copyTimerRef.current = null;
+    }, 1400);
   };
 
   const handlePaste = async (e: React.ClipboardEvent) => {
@@ -116,72 +208,115 @@ export const SelectionAnnotationOverlay: React.FC<SelectionAnnotationOverlayProp
     }
   };
 
-  if (!composing) {
-    return (
-      <div
-        className="selection-popover"
-        style={{ top, left }}
-        role="toolbar"
-        aria-label={t('annotation.toolbarAria')}
-        onMouseDown={(e) => e.preventDefault()}
-      >
-        <button
-          type="button"
-          className="btn btn-primary btn-sm"
-          title={t('annotation.annotateTitle')}
-          onClick={() => {
-            setComposing(true);
-            setTimeout(() => textareaRef.current?.focus(), 10);
-          }}
-        >
-          <MessageSquarePlus size={13} />
-          <span>{t('annotation.annotateBtn')}</span>
-        </button>
-      </div>
-    );
-  }
+  const handleTextareaKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    const nativeEvent = e.nativeEvent as KeyboardEvent & { keyCode?: number };
+    const isImeComposing =
+      isComposingRef.current ||
+      Boolean(nativeEvent?.isComposing) ||
+      e.keyCode === 229 ||
+      nativeEvent?.keyCode === 229 ||
+      e.key === 'Process';
+    if (isImeComposing) return;
+
+    // Preserve daily Ctrl+C / Cmd+C text copying when input is empty and has no selection of its own
+    const el = e.currentTarget;
+    const hasInputSelection =
+      el.selectionStart !== null &&
+      el.selectionEnd !== null &&
+      el.selectionStart !== el.selectionEnd;
+    if (
+      (e.ctrlKey || e.metaKey) &&
+      !e.altKey &&
+      !e.shiftKey &&
+      e.key.toLowerCase() === 'c' &&
+      commentText.length === 0 &&
+      !hasInputSelection
+    ) {
+      e.preventDefault();
+      void handleCopyQuote();
+      return;
+    }
+
+    if (e.key === 'Enter') {
+      if (e.shiftKey) {
+        // Allow Shift+Enter newline
+        return;
+      }
+      if (!e.altKey) {
+        e.preventDefault();
+        handleSave();
+      }
+      return;
+    }
+
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      onDismiss();
+    }
+  };
 
   return (
     <div
-      className="selection-popover"
-      style={{
-        top,
-        left,
-        width: 360,
-        flexDirection: 'column',
-        alignItems: 'stretch',
-        padding: 10,
-        gap: 8,
-      }}
+      ref={popoverRef}
+      className="selection-popover selection-popover-composer"
+      role="dialog"
+      aria-label={t('annotation.popoverAria')}
+      style={{ top, left, width: popoverWidth }}
+      onMouseUp={(e) => e.stopPropagation()}
       onDragOver={(e) => e.preventDefault()}
       onDrop={(e) => void handleDrop(e)}
     >
-      <div className="sidebar-title-row">
-        <span className="draft-quote" style={{ maxWidth: 280 }}>
-          「{pending.anchor.quote.exact}」
+      <div className="selection-popover-header">
+        <span className="draft-quote selection-popover-quote" title={quoteExact}>
+          「{quoteExact}」
         </span>
-        <button type="button" className="btn btn-ghost btn-sm" onClick={onDismiss}>
-          <X size={13} />
-        </button>
+        <div className="selection-popover-header-actions">
+          <button
+            type="button"
+            className={`btn btn-ghost btn-sm selection-popover-icon-btn ${
+              copied ? 'is-copied' : ''
+            }`}
+            aria-label={
+              copied ? t('annotation.copiedTitle') : t('annotation.copyQuoteTitle')
+            }
+            title={
+              copied ? t('annotation.copiedTitle') : t('annotation.copyQuoteTitle')
+            }
+            onClick={() => {
+              void handleCopyQuote();
+              textareaRef.current?.focus({ preventScroll: true });
+            }}
+          >
+            {copied ? <Check size={12} /> : <Copy size={12} />}
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm selection-popover-icon-btn"
+            aria-label={t('common.close')}
+            title={t('common.close')}
+            onClick={onDismiss}
+          >
+            <X size={13} />
+          </button>
+        </div>
       </div>
 
       <textarea
         ref={textareaRef}
-        className="composer-textarea"
-        style={{ minHeight: 64 }}
+        className="composer-textarea selection-popover-textarea"
+        rows={2}
         placeholder={t('annotation.placeholder')}
         value={commentText}
         onChange={(e) => setCommentText(e.target.value)}
         onPaste={(e) => void handlePaste(e)}
-        onKeyDown={(e) => {
-          if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-            e.preventDefault();
-            handleSave();
-          } else if (e.key === 'Escape') {
-            e.preventDefault();
-            onDismiss();
-          }
+        onCompositionStart={() => {
+          isComposingRef.current = true;
         }}
+        onCompositionEnd={() => {
+          isComposingRef.current = false;
+        }}
+        onKeyDown={handleTextareaKeyDown}
       />
 
       {attachments.length > 0 && (
@@ -189,7 +324,11 @@ export const SelectionAnnotationOverlay: React.FC<SelectionAnnotationOverlayProp
           {attachments.map((att) => (
             <span key={att.id} className="attachment-chip">
               {att.preview_data_url ? (
-                <img src={att.preview_data_url} alt={att.filename} className="attachment-thumb" />
+                <img
+                  src={att.preview_data_url}
+                  alt={att.filename}
+                  className="attachment-thumb"
+                />
               ) : (
                 <Paperclip size={11} />
               )}
@@ -199,18 +338,26 @@ export const SelectionAnnotationOverlay: React.FC<SelectionAnnotationOverlayProp
         </div>
       )}
 
-      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
-        <button type="button" className="btn btn-sm" onClick={onDismiss}>
-          {t('common.cancel')}
-        </button>
-        <button
-          type="button"
-          className="btn btn-primary btn-sm"
-          disabled={!commentText.trim()}
-          onClick={handleSave}
+      <div className="selection-popover-footer">
+        <span
+          className={`selection-popover-hint ${copied ? 'is-copied' : ''}`}
+          aria-live="polite"
         >
-          {t('annotation.addToTray')}
-        </button>
+          {copied ? t('annotation.copiedTitle') : t('annotation.hint')}
+        </span>
+        <div className="selection-popover-actions">
+          <button type="button" className="btn btn-sm" onClick={onDismiss}>
+            {t('common.cancel')}
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            disabled={!commentText.trim()}
+            onClick={handleSave}
+          >
+            {t('annotation.addToTray')}
+          </button>
+        </div>
       </div>
     </div>
   );

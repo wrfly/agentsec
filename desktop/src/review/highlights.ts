@@ -13,6 +13,7 @@ export interface ResolvedHighlightEntry {
 
 const HIGHLIGHT_NAME = 'agentsec-review';
 const HIGHLIGHT_ACTIVE_NAME = 'agentsec-review-active';
+const PENDING_SELECTION_HIGHLIGHT_NAME = 'agentsec-selection-pending';
 
 export function supportsCssCustomHighlights(): boolean {
   return (
@@ -100,6 +101,33 @@ export function clearCssReviewHighlights(): void {
   const cssAny = CSS as unknown as { highlights: Map<string, unknown> };
   cssAny.highlights.delete(HIGHLIGHT_NAME);
   cssAny.highlights.delete(HIGHLIGHT_ACTIVE_NAME);
+}
+
+/**
+ * Keep the user's selected DOM Range visually highlighted via CSS Custom Highlights API
+ * while the annotation textarea takes focus (avoiding native selection collapse hiding the quote).
+ */
+export function applyPendingSelectionHighlight(range: Range | null | undefined): void {
+  if (!supportsCssCustomHighlights()) return;
+  const cssAny = CSS as unknown as { highlights: Map<string, unknown> };
+  if (!range) {
+    cssAny.highlights.delete(PENDING_SELECTION_HIGHLIGHT_NAME);
+    return;
+  }
+  const HighlightCtor = (
+    globalThis as unknown as { Highlight: new (...ranges: AbstractRange[]) => unknown }
+  ).Highlight;
+  try {
+    cssAny.highlights.set(PENDING_SELECTION_HIGHLIGHT_NAME, new HighlightCtor(range));
+  } catch {
+    cssAny.highlights.delete(PENDING_SELECTION_HIGHLIGHT_NAME);
+  }
+}
+
+export function clearPendingSelectionHighlight(): void {
+  if (!supportsCssCustomHighlights()) return;
+  const cssAny = CSS as unknown as { highlights: Map<string, unknown> };
+  cssAny.highlights.delete(PENDING_SELECTION_HIGHLIGHT_NAME);
 }
 
 export function scrollToResolvedAnnotation(range: Range | null): void {
