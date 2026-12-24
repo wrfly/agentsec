@@ -170,7 +170,6 @@
 
   "stream.emptyBeforeKbd": "暂无结构化对话记录。可以直接在下方输入框发消息，或按",
   "stream.emptyAfterKbd": "打开原生终端抽屉。",
-  "stream.authorYou": "You",
   "stream.authorSystem": "System",
   "stream.toolGroupTitle": "执行工具（{count} 项）",
   "stream.toolSubtaskBadge": "含 {count} 个子任务",

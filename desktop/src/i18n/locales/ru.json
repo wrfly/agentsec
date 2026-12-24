@@ -170,7 +170,6 @@
 
   "stream.emptyBeforeKbd": "Структурированной переписки пока нет. Напишите ниже или нажмите",
   "stream.emptyAfterKbd": "чтобы открыть встроенный терминал.",
-  "stream.authorYou": "Вы",
   "stream.authorSystem": "Система",
   "stream.toolGroupTitle": "Вызовы инструментов ({count})",
   "stream.toolSubtaskBadge": "подзадач: {count}",

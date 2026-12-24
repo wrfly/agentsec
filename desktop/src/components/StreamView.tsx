@@ -603,28 +603,25 @@ export const StreamView: React.FC<StreamViewProps> = ({
         ) : (
           turns.map((turn) => {
             const localTime = formatTurnLocalTime(turn.timestamp);
-            const authorLabel =
-              turn.role === 'user'
-                ? t('stream.authorYou')
-                : turn.role === 'system'
-                  ? t('stream.authorSystem')
-                  : turn.author || sessionName;
+            const isSystem = turn.role === 'system';
 
             return (
               <div key={turn.turn_id} className={`turn-row ${turn.role}`}>
                 <article className={`turn-card ${turn.role}`}>
-                  <div className="turn-header">
-                    <span className="turn-author">{authorLabel}</span>
-                    {localTime.display && (
-                      <time
-                        className="mono turn-time"
-                        dateTime={turn.timestamp}
-                        title={localTime.full}
-                      >
-                        {localTime.display}
-                      </time>
-                    )}
-                  </div>
+                  {isSystem && (
+                    <div className="turn-header">
+                      <span className="turn-author">{t('stream.authorSystem')}</span>
+                      {localTime.display && (
+                        <time
+                          className="mono turn-time"
+                          dateTime={turn.timestamp}
+                          title={localTime.full}
+                        >
+                          {localTime.display}
+                        </time>
+                      )}
+                    </div>
+                  )}
 
                   {turn.blocks.map((block) => {
                     const key = `${turn.turn_id}::${block.block_index}`;
@@ -745,6 +742,15 @@ export const StreamView: React.FC<StreamViewProps> = ({
                     );
                   })}
                 </article>
+                {!isSystem && localTime.display && (
+                  <time
+                    className="mono turn-time turn-time-outside"
+                    dateTime={turn.timestamp}
+                    title={localTime.full}
+                  >
+                    {localTime.display}
+                  </time>
+                )}
               </div>
             );
           })

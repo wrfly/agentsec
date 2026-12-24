@@ -170,7 +170,6 @@
 
   "stream.emptyBeforeKbd": "No structured conversation yet. Send a message below or press",
   "stream.emptyAfterKbd": "to open the native terminal drawer.",
-  "stream.authorYou": "You",
   "stream.authorSystem": "System",
   "stream.toolGroupTitle": "Tool calls ({count})",
   "stream.toolSubtaskBadge": "{count} sub-task(s)",
