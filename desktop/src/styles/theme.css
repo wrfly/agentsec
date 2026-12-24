@@ -2489,6 +2489,7 @@ button {
   min-width: 0;
   display: block;
   margin: 0;
+  height: 36px;
   min-height: 36px;
   max-height: 160px;
   resize: none;
@@ -2499,11 +2500,15 @@ button {
   color: var(--text-primary);
   font-size: 13.5px;
   line-height: 20px;
+  overflow-x: hidden;
   overflow-y: hidden;
 }
 
 .composer-textarea::placeholder {
   color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .composer-textarea:focus {
