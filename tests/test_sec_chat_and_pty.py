@@ -619,6 +619,60 @@ class TestSecretaryChatAndPtyFixes(unittest.TestCase):
             finally:
                 ws.close()
 
+    def test_enqueue_watch_event_atomic_legacy_link_and_umb_status_sync(self) -> None:
+        # 1. Enqueue two distinct desktop messages via _enqueue_watch_event
+        ev1 = self.daemon._enqueue_watch_event("secretary", "问题", source="user:desktop")
+        ev2 = self.daemon._enqueue_watch_event("secretary", "没对齐", source="user:desktop")
+        self.assertEqual(ev1.get("legacy_file_id"), 1)
+        self.assertEqual(ev2.get("legacy_file_id"), 2)
+
+        # 2. Repeated state_snapshot() (sync_from_legacy_events) must never duplicate rows in umb.db
+        snap1 = self.daemon.state_snapshot()
+        snap2 = self.daemon.state_snapshot()
+        all_sec = [e for e in snap2["recent_events"] if e.get("to") == "secretary"]
+        self.assertEqual(len(all_sec), 2)
+        self.assertEqual([e["status"] for e in all_sec], ["new", "new"])
+
+        # 3. Even if sync_from_legacy_events races BEFORE publish(), atomic legacy_file_id dedups cleanly
+        legacy_id3 = self.daemon._write_legacy_watch_event_file(
+            "secretary",
+            "[agentsec] 用户从桌面端发来的消息：\n竞态测试",
+            watch_kind="message",
+            source="user:desktop",
+            target_addr="secretary",
+        )
+        self.assertEqual(legacy_id3, 3)
+        self.daemon.umb.sync_from_legacy_events(self.home, target="secretary")
+        ev3 = self.daemon.umb.publish(
+            "竞态测试",
+            source="user:desktop",
+            target="secretary",
+            kind="user_message",
+            wake_policy="immediate",
+            enforce_acl=False,
+            ring=False,
+            legacy_file_id=legacy_id3,
+        )
+        self.assertEqual(ev3.get("legacy_file_id"), 3)
+        self.assertEqual(len([e for e in self.daemon.umb.list_events(target="secretary")]), 3)
+
+        # 4. When legacy events/NNNNNN.json files transition delivered -> acked, sync_from_legacy_events
+        #    propagates acked status back to umb.db so umb.db never drifts stale as `new`.
+        for idx in (1, 2, 3):
+            p = self.home / "events" / f"{idx:06d}.json"
+            rec = json.loads(p.read_text(encoding="utf-8"))
+            rec["status"] = "acked"
+            rec["delivered_at"] = "2026-12-24T12:05:00+08:00"
+            rec["acked_at"] = "2026-12-24T12:05:30+08:00"
+            rec["conv"] = self.conv_id
+            p.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
+
+        snap3 = self.daemon.state_snapshot()
+        synced = [e for e in snap3["recent_events"] if e.get("to") == "secretary"]
+        self.assertEqual(len(synced), 3)
+        self.assertTrue(all(e["status"] == "acked" for e in synced))
+        self.assertTrue(all(e.get("acked_at") == "2026-12-24T12:05:30+08:00" for e in synced))
+
 
 if __name__ == "__main__":
     unittest.main()

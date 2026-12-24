@@ -1646,6 +1646,428 @@ class TestMultiEngineStepsAndSubtasks(unittest.TestCase):
         by_t = {s["title"]: s for s in res["live_subtasks"]}
         self.assertEqual(by_t["Worker 63"]["status"], "done")
 
+    def test_agy_real_format_without_tool_call_ids_filters_watch_and_titles_bg_commands(self):
+        conv = "agy-real-no-id-conv"
+        tpath = self.root / "agy" / "brain" / conv / ".system_generated" / "logs" / "transcript.jsonl"
+        _write_jsonl(tpath, [
+            # Turn 1: real agy PLANNER_RESPONSE without tool_call `id` and double-encoded JSON args
+            {
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-24T04:05:51Z",
+                "tool_calls": [
+                    {
+                        "name": "read_file",
+                        "args": {"Path": '"/tmp/notes.md"'},
+                    },
+                    {
+                        "name": "run_command",
+                        "args": {
+                            "CommandLine": '"/home/dev/.agentsec-remote/bin/agentsec watch"',
+                            "IsDaemon": "false",
+                            "WaitMsBeforeAsync": "500",
+                            "toolSummary": '"Background agentsec watch listener"',
+                        },
+                    },
+                ],
+            },
+            # GENERIC 1 (read_file) whose output mentions the bg-task regex text — must NOT create a subtask!
+            {
+                "step_index": 4,
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-12-24T04:05:54Z",
+                "content": (
+                    "Created At: 2026-12-24T04:05:54Z\nCompleted At: 2026-12-24T04:05:55Z\n"
+                    "Showing lines 1-5 of 5\n"
+                    "Tool is running as a background task with task id: fake/task-999\n"
+                ),
+            },
+            # GENERIC 2 (agentsec watch) — no tool_call_id, RUNNING
+            {
+                "step_index": 5,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": "2026-12-24T04:05:54Z",
+                "content": (
+                    "Created At: 2026-12-24T04:05:54Z\n"
+                    f"Tool is running as a background task with task id: {conv}/task-5\n"
+                    "Task Description: /home/dev/.agentsec-remote/bin/agentsec watch\n"
+                    f"Task logs are available at: file:///tmp/{conv}/task-5.log"
+                ),
+            },
+            # Watch finishes with an agentsec message
+            {
+                "step_index": 6,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": "2026-12-24T04:06:33Z",
+                "content": (
+                    "<SYSTEM_MESSAGE>\n"
+                    f'[Message] timestamp=2026-12-24T04:06:33Z sender={conv}/task-5 '
+                    f'priority=MESSAGE_PRIORITY_HIGH content=Task id "{conv}/task-5" finished with result:\n'
+                    "Duration: 36s\nCommand exited with code 0.\n\nCommand output:\n"
+                    "[agentsec] 秘书转来的消息：检查状态\n</SYSTEM_MESSAGE>"
+                ),
+            },
+            # Turn 2: re-arm watch (legacy claudesec watch --batch) + 2 real bg commands + invoke_subagent (no ids!)
+            {
+                "step_index": 7,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-24T04:06:35Z",
+                "tool_calls": [
+                    {
+                        "name": "run_command",
+                        "args": {
+                            "CommandLine": '"/home/dev/.claudesec-remote/bin/claudesec watch --batch"',
+                            "toolSummary": '"Re-arm watch"',
+                        },
+                    },
+                    {
+                        "name": "run_command",
+                        "args": {
+                            "CommandLine": '"pytest tests/test_daemon_v1.py -q"',
+                            "toolSummary": '"Run daemon regression tests"',
+                        },
+                    },
+                    {
+                        "name": "run_command",
+                        "args": {
+                            "CommandLine": '"gh run watch 51364005675 --exit-status"',
+                        },
+                    },
+                    {
+                        "name": "invoke_subagent",
+                        "args": {
+                            "TypeName": '"research"',
+                            "Role": '"Schema Auditor"',
+                            "Prompt": '"Inspect agy schema"',
+                        },
+                    },
+                ],
+            },
+            {
+                "step_index": 8,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": "2026-12-24T04:06:36Z",
+                "content": (
+                    "Created At: 2026-12-24T04:06:36Z\n"
+                    f"Tool is running as a background task with task id: {conv}/task-8\n"
+                    "Task Description: /home/dev/.claudesec-remote/bin/claudesec watch --batch\n"
+                    f"Task logs are available at: file:///tmp/{conv}/task-8.log"
+                ),
+            },
+            {
+                "step_index": 9,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": "2026-12-24T04:06:36Z",
+                "content": (
+                    "Created At: 2026-12-24T04:06:36Z\n"
+                    f"Tool is running as a background task with task id: {conv}/task-9\n"
+                    "Task Description: pytest tests/test_daemon_v1.py -q\n"
+                    f"Task logs are available at: file:///tmp/{conv}/task-9.log"
+                ),
+            },
+            {
+                "step_index": 10,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": "2026-12-24T04:06:36Z",
+                "content": (
+                    "Created At: 2026-12-24T04:06:36Z\n"
+                    f"Tool is running as a background task with task id: {conv}/task-10\n"
+                    "Task Description: gh run watch 51364005675 --exit-status\n"
+                    f"Task logs are available at: file:///tmp/{conv}/task-10.log"
+                ),
+            },
+            {
+                "step_index": 11,
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-12-24T04:06:37Z",
+                "content": 'Launched subagent {"conversationId": "sub-pos-42"}',
+            },
+        ])
+
+        res1 = self.streamer.read_turns("agy", conv)
+        # Zero watch leaks, zero fake read_file matches, zero bare "Background command"
+        self.assertEqual(len(res1["live_subtasks"]), 3)
+        by_id = {s["id"]: s for s in res1["live_subtasks"]}
+        self.assertNotIn(f"{conv}/task-5", by_id)
+        self.assertNotIn(f"{conv}/task-8", by_id)
+        self.assertNotIn("fake/task-999", by_id)
+
+        self.assertEqual(by_id[f"{conv}/task-9"]["title"], "Run daemon regression tests")
+        self.assertEqual(by_id[f"{conv}/task-9"]["detail"], "pytest tests/test_daemon_v1.py -q")
+        self.assertEqual(by_id[f"{conv}/task-9"]["status"], "running")
+
+        self.assertEqual(by_id[f"{conv}/task-10"]["title"], "gh run watch 51364005675 --exit-status")
+        self.assertEqual(by_id[f"{conv}/task-10"]["status"], "running")
+
+        sub_items = [s for s in res1["live_subtasks"] if s["kind"] == "subagent"]
+        self.assertEqual(len(sub_items), 1)
+        self.assertEqual(sub_items[0]["title"], "Schema Auditor")
+        self.assertEqual(sub_items[0]["status"], "running")
+
+        # Now cancel watch (task-8), finish task-9 with exit 0, cancel task-10, and complete sub-pos-42
+        with open(tpath, "a", encoding="utf-8") as fh:
+            for item in [
+                {
+                    "step_index": 12,
+                    "type": "SYSTEM_MESSAGE",
+                    "created_at": "2026-12-24T04:07:00Z",
+                    "content": (
+                        "<SYSTEM_MESSAGE>\n"
+                        f'[Message] sender={conv}/task-8 content=Task id "{conv}/task-8" '
+                        "was canceled with result:\nTool execution was canceled\n</SYSTEM_MESSAGE>"
+                    ),
+                },
+                {
+                    "step_index": 13,
+                    "type": "SYSTEM_MESSAGE",
+                    "created_at": "2026-12-24T04:07:05Z",
+                    "content": (
+                        "<SYSTEM_MESSAGE>\n"
+                        f'[Message] sender={conv}/task-9 content=Task id "{conv}/task-9" '
+                        "finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>"
+                    ),
+                },
+                {
+                    "step_index": 14,
+                    "type": "SYSTEM_MESSAGE",
+                    "created_at": "2026-12-24T04:07:10Z",
+                    "content": (
+                        "<SYSTEM_MESSAGE>\n"
+                        f'[Message] sender={conv}/task-10 content=Task id "{conv}/task-10" '
+                        "was canceled with result:\nTool execution was canceled\n</SYSTEM_MESSAGE>"
+                    ),
+                },
+                {
+                    "step_index": 15,
+                    "type": "SYSTEM_MESSAGE",
+                    "created_at": "2026-12-24T04:07:12Z",
+                    "content": "<SYSTEM_MESSAGE>[Message] sender=sub-pos-42 content=Audit complete</SYSTEM_MESSAGE>",
+                },
+            ]:
+                fh.write(json.dumps(item, ensure_ascii=False) + "\n")
+
+        res2 = self.streamer.read_turns("agy", conv)
+        # Still exactly 3 subtasks (no duplicates, no watch leaks) and all transitioned to done
+        self.assertEqual(len(res2["live_subtasks"]), 3)
+        self.assertTrue(all(s["status"] == "done" for s in res2["live_subtasks"]))
+        self.assertTrue(all(s["title"] != "Background command" for s in res2["live_subtasks"]))
+
+    def test_agy_historical_orphan_watch_tasks_filtered_and_purged(self):
+        conv = "agy-orphan-watch-conv"
+        tpath = self.root / "agy" / "brain" / conv / ".system_generated" / "logs" / "transcript.jsonl"
+        _write_jsonl(tpath, [
+            # Orphan GENERIC with Task Description = agentsec watch (no preceding PLANNER_RESPONSE)
+            {
+                "step_index": 1,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": "2026-12-24T04:10:00Z",
+                "content": (
+                    "Created At: 2026-12-24T04:10:00Z\n"
+                    f"Tool is running as a background task with task id: {conv}/task-1\n"
+                    "Task Description: /home/dev/.agentsec-remote/bin/agentsec watch\n"
+                    f"Task logs are available at: file:///tmp/{conv}/task-1.log"
+                ),
+            },
+            # Orphan GENERIC with NO Task Description at all (only identified when watch notification arrives)
+            {
+                "step_index": 2,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": "2026-12-24T04:10:01Z",
+                "content": f"Tool is running as a background task with task id: {conv}/task-2",
+            },
+            {
+                "step_index": 3,
+                "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-12-24T04:10:15Z",
+                "content": (
+                    "<SYSTEM_MESSAGE>\n"
+                    f'[Message] sender={conv}/task-2 content=Task id "{conv}/task-2" finished with result:\n'
+                    "Command exited with code 0.\n\nCommand output:\n[agentsec 通知] worker-a DONE\n</SYSTEM_MESSAGE>"
+                ),
+            },
+            # Orphan GENERIC with NO Task Description that gets canceled
+            {
+                "step_index": 4,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": "2026-12-24T04:10:20Z",
+                "content": f"Tool is running as a background task with task id: {conv}/task-4",
+            },
+            {
+                "step_index": 5,
+                "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-12-24T04:10:25Z",
+                "content": (
+                    "<SYSTEM_MESSAGE>\n"
+                    f'[Message] sender={conv}/task-4 content=Task id "{conv}/task-4" was canceled with result:\n'
+                    "Tool execution was canceled\n</SYSTEM_MESSAGE>"
+                ),
+            },
+        ])
+        res = self.streamer.read_turns("agy", conv)
+        self.assertEqual(res["live_subtasks"], [])
+
+    def test_claude_watch_not_recreated_on_bg_callback_and_auto_bg_command_titled(self):
+        cpath = self.root / "claude" / "projects" / "demo" / "claude-watch-bg.jsonl"
+        _write_jsonl(cpath, [
+            {
+                "type": "assistant",
+                "uuid": "a1",
+                "timestamp": "2026-12-24T05:00:00Z",
+                "message": {
+                    "id": "m1",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "tu-watch",
+                            "name": "Bash",
+                            "input": {
+                                "command": "/home/dev/.agentsec-remote/bin/agentsec watch",
+                                "description": "Start watch listener",
+                                "run_in_background": True,
+                            },
+                        },
+                        {
+                            "type": "tool_use",
+                            "id": "tu-auto-bg",
+                            "name": "Bash",
+                            "input": {
+                                "command": "pytest tests/test_daemon_v1.py -q",
+                                "description": "Run daemon pytest suite",
+                            },
+                        },
+                    ],
+                },
+            },
+            # Callback for filtered watch must NOT recreate it as "Background command"
+            {
+                "type": "user",
+                "uuid": "u1",
+                "timestamp": "2026-12-24T05:00:01Z",
+                "toolUseResult": {"backgroundTaskId": "bg-watch-1"},
+                "message": {
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "tu-watch", "content": "Running in background"}
+                    ]
+                },
+            },
+            # Callback for auto-backgrounded Bash must carry its description/command title, not "Background command"
+            {
+                "type": "user",
+                "uuid": "u2",
+                "timestamp": "2026-12-24T05:00:02Z",
+                "toolUseResult": {"backgroundTaskId": "bg-pytest-2"},
+                "message": {
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "tu-auto-bg", "content": "Running in background"}
+                    ]
+                },
+            },
+            {
+                "type": "queue-operation",
+                "timestamp": "2026-12-24T05:00:20Z",
+                "content": (
+                    "<task-notification>"
+                    "<task-id>bg-watch-1</task-id><status>completed</status>"
+                    "<summary>[agentsec] msg</summary></task-notification>"
+                ),
+            },
+            {
+                "type": "queue-operation",
+                "timestamp": "2026-12-24T05:00:25Z",
+                "content": (
+                    "<task-notification>"
+                    "<task-id>bg-pytest-2</task-id><status>completed</status>"
+                    "<summary>All 42 tests passed</summary></task-notification>"
+                ),
+            },
+        ])
+        res = self.streamer.read_turns("claude", "claude-watch-bg")
+        self.assertEqual(len(res["live_subtasks"]), 1)
+        sub = res["live_subtasks"][0]
+        self.assertEqual(sub["id"], "bg-pytest-2")
+        self.assertEqual(sub["title"], "Run daemon pytest suite")
+        self.assertEqual(sub["status"], "done")
+        self.assertIn("All 42 tests passed", sub["detail"])
+
+    def test_codex_bg_exec_command_titled_and_watch_filtered(self):
+        cpath = self.root / "codex" / "sessions" / "2026" / "12" / "24" / "rollout-codex-bg-1.jsonl"
+        _write_jsonl(cpath, [
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-24T06:00:00Z",
+                "payload": {
+                    "type": "function_call",
+                    "call_id": "c-watch",
+                    "name": "exec_command",
+                    "arguments": json.dumps({"cmd": "/home/dev/.agentsec-remote/bin/agentsec watch"}),
+                },
+            },
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-24T06:00:01Z",
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": "c-watch",
+                    "output": "Process running with session ID 101",
+                },
+            },
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-24T06:00:02Z",
+                "payload": {
+                    "type": "function_call",
+                    "call_id": "c-build",
+                    "name": "exec_command",
+                    "arguments": json.dumps({"cmd": "npm run build", "description": "Build desktop app"}),
+                },
+            },
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-24T06:00:03Z",
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": "c-build",
+                    "output": "Process running with session ID 102",
+                },
+            },
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-24T06:00:20Z",
+                "payload": {
+                    "type": "function_call",
+                    "call_id": "c-poll",
+                    "name": "write_stdin",
+                    "arguments": json.dumps({"session_id": 102, "chars": ""}),
+                },
+            },
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-24T06:00:21Z",
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": "c-poll",
+                    "output": "Process exited with code 0\nDone building",
+                },
+            },
+        ])
+        res = self.streamer.read_turns("codex", "codex-bg-1")
+        self.assertEqual(len(res["live_subtasks"]), 1)
+        self.assertEqual(res["live_subtasks"][0]["title"], "Build desktop app")
+        self.assertEqual(res["live_subtasks"][0]["kind"], "background_task")
+        self.assertEqual(res["live_subtasks"][0]["status"], "done")
+
 
 if __name__ == "__main__":
     unittest.main()

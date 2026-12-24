@@ -82,11 +82,15 @@ _AGY_DESKTOP_USER_MSG_RE = re.compile(
     re.S,
 )
 _AGY_BG_TASK_ID_RE = re.compile(
-    r"background task with task id:\s*([^\s\"'<>]+)",
+    r"^\s*(?:Created At:[^\n]*\n)?Tool is running as a background task with task id:\s*([^\s\"'<>]+)",
     re.I,
 )
+_AGY_TASK_DESC_RE = re.compile(
+    r"(?m)^Task Description:\s*(.+?)(?=\nTask logs are available at:|\Z)",
+    re.S,
+)
 _AGY_TASK_FINISHED_RE = re.compile(
-    r'Task id "([^"]+)" finished with result:',
+    r'Task id "([^"]+)" (finished|was cancel(?:l)?ed) with result:',
     re.I,
 )
 _AGY_SENDER_RE = re.compile(r"\bsender=([^\s\]]+)")
@@ -94,7 +98,23 @@ _AGY_CONV_ID_RE = re.compile(
     r'["\']?(?:conversationId|conversation_id)["\']?\s*[:=]\s*["\']?([A-Za-z0-9_.:/-]+)["\']?'
 )
 _AGY_INTERNAL_WATCH_RE = re.compile(
-    r"^\s*(?:(?:nohup|env|exec)\s+)*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*['\"]?(?:[^\s'\"&;|()]*/)?agentsec['\"]?\s+watch(?:\s+[^\s&;|()<>`]+)*\s*(?:(?:[0-9]*>>?|<)\s*[^\s&;|()<>`]+\s*)*&?\s*$"
+    r"^\s*(?:cd\s+(?:'[^']+'|\"[^\"]+\"|[^\s&;|()<>`]+)\s*&&\s*)?"
+    r"(?:(?:nohup|env|exec)\s+)*(?:(?:-u\s+[A-Za-z_][A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*=\S+)\s+)*"
+    r"['\"]?(?:[^\s'\"&;|()]*/)?(?:agentsec|claudesec)['\"]?\s+watch"
+    r"(?:\s+[^\s&;|()<>`]+)*\s*(?:(?:[0-9]*>>?|<)\s*[^\s&;|()<>`]+\s*)*&?\s*$"
+)
+_AGY_WATCH_OUTPUT_RE = re.compile(
+    r"(?:\[agentsec(?:\s+通知|\s+提醒)?\]|agentsec-shim:\s*empty response|已有一个\s*watch\s*在运行|another\s+watch\s+is\s+already)",
+    re.I,
+)
+_AGY_BG_CAPABLE_TOOLS = frozenset({"", "run_command", "schedule", "run_workflow"})
+_CODEX_BG_SESSION_RE = re.compile(
+    r"(?:Process|Background terminal)\s+running\s+with\s+session\s+ID\s+([A-Za-z0-9_.:-]+)",
+    re.I,
+)
+_CODEX_BG_EXIT_RE = re.compile(
+    r"Process\s+exited\s+with\s+code\s+(\d+)",
+    re.I,
 )
 _CLAUDE_TASK_NOTIF_ID_RE = re.compile(r"<task-id>([^<]+)</task-id>")
 _CLAUDE_TASK_NOTIF_STATUS_RE = re.compile(r"<status>([^<]+)</status>")
@@ -415,6 +435,38 @@ def _clean_subtasks(subtasks: Sequence[Mapping[str, Any]]) -> list[dict[str, Any
     return out
 
 
+def _is_internal_watch_command(cmd_line: str, task_desc: str = "") -> bool:
+    """Return True if a background command is internal `agentsec watch` / `claudesec watch` plumbing."""
+    for candidate in (cmd_line, task_desc):
+        s = str(candidate or "").strip()
+        if s and _AGY_INTERNAL_WATCH_RE.search(s):
+            return True
+    return False
+
+
+def _format_bg_cmd_title(
+    summary: str,
+    cmd_line: str = "",
+    task_desc: str = "",
+    *,
+    limit: int = 76,
+) -> tuple[str, str, bool]:
+    """Derive a concise user-facing `(title, detail, is_unknown_fallback)` for a background command."""
+    clean_summary = " ".join(str(summary or "").split())
+    clean_cmd = " ".join(str(cmd_line or "").split())
+    clean_desc = " ".join(str(task_desc or "").split())
+    raw_cmd = clean_cmd or clean_desc
+    if clean_summary:
+        title = clean_summary if len(clean_summary) <= limit else clean_summary[: limit - 1].rstrip() + "…"
+        detail = raw_cmd[:140] if raw_cmd and raw_cmd != clean_summary else ""
+        return title, detail, False
+    if raw_cmd:
+        title = raw_cmd if len(raw_cmd) <= limit else raw_cmd[: limit - 1].rstrip() + "…"
+        detail = raw_cmd[:140] if len(raw_cmd) > limit else ""
+        return title, detail, False
+    return "Background command", "", True
+
+
 def _upsert_subtask(
     state: "_StreamState",
     *,
@@ -427,6 +479,7 @@ def _upsert_subtask(
     detail: str = "",
     timestamp: str = "",
     call_id: str = "",
+    unknown_cmd: bool = False,
 ) -> None:
     sid = str(subtask_id or call_id or "").strip()
     if not sid:
@@ -442,8 +495,10 @@ def _upsert_subtask(
     clean_detail = " ".join(str(detail or "").split())[:180]
     if existing_idx is not None and 0 <= existing_idx < len(state.live_subtasks):
         cur = state.live_subtasks[existing_idx]
-        if clean_title and (not cur.get("title") or cur["title"] == cur["id"]):
+        if clean_title and (not cur.get("title") or cur["title"] == cur["id"] or (cur.get("_unknown_cmd") and not unknown_cmd)):
             cur["title"] = clean_title
+            if not unknown_cmd:
+                cur.pop("_unknown_cmd", None)
         if status:
             cur["status"] = status
         if agent_type and not cur.get("agent_type"):
@@ -467,6 +522,8 @@ def _upsert_subtask(
         "detail": clean_detail,
         "timestamp": timestamp,
     }
+    if unknown_cmd:
+        entry["_unknown_cmd"] = True
     state.live_subtasks.append(entry)
     # Keep bounded history while preserving indices and all registered aliases
     if len(state.live_subtasks) > 60:
@@ -489,6 +546,43 @@ def _upsert_subtask(
         state.subtask_index_by_id[sid] = len(state.live_subtasks) - 1
     if call_id:
         state.subtask_id_by_call_id[call_id] = sid
+
+
+def _remove_subtask(state: "_StreamState", key: str) -> bool:
+    k = str(key or "").strip()
+    if not k:
+        return False
+    canonical = state.subtask_id_by_call_id.get(k, k)
+    idx = state.subtask_index_by_id.get(canonical)
+    if idx is None or not (0 <= idx < len(state.live_subtasks)):
+        return False
+    removed_id = state.live_subtasks[idx]["id"]
+    state.live_subtasks.pop(idx)
+    rebuilt: dict[str, int] = {}
+    for alias_k, old_idx in state.subtask_index_by_id.items():
+        if old_idx == idx:
+            continue
+        rebuilt[alias_k] = old_idx - 1 if old_idx > idx else old_idx
+    for i, item in enumerate(state.live_subtasks):
+        rebuilt[item["id"]] = i
+    state.subtask_index_by_id = rebuilt
+    state.subtask_id_by_call_id = {
+        cid: target
+        for cid, target in state.subtask_id_by_call_id.items()
+        if target != removed_id and target in state.subtask_index_by_id
+    }
+    return True
+
+
+def _get_subtask_entry(state: "_StreamState", key: str) -> Optional[dict[str, Any]]:
+    k = str(key or "").strip()
+    if not k:
+        return None
+    canonical = state.subtask_id_by_call_id.get(k, k)
+    idx = state.subtask_index_by_id.get(canonical)
+    if idx is None or not (0 <= idx < len(state.live_subtasks)):
+        return None
+    return state.live_subtasks[idx]
 
 
 def _alias_subtask_id(state: "_StreamState", old_key: str, new_id: str) -> bool:
@@ -792,8 +886,12 @@ def _classify_agy_system_message(raw_content: str) -> tuple[str, str]:
     if re.match(r"^The following system message was injected by a \w+ hook:", cleaned_inner):
         return "hook", ""
 
-    # 5. Generic background task completion callback
-    if "Task id " in cleaned_inner and "finished with result:" in cleaned_inner:
+    # 5. Generic background task completion / cancellation callback
+    if "Task id " in cleaned_inner and (
+        "finished with result:" in cleaned_inner
+        or "was canceled with result:" in cleaned_inner
+        or "was cancelled with result:" in cleaned_inner
+    ):
         return "bg_event", "[后台事件] 后台任务完成"
 
     return "bg_event", "[后台事件] 系统后台唤醒"
@@ -925,7 +1023,11 @@ class _StreamState:
     live_subtasks: list[dict[str, Any]] = field(default_factory=list)
     subtask_index_by_id: dict[str, int] = field(default_factory=dict)
     subtask_id_by_call_id: dict[str, str] = field(default_factory=dict)
+    ignored_subtask_ids: set[str] = field(default_factory=set)
     agy_pending_cmds: dict[str, tuple[str, str]] = field(default_factory=dict)
+    agy_pending_tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    claude_pending_cmds: dict[str, tuple[str, str]] = field(default_factory=dict)
+    codex_pending_cmds: dict[str, tuple[str, str]] = field(default_factory=dict)
     live_thinking: str = ""
     live_model: str = ""
     live_model_display: str = ""
@@ -1392,35 +1494,58 @@ class TranscriptStreamer:
             if not raw_content:
                 return
 
-            # Always track background task & subagent completion notifications regardless of round state
+            # Always track background task & subagent completion/cancellation notifications regardless of round state
             inner_sys = _extract_agy_system_inner(raw_content)
             fin_tid = ""
             tm_fin = _AGY_TASK_FINISHED_RE.search(inner_sys)
             if tm_fin:
                 fin_tid = tm_fin.group(1).strip()
-                exited_zero = bool(re.search(r"Command exited with code 0\b", inner_sys))
-                exited_nonzero = bool(re.search(r"Command exited with code [1-9]\d*\b", inner_sys))
-                is_err = exited_nonzero or (
-                    not exited_zero
-                    and bool(re.search(r"(?:^|\n)\s*(?:Status:\s*FAILED|Error:|Task failed\b)", inner_sys, re.I))
-                )
-                _update_subtask_status(
-                    state,
-                    fin_tid,
-                    "error" if is_err else "done",
-                    timestamp=ts,
-                )
+                fin_action = tm_fin.group(2).strip().lower()
+                is_canceled = fin_action.startswith("was cancel")
+                if fin_tid and fin_tid not in state.ignored_subtask_ids:
+                    cur_entry = _get_subtask_entry(state, fin_tid)
+                    if (
+                        cur_entry is not None
+                        and cur_entry.get("_unknown_cmd")
+                        and (is_canceled or _AGY_WATCH_OUTPUT_RE.search(inner_sys))
+                    ):
+                        _remove_subtask(state, fin_tid)
+                        state.ignored_subtask_ids.add(fin_tid)
+                    elif is_canceled:
+                        _update_subtask_status(state, fin_tid, "done", timestamp=ts)
+                    else:
+                        exited_zero = bool(re.search(r"Command exited with code 0\b", inner_sys))
+                        exited_nonzero = bool(re.search(r"Command exited with code [1-9]\d*\b", inner_sys))
+                        is_err = exited_nonzero or (
+                            not exited_zero
+                            and bool(re.search(r"(?:^|\n)\s*(?:Status:\s*FAILED|Error:|Task failed\b)", inner_sys, re.I))
+                        )
+                        _update_subtask_status(
+                            state,
+                            fin_tid,
+                            "error" if is_err else "done",
+                            timestamp=ts,
+                        )
             sm_sender = _AGY_SENDER_RE.search(inner_sys)
             if sm_sender:
                 sender_id = sm_sender.group(1).strip()
-                if sender_id and sender_id != fin_tid:
-                    is_err = bool(re.search(r"Command exited with code [1-9]\d*\b", inner_sys))
-                    _update_subtask_status(
-                        state,
-                        sender_id,
-                        "error" if is_err else "done",
-                        timestamp=ts,
-                    )
+                if sender_id and sender_id != fin_tid and sender_id not in state.ignored_subtask_ids:
+                    cur_entry = _get_subtask_entry(state, sender_id)
+                    if (
+                        cur_entry is not None
+                        and cur_entry.get("_unknown_cmd")
+                        and _AGY_WATCH_OUTPUT_RE.search(inner_sys)
+                    ):
+                        _remove_subtask(state, sender_id)
+                        state.ignored_subtask_ids.add(sender_id)
+                    else:
+                        is_err = bool(re.search(r"Command exited with code [1-9]\d*\b", inner_sys))
+                        _update_subtask_status(
+                            state,
+                            sender_id,
+                            "error" if is_err else "done",
+                            timestamp=ts,
+                        )
 
             sm_kind, sm_label = _classify_agy_system_message(raw_content)
             if sm_kind == "desktop_user" and sm_label:
@@ -1494,6 +1619,9 @@ class TranscriptStreamer:
             has_silent = _agy_tool_calls_have_silent(raw_tcs)
 
             # Always extract live update_steps & live_actions even in silent background rounds
+            # Reset positional tool-call queue for this PLANNER_RESPONSE (real agy GENERIC entries
+            # omit tool_call_id and arrive 1-to-1 in positional order).
+            state.agy_pending_tool_calls = []
             parsed_calls: list[dict[str, Any]] = []
             for tc_i, tc in enumerate(raw_tcs):
                 if not isinstance(tc, dict):
@@ -1519,6 +1647,8 @@ class TranscriptStreamer:
                 tc_id = str(tc.get("id") or f"agy-tc-{step_key}-{tc_i}")
                 detail = _summarize_tool_detail(tname, unwrapped_args)
                 status = str(entry.get("status") or "DONE").upper()
+                pending_cmd_summary = ""
+                pending_cmd_line = ""
 
                 if tname == "invoke_subagent":
                     role = str(unwrapped_args.get("Role") or "").strip()
@@ -1605,12 +1735,43 @@ class TranscriptStreamer:
                     if mt_act == "kill" and mt_id:
                         _update_subtask_status(state, mt_id, "done", timestamp=ts)
                 elif tname == "run_command":
-                    cmd_line = str(unwrapped_args.get("CommandLine") or "").strip()
-                    cmd_summary = str(unwrapped_args.get("toolSummary") or "").strip()
-                    state.agy_pending_cmds[tc_id] = (cmd_summary or detail, cmd_line)
+                    pending_cmd_line = str(unwrapped_args.get("CommandLine") or "").strip()
+                    pending_cmd_summary = str(unwrapped_args.get("toolSummary") or "").strip()
+                    state.agy_pending_cmds[tc_id] = (pending_cmd_summary, pending_cmd_line)
                     if len(state.agy_pending_cmds) > 100:
                         oldest = next(iter(state.agy_pending_cmds))
                         state.agy_pending_cmds.pop(oldest, None)
+                elif tname == "schedule":
+                    sched_prompt = " ".join(str(unwrapped_args.get("Prompt") or "").split())
+                    sched_dur = unwrapped_args.get("DurationSeconds")
+                    sched_cron = unwrapped_args.get("CronExpression")
+                    if sched_dur:
+                        pending_cmd_summary = f"Timer {sched_dur}s: {sched_prompt}" if sched_prompt else f"Timer {sched_dur}s"
+                    elif sched_cron:
+                        pending_cmd_summary = f"Cron {sched_cron}: {sched_prompt}" if sched_prompt else f"Cron {sched_cron}"
+                    else:
+                        pending_cmd_summary = sched_prompt or "Scheduled task"
+                    pending_cmd_line = sched_prompt
+                    state.agy_pending_cmds[tc_id] = (pending_cmd_summary, pending_cmd_line)
+                    if len(state.agy_pending_cmds) > 100:
+                        oldest = next(iter(state.agy_pending_cmds))
+                        state.agy_pending_cmds.pop(oldest, None)
+                elif tname == "run_workflow":
+                    wf_desc = " ".join(str(unwrapped_args.get("Description") or "").split())
+                    wf_path = str(unwrapped_args.get("ScriptPath") or "").strip()
+                    pending_cmd_summary = wf_desc or (Path(wf_path).name if wf_path else "Workflow")
+                    pending_cmd_line = wf_path or wf_desc
+                    state.agy_pending_cmds[tc_id] = (pending_cmd_summary, pending_cmd_line)
+                    if len(state.agy_pending_cmds) > 100:
+                        oldest = next(iter(state.agy_pending_cmds))
+                        state.agy_pending_cmds.pop(oldest, None)
+
+                state.agy_pending_tool_calls.append({
+                    "id": tc_id,
+                    "name": tname,
+                    "cmd_summary": pending_cmd_summary,
+                    "cmd_line": pending_cmd_line,
+                })
 
                 parsed_calls.append({
                     "id": tc_id,
@@ -1731,9 +1892,22 @@ class TranscriptStreamer:
             out_raw = entry.get("content") or ""
             out_text = _extract_text_from_content(out_raw)
 
+            # Correlate GENERIC output to its PLANNER_RESPONSE tool call:
+            # explicit tool_call_id if present, else positional FIFO match (real agy transcripts).
+            matched_tc: Optional[dict[str, Any]] = None
+            if call_id:
+                for i, ptc in enumerate(state.agy_pending_tool_calls):
+                    if ptc["id"] == call_id:
+                        matched_tc = state.agy_pending_tool_calls.pop(i)
+                        break
+            elif state.agy_pending_tool_calls:
+                matched_tc = state.agy_pending_tool_calls.pop(0)
+            eff_call_id = call_id or (matched_tc["id"] if matched_tc else "")
+            matched_tool_name = matched_tc["name"] if matched_tc else ""
+
             # Reconcile invoke_subagent conversationId / sync completion & background run_command tasks
-            if call_id and call_id in state.subtask_id_by_call_id:
-                mapped_id = state.subtask_id_by_call_id[call_id]
+            if eff_call_id and eff_call_id in state.subtask_id_by_call_id:
+                mapped_id = state.subtask_id_by_call_id[eff_call_id]
                 mapped_idx = state.subtask_index_by_id.get(mapped_id)
                 mapped_kind = (
                     str(state.live_subtasks[mapped_idx].get("kind") or "")
@@ -1742,30 +1916,43 @@ class TranscriptStreamer:
                 )
                 conv_m = _AGY_CONV_ID_RE.search(out_text)
                 if conv_m:
-                    _alias_subtask_id(state, call_id, conv_m.group(1).strip())
+                    _alias_subtask_id(state, eff_call_id, conv_m.group(1).strip())
                     if is_error:
-                        _update_subtask_status(state, call_id, "error", detail=_truncate_preview(out_text, 160), timestamp=ts)
+                        _update_subtask_status(state, eff_call_id, "error", detail=_truncate_preview(out_text, 160), timestamp=ts)
                 elif is_error:
-                    _update_subtask_status(state, call_id, "error", detail=_truncate_preview(out_text, 160), timestamp=ts)
+                    _update_subtask_status(state, eff_call_id, "error", detail=_truncate_preview(out_text, 160), timestamp=ts)
                 elif mapped_kind != "swarm" and status in ("DONE", "COMPLETED") and "background" not in out_text.lower():
-                    _update_subtask_status(state, call_id, "done", detail=_truncate_preview(out_text, 160), timestamp=ts)
+                    _update_subtask_status(state, eff_call_id, "done", detail=_truncate_preview(out_text, 160), timestamp=ts)
 
-            bg_m = _AGY_BG_TASK_ID_RE.search(out_text)
+            bg_m = _AGY_BG_TASK_ID_RE.match(out_text) if matched_tool_name in _AGY_BG_CAPABLE_TOOLS else None
             if bg_m:
                 bg_tid = bg_m.group(1).strip()
-                cmd_title, cmd_line = state.agy_pending_cmds.get(call_id, ("", ""))
-                # Exclude internal agentsec watch plumbing listeners from user-facing sub-tasks
-                if not _AGY_INTERNAL_WATCH_RE.search(cmd_line):
+                desc_m = _AGY_TASK_DESC_RE.search(out_text)
+                task_desc = desc_m.group(1).strip() if desc_m else ""
+                if matched_tc is not None and matched_tool_name in ("run_command", "schedule", "run_workflow"):
+                    cmd_summary = str(matched_tc.get("cmd_summary") or "")
+                    cmd_line = str(matched_tc.get("cmd_line") or "")
+                else:
+                    cmd_summary, cmd_line = state.agy_pending_cmds.get(eff_call_id, ("", ""))
+                # Exclude internal agentsec/claudesec watch plumbing listeners from user-facing sub-tasks
+                if _is_internal_watch_command(cmd_line, task_desc):
+                    state.ignored_subtask_ids.add(bg_tid)
+                    if eff_call_id:
+                        state.ignored_subtask_ids.add(eff_call_id)
+                else:
+                    bg_title, bg_detail, is_unknown = _format_bg_cmd_title(cmd_summary, cmd_line, task_desc)
+                    bg_kind = "monitor" if matched_tool_name == "schedule" else "background_task"
                     _upsert_subtask(
                         state,
                         subtask_id=bg_tid,
-                        call_id=call_id,
-                        title=cmd_title or "Background command",
-                        kind="background_task",
+                        call_id=eff_call_id,
+                        title=bg_title,
+                        kind=bg_kind,
                         status="running",
                         engine="agy",
-                        detail=cmd_line[:140],
+                        detail=bg_detail,
                         timestamp=ts,
+                        unknown_cmd=is_unknown,
                     )
 
             # Tool execution output corresponding to preceding PLANNER_RESPONSE tool call
@@ -1798,9 +1985,16 @@ class TranscriptStreamer:
         if not tm:
             return
         tid = tm.group(1).strip()
+        if tid in state.ignored_subtask_ids:
+            return
         sm = _CLAUDE_TASK_NOTIF_STATUS_RE.search(text)
         raw_st = sm.group(1).strip().lower() if sm else "completed"
         if raw_st == "running":
+            return
+        cur_entry = _get_subtask_entry(state, tid)
+        if cur_entry is not None and cur_entry.get("_unknown_cmd") and _AGY_WATCH_OUTPUT_RE.search(text):
+            _remove_subtask(state, tid)
+            state.ignored_subtask_ids.add(tid)
             return
         sum_m = _CLAUDE_TASK_NOTIF_SUMMARY_RE.search(text)
         summary = sum_m.group(1).strip() if sum_m else ""
@@ -1859,7 +2053,11 @@ class TranscriptStreamer:
             if tool_results:
                 for tr in tool_results:
                     cand = str(tr.get("tool_use_id") or "")
-                    if cand and cand in state.subtask_id_by_call_id:
+                    if cand and (
+                        cand in state.subtask_id_by_call_id
+                        or cand in state.ignored_subtask_ids
+                        or cand in state.claude_pending_cmds
+                    ):
                         first_tu_id = cand
                         break
                 if not first_tu_id:
@@ -1906,35 +2104,68 @@ class TranscriptStreamer:
                         async_resolved_calls.add(first_tu_id)
                 elif tu_result.get("backgroundTaskId"):
                     btid = str(tu_result["backgroundTaskId"]).strip()
-                    if first_tu_id and _alias_subtask_id(state, first_tu_id, btid):
+                    pend_desc, pend_cmd = state.claude_pending_cmds.get(first_tu_id, ("", ""))
+                    res_cmd = str(tu_result.get("command") or "").strip()
+                    res_desc = str(tu_result.get("description") or "").strip()
+                    if first_tu_id in state.ignored_subtask_ids or _is_internal_watch_command(
+                        pend_cmd or res_cmd,
+                    ):
+                        state.ignored_subtask_ids.add(btid)
+                        if first_tu_id:
+                            state.ignored_subtask_ids.add(first_tu_id)
+                            async_resolved_calls.add(first_tu_id)
+                    elif first_tu_id and _alias_subtask_id(state, first_tu_id, btid):
                         async_resolved_calls.add(first_tu_id)
                     else:
+                        bg_title, bg_detail, is_unknown = _format_bg_cmd_title(
+                            res_desc or pend_desc,
+                            pend_cmd or res_cmd,
+                        )
                         _upsert_subtask(
                             state,
                             subtask_id=btid,
                             call_id=first_tu_id,
-                            title=str(tu_result.get("description") or "Background command"),
+                            title=bg_title,
                             kind="background_task",
                             status="running",
                             engine="claude",
+                            detail=bg_detail,
                             timestamp=ts,
+                            unknown_cmd=is_unknown,
                         )
                         if first_tu_id:
                             async_resolved_calls.add(first_tu_id)
                 elif tu_result.get("taskId") and tu_result.get("timeoutMs"):
                     mtid = str(tu_result["taskId"]).strip()
-                    _upsert_subtask(
-                        state,
-                        subtask_id=mtid,
-                        call_id=first_tu_id,
-                        title=str(tu_result.get("description") or "Monitor"),
-                        kind="monitor",
-                        status="running",
-                        engine="claude",
-                        timestamp=ts,
-                    )
-                    if first_tu_id:
-                        async_resolved_calls.add(first_tu_id)
+                    pend_desc, pend_cmd = state.claude_pending_cmds.get(first_tu_id, ("", ""))
+                    res_cmd = str(tu_result.get("command") or "").strip()
+                    res_desc = str(tu_result.get("description") or "").strip()
+                    if first_tu_id in state.ignored_subtask_ids or _is_internal_watch_command(
+                        pend_cmd or res_cmd,
+                    ):
+                        state.ignored_subtask_ids.add(mtid)
+                        if first_tu_id:
+                            state.ignored_subtask_ids.add(first_tu_id)
+                            async_resolved_calls.add(first_tu_id)
+                    else:
+                        m_title, m_detail, is_unknown = _format_bg_cmd_title(
+                            res_desc or pend_desc,
+                            pend_cmd or res_cmd,
+                        )
+                        _upsert_subtask(
+                            state,
+                            subtask_id=mtid,
+                            call_id=first_tu_id,
+                            title="Monitor" if is_unknown else m_title,
+                            kind="monitor",
+                            status="running",
+                            engine="claude",
+                            detail=m_detail,
+                            timestamp=ts,
+                            unknown_cmd=is_unknown,
+                        )
+                        if first_tu_id:
+                            async_resolved_calls.add(first_tu_id)
 
             if tool_results:
                 assistant_turn = state.turns[-1] if (state.turns and state.turns[-1]["role"] == "assistant") else None
@@ -2100,21 +2331,38 @@ class TranscriptStreamer:
                             detail=prompt_prev,
                             timestamp=ts,
                         )
-                    elif tname == "Bash" and bool(tinput.get("run_in_background")):
+                    elif tname == "Bash":
                         cmd_str = str(tinput.get("command") or "").strip()
-                        if not _AGY_INTERNAL_WATCH_RE.search(cmd_str):
-                            desc = str(tinput.get("description") or cmd_str).strip()[:80]
+                        cmd_desc = str(tinput.get("description") or "").strip()
+                        state.claude_pending_cmds[tu_id] = (cmd_desc, cmd_str)
+                        if len(state.claude_pending_cmds) > 100:
+                            oldest = next(iter(state.claude_pending_cmds))
+                            state.claude_pending_cmds.pop(oldest, None)
+                        if _is_internal_watch_command(cmd_str):
+                            state.ignored_subtask_ids.add(tu_id)
+                        elif bool(tinput.get("run_in_background")):
+                            bg_title, bg_detail, is_unknown = _format_bg_cmd_title(cmd_desc, cmd_str)
                             _upsert_subtask(
                                 state,
                                 subtask_id=tu_id,
                                 call_id=tu_id,
-                                title=desc or "Background command",
+                                title=bg_title,
                                 kind="background_task",
                                 status="running",
                                 engine="claude",
-                                detail=" ".join(cmd_str.split())[:140],
+                                detail=bg_detail,
                                 timestamp=ts,
+                                unknown_cmd=is_unknown,
                             )
+                    elif tname == "Monitor":
+                        cmd_str = str(tinput.get("command") or "").strip()
+                        cmd_desc = str(tinput.get("description") or "").strip()
+                        state.claude_pending_cmds[tu_id] = (cmd_desc, cmd_str)
+                        if len(state.claude_pending_cmds) > 100:
+                            oldest = next(iter(state.claude_pending_cmds))
+                            state.claude_pending_cmds.pop(oldest, None)
+                        if _is_internal_watch_command(cmd_str):
+                            state.ignored_subtask_ids.add(tu_id)
                     elif tname in ("TaskStop", "KillShell"):
                         stop_id = str(tinput.get("task_id") or tinput.get("shell_id") or "").strip()
                         if stop_id:
@@ -2257,6 +2505,23 @@ class TranscriptStreamer:
                         detail=detail_txt,
                         timestamp=ts,
                     )
+                elif tname.lower() in ("exec_command", "shell", "shell_command", "local_shell_call"):
+                    raw_cmd = parsed_args.get("cmd") or parsed_args.get("command") or ""
+                    if isinstance(raw_cmd, list):
+                        raw_cmd = " ".join(str(x) for x in raw_cmd)
+                    cmd_str = str(raw_cmd).strip()
+                    cmd_desc = str(parsed_args.get("description") or parsed_args.get("justification") or "").strip()
+                    state.codex_pending_cmds[call_id] = (cmd_desc, cmd_str)
+                    if len(state.codex_pending_cmds) > 100:
+                        oldest = next(iter(state.codex_pending_cmds))
+                        state.codex_pending_cmds.pop(oldest, None)
+                elif tname.lower() == "write_stdin":
+                    sid_val = str(parsed_args.get("session_id") or "").strip()
+                    if sid_val:
+                        state.codex_pending_cmds[call_id] = ("__write_stdin__", sid_val)
+                        if len(state.codex_pending_cmds) > 100:
+                            oldest = next(iter(state.codex_pending_cmds))
+                            state.codex_pending_cmds.pop(oldest, None)
             detail = _summarize_tool_detail(tname, parsed_args)
             call_obj = {
                 "id": call_id,
@@ -2316,6 +2581,42 @@ class TranscriptStreamer:
                         detail=_truncate_preview(output, 160),
                         timestamp=ts,
                     )
+                elif codex_cid and codex_cid in state.codex_pending_cmds:
+                    c_desc, c_cmd = state.codex_pending_cmds.pop(codex_cid)
+                    out_str = _extract_text_from_content(output)
+                    if c_desc == "__write_stdin__" and c_cmd:
+                        bg_sid = f"codex-session:{c_cmd}"
+                        if bg_sid not in state.ignored_subtask_ids:
+                            ex_m = _CODEX_BG_EXIT_RE.search(out_str)
+                            if ex_m:
+                                ec = int(ex_m.group(1))
+                                _update_subtask_status(
+                                    state,
+                                    bg_sid,
+                                    "error" if ec != 0 else "done",
+                                    timestamp=ts,
+                                )
+                    else:
+                        bg_m = _CODEX_BG_SESSION_RE.search(out_str)
+                        if bg_m:
+                            bg_sid = f"codex-session:{bg_m.group(1).strip()}"
+                            if _is_internal_watch_command(c_cmd, c_desc):
+                                state.ignored_subtask_ids.add(bg_sid)
+                                state.ignored_subtask_ids.add(codex_cid)
+                            else:
+                                bg_title, bg_detail, is_unknown = _format_bg_cmd_title(c_desc, c_cmd)
+                                _upsert_subtask(
+                                    state,
+                                    subtask_id=bg_sid,
+                                    call_id=codex_cid,
+                                    title=bg_title,
+                                    kind="background_task",
+                                    status="running",
+                                    engine="codex",
+                                    detail=bg_detail,
+                                    timestamp=ts,
+                                    unknown_cmd=is_unknown,
+                                )
             return
 
         if ptype == "reasoning":

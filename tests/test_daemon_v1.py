@@ -3616,6 +3616,112 @@ class TestWorkerSubtasksInspectorAndPolling(unittest.TestCase):
         self.assertNotIn("deleted-worker", self.daemon._last_inspector_sigs)
         self.assertNotIn("deleted-worker", self.daemon._last_subtask_counts)
 
+    def test_agy_watch_never_leaks_into_inspector_or_state_subtask_counts(self) -> None:
+        # Append real-format agy transcript lines (no tool_call id / no GENERIC tool_call_id):
+        # repeated agentsec watch cycles + 1 genuine background command.
+        with open(self.agy_tpath, "a", encoding="utf-8") as fh:
+            for item in [
+                {
+                    "step_index": 10,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-24T04:05:51Z",
+                    "tool_calls": [
+                        {
+                            "name": "run_command",
+                            "args": {
+                                "CommandLine": '"/home/dev/.agentsec-remote/bin/agentsec watch"',
+                                "toolSummary": '"Background agentsec watch listener"',
+                            },
+                        },
+                        {
+                            "name": "run_command",
+                            "args": {
+                                "CommandLine": '"npm run typecheck && npx vitest run"',
+                                "toolSummary": '"Run desktop verification"',
+                            },
+                        },
+                    ],
+                },
+                {
+                    "step_index": 11,
+                    "type": "GENERIC",
+                    "status": "RUNNING",
+                    "created_at": "2026-12-24T04:05:52Z",
+                    "content": (
+                        "Created At: 2026-12-24T04:05:52Z\n"
+                        "Tool is running as a background task with task id: agy-conv-55/task-11\n"
+                        "Task Description: /home/dev/.agentsec-remote/bin/agentsec watch\n"
+                        "Task logs are available at: file:///tmp/task-11.log"
+                    ),
+                },
+                {
+                    "step_index": 12,
+                    "type": "GENERIC",
+                    "status": "RUNNING",
+                    "created_at": "2026-12-24T04:05:52Z",
+                    "content": (
+                        "Created At: 2026-12-24T04:05:52Z\n"
+                        "Tool is running as a background task with task id: agy-conv-55/task-12\n"
+                        "Task Description: npm run typecheck && npx vitest run\n"
+                        "Task logs are available at: file:///tmp/task-12.log"
+                    ),
+                },
+                {
+                    "step_index": 13,
+                    "type": "SYSTEM_MESSAGE",
+                    "status": "DONE",
+                    "created_at": "2026-12-24T04:06:10Z",
+                    "content": (
+                        "<SYSTEM_MESSAGE>\n"
+                        '[Message] sender=agy-conv-55/task-11 content=Task id "agy-conv-55/task-11" '
+                        "finished with result:\nCommand exited with code 0.\n\n[agentsec] ping\n</SYSTEM_MESSAGE>"
+                    ),
+                },
+            ]:
+                fh.write(json.dumps(item, ensure_ascii=False) + "\n")
+
+        code, _, insp = _http_req(f"{self.base}/api/sessions/w-agy/inspector", token=self.token)
+        self.assertEqual(code, 200)
+        titles = [s["title"] for s in insp["subtasks"]]
+        self.assertIn("Frontend Auditor", titles)
+        self.assertIn("Run desktop verification", titles)
+        self.assertNotIn("Background command", titles)
+        self.assertNotIn("Background agentsec watch listener", titles)
+        self.assertEqual(len(insp["subtasks"]), 2)
+
+        code, _, state = _http_req(f"{self.base}/api/state", token=self.token)
+        self.assertEqual(code, 200)
+        by_name = {s["name"]: s for s in state["sessions"]}
+        self.assertEqual(by_name["w-agy"]["subtask_count"], 2)
+        self.assertEqual(by_name["w-agy"]["active_subtask_count"], 2)
+
+        # Complete the real background command -> active_subtask_count drops by 1 with no duplicate
+        with open(self.agy_tpath, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "step_index": 14,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": "2026-12-24T04:06:30Z",
+                "content": (
+                    "<SYSTEM_MESSAGE>\n"
+                    '[Message] sender=agy-conv-55/task-12 content=Task id "agy-conv-55/task-12" '
+                    "finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>"
+                ),
+            }) + "\n")
+
+        code, _, insp2 = _http_req(f"{self.base}/api/sessions/w-agy/inspector", token=self.token)
+        self.assertEqual(code, 200)
+        self.assertEqual(len(insp2["subtasks"]), 2)
+        by_t = {s["title"]: s for s in insp2["subtasks"]}
+        self.assertEqual(by_t["Run desktop verification"]["status"], "done")
+
+        code, _, state2 = _http_req(f"{self.base}/api/state", token=self.token)
+        self.assertEqual(code, 200)
+        by_name2 = {s["name"]: s for s in state2["sessions"]}
+        self.assertEqual(by_name2["w-agy"]["subtask_count"], 2)
+        self.assertEqual(by_name2["w-agy"]["active_subtask_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

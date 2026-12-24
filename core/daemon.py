@@ -3502,19 +3502,8 @@ class AgentSecDaemon:
             wake_policy="immediate",
             enforce_acl=False,
             ring=legacy_id is None,
+            legacy_file_id=legacy_id,
         )
-        if is_sec and legacy_id is not None and isinstance(ev.get("id"), int):
-            with contextlib.suppress(Exception):
-                with self.umb._lock:
-                    conn = self.umb._connect()
-                    try:
-                        conn.execute(
-                            "UPDATE events SET legacy_file_id = ? WHERE id = ? AND legacy_file_id IS NULL",
-                            (legacy_id, int(ev["id"])),
-                        )
-                        conn.commit()
-                    finally:
-                        conn.close()
         return ev
 
     def _has_active_agy_watch(

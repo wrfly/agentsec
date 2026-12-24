@@ -4300,11 +4300,31 @@ def owed_events(who=None):
     return [ev for ev in all_events(who) if ev.get("status") in ("new", "delivered")]
 
 
-def conv_of(data):
+def conv_of(data, *, secretary=False):
     """The agy conversation a hook payload is about (or the one this process runs in, when the
     payload has none): an agy subagent has one of its own, and its turn must not settle what the
-    worker's own turn was handed."""
-    return str((data or {}).get("conversationId") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "")
+    worker's own turn was handed. When `secretary=True` and neither the payload nor env carries a
+    conversation ID, falls back to the recorded secretary `session_id` (matching `cmd_watch`) when
+    the active queue/turn state is keyed by that session_id."""
+    payload = data if isinstance(data, dict) else {}
+    cid = (
+        payload.get("conversationId")
+        or payload.get("conversation_id")
+        or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+        or ""
+    )
+    if not cid and secretary:
+        recorded = str(read_agy_secretary_state().get("session_id") or "")
+        if recorded:
+            delivered_evs = [ev for ev in all_events(None) if ev.get("status") == "delivered"]
+            has_unscoped = any(not str(ev.get("conv") or "") for ev in delivered_evs)
+            turn_map = _read_turn_events(None)
+            has_recorded = bool(turn_map.get(recorded)) or any(
+                str(ev.get("conv") or "") == recorded for ev in delivered_evs
+            )
+            if has_recorded and not has_unscoped:
+                return recorded
+    return str(cid)
 
 
 def _conv_matches(ev_conv, conv):
@@ -4399,10 +4419,13 @@ def take_event(ev, who=None, conv=None, via="watch", flushed=True, turn_claimed=
         return rec
 
 
-def ack_events(who=None, conv=None, clear_hold=True):
+def ack_events(who=None, conv=None, clear_hold=True, keep_empty_turn=False):
     """The session's turn ended normally: settle only events that match `conv` (or both have none),
     were confirmed flushed, and (when PreInvocation tracked this turn) were actually seen/injected
-    by this turn. Unread or other-conversation events are never acked."""
+    by this turn. Unread or other-conversation events are never acked.
+    When `keep_empty_turn=True` (used by PostInvocation `terminate` before a possible trailing
+    Stop hook), preserves an empty slot in `events-turn.json` so a trailing Stop cannot blindly
+    ack an unclaimed mid-turn watch delivery meant for the next turn."""
     event_home(who).mkdir(parents=True, exist_ok=True)
     conv_key = str(conv or "")
     now_t = time.time()
@@ -4426,12 +4449,17 @@ def ack_events(who=None, conv=None, clear_hold=True):
                         ev["turn_released_at"] = now()
                         write_event(ev, who)
                     continue
-            elif (ev.get("delivered_via") == "watch" and not ev.get("turn_claimed")
-                  and not _watch_delivery_fresh(ev, now_t) and _delivery_process_dead(ev)):
-                continue
+            elif ev.get("delivered_via") == "watch" and not ev.get("turn_claimed"):
+                if ev.get("turn_released_at") or (
+                    not _watch_delivery_fresh(ev, now_t) and _delivery_process_dead(ev)
+                ):
+                    continue
             ev.update(status="acked", acked_at=now())
             write_event(ev, who)
-        if has_turn:
+        if keep_empty_turn:
+            turn_map[conv_key] = []
+            _save_turn_events(turn_map, who)
+        elif has_turn:
             _save_turn_events(turn_map, who)
         seq, acked = event_state(who)
         acked_ids = [e["id"] for e in all_events(who) if e.get("status") == "acked"]
@@ -13780,7 +13808,7 @@ def hook_agy_secretary_prompt():
     updates.update(user_state)
     updates.update(state_updates)
     update_agy_secretary_state(session_id=sid, status="busy", updated_at=time.time(), **updates)
-    conv = conv_of(data)
+    conv = conv_of(data, secretary=True)
     if first_in_turn:
         watchdog_note = ensure_reminder_checker()
         if watchdog_note:
@@ -13899,6 +13927,15 @@ def _silent_claimed_grew(conv, marker):
     return bool(cur_set - marked_set)
 
 
+def _settle_agy_secretary_silent_terminate(conv):
+    """Settle events claimed by a turn terminating via PostInvocation `terminate` so they can
+    never remain stuck as `delivered` (and later be requeued & redelivered by `agentsec watch`)
+    if agy skips Stop or emits a non-normal Stop terminationReason."""
+    (HOME / USER_TURN).unlink(missing_ok=True)
+    ack_events(conv=conv, clear_hold=True, keep_empty_turn=True)
+    update_agy_secretary_state(status="idle", updated_at=time.time())
+
+
 def hook_agy_secretary_post_invocation():
     """agy PostInvocation hook for the secretary: terminates the turn with zero output when the
     secretary invoked `agentsec silent` (or just finished a `watch_stop_heal` re-arm), avoiding
@@ -13906,7 +13943,7 @@ def hook_agy_secretary_post_invocation():
     data = hook_input()
     if not agy_secretary_guard() or agy_is_subagent(data):
         return reply({})
-    conv = conv_of(data)
+    conv = conv_of(data, secretary=True)
     marker = read_agy_silent(conv=conv)
     if not marker:
         return reply({})
@@ -13919,6 +13956,7 @@ def hook_agy_secretary_post_invocation():
         # exited immediately with a new unread event can never leave watch_heal sticky.
         clear_agy_silent()
         if _wait_watcher_armed(conv) and not _silent_claimed_grew(conv, marker):
+            _settle_agy_secretary_silent_terminate(conv)
             return reply({"terminationBehavior": "terminate"})
         return reply({})
     clear_agy_silent()
@@ -13937,6 +13975,7 @@ def hook_agy_secretary_post_invocation():
         })
     if _silent_claimed_grew(conv, marker):
         return reply({})
+    _settle_agy_secretary_silent_terminate(conv)
     return reply({"terminationBehavior": "terminate"})
 
 
@@ -13950,7 +13989,7 @@ def hook_agy_secretary_stop():
         return reply({})
     (HOME / USER_TURN).unlink(missing_ok=True)
     reason = str(data.get("terminationReason") or "")
-    conv = conv_of(data)
+    conv = conv_of(data, secretary=True)
     if reason == "ERROR":
         requeue_delivered_events(conv=conv)
     elif reason == "USER_CANCELED":
