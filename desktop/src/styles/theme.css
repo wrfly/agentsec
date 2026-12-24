@@ -1,7 +1,10 @@
+:root {
+  --titlebar-height: 36px;
+}
+
 :root,
 [data-theme='dark'] {
   color-scheme: dark;
-  --titlebar-height: 36px;
   --scrollbar-thumb: rgba(148, 163, 184, 0.24);
   --scrollbar-thumb-hover: rgba(148, 163, 184, 0.42);
   --bg-canvas: #0b0d12;
@@ -1218,8 +1221,6 @@ button {
   flex-wrap: nowrap;
   user-select: none;
   -webkit-app-region: no-drag;
-  container-type: inline-size;
-  container-name: topbar;
 }
 
 .topbar-left {
@@ -1227,9 +1228,11 @@ button {
   align-items: center;
   gap: 8px;
   min-width: 0;
-  flex: 1 1 auto;
+  flex: 1 1 0;
   overflow: hidden;
   flex-wrap: nowrap;
+  container-type: inline-size;
+  container-name: topbar-left;
 }
 
 .topbar-right {
@@ -1365,13 +1368,13 @@ button {
   white-space: nowrap;
 }
 
-@container topbar (max-width: 560px) {
+@container topbar-left (max-width: 340px) {
   .topbar-session-metrics {
     display: none;
   }
 }
 
-@container topbar (max-width: 440px) {
+@container topbar-left (max-width: 220px) {
   .breadcrumbs .crumb-text,
   .breadcrumbs .crumb-text + .crumb-sep {
     display: none;
@@ -2244,6 +2247,9 @@ button {
   background: var(--bg-code);
   max-width: 100%;
   overflow-x: auto;
+  white-space: pre;
+  overflow-wrap: normal;
+  word-break: normal;
   font-size: 12.2px;
   line-height: 1.5;
 }
@@ -2251,6 +2257,9 @@ button {
   background: transparent;
   border: none;
   padding: 0;
+  white-space: pre;
+  overflow-wrap: normal;
+  word-break: normal;
 }
 .md-table-wrap {
   max-width: 100%;
@@ -3201,7 +3210,7 @@ button {
   position: fixed;
   top: auto;
   right: auto;
-  z-index: 160;
+  z-index: 95;
   overflow: hidden;
 }
 
@@ -3596,6 +3605,9 @@ button {
   padding: 4px 6px;
   overflow: hidden;
   background: #0a0c10;
+  color-scheme: dark;
+  --scrollbar-thumb: rgba(148, 163, 184, 0.28);
+  --scrollbar-thumb-hover: rgba(148, 163, 184, 0.48);
 }
 
 .terminal-mount .xterm {

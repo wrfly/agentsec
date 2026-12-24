@@ -196,6 +196,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
     commandsCache,
     loadingModels,
     modelPickerOpen,
+    terminalMode,
     memoryInsightsOpen,
     settingsModalOpen,
     commandPaletteOpen,
@@ -311,6 +312,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
   }, [slashMatch, rawSlashCommands]);
 
   const slashMenuOpen =
+    !modelPickerOpen &&
     Boolean(slashMatch) &&
     slashDismissedFor !== text &&
     filteredSlashCommands.length > 0;
@@ -359,6 +361,8 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+        e.preventDefault();
         e.stopPropagation();
         setModelPickerOpen(false);
       }
@@ -407,7 +411,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
       window.removeEventListener('scroll', updatePosition, true);
       observer?.disconnect();
     };
-  }, [modelPickerOpen]);
+  }, [modelPickerOpen, terminalMode]);
 
   useLayoutEffect(() => {
     if (!slashMenuOpen) {

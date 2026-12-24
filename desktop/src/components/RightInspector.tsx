@@ -1137,7 +1137,16 @@ export const RightInspector: React.FC = () => {
             className="reminder-form"
             onSubmit={(e) => void handleCreateReminder(e)}
             onKeyDown={(e) => {
-              if (e.key === 'Escape' && !e.nativeEvent.isComposing) {
+              if (e.key === 'Escape') {
+                if (
+                  e.defaultPrevented ||
+                  e.nativeEvent.isComposing ||
+                  e.keyCode === 229 ||
+                  (typeof document !== 'undefined' &&
+                    document.querySelector('[aria-modal="true"]'))
+                ) {
+                  return;
+                }
                 e.preventDefault();
                 e.stopPropagation();
                 cancelPendingAiParse();

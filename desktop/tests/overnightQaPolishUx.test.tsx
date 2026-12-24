@@ -52,30 +52,53 @@ describe('Desktop Overnight QA Polish Regression Suite (15 fixes)', () => {
   });
 
   it('[P1-1][P1-4][P1-5][P1-6][P2-4][P2-6] enforces CSS layout, scrollbar, wrapping, toast, and AskQuestion height invariants', () => {
-    // P1-1: MemoryInsightsDrawer backdrop offset below 36px titlebar symmetric with bottom: 24px
+    // P1-1: MemoryInsightsDrawer backdrop offset below 36px titlebar symmetric with bottom: 24px.
+    // --titlebar-height: 36px MUST live on :root (NOT [data-theme='dark']), otherwise
+    // .workbench-shell[data-theme='dark'] resets it back to 36px and breaks Web-mode 0px override.
     const drawerRule = getCssRule('.drawer-backdrop');
     expect(drawerRule).toContain('top: var(--titlebar-height, 36px)');
     expect(drawerRule).toContain('bottom: 24px');
+    expect(THEME_CSS).toMatch(/:root\s*\{[^}]*--titlebar-height:\s*36px;/s);
+    const darkThemeRule = THEME_CSS.match(/:root,\s*\[data-theme='dark'\]\s*\{([^}]*)\}/s)?.[1] ?? '';
+    expect(darkThemeRule).not.toContain('--titlebar-height');
     expect(THEME_CSS).toMatch(
       /\.app-frame:not\(:has\(\.window-titlebar\)\)\s*\{[^}]*--titlebar-height:\s*0px;/s,
     );
 
-    // P1-4: Dark & light color-scheme + unified subtle webkit scrollbars
+    // P1-3: Fixed portaled ModelPickerPopover z-index floats above topbar/content/selection-popover (80)
+    // while staying strictly below modal backdrops (100), drawer backdrop (105), and titlebar (120).
+    const modelPopoverFixedRule = THEME_CSS.match(
+      /\.chrome-more-popover\.model-picker-popover\.model-picker-popover-fixed\s*\{([^}]*)\}/s,
+    )?.[1] ?? '';
+    const modelZ = Number(modelPopoverFixedRule.match(/z-index:\s*(\d+)/)?.[1] ?? NaN);
+    const modalZ = Number(getCssRule('.modal-backdrop').match(/z-index:\s*(\d+)/)?.[1] ?? NaN);
+    const selectionZ = Number(getCssRule('.selection-popover').match(/z-index:\s*(\d+)/)?.[1] ?? NaN);
+    expect(modelZ).toBeGreaterThan(selectionZ);
+    expect(modelZ).toBeLessThan(modalZ);
+
+    // P1-4: Dark & light color-scheme + unified subtle webkit scrollbars + dark terminal scrollbar protection
     expect(THEME_CSS).toMatch(/:root,\s*\[data-theme='dark'\]\s*\{[^}]*color-scheme:\s*dark;/s);
     expect(THEME_CSS).toMatch(/\[data-theme='light'\]\s*\{[^}]*color-scheme:\s*light;/s);
     expect(THEME_CSS).toMatch(/::-webkit-scrollbar\s*\{[^}]*width:\s*6px;/s);
     expect(THEME_CSS).toMatch(/::-webkit-scrollbar-track\s*\{[^}]*background:\s*transparent;/s);
+    expect(getCssRule('.terminal-mount')).toContain('color-scheme: dark');
 
-    // P1-5: Narrow workspace hides redundant topbar metrics & stream prevents outer horizontal scroll
-    expect(THEME_CSS).toMatch(/@container\s+topbar\s*\(max-width:\s*560px\)\s*\{[\s\S]*?\.topbar-session-metrics\s*\{[^}]*display:\s*none;/);
+    // P1-5: Narrow workspace hides redundant topbar metrics via .topbar-left container query
+    // (.topbar itself MUST NOT declare container-type, so Web-mode SessionMoreMenu in .topbar-right
+    // is never trapped in a lower stacking context).
+    expect(getCssRule('.topbar')).not.toContain('container-type');
+    expect(getCssRule('.topbar-left')).toContain('container-type: inline-size');
+    expect(THEME_CSS).toMatch(/@container\s+topbar-left\s*\(max-width:\s*340px\)\s*\{[\s\S]*?\.topbar-session-metrics\s*\{[^}]*display:\s*none;/);
     expect(THEME_CSS).toMatch(/@media\s*\(max-width:\s*1120px\)\s*\{[\s\S]*?\.topbar-session-metrics\s*\{[^}]*display:\s*none;/);
     expect(getCssRule('.scroll-pane')).toContain('overflow-x: hidden');
     expect(getCssRule('.md-table-wrap')).toContain('overflow-x: auto');
 
-    // P1-6: Ultra-long spaceless URL wrapping inside markdown bubbles
+    // P1-6: Ultra-long spaceless URL wrapping inside markdown bubbles without breaking code block horizontal scroll
     expect(THEME_CSS).toMatch(
       /\.md-body a,[\s\S]*?\.markdown-body code:not\(pre code\)\s*\{[^}]*overflow-wrap:\s*anywhere;[^}]*word-break:\s*break-word;/s,
     );
+    expect(getCssRule('.md-body pre')).toContain('white-space: pre');
+    expect(getCssRule('.md-body pre')).toContain('overflow-x: auto');
 
     // P2-4: Toast bounded max-width, wrapping, and positioned clear of bottom capsule composer
     const toastRule = getCssRule('.toast');
@@ -116,13 +139,33 @@ describe('Desktop Overnight QA Polish Regression Suite (15 fixes)', () => {
     expect(withTermPos.left).toBe(300);
     expect(withTermPos.bottom).toBe(348);
 
-    // 3. Very short viewport height -> maxHeight floor is 180
+    // 3. Very short viewport height -> maxHeight floor is 180 and bottom clamps so top >= 40px (never clips above titlebar)
     const tinyPos = computeModelPickerPopoverPosition(
       { top: 180, right: 500, bottom: 212, left: 380, width: 120, height: 32 },
       980,
       500,
     );
     expect(tinyPos.maxHeight).toBe(180);
+    expect(500 - tinyPos.bottom - tinyPos.maxHeight).toBeGreaterThanOrEqual(40);
+
+    // 4. Extreme tiny viewport (200px tall) and zero initial rect -> still fits strictly inside viewport
+    const extremeTinyPos = computeModelPickerPopoverPosition(
+      { top: 100, right: 200, bottom: 132, left: 80, width: 120, height: 32 },
+      240,
+      200,
+    );
+    expect(extremeTinyPos.left).toBeGreaterThanOrEqual(12);
+    expect(extremeTinyPos.left + extremeTinyPos.width).toBeLessThanOrEqual(240 - 12);
+    expect(extremeTinyPos.bottom).toBeGreaterThanOrEqual(12);
+    expect(200 - extremeTinyPos.bottom - extremeTinyPos.maxHeight).toBeGreaterThanOrEqual(40);
+
+    const zeroRectTinyPos = computeModelPickerPopoverPosition(
+      { top: 0, right: 0, bottom: 0, left: 0, width: 0, height: 0 },
+      980,
+      200,
+    );
+    expect(zeroRectTinyPos.bottom).toBeGreaterThanOrEqual(12);
+    expect(200 - zeroRectTinyPos.bottom - zeroRectTinyPos.maxHeight).toBeGreaterThanOrEqual(40);
 
     // Rendered integration check: ComposerBar portals ModelPickerPopover to document.body,
     // updates position on resize/scroll, and keeps outside click + Escape closing working.
@@ -164,12 +207,75 @@ describe('Desktop Overnight QA Polish Regression Suite (15 fixes)', () => {
       expect(screen.queryByRole('menu', { name: '切换模型菜单' })).not.toBeInTheDocument();
     });
 
-    // Re-open and close with Escape
+    // Re-open and close with Escape -> must preventDefault so App breadcrumb Escape does NOT fire
     fireEvent.click(trigger);
     expect(await screen.findByRole('menu', { name: '切换模型菜单' })).toBeInTheDocument();
-    fireEvent.keyDown(window, { key: 'Escape' });
+    const escEvent = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    window.dispatchEvent(escEvent);
+    expect(escEvent.defaultPrevented).toBe(true);
     await waitFor(() => {
       expect(screen.queryByRole('menu', { name: '切换模型菜单' })).not.toBeInTheDocument();
+    });
+
+    // Atomic store mutual exclusion with MemoryInsights / Settings / CommandPalette
+    act(() => {
+      useWorkbenchStore.getState().setModelPickerOpen(true);
+    });
+    expect(useWorkbenchStore.getState().modelPickerOpen).toBe(true);
+    act(() => {
+      useWorkbenchStore.getState().openMemoryInsights('memory');
+    });
+    expect(useWorkbenchStore.getState().memoryInsightsOpen).toBe(true);
+    expect(useWorkbenchStore.getState().modelPickerOpen).toBe(false);
+    act(() => {
+      useWorkbenchStore.getState().setModelPickerOpen(true);
+    });
+    expect(useWorkbenchStore.getState().modelPickerOpen).toBe(true);
+    expect(useWorkbenchStore.getState().memoryInsightsOpen).toBe(false);
+  });
+
+  it('[P1-3][P2-6] enforces ModelPickerPopover mutual exclusion with BottomStatusBar/MoreMenu and adds .bottom class to bottom TerminalDrawer', async () => {
+    const { container } = render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('statusbar-server-trigger')).toBeInTheDocument();
+    });
+
+    // Open ModelPickerPopover, then click BottomStatusBar server switcher -> mutually exclusive
+    const modelTrigger = screen.getByRole('button', { name: '切换模型' });
+    fireEvent.click(modelTrigger);
+    expect(await screen.findByRole('menu', { name: '切换模型菜单' })).toBeInTheDocument();
+
+    const serverTrigger = screen.getByTestId('statusbar-server-trigger');
+    fireEvent.mouseDown(serverTrigger);
+    fireEvent.click(serverTrigger);
+    await waitFor(() => {
+      expect(screen.queryByRole('menu', { name: '切换模型菜单' })).not.toBeInTheDocument();
+      expect(screen.getByTestId('statusbar-server-popover')).toBeInTheDocument();
+    });
+
+    // Clicking ModelPickerPopover trigger closes server popover and opens model picker
+    fireEvent.mouseDown(modelTrigger);
+    fireEvent.click(modelTrigger);
+    await waitFor(() => {
+      expect(screen.queryByTestId('statusbar-server-popover')).not.toBeInTheDocument();
+      expect(screen.getByRole('menu', { name: '切换模型菜单' })).toBeInTheDocument();
+    });
+
+    // Clicking "⋮" menu closes ModelPickerPopover and opens more menu
+    const moreBtn = screen.getByRole('button', { name: '更多与设置' });
+    fireEvent.mouseDown(moreBtn);
+    fireEvent.click(moreBtn);
+    await waitFor(() => {
+      expect(screen.queryByRole('menu', { name: '切换模型菜单' })).not.toBeInTheDocument();
+      expect(screen.getByRole('menu', { name: '更多操作与设置菜单' })).toBeInTheDocument();
+    });
+
+    // Open bottom terminal drawer -> .content-column contains .terminal-drawer.bottom so AskQuestionDialog CSS rule matches
+    act(() => {
+      useWorkbenchStore.getState().setTerminalMode('bottom');
+    });
+    await waitFor(() => {
+      expect(container.querySelector('.content-column .terminal-drawer.bottom')).not.toBeNull();
     });
   });
 
@@ -227,6 +333,27 @@ describe('Desktop Overnight QA Polish Regression Suite (15 fixes)', () => {
       expect(screen.queryByTestId('reminder-form-footer')).not.toBeInTheDocument();
     });
     expect(popSpy).not.toHaveBeenCalled();
+
+    // Re-open and press Escape on a button inside the form (non-input element) -> also closes cleanly
+    fireEvent.click(screen.getByRole('button', { name: 'Nouveau rappel' }));
+    const cancelBtnFr = within(screen.getByTestId('reminder-form-actions')).getByRole('button', {
+      name: 'Annuler',
+    });
+    fireEvent.keyDown(cancelBtnFr, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByTestId('reminder-form-footer')).not.toBeInTheDocument();
+    });
+    expect(popSpy).not.toHaveBeenCalled();
+
+    // When an upper aria-modal dialog is open, reminder form yields Escape and does NOT close itself
+    fireEvent.click(screen.getByRole('button', { name: 'Nouveau rappel' }));
+    expect(screen.getByTestId('reminder-form-footer')).toBeInTheDocument();
+    act(() => {
+      useWorkbenchStore.getState().openSettingsModal('appearance');
+    });
+    const remInputWhileModal = screen.getByLabelText('Rappel en langage naturel');
+    fireEvent.keyDown(remInputWhileModal, { key: 'Escape' });
+    expect(screen.getByTestId('reminder-form-footer')).toBeInTheDocument();
   });
 
   it('[P1-8] wraps sidebar worker names in .session-name-text with ellipsis + full title and prevents badge/button wrapping', async () => {

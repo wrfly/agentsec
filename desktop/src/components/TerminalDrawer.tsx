@@ -281,7 +281,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
 
   return (
     <section
-      className={`terminal-drawer ${mode === 'split' ? 'split' : ''}`}
+      className={`terminal-drawer ${mode === 'split' ? 'split' : 'bottom'}`}
       aria-label={t('terminal.ariaLabel')}
       style={mode === 'bottom' ? { height: `${drawerHeight}px` } : undefined}
     >

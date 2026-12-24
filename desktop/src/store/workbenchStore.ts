@@ -1721,6 +1721,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       commandPaletteOpen: false,
       addServerModalOpen: false,
       simModalOpen: false,
+      modelPickerOpen: false,
     });
   },
 
@@ -1732,6 +1733,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         commandPaletteOpen: false,
         addServerModalOpen: false,
         simModalOpen: false,
+        modelPickerOpen: false,
       });
       return;
     }
@@ -1750,6 +1752,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         memoryInsightsOpen: false,
         commandPaletteOpen: false,
         addServerModalOpen: false,
+        modelPickerOpen: false,
       });
       return;
     }
@@ -1764,6 +1767,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         memoryInsightsOpen: false,
         addServerModalOpen: false,
         simModalOpen: false,
+        modelPickerOpen: false,
       });
       return;
     }
@@ -1778,6 +1782,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         memoryInsightsOpen: false,
         commandPaletteOpen: false,
         simModalOpen: false,
+        modelPickerOpen: false,
       });
       return;
     }
@@ -1789,7 +1794,18 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   setModelPickerOpen(open) {
-    set({ modelPickerOpen: open });
+    if (open) {
+      set({
+        modelPickerOpen: true,
+        settingsModalOpen: false,
+        memoryInsightsOpen: false,
+        commandPaletteOpen: false,
+        addServerModalOpen: false,
+        simModalOpen: false,
+      });
+      return;
+    }
+    set({ modelPickerOpen: false });
   },
 
   openSettingsModal(tab = 'appearance') {
@@ -1800,6 +1816,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       commandPaletteOpen: false,
       addServerModalOpen: false,
       simModalOpen: false,
+      modelPickerOpen: false,
     });
   },
 
@@ -1811,6 +1828,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         commandPaletteOpen: false,
         addServerModalOpen: false,
         simModalOpen: false,
+        modelPickerOpen: false,
       });
       return;
     }
@@ -1840,6 +1858,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       commandPaletteOpen: false,
       addServerModalOpen: false,
       simModalOpen: false,
+      modelPickerOpen: false,
       helpModalOpen: false,
       helpModalTab: tab,
     });

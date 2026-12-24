@@ -197,22 +197,31 @@ export function computeModelPickerPopoverPosition(
 ): ModelPickerPopoverPosition {
   const vw = viewportWidth > 0 ? viewportWidth : 1200;
   const vh = viewportHeight > 0 ? viewportHeight : 800;
-  const width = Math.min(460, Math.max(240, vw - 24));
+  const edgePad = 12;
+  const topSafe = 40; // Clears 36px Electron window titlebar + 4px margin
+  const gap = 8;
+  const width = Math.max(160, Math.min(460, vw - edgePad * 2));
+  const usableHeight = Math.max(120, Math.floor(vh - topSafe - edgePad));
   const hasValidRect =
     rect.width > 0 || rect.height > 0 || rect.top > 0 || rect.right > 0;
 
   if (!hasValidRect) {
+    const maxHeight = Math.min(440, usableHeight, Math.max(180, Math.floor(vh - 96)));
+    const maxBottom = Math.max(edgePad, vh - topSafe - maxHeight);
     return {
       width,
-      left: Math.max(12, vw - width - 12),
-      bottom: 56,
-      maxHeight: Math.max(180, Math.min(440, vh - 96)),
+      left: Math.max(edgePad, vw - width - edgePad),
+      bottom: Math.max(edgePad, Math.min(56, maxBottom)),
+      maxHeight,
     };
   }
 
-  const left = Math.max(12, Math.min(rect.right - width, vw - width - 12));
-  const bottom = Math.max(12, vh - rect.top + 8);
-  const maxHeight = Math.max(180, Math.min(440, Math.floor(rect.top - 48)));
+  const left = Math.max(edgePad, Math.min(rect.right - width, vw - width - edgePad));
+  const availAbove = Math.floor(rect.top - topSafe - gap);
+  const maxHeight = Math.min(440, usableHeight, Math.max(180, availAbove));
+  const rawBottom = vh - rect.top + gap;
+  const maxBottom = Math.max(edgePad, vh - topSafe - maxHeight);
+  const bottom = Math.max(edgePad, Math.min(rawBottom, maxBottom));
   return { width, left, bottom, maxHeight };
 }
 
