@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Check, Copy, Paperclip, X } from 'lucide-react';
 import { getDesktopBridge } from '../api/bridge';
 import { useI18n } from '../i18n';
@@ -35,13 +35,74 @@ interface SelectionAnnotationOverlayProps {
   }) => Promise<UploadedAttachment>;
 }
 
+const TOP_SAFE_MARGIN = 54;
+const BOTTOM_STATUSBAR_MARGIN = 36; // 28px bottom status bar + 8px breathing gap
+const EDGE_MARGIN = 16;
+const DEFAULT_POPOVER_WIDTH = 356;
+
+function copyViaLegacyExecCommand(text: string): boolean {
+  if (typeof document === 'undefined' || !document.body) return false;
+  if (typeof document.execCommand !== 'function') return false;
+
+  const activeEl = document.activeElement as HTMLElement | null;
+  const prevSelectionStart =
+    activeEl instanceof HTMLTextAreaElement || activeEl instanceof HTMLInputElement
+      ? activeEl.selectionStart
+      : null;
+  const prevSelectionEnd =
+    activeEl instanceof HTMLTextAreaElement || activeEl instanceof HTMLInputElement
+      ? activeEl.selectionEnd
+      : null;
+
+  const helper = document.createElement('textarea');
+  helper.value = text;
+  helper.setAttribute('readonly', '');
+  helper.style.position = 'fixed';
+  helper.style.top = '-9999px';
+  helper.style.left = '-9999px';
+  helper.style.opacity = '0';
+  helper.style.pointerEvents = 'none';
+  document.body.appendChild(helper);
+
+  let copied = false;
+  try {
+    helper.focus({ preventScroll: true });
+    helper.select();
+    helper.setSelectionRange(0, text.length);
+    copied = Boolean(document.execCommand('copy'));
+  } catch {
+    copied = false;
+  } finally {
+    if (helper.parentNode) {
+      helper.parentNode.removeChild(helper);
+    }
+    if (activeEl && activeEl.isConnected && typeof activeEl.focus === 'function') {
+      activeEl.focus({ preventScroll: true });
+      if (
+        (activeEl instanceof HTMLTextAreaElement || activeEl instanceof HTMLInputElement) &&
+        prevSelectionStart !== null &&
+        prevSelectionEnd !== null
+      ) {
+        try {
+          activeEl.setSelectionRange(prevSelectionStart, prevSelectionEnd);
+        } catch {
+          // Ignore selection restore errors
+        }
+      }
+    }
+  }
+  return copied;
+}
+
 async function copyQuoteTextToClipboard(text: string): Promise<boolean> {
   if (!text) return false;
   const bridge = getDesktopBridge();
   if (bridge.isElectron && typeof bridge.writeClipboardText === 'function') {
     try {
-      await bridge.writeClipboardText(text);
-      return true;
+      const res = await bridge.writeClipboardText(text);
+      if (!res || res.ok !== false) {
+        return true;
+      }
     } catch {
       // Fall through to browser Clipboard API
     }
@@ -51,17 +112,63 @@ async function copyQuoteTextToClipboard(text: string): Promise<boolean> {
       await navigator.clipboard.writeText(text);
       return true;
     } catch {
-      // Fall through to bridge fallback
+      // Fall through to legacy execCommand('copy') fallback
     }
   }
-  if (typeof bridge.writeClipboardText === 'function') {
-    try {
-      await bridge.writeClipboardText(text);
+  return copyViaLegacyExecCommand(text);
+}
+
+function isScrollbarMouseDown(e: MouseEvent): boolean {
+  const target = e.target;
+  if (typeof document === 'undefined' || !target) return false;
+
+  if (
+    target === document ||
+    target === document.documentElement ||
+    target === document.body
+  ) {
+    const docEl = document.documentElement;
+    if (docEl) {
+      const onVertical =
+        docEl.scrollHeight > docEl.clientHeight && e.clientX >= docEl.clientWidth;
+      const onHorizontal =
+        docEl.scrollWidth > docEl.clientWidth && e.clientY >= docEl.clientHeight;
+      if (onVertical || onHorizontal) return true;
+    }
+    return false;
+  }
+
+  if (!(target instanceof HTMLElement)) return false;
+
+  const rect = target.getBoundingClientRect();
+  const style = typeof window !== 'undefined' ? window.getComputedStyle(target) : null;
+  const borderLeft = style ? Number.parseFloat(style.borderLeftWidth) || 0 : 0;
+  const borderRight = style ? Number.parseFloat(style.borderRightWidth) || 0 : 0;
+  const borderTop = style ? Number.parseFloat(style.borderTopWidth) || 0 : 0;
+  const borderBottom = style ? Number.parseFloat(style.borderBottomWidth) || 0 : 0;
+
+  const hasVerticalScrollbar =
+    target.scrollHeight > target.clientHeight &&
+    target.offsetWidth - borderLeft - borderRight > target.clientWidth;
+  if (hasVerticalScrollbar) {
+    const gutterStartX = rect.left + borderLeft + target.clientWidth;
+    const gutterEndX = rect.right - borderRight;
+    if (e.clientX >= gutterStartX && e.clientX <= gutterEndX) {
       return true;
-    } catch {
-      return false;
     }
   }
+
+  const hasHorizontalScrollbar =
+    target.scrollWidth > target.clientWidth &&
+    target.offsetHeight - borderTop - borderBottom > target.clientHeight;
+  if (hasHorizontalScrollbar) {
+    const gutterStartY = rect.top + borderTop + target.clientHeight;
+    const gutterEndY = rect.bottom - borderBottom;
+    if (e.clientY >= gutterStartY && e.clientY <= gutterEndY) {
+      return true;
+    }
+  }
+
   return false;
 }
 
@@ -75,9 +182,11 @@ export const SelectionAnnotationOverlay: React.FC<SelectionAnnotationOverlayProp
   const [commentText, setCommentText] = useState('');
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
   const [copied, setCopied] = useState(false);
+  const [measuredHeight, setMeasuredHeight] = useState(0);
   const popoverRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const isComposingRef = useRef(false);
+  const mountedRef = useRef(true);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const clearCopyTimer = useCallback(() => {
@@ -88,10 +197,20 @@ export const SelectionAnnotationOverlay: React.FC<SelectionAnnotationOverlayProp
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       clearCopyTimer();
     };
   }, [clearCopyTimer]);
+
+  // Preserve visual highlight of the selected text in the document before textarea takes focus
+  useEffect(() => {
+    applyPendingSelectionHighlight(pending?.range);
+    return () => {
+      clearPendingSelectionHighlight();
+    };
+  }, [pending]);
 
   // Reset input state and immediately focus textarea whenever a new selection opens
   useEffect(() => {
@@ -109,21 +228,30 @@ export const SelectionAnnotationOverlay: React.FC<SelectionAnnotationOverlayProp
     }
   }, [pending, clearCopyTimer]);
 
-  // Preserve visual highlight of the selected text in the document while textarea holds focus
-  useEffect(() => {
-    applyPendingSelectionHighlight(pending?.range);
-    return () => {
-      clearPendingSelectionHighlight();
-    };
-  }, [pending]);
+  useLayoutEffect(() => {
+    if (!pending) {
+      setMeasuredHeight(0);
+      return;
+    }
+    const h = popoverRef.current?.offsetHeight ?? 0;
+    if (h > 0) {
+      setMeasuredHeight(h);
+    }
+  }, [pending, attachments.length]);
 
-  // Global Escape (capture phase so parent breadcrumb Esc does not fire) + outside mousedown dismiss
+  // Global Escape (capture phase so parent breadcrumb Esc does not fire, yielding to aria-modal dialogs) + outside mousedown dismiss
   useEffect(() => {
     if (!pending) return;
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
       if (isComposingRef.current || e.isComposing || e.keyCode === 229) return;
+      if (
+        typeof document !== 'undefined' &&
+        document.querySelector('[aria-modal="true"]')
+      ) {
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       onDismiss();
@@ -132,6 +260,9 @@ export const SelectionAnnotationOverlay: React.FC<SelectionAnnotationOverlayProp
     const onMouseDown = (e: MouseEvent) => {
       const target = e.target as Node | null;
       if (popoverRef.current && target && popoverRef.current.contains(target)) {
+        return;
+      }
+      if (isScrollbarMouseDown(e)) {
         return;
       }
       onDismiss();
@@ -150,15 +281,24 @@ export const SelectionAnnotationOverlay: React.FC<SelectionAnnotationOverlayProp
   const quoteExact = pending.anchor.quote.exact;
   const viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1200;
   const viewportHeight = typeof window !== 'undefined' ? window.innerHeight : 800;
-  const popoverWidth = 356;
-  const estimatedHeight = 152;
-  const left = Math.max(16, Math.min(pending.rect.left, viewportWidth - popoverWidth - 16));
+  const popoverWidth = Math.min(
+    DEFAULT_POPOVER_WIDTH,
+    Math.max(240, viewportWidth - EDGE_MARGIN * 2),
+  );
+  const estimatedHeight =
+    measuredHeight > 0 ? measuredHeight : attachments.length > 0 ? 196 : 156;
+  const left = Math.max(
+    EDGE_MARGIN,
+    Math.min(pending.rect.left, viewportWidth - popoverWidth - EDGE_MARGIN),
+  );
+  const maxTop = Math.max(
+    TOP_SAFE_MARGIN,
+    viewportHeight - estimatedHeight - BOTTOM_STATUSBAR_MARGIN,
+  );
   const preferAboveTop = pending.rect.top - estimatedHeight - 10;
   const fallbackBelowTop = (pending.rect.bottom ?? pending.rect.top + 22) + 8;
-  const top =
-    preferAboveTop >= 54
-      ? preferAboveTop
-      : Math.max(54, Math.min(fallbackBelowTop, viewportHeight - estimatedHeight - 16));
+  const rawTop = preferAboveTop >= TOP_SAFE_MARGIN ? preferAboveTop : fallbackBelowTop;
+  const top = Math.max(TOP_SAFE_MARGIN, Math.min(rawTop, maxTop));
 
   const handleSave = () => {
     if (!commentText.trim()) return;
@@ -171,11 +311,13 @@ export const SelectionAnnotationOverlay: React.FC<SelectionAnnotationOverlayProp
 
   const handleCopyQuote = async () => {
     const ok = await copyQuoteTextToClipboard(quoteExact);
-    if (!ok) return;
+    if (!ok || !mountedRef.current) return;
     setCopied(true);
     clearCopyTimer();
     copyTimerRef.current = setTimeout(() => {
-      setCopied(false);
+      if (mountedRef.current) {
+        setCopied(false);
+      }
       copyTimerRef.current = null;
     }, 1400);
   };
@@ -228,7 +370,7 @@ export const SelectionAnnotationOverlay: React.FC<SelectionAnnotationOverlayProp
       (e.ctrlKey || e.metaKey) &&
       !e.altKey &&
       !e.shiftKey &&
-      e.key.toLowerCase() === 'c' &&
+      (e.key.toLowerCase() === 'c' || e.code === 'KeyC') &&
       commentText.length === 0 &&
       !hasInputSelection
     ) {
@@ -283,6 +425,7 @@ export const SelectionAnnotationOverlay: React.FC<SelectionAnnotationOverlayProp
             title={
               copied ? t('annotation.copiedTitle') : t('annotation.copyQuoteTitle')
             }
+            onMouseDown={(e) => e.preventDefault()}
             onClick={() => {
               void handleCopyQuote();
               textareaRef.current?.focus({ preventScroll: true });

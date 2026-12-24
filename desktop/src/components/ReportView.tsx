@@ -103,6 +103,10 @@ export const ReportView: React.FC<ReportViewProps> = ({
   }, []);
 
   useEffect(() => {
+    setPendingSelection(null);
+  }, [serverId, sessionName, activePath]);
+
+  useEffect(() => {
     if (activePath && !contentObj) {
       void selectReport(activePath);
     }

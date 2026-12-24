@@ -16,10 +16,15 @@ const HIGHLIGHT_ACTIVE_NAME = 'agentsec-review-active';
 const PENDING_SELECTION_HIGHLIGHT_NAME = 'agentsec-selection-pending';
 
 export function supportsCssCustomHighlights(): boolean {
+  if (typeof globalThis === 'undefined' || typeof CSS === 'undefined') {
+    return false;
+  }
+  const cssAny = CSS as unknown as {
+    highlights?: { set?: unknown; delete?: unknown };
+  };
   return (
-    typeof globalThis !== 'undefined' &&
-    typeof CSS !== 'undefined' &&
-    'highlights' in CSS &&
+    typeof cssAny.highlights?.set === 'function' &&
+    typeof cssAny.highlights?.delete === 'function' &&
     typeof (globalThis as unknown as { Highlight?: unknown }).Highlight === 'function'
   );
 }
@@ -110,8 +115,12 @@ export function clearCssReviewHighlights(): void {
 export function applyPendingSelectionHighlight(range: Range | null | undefined): void {
   if (!supportsCssCustomHighlights()) return;
   const cssAny = CSS as unknown as { highlights: Map<string, unknown> };
-  if (!range) {
-    cssAny.highlights.delete(PENDING_SELECTION_HIGHLIGHT_NAME);
+  if (!range || range.collapsed) {
+    try {
+      cssAny.highlights.delete(PENDING_SELECTION_HIGHLIGHT_NAME);
+    } catch {
+      // Ignore non-standard highlight registry errors
+    }
     return;
   }
   const HighlightCtor = (
@@ -120,14 +129,22 @@ export function applyPendingSelectionHighlight(range: Range | null | undefined):
   try {
     cssAny.highlights.set(PENDING_SELECTION_HIGHLIGHT_NAME, new HighlightCtor(range));
   } catch {
-    cssAny.highlights.delete(PENDING_SELECTION_HIGHLIGHT_NAME);
+    try {
+      cssAny.highlights.delete(PENDING_SELECTION_HIGHLIGHT_NAME);
+    } catch {
+      // Ignore cleanup errors
+    }
   }
 }
 
 export function clearPendingSelectionHighlight(): void {
   if (!supportsCssCustomHighlights()) return;
   const cssAny = CSS as unknown as { highlights: Map<string, unknown> };
-  cssAny.highlights.delete(PENDING_SELECTION_HIGHLIGHT_NAME);
+  try {
+    cssAny.highlights.delete(PENDING_SELECTION_HIGHLIGHT_NAME);
+  } catch {
+    // Ignore non-standard highlight registry errors
+  }
 }
 
 export function scrollToResolvedAnnotation(range: Range | null): void {

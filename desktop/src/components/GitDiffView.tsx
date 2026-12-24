@@ -74,6 +74,11 @@ export const GitDiffView: React.FC<GitDiffViewProps> = ({
   }, [files, selectedFilePath]);
 
   const activeFile = files.find((f) => f.path === selectedFilePath) ?? files[0];
+
+  useEffect(() => {
+    setPendingSelection(null);
+  }, [serverId, sessionName, activeFile?.path]);
+
   const draft = drafts[makeDraftKey(serverId, sessionName)];
   const diffItems = useMemo(
     () =>
