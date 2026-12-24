@@ -541,7 +541,7 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
     });
   });
 
-  it('creates a natural-language reminder in RightInspector with live preview and disables submit when unparseable', async () => {
+  it('creates a natural-language reminder in RightInspector with live preview and gracefully falls back to AI parse when local regex cannot match', async () => {
     render(<App />);
     await waitFor(() => {
       expect(screen.getByRole('region', { name: '定时任务' })).toBeInTheDocument();
@@ -551,12 +551,17 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
     const nlInput = screen.getByLabelText('自然语言提醒');
     const submitBtn = screen.getByRole('button', { name: '创建提醒' });
 
-    // Invalid input -> shows clear reason/examples and disables submit
+    // Input not matched locally -> enters non-blocking AI fallback pending state, then shows error after AI parse fails
     fireEvent.change(nlInput, { target: { value: '记得买咖啡' } });
-    expect(screen.getByTestId('reminder-parse-error')).toHaveTextContent(/未能识别触发时间/);
+    expect(screen.getByTestId('reminder-parse-pending')).toBeInTheDocument();
+    expect(submitBtn).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: '智能解析' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('reminder-parse-error')).toHaveTextContent(/未能识别触发时间/);
+    });
     expect(submitBtn).toBeDisabled();
 
-    // Valid natural-language input -> shows live parse preview and enables submit
+    // Valid natural-language input -> shows live parse preview immediately (Tier 1) and enables submit
     fireEvent.change(nlInput, {
       target: { value: '明早9点半提醒我给支付宝打电话' },
     });

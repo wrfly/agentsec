@@ -15,6 +15,8 @@ import type {
   MemoryListResponse,
   MemoryQueryParams,
   ModelsCatalogResponse,
+  ParseReminderRequest,
+  ParseReminderResponse,
   ReminderItem,
   ReviewDraft,
   ReviewSubmitPayload,
@@ -113,6 +115,10 @@ export interface DaemonClient {
   createReminder(
     req: CreateReminderRequest,
   ): Promise<{ ok: boolean; id?: string; reminder?: ReminderItem }>;
+  parseReminder?(
+    req: ParseReminderRequest,
+    opts?: { signal?: AbortSignal },
+  ): Promise<ParseReminderResponse>;
   cancelReminder(rid: string): Promise<{ ok: boolean; id?: string }>;
   getReviewDraft(target: string): Promise<ReviewDraft | null>;
   saveReviewDraft(target: string, draft: ReviewDraft): Promise<{ ok: boolean }>;
@@ -308,6 +314,7 @@ export class HttpDaemonClient implements DaemonClient {
     method: 'GET' | 'POST' | 'PUT' | 'DELETE',
     path: string,
     body?: unknown,
+    opts?: { signal?: AbortSignal },
   ): Promise<T> {
     const headers: Record<string, string> = {};
     if (this.token) {
@@ -320,6 +327,7 @@ export class HttpDaemonClient implements DaemonClient {
       method,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: opts?.signal,
     });
     if (!resp.ok) {
       const text = await resp.text().catch(() => resp.statusText);
@@ -480,6 +488,18 @@ export class HttpDaemonClient implements DaemonClient {
       'POST',
       '/api/reminders',
       req,
+    );
+  }
+
+  async parseReminder(
+    req: ParseReminderRequest,
+    opts?: { signal?: AbortSignal },
+  ): Promise<ParseReminderResponse> {
+    return this.request<ParseReminderResponse>(
+      'POST',
+      '/api/reminders/parse',
+      req,
+      opts,
     );
   }
 
