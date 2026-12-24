@@ -191,18 +191,40 @@ DIALOG_FOOTER_RE = re.compile(
     r"|trust this (?:folder|workspace|directory|project)|Do you trust|Do you want to"
     r"|Press enter to continue|Press enter to confirm|Tab to amend"
     r"|(?:Use\s+)?(?:↑/↓|↑|↓|arrows?)\s*(?:to\s+)?navigate"
-    r"|\bNavigate\b.*\b(?:Confirm|Select)\b"
-    r"|\b(?:Confirm|Select)\b.*\bNavigate\b",
+    r"|\bNavigate\b.*\b(?:Confirm|Select|Submit(?:\s+All)?|Write-in|Toggle|Skip)\b"
+    r"|\b(?:Confirm|Select|Submit(?:\s+All)?|Write-in)\b.*\bNavigate\b"
+    r"|\benter\s+Submit(?:\s+All)?\s*·\s*esc\s+Back\b"
+    r"|\bspace\s+(?:to\s+)?Toggle\b",
     re.I,
 )
 DIALOG_STRONG_FOOTER_RE = re.compile(
     r"Enter to confirm|Enter to select|Esc to exit"
     r"|trust this (?:folder|workspace|directory|project)|Do you trust|Do you want to"
     r"|Press enter to continue|Press enter to confirm|Tab to amend"
-    r"|\bNavigate\b.*\b(?:Confirm|Select)\b"
-    r"|\b(?:Confirm|Select)\b.*\bNavigate\b",
+    r"|\bNavigate\b.*\b(?:Confirm|Select|Submit(?:\s+All)?|Write-in|Toggle|Skip)\b"
+    r"|\b(?:Confirm|Select|Submit(?:\s+All)?|Write-in)\b.*\bNavigate\b"
+    r"|\benter\s+Submit(?:\s+All)?\s*·\s*esc\s+Back\b"
+    r"|\bspace\s+(?:to\s+)?Toggle\b",
     re.I,
 )
+_ASK_QUESTION_FOOTER_RE = re.compile(
+    r"(?:(?:↑/↓|↑|↓)\s*Navigate\b.*(?:\benter\s+(?:Select|Submit(?:\s+All)?|Write-in)\b|\bspace\s+Toggle\b|\besc\s+Skip\b)"
+    r"|\benter\s+Submit(?:\s+All)?\s*·\s*esc\s+Back\b"
+    r"|\bEnter to select\b.*\b(?:navigate|Esc to cancel)\b"
+    r"|\bSpace to toggle\b.*\bEnter\b)",
+    re.I,
+)
+_ASK_QUESTION_HEADER_RE = re.compile(r"^\s*Question\s+(\d+)\s*/\s*(\d+)\s*:\s*(.+?)\s*$")
+_ASK_QUESTION_SECTION_RE = re.compile(r"^\s*Question\s*$")
+_ASK_QUESTION_WRITE_IN_PROMPT_RE = re.compile(r"^\s*Your answer:\s*(.*)$", re.I)
+_ASK_QUESTION_WRITE_IN_OPT_RE = re.compile(
+    r"^(?:Write-in(?:\.\.\.|…)?|Type something\.?|Other(?:\.\.\.|…)?)\s*$",
+    re.I,
+)
+_ASK_QUESTION_CHECKBOX_RE = re.compile(r"^\[([ xX✓✔])\]\s+(.*)$")
+_ASK_QUESTION_SINGLE_CHECK_RE = re.compile(r"^[✓✔]\s+(.*)$")
+_ASK_QUESTION_RECOMMENDED_RE = re.compile(r"(?:\(\s*Recommended\s*\)|（\s*推荐\s*）|\(\s*推荐\s*\))", re.I)
+_CJK_CHAR_RE = re.compile(r"[\u3400-\u9fff\uf900-\ufaff\u3000-\u303f\uff00-\uffef]")
 TRUST_DIALOG_RE = re.compile(
     r"^\s*Accessing workspace:(?:\s+\S.*)?$"
     r"|Do you trust|Trust this (?:folder|workspace|directory|project)|Hooks need review",
@@ -443,13 +465,12 @@ def _prompt_box(lines: Sequence[str]) -> Optional[tuple[int, list[str], str]]:
     top_i, bot_i = rule_idxs[-2], rule_idxs[-1]
     box_lines = list(lines[top_i + 1:bot_i])
     # agy 1.5.x renders a background-task strip in its own rule-framed row below the input box.
-    if (
-        len(rule_idxs) >= 3
-        and box_lines
-        and all(PROMPT_BG_TASK_RE.match(l) for l in box_lines)
-    ):
-        top_i, bot_i = rule_idxs[-3], rule_idxs[-2]
-        box_lines = list(lines[top_i + 1:bot_i])
+    if box_lines and all(PROMPT_BG_TASK_RE.match(l) for l in box_lines):
+        if len(rule_idxs) >= 3:
+            top_i, bot_i = rule_idxs[-3], rule_idxs[-2]
+            box_lines = list(lines[top_i + 1:bot_i])
+        else:
+            return None
     if not box_lines:
         return None
     return top_i, box_lines, footer
@@ -731,8 +752,24 @@ def _is_dialog_statusline_line1(line: str, *, has_line2: bool = False, prev_line
     return False
 
 
+def _bg_task_strip_len(lines: Sequence[str]) -> int:
+    """Return the trailing line count (rule + 1..6 bg-task lines + rule) when `lines` ends
+    with an agy rule-framed background-task strip, else 0."""
+    if len(lines) < 3 or not PROMPT_RULE_RE.match(lines[-1]):
+        return 0
+    k = len(lines) - 2
+    bg_count = 0
+    while k >= 0 and bg_count < 6 and PROMPT_BG_TASK_RE.match(lines[k]):
+        bg_count += 1
+        k -= 1
+    if bg_count > 0 and k >= 0 and PROMPT_RULE_RE.match(lines[k]):
+        return len(lines) - k
+    return 0
+
+
 def _strip_dialog_statusline(lines: Sequence[str]) -> list[str]:
-    """Peel at most 2 trailing `agentsec-agy-statusline` lines below a modal dialog."""
+    """Peel trailing `agentsec-agy-statusline`, agy turn-in-progress footer (`esc to cancel ...`),
+    and optional rule-framed background task strip sitting below a modal dialog."""
     out = list(lines)
     if not out:
         return out
@@ -744,14 +781,290 @@ def _strip_dialog_statusline(lines: Sequence[str]) -> list[str]:
         prev = out[-2] if len(out) >= 2 else ""
         if _is_dialog_statusline_line1(out[-1], has_line2=has_line2, prev_line=prev):
             out.pop()
+    # agy 1.6.x renders `esc to cancel   Gemini Neon · high · ⚑ 1 needs you · alt+[ agents`
+    # directly beneath modal dialogs (including `ask_question`) while the tool call is blocked.
+    # Peel it ONLY when a strong dialog footer sits immediately above it (optionally separated
+    # by a rule-framed background-task strip) so normal thinking screens are never misclassified.
+    if (
+        len(out) >= 2
+        and PROMPT_BUSY_FOOTER_RE.search(out[-1])
+        and not DIALOG_STRONG_FOOTER_RE.search(out[-1])
+    ):
+        above_busy = out[:-1]
+        bg_len = _bg_task_strip_len(above_busy)
+        anchor_region = above_busy[:-bg_len] if bg_len else above_busy
+        if any(
+            DIALOG_STRONG_FOOTER_RE.search(l) or _ASK_QUESTION_FOOTER_RE.search(l)
+            for l in anchor_region[-2:]
+        ):
+            out.pop()
+    # agy 1.5.x can also render a rule-framed background-task strip (`● [HH:MM:SS] ... running`)
+    # beneath a dialog box; peel it only when a strong dialog footer sits directly above.
+    bg_len = _bg_task_strip_len(out)
+    if bg_len and len(out) > bg_len:
+        anchor_region = out[:-bg_len]
+        if any(
+            DIALOG_STRONG_FOOTER_RE.search(l) or _ASK_QUESTION_FOOTER_RE.search(l)
+            for l in anchor_region[-2:]
+        ):
+            out = out[:-bg_len]
     return out
+
+
+def _join_wrapped_lines(parts: Sequence[str]) -> str:
+    """Join terminal-wrapped text segments cleanly for CJK, English, and mixed strings."""
+    out = ""
+    for raw in parts:
+        seg = raw.strip()
+        if not seg:
+            continue
+        if not out:
+            out = seg
+            continue
+        if _CJK_CHAR_RE.match(out[-1]) and _CJK_CHAR_RE.match(seg[0]):
+            out += seg
+        else:
+            out += " " + seg
+    return out
+
+
+def _cursor_relative_keys(target_idx: int, selected_idx: int) -> str:
+    """Compute tmux key sequence using cursor-relative `Up`/`Down` + `Enter`."""
+    delta = target_idx - selected_idx
+    if delta == 0:
+        return "Enter"
+    if delta < 0:
+        return " ".join(["Up"] * (-delta) + ["Enter"])
+    return " ".join(["Down"] * delta + ["Enter"])
+
+
+def _parse_ask_question_dialog(work_lines: Sequence[str]) -> Optional[dict[str, Any]]:
+    """Parse an active `agy` `ask_question` or Claude Code `AskUserQuestion` selection dialog.
+
+    Supports:
+    - `Question` section header + rule + `Question X/Y: <question>` (including wrapped titles)
+    - Multi-line wrapped numbered options (e.g. `> 1. (Recommended) ...\ncontinuation...`)
+    - Single-select (`> 1. ...`, `✓` prior choice) & multi-select checkboxes (`[ ]` / `[x]`)
+    - `Write-in...` / `Type something.` custom input option and active `Your answer:` input mode
+    - Cursor-relative `Up`/`Down` + `Enter` key sequences
+    """
+    if not work_lines:
+        return None
+
+    tail2 = work_lines[-2:]
+    footer_idx_in_work: Optional[int] = None
+    for off in range(len(tail2) - 1, -1, -1):
+        cand_idx = len(work_lines) - len(tail2) + off
+        if _ASK_QUESTION_FOOTER_RE.search(work_lines[cand_idx]):
+            footer_idx_in_work = cand_idx
+            break
+    if footer_idx_in_work is None:
+        return None
+
+    # Gather up to 40 lines ending at the dialog footer so long multi-line wrapped options fit.
+    start_bound = max(0, footer_idx_in_work - 39)
+    region = list(work_lines[start_bound:footer_idx_in_work])
+    footer_text = work_lines[footer_idx_in_work].strip()
+
+    # Check for active Write-in input prompt (`Your answer: ...`) between options and footer.
+    write_in_active = False
+    write_in_draft = ""
+    body_end = len(region)
+    for idx in range(len(region) - 1, max(-1, len(region) - 6), -1):
+        wm = _ASK_QUESTION_WRITE_IN_PROMPT_RE.match(region[idx])
+        if wm:
+            write_in_active = True
+            draft_parts = [wm.group(1).strip()]
+            for cont in region[idx + 1:]:
+                cs = cont.strip()
+                if cs and not PEEK_NOISE_RE.match(cs) and not _BOX_BORDER_RE.match(cs):
+                    draft_parts.append(cs)
+            write_in_draft = _join_wrapped_lines(draft_parts)
+            body_end = idx
+            break
+    body = region[:body_end]
+    while body and PEEK_NOISE_RE.match(body[-1].strip()):
+        body.pop()
+
+    # Locate the active `Question X/Y: ...` header (preferred anchor for agy `ask_question`).
+    q_header_idx: Optional[int] = None
+    q_num: Optional[int] = None
+    q_total: Optional[int] = None
+    q_first_line = ""
+    for idx in range(len(body) - 1, -1, -1):
+        qm = _ASK_QUESTION_HEADER_RE.match(body[idx])
+        if qm:
+            q_header_idx = idx
+            q_num = int(qm.group(1))
+            q_total = int(qm.group(2))
+            q_first_line = qm.group(3).strip()
+            break
+
+    # Slice the active question block starting from `Question X/Y:` (or from the last rule/header).
+    if q_header_idx is not None:
+        block = body[q_header_idx:]
+    else:
+        # Claude Code `AskUserQuestion` fallback: anchor after the most recent rule/blank separator
+        # within the last ~20 lines.
+        cut = max(0, len(body) - 20)
+        for idx in range(len(body) - 1, cut - 1, -1):
+            if PROMPT_RULE_RE.match(body[idx]) or _BOX_BORDER_RE.match(body[idx]):
+                cut = idx + 1
+                break
+        block = body[cut:]
+
+    # Parse numbered options and attach any wrapped continuation lines to the preceding option.
+    raw_opts: list[dict[str, Any]] = []
+    first_opt_idx: Optional[int] = None
+    for idx, line in enumerate(block):
+        if q_header_idx is not None and idx == 0:
+            continue
+        m = _NUMBERED_OPT_RE.match(line)
+        if m:
+            if first_opt_idx is None:
+                first_opt_idx = idx
+            raw_opts.append({
+                "selected": bool(m.group(1)),
+                "num": int(m.group(2)),
+                "lines": [m.group(3).strip()],
+                "indented_lines": [],
+            })
+        elif first_opt_idx is not None and raw_opts:
+            stripped = line.strip()
+            if (
+                not stripped
+                or PEEK_NOISE_RE.match(stripped)
+                or _BOX_BORDER_RE.match(stripped)
+                or _ASK_QUESTION_SECTION_RE.match(line)
+            ):
+                continue
+            # Claude Code option descriptions are deeply indented under the option; agy wrapped
+            # continuations start flush-left or lightly indented.
+            leading_spaces = len(line) - len(line.lstrip(" "))
+            if q_header_idx is None and leading_spaces >= 4:
+                raw_opts[-1]["indented_lines"].append(stripped)
+            else:
+                raw_opts[-1]["lines"].append(stripped)
+
+    if not raw_opts:
+        return None
+
+    # Require strong ask_question evidence when `Question X/Y:` was absent (e.g. Claude AskUserQuestion)
+    # so generic numbered lists never misclassify.
+    has_write_in_opt = any(
+        _ASK_QUESTION_WRITE_IN_OPT_RE.match(_join_wrapped_lines(o["lines"]))
+        for o in raw_opts
+    )
+    has_checkbox_opt = any(
+        _ASK_QUESTION_CHECKBOX_RE.match(_join_wrapped_lines(o["lines"]))
+        for o in raw_opts
+    )
+    # Never hijack explicit trust / permission prompts on generic Claude menus (where `Question X/Y:`
+    # is absent), while allowing `agy` `Question X/Y:` / checkbox / Write-in dialogs whose question
+    # text happens to contain phrases like "Do you want to..." or "Approve".
+    if q_header_idx is None and not write_in_active and not has_checkbox_opt and not has_write_in_opt:
+        joined_block = "\n".join(block[-16:])
+        if TRUST_DIALOG_RE.search(joined_block) or PERMISSION_DIALOG_RE.search(joined_block):
+            return None
+    if q_header_idx is None and not (
+        has_write_in_opt
+        or has_checkbox_opt
+        or write_in_active
+        or re.search(r"\bspace\s+(?:to\s+)?Toggle\b|\besc\s+Skip\b|\bEnter to select\b", footer_text, re.I)
+    ):
+        return None
+
+    # Build question title (including any wrapped lines between `Question X/Y:` and option 1).
+    if q_header_idx is not None:
+        title_parts = [q_first_line]
+        for line in block[1:first_opt_idx]:
+            s = line.strip()
+            if s and not PEEK_NOISE_RE.match(s) and not _BOX_BORDER_RE.match(s):
+                title_parts.append(s)
+        title = _join_wrapped_lines(title_parts)
+    else:
+        hdr_lines = [
+            l.strip() for l in block[:first_opt_idx]
+            if l.strip()
+            and not PEEK_NOISE_RE.match(l.strip())
+            and not _BOX_BORDER_RE.match(l)
+            and not _ASK_QUESTION_SECTION_RE.match(l)
+        ]
+        # Drop leading `? ` echo if present and pick question lines
+        q_lines = [l for l in hdr_lines if not l.startswith("? ")] or hdr_lines
+        title = _join_wrapped_lines(q_lines[-3:]) if q_lines else "Question"
+
+    # Determine active cursor index (default 0 if terminal omitted cursor glyph).
+    selected_index = next((i for i, o in enumerate(raw_opts) if o["selected"]), 0)
+    is_multi_select = has_checkbox_opt or bool(re.search(r"\bspace\s+(?:to\s+)?Toggle\b", footer_text, re.I))
+
+    options: list[dict[str, Any]] = []
+    write_in_index: Optional[int] = None
+    for idx, o in enumerate(raw_opts):
+        label = _join_wrapped_lines(o["lines"])
+        description = _join_wrapped_lines(o["indented_lines"]) if o["indented_lines"] else ""
+        checked = False
+        cb_m = _ASK_QUESTION_CHECKBOX_RE.match(label)
+        if cb_m:
+            is_multi_select = True
+            checked = cb_m.group(1).strip() != ""
+            label = cb_m.group(2).strip()
+        else:
+            sc_m = _ASK_QUESTION_SINGLE_CHECK_RE.match(label)
+            if sc_m:
+                checked = True
+                label = sc_m.group(1).strip()
+
+        is_write_in = bool(_ASK_QUESTION_WRITE_IN_OPT_RE.match(label))
+        if is_write_in and write_in_index is None:
+            write_in_index = idx
+        recommended = (not is_write_in) and bool(_ASK_QUESTION_RECOMMENDED_RE.search(label))
+        opt_entry: dict[str, Any] = {
+            "label": label,
+            "keys": _cursor_relative_keys(idx, selected_index),
+            "index": idx,
+            "selected": idx == selected_index,
+            "checked": checked,
+            "recommended": recommended,
+            "is_write_in": is_write_in,
+        }
+        if description:
+            opt_entry["description"] = description
+        options.append(opt_entry)
+
+    can_skip = bool(re.search(r"\besc\s+(?:Skip|Cancel)\b", footer_text, re.I)) or write_in_active
+    can_back = bool(re.search(r"←\s*Back|\besc\s+Back\b", footer_text, re.I))
+    can_next = bool(re.search(r"→\s*Next\b", footer_text, re.I))
+    can_review = bool(re.search(r"\bctrl\+r\s+Review\b", footer_text, re.I))
+
+    result: dict[str, Any] = {
+        "kind": "question",
+        "title": title,
+        "command_or_detail": "",
+        "options": options,
+        "selected_index": selected_index,
+        "is_multi_select": is_multi_select,
+        "has_write_in": write_in_index is not None or write_in_active,
+        "write_in_index": write_in_index,
+        "write_in_active": write_in_active,
+        "write_in_draft": write_in_draft,
+        "can_skip": can_skip,
+        "can_back": can_back,
+        "can_next": can_next,
+        "can_review": can_review,
+    }
+    if q_num is not None:
+        result["question_index"] = q_num
+    if q_total is not None:
+        result["question_total"] = q_total
+    return result
 
 
 def _detect_prompt_dialog(
     plain_lines: Sequence[str],
     box: Optional[tuple[int, list[str], str]],
 ) -> Optional[dict[str, Any]]:
-    """Detect and parse a bottom modal permission / trust / choice dialog, or return None."""
+    """Detect and parse a bottom modal permission / trust / choice / ask_question dialog, or return None."""
     if not plain_lines:
         return None
 
@@ -778,7 +1091,11 @@ def _detect_prompt_dialog(
     # quoted dialog text in scrollback above an idle or busy prompt box must NOT trigger.
     if box is not None:
         top_i, box_lines, footer = box
-        is_input_box = bool(box_lines and box_lines[0].lstrip().startswith((">", "❯")))
+        is_input_box = bool(
+            box_lines
+            and box_lines[0].lstrip().startswith((">", "❯"))
+            and not _NUMBERED_OPT_RE.match(box_lines[0])
+        )
         if is_input_box:
             if not DIALOG_FOOTER_RE.search(footer):
                 return None
@@ -789,15 +1106,17 @@ def _detect_prompt_dialog(
             ):
                 return None
         else:
-            if _busy_above(plain_lines, top_i):
-                return None
             footer_non_empty = [l for l in footer.splitlines() if l.strip()]
             clean_box_tail = _strip_dialog_statusline(list(box_lines) + footer_non_empty)[len(box_lines):]
+            candidate_lines = _strip_dialog_statusline(list(box_lines) + clean_box_tail)
+            has_ask_q = bool(candidate_lines and _ASK_QUESTION_FOOTER_RE.search(candidate_lines[-1]))
+            if not has_ask_q and _busy_above(plain_lines, top_i):
+                return None
             if clean_box_tail and not any(DIALOG_FOOTER_RE.search(l) for l in clean_box_tail):
                 return None
             if not any(DIALOG_FOOTER_RE.search(l) or TRUST_DIALOG_RE.search(l) for l in (*box_lines, *clean_box_tail)):
                 return None
-            work_lines = list(box_lines) + clean_box_tail
+            work_lines = candidate_lines
     elif work_lines[-1].startswith(">") and _interrupted_above(work_lines[:-1]):
         return None
     elif (
@@ -811,6 +1130,11 @@ def _detect_prompt_dialog(
         # Trust text without a dialog footer: reject if sitting above a Codex/Cursor idle prompt
         if any(l.lstrip().startswith(("›", "→")) for l in tail4):
             return None
+
+    # Dedicated high-fidelity parser for `agy` `ask_question` & Claude `AskUserQuestion` dialogs.
+    ask_dialog = _parse_ask_question_dialog(work_lines)
+    if ask_dialog is not None:
+        return ask_dialog
 
     # Isolate dialog block lines (walk upward from bottom over up to 16 lines until a rule/blank gap).
     window = list(work_lines[-16:])

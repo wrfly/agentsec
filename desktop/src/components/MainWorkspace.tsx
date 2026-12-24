@@ -12,6 +12,7 @@ import { getDesktopBridge } from '../api/bridge';
 import { useI18n } from '../i18n';
 import {
   formatShortServerName,
+  getSessionPromptDialog,
   sessionCacheKey,
   useWorkbenchStore,
   type ViewTab,
@@ -24,6 +25,7 @@ import {
   getCacheHitSeverity,
   getContextSeverity,
 } from '../utils/metrics';
+import { AskQuestionDialog } from './AskQuestionDialog';
 import { AttentionTriageBar } from './AttentionTriageBar';
 import { BootstrapStatusOverlay } from './BootstrapStatusOverlay';
 import { ComposerBar, formatCompactModelChip } from './ComposerBar';
@@ -62,6 +64,7 @@ export const MainWorkspace: React.FC = () => {
     toggleLeftSidebar,
     toggleRightInspector,
     sendTuiAction,
+    answerDialog,
   } = useWorkbenchStore();
 
   const cacheKey = sessionCacheKey(selectedServerId, activeSessionName);
@@ -72,6 +75,9 @@ export const MainWorkspace: React.FC = () => {
     (s) => s.name === activeSessionName,
   );
   const tui = turnsResp?.tui_state;
+  const activeDialog = sessionMeta
+    ? getSessionPromptDialog(sessionMeta, turnsResp)
+    : (tui?.prompt_dialog ?? null);
 
   const serverSessions = serverEntry?.state?.sessions ?? [];
   const isDrilledIn = navStack.length > 1;
@@ -352,10 +358,18 @@ export const MainWorkspace: React.FC = () => {
             />
           )}
 
-          {tui?.prompt_dialog && (
+          {activeDialog && activeDialog.kind === 'question' && (
+            <AskQuestionDialog
+              sessionName={activeSessionName}
+              dialog={activeDialog}
+              onAnswer={(payload) => answerDialog(payload).catch(() => {})}
+            />
+          )}
+
+          {activeDialog && activeDialog.kind !== 'question' && (
             <PermissionBanner
-              dialog={tui.prompt_dialog}
-              onAction={(keys) => void sendTuiAction(keys).catch(() => {})}
+              dialog={activeDialog}
+              onAction={(keys) => sendTuiAction(keys).catch(() => {})}
             />
           )}
 

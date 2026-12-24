@@ -1,11 +1,11 @@
-import React from 'react';
-import { ShieldAlert } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Loader2, ShieldAlert } from 'lucide-react';
 import { useI18n } from '../i18n';
 import type { TuiPromptDialog } from '../types/protocol';
 
 interface PermissionBannerProps {
   dialog: TuiPromptDialog;
-  onAction: (keys: string[]) => void;
+  onAction: (keys: string[]) => void | Promise<void>;
 }
 
 export const PermissionBanner: React.FC<PermissionBannerProps> = ({
@@ -13,6 +13,24 @@ export const PermissionBanner: React.FC<PermissionBannerProps> = ({
   onAction,
 }) => {
   const { t } = useI18n();
+  const [submittingIdx, setSubmittingIdx] = useState<number | null>(null);
+
+  useEffect(() => {
+    setSubmittingIdx(null);
+  }, [dialog.title, dialog.command_or_detail]);
+
+  const handleClick = async (idx: number, keys: string[]) => {
+    if (submittingIdx !== null) return;
+    setSubmittingIdx(idx);
+    try {
+      await onAction(keys);
+    } catch {
+      // handled by caller
+    } finally {
+      setSubmittingIdx(null);
+    }
+  };
+
   return (
     <div className="permission-banner" role="alert" aria-label={t('permission.bannerAria')}>
       <div className="permission-top">
@@ -37,11 +55,15 @@ export const PermissionBanner: React.FC<PermissionBannerProps> = ({
                 : 'btn btn-sm';
           return (
             <button
-              key={opt.label}
+              key={`${idx}-${opt.label}`}
               type="button"
               className={btnClass}
-              onClick={() => onAction(opt.keys)}
+              disabled={submittingIdx !== null}
+              onClick={() => void handleClick(idx, opt.keys)}
             >
+              {submittingIdx === idx && (
+                <Loader2 size={12} className="spin" aria-hidden="true" />
+              )}
               {opt.label}
             </button>
           );

@@ -192,6 +192,23 @@
 
   "permission.bannerAria": "Баннер подтверждения прав",
 
+  "askDialog.ariaLabel": "Интерактивное окно выбора",
+  "askDialog.badge": "Вопрос",
+  "askDialog.progressAria": "Вопрос {current} из {total}",
+  "askDialog.multiSelectHint": "Несколько вариантов",
+  "askDialog.submitting": "Отправка...",
+  "askDialog.back": "Назад",
+  "askDialog.skip": "Пропустить (Esc)",
+  "askDialog.skipAria": "Пропустить или отменить выбор",
+  "askDialog.recommended": "Рекомендуется",
+  "askDialog.writeInPlaceholder": "Свой ответ (Write-in...)",
+  "askDialog.writeInAria": "Поле своего ответа",
+  "askDialog.writeInSubmit": "Отправить",
+  "askDialog.writeInSubmitAria": "Отправить свой ответ",
+  "askDialog.selectedCount": "Выбрано: {count}",
+  "askDialog.submitAll": "Подтвердить",
+  "askDialog.submitNext": "Далее",
+
   "stream.emptyBeforeKbd": "Структурированной переписки пока нет. Напишите ниже или нажмите",
   "stream.emptyAfterKbd": "чтобы открыть встроенный терминал.",
   "stream.authorSystem": "Система",
@@ -752,6 +769,7 @@
   "toast.copiedAttachCmd": "Команда скопирована: {cmd}",
   "toast.noServerConnected": "Нет активного подключения к серверу",
   "notify.approvalTitle": "Требуется одобрение: {session}",
+  "notify.questionTitle": "Ожидается выбор: {session}",
 
   "bootstrap.ariaLabel": "Статус автозапуска локальных сервисов",
   "bootstrap.title": "Подготовка локальной среды",

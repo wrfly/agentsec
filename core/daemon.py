@@ -87,6 +87,7 @@ from core.transcript_streamer import (
     TranscriptStreamer,
     _resolve_allowed_roots,
     _sha256_file,
+    _unwrap_agy_arg,
     format_agy_model_display,
     validate_safe_file_path,
 )
@@ -623,6 +624,240 @@ def _map_worker_status(meta: Mapping[str, Any], *, alive: bool, has_dialog: bool
     return "running" if alive else "idle"
 
 
+_RECOMMENDED_LABEL_RE = re.compile(r"(?:\(\s*Recommended\s*\)|（\s*推荐\s*）|\(\s*推荐\s*\))", re.I)
+
+
+def _read_pending_ask_questions_from_transcript(src: str, path: Path) -> Optional[list[dict[str, Any]]]:
+    """Read tail of an `agy` or `claude` transcript to extract an unanswered `ask_question` /
+    `AskUserQuestion` tool call's full unwrapped questions & options, or return None."""
+    if src not in ("agy", "claude"):
+        return None
+    try:
+        size = path.stat().st_size
+        if size <= 0:
+            return None
+        read_bytes = min(size, 96 * 1024)
+        with path.open("rb") as fh:
+            if size > read_bytes:
+                fh.seek(size - read_bytes)
+            raw_chunk = fh.read()
+    except OSError:
+        return None
+
+    lines = raw_chunk.decode("utf-8", errors="replace").splitlines()
+    if size > 96 * 1024 and lines:
+        lines = lines[1:]  # drop partial leading line
+
+    entries: list[dict[str, Any]] = []
+    for ln in lines:
+        ln_s = ln.strip()
+        if not ln_s or not ln_s.startswith("{"):
+            continue
+        with contextlib.suppress(json.JSONDecodeError, ValueError):
+            obj = json.loads(ln_s)
+            if isinstance(obj, dict):
+                entries.append(obj)
+
+    if not entries:
+        return None
+
+    if src == "agy":
+        # Scan backward: only the immediately pending PLANNER_RESPONSE at the tail can be active;
+        # any subsequent USER_INPUT / GENERIC / tool-result entry means prior tool calls completed.
+        for entry in reversed(entries):
+            etype = str(entry.get("type") or "").upper()
+            if etype != "PLANNER_RESPONSE":
+                return None
+            raw_tcs = entry.get("tool_calls") or []
+            for tc in reversed(raw_tcs):
+                if not isinstance(tc, dict) or str(tc.get("name") or "") != "ask_question":
+                    continue
+                targs = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                raw_qs = _unwrap_agy_arg(targs.get("questions"))
+                if isinstance(raw_qs, str):
+                    with contextlib.suppress(json.JSONDecodeError, ValueError):
+                        raw_qs = json.loads(raw_qs)
+                if not isinstance(raw_qs, list) or not raw_qs:
+                    return None
+                out_qs: list[dict[str, Any]] = []
+                for q in raw_qs:
+                    if not isinstance(q, dict):
+                        continue
+                    q_text = str(q.get("question") or "").strip()
+                    raw_opts = q.get("options") if isinstance(q.get("options"), list) else []
+                    opts: list[dict[str, str]] = []
+                    for opt in raw_opts:
+                        if isinstance(opt, str) and opt.strip():
+                            opts.append({"label": opt.strip(), "description": ""})
+                        elif isinstance(opt, dict) and str(opt.get("label") or "").strip():
+                            opts.append({
+                                "label": str(opt.get("label") or "").strip(),
+                                "description": str(opt.get("description") or "").strip(),
+                            })
+                    if q_text:
+                        out_qs.append({
+                            "question": q_text,
+                            "options": opts,
+                            "is_multi_select": bool(q.get("is_multi_select") or q.get("multiSelect")),
+                        })
+                return out_qs or None
+            # Most recent PLANNER_RESPONSE had no ask_question
+            return None
+        return None
+
+    if src == "claude":
+        answered_ids: set[str] = set()
+        for entry in reversed(entries):
+            msg = entry.get("message") if isinstance(entry.get("message"), dict) else entry
+            role = str(msg.get("role") or entry.get("type") or "").lower()
+            content = msg.get("content")
+            if role == "user":
+                if isinstance(content, list):
+                    saw_tool_result = False
+                    for blk in content:
+                        if isinstance(blk, dict) and blk.get("type") == "tool_result":
+                            saw_tool_result = True
+                            tid = str(blk.get("tool_use_id") or "").strip()
+                            if tid:
+                                answered_ids.add(tid)
+                    if not saw_tool_result:
+                        return None
+                else:
+                    return None
+            elif role == "assistant":
+                if not isinstance(content, list):
+                    return None
+                for blk in reversed(content):
+                    if not isinstance(blk, dict) or blk.get("type") != "tool_use":
+                        continue
+                    if str(blk.get("name") or "") != "AskUserQuestion":
+                        continue
+                    tid = str(blk.get("id") or "").strip()
+                    if tid and tid in answered_ids:
+                        return None
+                    inp = blk.get("input") if isinstance(blk.get("input"), dict) else {}
+                    raw_qs = inp.get("questions") if isinstance(inp.get("questions"), list) else []
+                    out_qs = []
+                    for q in raw_qs:
+                        if not isinstance(q, dict):
+                            continue
+                        q_text = str(q.get("question") or "").strip()
+                        raw_opts = q.get("options") if isinstance(q.get("options"), list) else []
+                        opts = []
+                        for opt in raw_opts:
+                            if isinstance(opt, str) and opt.strip():
+                                opts.append({"label": opt.strip(), "description": ""})
+                            elif isinstance(opt, dict) and str(opt.get("label") or "").strip():
+                                opts.append({
+                                    "label": str(opt.get("label") or "").strip(),
+                                    "description": str(opt.get("description") or "").strip(),
+                                })
+                        if q_text:
+                            out_qs.append({
+                                "question": q_text,
+                                "options": opts,
+                                "is_multi_select": bool(q.get("multiSelect") or q.get("is_multi_select")),
+                            })
+                    return out_qs or None
+                # Most recent assistant turn had no AskUserQuestion -> do not leak older turns
+                return None
+        return None
+    return None
+
+
+def _titles_match_for_enrichment(
+    norm_screen_title: str,
+    cand_norm: str,
+    dialog: Mapping[str, Any],
+    cand: Mapping[str, Any],
+) -> bool:
+    if not norm_screen_title:
+        return False
+    if len(norm_screen_title) >= 6 and len(cand_norm) >= 6:
+        return (norm_screen_title[:12] in cand_norm) or (cand_norm[:12] in norm_screen_title)
+    if not (norm_screen_title == cand_norm or norm_screen_title in cand_norm or cand_norm in norm_screen_title):
+        return False
+    # For very short titles (<6 chars), require at least one regular option prefix match too.
+    t_opts = cand.get("options") if isinstance(cand.get("options"), list) else []
+    screen_opts = [
+        o for o in (dialog.get("options") or [])
+        if isinstance(o, Mapping) and not o.get("is_write_in")
+    ]
+    if not t_opts or not screen_opts:
+        return norm_screen_title == cand_norm
+    for so in screen_opts:
+        s_norm = re.sub(r"\s+", "", str(so.get("label") or "")).lower()
+        if not s_norm:
+            continue
+        for to in t_opts:
+            t_lbl = str(to.get("label") if isinstance(to, Mapping) else to or "")
+            t_norm = re.sub(r"\s+", "", t_lbl).lower()
+            if t_norm and (s_norm[:8] in t_norm or t_norm[:8] in s_norm):
+                return True
+    return False
+
+
+def _enrich_prompt_dialog_with_questions(
+    dialog: dict[str, Any],
+    questions: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Hydrate unwrapped question & option labels from transcript `ask_question` / `AskUserQuestion`
+    while keeping live terminal screen cursor/checkbox/write-in state authoritative."""
+    if not questions or dialog.get("kind") != "question":
+        return dialog
+
+    q_idx = dialog.get("question_index")
+    screen_title = str(dialog.get("title") or "").strip()
+    norm_screen_title = re.sub(r"\s+", "", screen_title).lower()
+
+    matched_q: Optional[Mapping[str, Any]] = None
+    if isinstance(q_idx, int) and 1 <= q_idx <= len(questions):
+        cand = questions[q_idx - 1]
+        cand_norm = re.sub(r"\s+", "", str(cand.get("question") or "")).lower()
+        if _titles_match_for_enrichment(norm_screen_title, cand_norm, dialog, cand):
+            matched_q = cand
+
+    if matched_q is None and norm_screen_title:
+        for cand in questions:
+            cand_norm = re.sub(r"\s+", "", str(cand.get("question") or "")).lower()
+            if _titles_match_for_enrichment(norm_screen_title, cand_norm, dialog, cand):
+                matched_q = cand
+                break
+
+    if matched_q is None:
+        return dialog
+
+    enriched = dict(dialog)
+    full_q_text = str(matched_q.get("question") or "").strip()
+    if full_q_text:
+        enriched["title"] = full_q_text
+    if "question_total" not in enriched and len(questions) > 0:
+        enriched["question_total"] = len(questions)
+    if matched_q.get("is_multi_select"):
+        enriched["is_multi_select"] = True
+
+    t_opts = matched_q.get("options") if isinstance(matched_q.get("options"), list) else []
+    raw_opts = [dict(o) for o in (dialog.get("options") or []) if isinstance(o, Mapping)]
+    regular_indices = [i for i, o in enumerate(raw_opts) if not o.get("is_write_in")]
+    if t_opts and len(regular_indices) == len(t_opts):
+        for reg_pos, opt_idx in enumerate(regular_indices):
+            to = t_opts[reg_pos]
+            if isinstance(to, Mapping):
+                full_label = str(to.get("label") or "").strip()
+                full_desc = str(to.get("description") or "").strip()
+            else:
+                full_label = str(to or "").strip()
+                full_desc = ""
+            if full_label:
+                raw_opts[opt_idx]["label"] = full_label
+                raw_opts[opt_idx]["recommended"] = bool(_RECOMMENDED_LABEL_RE.search(full_label))
+            if full_desc and not raw_opts[opt_idx].get("description"):
+                raw_opts[opt_idx]["description"] = full_desc
+        enriched["options"] = raw_opts
+
+    return enriched
+
+
 def _normalize_tui_state(raw: Mapping[str, Any]) -> dict[str, Any]:
     """Normalize `TuiStateProjector.project()` output to match Desktop `TuiState` schema."""
     raw_status = str(raw.get("status") or "idle")
@@ -638,8 +873,13 @@ def _normalize_tui_state(raw: Mapping[str, Any]) -> dict[str, Any]:
     dialog = raw.get("prompt_dialog")
     norm_dialog: Optional[dict[str, Any]] = None
     if isinstance(dialog, Mapping):
+        kind = str(dialog.get("kind") or "permission")
         norm_opts: list[dict[str, Any]] = []
         raw_opts = dialog.get("options") or []
+        has_any_recommended = any(
+            isinstance(o, Mapping) and bool(o.get("recommended"))
+            for o in raw_opts
+        )
         for idx, opt in enumerate(raw_opts):
             if not isinstance(opt, Mapping):
                 continue
@@ -651,25 +891,60 @@ def _normalize_tui_state(raw: Mapping[str, Any]) -> dict[str, Any]:
             if not keys_list:
                 keys_list = ["Enter"]
             label = str(opt.get("label") or "")
+            is_recommended = bool(opt.get("recommended"))
+            is_write_in = bool(opt.get("is_write_in"))
             style = opt.get("style")
             if not style:
                 if any(k.lower() in ("escape", "esc") for k in keys_list) or "cancel" in label.lower() or "deny" in label.lower():
                     style = "danger"
+                elif is_recommended:
+                    style = "primary"
+                elif kind == "question":
+                    style = "primary" if (not has_any_recommended and idx == 0 and not is_write_in) else "secondary"
                 elif idx == 0:
                     style = "primary"
                 else:
                     style = "secondary"
-            norm_opts.append({
+            norm_opt: dict[str, Any] = {
                 "label": label,
                 "keys": keys_list,
                 "style": style,
-            })
+            }
+            if "index" in opt and opt.get("index") is not None:
+                norm_opt["index"] = int(opt["index"])
+            if "selected" in opt:
+                norm_opt["selected"] = bool(opt["selected"])
+            if "checked" in opt:
+                norm_opt["checked"] = bool(opt["checked"])
+            if is_recommended:
+                norm_opt["recommended"] = True
+            if is_write_in:
+                norm_opt["is_write_in"] = True
+            if opt.get("description"):
+                norm_opt["description"] = str(opt["description"])
+            norm_opts.append(norm_opt)
         norm_dialog = {
-            "kind": str(dialog.get("kind") or "permission"),
+            "kind": kind,
             "title": str(dialog.get("title") or ""),
             "command_or_detail": str(dialog.get("command_or_detail") or ""),
             "options": norm_opts,
         }
+        for int_key in ("question_index", "question_total", "selected_index", "write_in_index"):
+            if dialog.get(int_key) is not None:
+                norm_dialog[int_key] = int(dialog[int_key])
+        for bool_key in (
+            "is_multi_select",
+            "has_write_in",
+            "write_in_active",
+            "can_skip",
+            "can_back",
+            "can_next",
+            "can_review",
+        ):
+            if bool_key in dialog:
+                norm_dialog[bool_key] = bool(dialog[bool_key])
+        if dialog.get("write_in_draft"):
+            norm_dialog["write_in_draft"] = str(dialog["write_in_draft"])
 
     out: dict[str, Any] = {
         "status": status,
@@ -3554,21 +3829,28 @@ class AgentSecDaemon:
         )
         sec_model = str(sec_snap.get("model") or sec_meta.get("model") or "")
         sec_metrics = self._collect_session_metrics(sec_meta, cfg, model_override=sec_model)
-        sessions.append({
+        sec_tui = self._last_tui_states.get("secretary") or {}
+        sec_dialog = sec_tui.get("prompt_dialog")
+        sec_has_dialog = bool(sec_dialog)
+        sec_entry: dict[str, Any] = {
             "name": "secretary",
             "role": "secretary",
             "engine": str(sec_meta.get("engine") or "claude"),
             "model": sec_model,
-            "status": "running" if sec_busy else "idle",
+            "status": "waiting_permission" if sec_has_dialog else ("running" if sec_busy else "idle"),
             "dir": str(sec_meta.get("dir") or self.home),
             "repo_name": _infer_repo_name(str(sec_meta.get("dir") or self.home)) or "agentsec",
             "children": children_map.get("secretary", []),
             "has_pty": sec_has_pty,
-            "pending_dialog": bool((self._last_tui_states.get("secretary") or {}).get("prompt_dialog")),
+            "pending_dialog": sec_has_dialog,
+            "prompt_dialog": sec_dialog,
             "summary": "Secretary coordinator",
             "ssh_attach_cmd": f"tmux attach -t {tmux_sess}",
             **sec_metrics,
-        })
+        }
+        if sec_has_dialog:
+            sec_entry["needs_user"] = True
+        sessions.append(sec_entry)
 
         # 2. Registry workers (active + shelved)
         seen: set[str] = {"secretary"}
@@ -3580,7 +3862,8 @@ class AgentSecDaemon:
             raw_st = str(meta.get("status") or meta.get("state") or "").lower()
             alive = ps["alive"] if ps else (raw_st not in ("shelved", "closed", "archived", "exited"))
             cached_tui = self._last_tui_states.get(name) or {}
-            has_dialog = bool(cached_tui.get("prompt_dialog"))
+            w_dialog = cached_tui.get("prompt_dialog")
+            has_dialog = bool(w_dialog)
             status = _map_worker_status(meta, alive=alive, has_dialog=has_dialog)
             wdir = str(meta.get("dir") or (ps["cwd"] if ps else ""))
             host = str(meta.get("host") or "")
@@ -3618,6 +3901,7 @@ class AgentSecDaemon:
                     )
                 ),
                 "pending_dialog": has_dialog,
+                "prompt_dialog": w_dialog,
                 "last_activity_at": str(meta.get("last_report_at") or meta.get("shelved_at") or meta.get("started_at") or ""),
                 "summary": str(meta.get("last_summary") or meta.get("shelved_note") or meta.get("task") or "")[:200],
                 "ssh_attach_cmd": attach_cmd,
@@ -3626,7 +3910,7 @@ class AgentSecDaemon:
             raw_state_val = str(meta.get("status") or meta.get("state") or "").strip()
             if raw_state_val:
                 entry["raw_state"] = raw_state_val
-            if bool(meta.get("needs_user")):
+            if bool(meta.get("needs_user")) or has_dialog:
                 entry["needs_user"] = True
             sub_counts = self._last_subtask_counts.get(name)
             if sub_counts and sub_counts[0] > 0:
@@ -3650,19 +3934,23 @@ class AgentSecDaemon:
             if name in seen:
                 continue
             wdir = str(ps.get("cwd") or "")
-            sessions.append({
+            pty_tui = self._last_tui_states.get(name) or {}
+            pty_dialog = pty_tui.get("prompt_dialog")
+            pty_has_dialog = bool(pty_dialog)
+            pty_entry: dict[str, Any] = {
                 "name": name,
                 "role": "worker",
                 "engine": "pty",
                 "model": "",
-                "status": "running" if ps.get("alive") else "exited",
+                "status": "waiting_permission" if pty_has_dialog else ("running" if ps.get("alive") else "exited"),
                 "dir": wdir,
                 "repo_name": _infer_repo_name(wdir),
                 "discuss": False,
                 "delegated_by": "",
                 "children": [],
                 "has_pty": True,
-                "pending_dialog": False,
+                "pending_dialog": pty_has_dialog,
+                "prompt_dialog": pty_dialog,
                 "summary": "",
                 "context_pct": None,
                 "context_tokens": None,
@@ -3670,7 +3958,10 @@ class AgentSecDaemon:
                 "cache_hit_rate": None,
                 "tokens_total": None,
                 "token_breakdown": None,
-            })
+            }
+            if pty_has_dialog:
+                pty_entry["needs_user"] = True
+            sessions.append(pty_entry)
 
         return sessions
 
@@ -4251,8 +4542,7 @@ class AgentSecDaemon:
             if sb_model:
                 self._last_tui_models[safe_name] = sb_model
                 live_model = sb_model
-        raw_tui = self.tui_projector.project(screen, engine=engine)
-        tui_state = _normalize_tui_state(raw_tui)
+        tui_state = self._project_session_tui(safe_name, screen, meta=meta)
         self._last_tui_states[safe_name] = tui_state
 
         # Fallback for engines without open JSONL transcripts (e.g. Cursor) when no turns were loaded
@@ -5307,6 +5597,222 @@ class AgentSecDaemon:
             "action": effective_act,
         }
 
+    def _project_session_tui(
+        self,
+        safe_name: str,
+        screen: str,
+        *,
+        meta: Optional[Mapping[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """Project a session's terminal screen into normalized `tui_state`, enriching active
+        `question` dialogs with unwrapped option labels from the session's transcript tail."""
+        eff_meta = meta if meta is not None else self._session_meta(safe_name)
+        engine = str(eff_meta.get("engine") or eff_meta.get("agent") or "claude").lower()
+        raw_tui = self.tui_projector.project(screen, engine=engine)
+        dlg = raw_tui.get("prompt_dialog")
+        if isinstance(dlg, dict) and dlg.get("kind") == "question":
+            src, tpath = self._resolve_transcript_source(safe_name, eff_meta)
+            if src in ("agy", "claude") and isinstance(tpath, Path):
+                questions = _read_pending_ask_questions_from_transcript(src, tpath)
+                if questions:
+                    raw_tui = dict(raw_tui)
+                    raw_tui["prompt_dialog"] = _enrich_prompt_dialog_with_questions(dlg, questions)
+        return _normalize_tui_state(raw_tui)
+
+    @staticmethod
+    def _validate_write_in_text(raw: Any) -> str:
+        """Strictly validate single-line Write-in text, rejecting CR/LF, C0/C1 controls, DEL,
+        ESC sequences, and Unicode line separators before any key delivery."""
+        if raw is None or not isinstance(raw, str):
+            raise ValueError("write-in text must be a non-empty string")
+        if any(
+            ord(ch) < 0x20
+            or ord(ch) == 0x7F
+            or 0x80 <= ord(ch) <= 0x9F
+            or ch in ("\u2028", "\u2029")
+            for ch in raw
+        ):
+            raise ValueError("write-in text must not contain control characters or newlines")
+        clean_text = raw.strip()
+        if not clean_text:
+            raise ValueError("write-in text must not be empty")
+        if len(clean_text) > 4000:
+            raise ValueError("write-in text exceeds maximum length (4000 chars)")
+        return clean_text
+
+    @staticmethod
+    def _parse_strict_int(raw: Any, field: str) -> int:
+        if isinstance(raw, bool):
+            raise ValueError(f"{field} must be an integer")
+        if isinstance(raw, int):
+            return raw
+        if isinstance(raw, str) and re.fullmatch(r"-?\d+", raw.strip()):
+            return int(raw.strip())
+        raise ValueError(f"{field} must be an integer")
+
+    @staticmethod
+    def _validate_key_names(key_list: Sequence[Any]) -> list[str]:
+        keys = [str(k) for k in key_list if str(k)]
+        if not keys:
+            raise ValueError("keys must be a non-empty list of key names")
+        for k in keys:
+            if (
+                len(k) > 32
+                or any(
+                    ord(ch) < 0x20
+                    or ord(ch) == 0x7F
+                    or 0x80 <= ord(ch) <= 0x9F
+                    or ch.isspace()
+                    for ch in k
+                )
+            ):
+                raise ValueError(f"invalid key name: {k!r}")
+        return keys
+
+    def _send_keys_to_session(
+        self,
+        safe_name: str,
+        meta: Mapping[str, Any],
+        key_list: Sequence[str],
+    ) -> str:
+        """Deliver tmux/PTY key names to `safe_name` and return the transport (`via`)."""
+        keys = self._validate_key_names(key_list)
+
+        if self._bridge_matches_meta(meta):
+            pane_target, _ = self._resolve_tmux_target(safe_name)
+            if pane_target:
+                self.tmux_bridge.send_keys(pane_target, *keys)
+                return "tmux_cc"
+
+        sess = self.pty_host.get_session(safe_name)
+        if sess is not None and sess.is_alive():
+            for k in keys:
+                if len(k) == 1:
+                    sess.write(k)
+                else:
+                    sess.send_key(k)
+            return "pty"
+
+        if shutil.which("tmux"):
+            pane_target, _, eff_sock = self._resolve_cli_tmux_target(safe_name, meta)
+            if pane_target:
+                proc = _tmux_cli_run(eff_sock, "send-keys", "-t", pane_target, "--", *keys, timeout=5.0)
+                if proc.returncode == 0:
+                    return "tmux_cli"
+            else:
+                worker_sock = _validate_sim_socket_name(meta.get("tmux_socket"))
+                if not worker_sock:
+                    cfg = self._read_config()
+                    tmux_sess = str(meta.get("tmux_session") or cfg.get("tmux_session") or "agentsec")
+                    win_id = str(meta.get("window") or "").strip()
+                    pane_id = str(meta.get("pane_id") or "").strip()
+                    if pane_id.startswith("%"):
+                        target = pane_id
+                    elif win_id and meta.get("tmux_session") and ":" not in win_id:
+                        target = f"={tmux_sess}:{win_id}"
+                    else:
+                        target = win_id or f"{tmux_sess}:{safe_name}"
+                    proc = _tmux_cli_run(None, "send-keys", "-t", target, "--", *keys, timeout=5.0)
+                    if proc.returncode == 0:
+                        return "tmux_cli"
+
+        rhost_pair = self._build_remote_host(meta)
+        if rhost_pair is not None:
+            rhost, rwin = rhost_pair
+            for k in keys:
+                rhost.send_key(rwin, k, timeout=5.0)
+            return "ssh_tmux"
+
+        raise KeyError(f"session {safe_name!r} has no active tmux or PTY target")
+
+    def _send_literal_text_to_session(
+        self,
+        safe_name: str,
+        meta: Mapping[str, Any],
+        text: str,
+        *,
+        submit: bool = True,
+    ) -> str:
+        """Type single-line literal text (for interactive Write-in prompts) and optionally submit."""
+        clean_text = self._validate_write_in_text(text)
+
+        if self._bridge_matches_meta(meta):
+            pane_target, _ = self._resolve_tmux_target(safe_name)
+            if pane_target:
+                self.tmux_bridge.send_literal(pane_target, clean_text, submit=submit, submit_delay=0.08)
+                return "tmux_cc"
+
+        sess = self.pty_host.get_session(safe_name)
+        if sess is not None and sess.is_alive():
+            sess.write(clean_text)
+            if submit:
+                time.sleep(0.08)
+                sess.send_key("Enter")
+            return "pty"
+
+        if shutil.which("tmux"):
+            pane_target, _, eff_sock = self._resolve_cli_tmux_target(safe_name, meta)
+            if not pane_target and not _validate_sim_socket_name(meta.get("tmux_socket")):
+                cfg = self._read_config()
+                tmux_sess = str(meta.get("tmux_session") or cfg.get("tmux_session") or "agentsec")
+                win_id = str(meta.get("window") or "").strip()
+                pane_id = str(meta.get("pane_id") or "").strip()
+                if pane_id.startswith("%"):
+                    pane_target = pane_id
+                elif win_id and meta.get("tmux_session") and ":" not in win_id:
+                    pane_target = f"={tmux_sess}:{win_id}"
+                else:
+                    pane_target = win_id or f"{tmux_sess}:{safe_name}"
+            if pane_target:
+                proc = _tmux_cli_run(eff_sock, "send-keys", "-l", "-t", pane_target, "--", clean_text, timeout=5.0)
+                if proc.returncode == 0:
+                    if submit:
+                        time.sleep(0.08)
+                        _tmux_cli_run(eff_sock, "send-keys", "-t", pane_target, "Enter", timeout=5.0)
+                    return "tmux_cli"
+
+        rhost_pair = self._build_remote_host(meta)
+        if rhost_pair is not None:
+            rhost, rwin = rhost_pair
+            rhost.send_input(rwin, clean_text, bracketed_paste=False, submit=submit, submit_delay=0.08)
+            return "ssh_tmux"
+
+        raise KeyError(f"session {safe_name!r} has no active tmux or PTY target")
+
+    def _refresh_tui_after_dialog_action(
+        self,
+        safe_name: str,
+        meta: Mapping[str, Any],
+        prev_dialog: Optional[Mapping[str, Any]],
+        *,
+        max_wait_s: float = 0.45,
+    ) -> dict[str, Any]:
+        """Briefly poll the pane after sending dialog keys so Q1->Q2 transitions or dismissal
+        are reflected immediately in the response & WebSocket broadcasts."""
+        deadline = time.monotonic() + max(0.0, max_wait_s)
+        tui_state: Optional[dict[str, Any]] = None
+        while True:
+            screen = self._capture_session_screen(safe_name)
+            tui_state = self._project_session_tui(safe_name, screen, meta=meta)
+            cur_dialog = tui_state.get("prompt_dialog")
+            if prev_dialog is None or cur_dialog != prev_dialog or time.monotonic() >= deadline:
+                break
+            time.sleep(0.075)
+        assert tui_state is not None
+        prev_cached = self._last_tui_states.get(safe_name)
+        self._last_tui_states[safe_name] = tui_state
+        self.broadcast_event("tui.state", {"session": safe_name, "tui_state": tui_state}, session=safe_name)
+        cur_dialog = tui_state.get("prompt_dialog")
+        if cur_dialog and (not prev_cached or prev_cached.get("prompt_dialog") != cur_dialog):
+            self.broadcast_event(
+                "tui.dialog",
+                {"session": safe_name, "dialog": cur_dialog, "tui_state": tui_state},
+                session=safe_name,
+            )
+        if bool(prev_cached.get("prompt_dialog") if prev_cached else prev_dialog) != bool(cur_dialog):
+            self.broadcast_event("state.updated", {"state": self.state_snapshot()})
+        return tui_state
+
     def send_tui_action(self, name: str, keys: Any) -> dict[str, Any]:
         safe_name = _validate_worker_name(name)
         if isinstance(keys, str):
@@ -5318,61 +5824,227 @@ class AgentSecDaemon:
 
         if not key_list:
             raise ValueError("keys must be a non-empty string or list of key names")
-        for k in key_list:
-            if len(k) > 32 or "\n" in k or "\r" in k or "\x00" in k:
-                raise ValueError(f"invalid key name: {k!r}")
 
         meta = self._session_meta(safe_name)
-        worker_sock = _validate_sim_socket_name(meta.get("tmux_socket"))
-        via = ""
-        if self._bridge_matches_meta(meta):
-            pane_target, _ = self._resolve_tmux_target(safe_name)
-            if pane_target:
-                self.tmux_bridge.send_keys(pane_target, *key_list)
-                via = "tmux_cc"
+        prev_dialog = (self._last_tui_states.get(safe_name) or {}).get("prompt_dialog")
+        via = self._send_keys_to_session(safe_name, meta, key_list)
+        tui_state = self._refresh_tui_after_dialog_action(safe_name, meta, prev_dialog, max_wait_s=0.35)
+        return {
+            "ok": True,
+            "session": safe_name,
+            "keys": key_list,
+            "via": via,
+            "tui_state": tui_state,
+            "prompt_dialog": tui_state.get("prompt_dialog"),
+        }
 
-        if not via:
-            sess = self.pty_host.get_session(safe_name)
-            if sess is not None and sess.is_alive():
-                for k in key_list:
-                    if len(k) == 1:
-                        sess.write(k)
-                    else:
-                        sess.send_key(k)
-                via = "pty"
-
-        if not via and shutil.which("tmux"):
-            if worker_sock:
-                pane_target, _, _ = self._resolve_socket_tmux_target(safe_name, meta)
-                if pane_target:
-                    proc = _tmux_cli_run(worker_sock, "send-keys", "-t", pane_target, "--", *key_list, timeout=5.0)
-                    if proc.returncode == 0:
-                        via = "tmux_cli"
+    def answer_dialog(self, name: str, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Reliably answer an active interactive TUI dialog (`ask_question`, `AskUserQuestion`,
+        permission, or trust) using live cursor-relative navigation, Write-in text entry,
+        multi-select Space toggling, or Esc skip/cancel."""
+        safe_name = _validate_worker_name(name)
+        meta = self._session_meta(safe_name)
+        action = str(body.get("action") or "").strip().lower()
+        if not action:
+            if body.get("write_in_text") or body.get("text"):
+                action = "write_in"
+            elif isinstance(body.get("selected_indices"), list):
+                action = "multi_select"
+            elif body.get("option_index") is not None:
+                action = "select"
+            elif body.get("keys"):
+                action = "keys"
             else:
-                cfg = self._read_config()
-                tmux_sess = str(meta.get("tmux_session") or cfg.get("tmux_session") or "agentsec")
-                win_id = str(meta.get("window") or "").strip()
-                pane_id = str(meta.get("pane_id") or "").strip()
-                if pane_id.startswith("%"):
-                    target = pane_id
-                elif win_id and meta.get("tmux_session") and ":" not in win_id:
-                    target = f"={tmux_sess}:{win_id}"
+                raise ValueError("dialog payload must specify action, option_index, selected_indices, text, or keys")
+
+        live_screen = self._capture_session_screen(safe_name)
+        live_tui = self._project_session_tui(safe_name, live_screen, meta=meta)
+        live_dialog = live_tui.get("prompt_dialog")
+        live_opts = list(live_dialog.get("options") or []) if isinstance(live_dialog, dict) else []
+        cur_sel = int(live_dialog.get("selected_index", 0)) if isinstance(live_dialog, dict) else 0
+        write_in_active = bool(live_dialog.get("write_in_active")) if isinstance(live_dialog, dict) else False
+        sent_keys: list[str] = []
+        via = ""
+
+        def _nav_keys(from_idx: int, to_idx: int) -> list[str]:
+            delta = to_idx - from_idx
+            if delta < 0:
+                return ["Up"] * (-delta)
+            if delta > 0:
+                return ["Down"] * delta
+            return []
+
+        if action == "keys":
+            raw_keys = body.get("keys")
+            raw_list = raw_keys.split() if isinstance(raw_keys, str) else list(raw_keys or [])
+            key_list = self._validate_key_names(raw_list)
+            via = self._send_keys_to_session(safe_name, meta, key_list)
+            sent_keys.extend(key_list)
+        elif action in ("skip", "cancel", "back", "next", "review", "select", "multi_select", "write_in"):
+            if not isinstance(live_dialog, dict):
+                raise ValueError(f"no active dialog on session {safe_name!r}")
+
+            if action in ("skip", "cancel"):
+                if write_in_active:
+                    via = self._send_keys_to_session(safe_name, meta, ["Escape"])
+                    sent_keys.append("Escape")
+                    time.sleep(0.12)
+                    self._send_keys_to_session(safe_name, meta, ["Escape"])
+                    sent_keys.append("Escape")
                 else:
-                    target = win_id or f"{tmux_sess}:{safe_name}"
-                proc = _tmux_cli_run(None, "send-keys", "-t", target, "--", *key_list, timeout=5.0)
-                if proc.returncode == 0:
-                    via = "tmux_cli"
+                    via = self._send_keys_to_session(safe_name, meta, ["Escape"])
+                    sent_keys.append("Escape")
+            elif action == "back":
+                key = "Escape" if write_in_active else "Left"
+                via = self._send_keys_to_session(safe_name, meta, [key])
+                sent_keys.append(key)
+            elif action == "next":
+                via = self._send_keys_to_session(safe_name, meta, ["Right"])
+                sent_keys.append("Right")
+            elif action == "review":
+                via = self._send_keys_to_session(safe_name, meta, ["C-r"])
+                sent_keys.append("C-r")
+            elif action == "select":
+                opt_idx_raw = body.get("option_index")
+                if opt_idx_raw is None:
+                    raise ValueError("select action requires option_index")
+                opt_idx = self._parse_strict_int(opt_idx_raw, "option_index")
+                if opt_idx < 0 or opt_idx >= len(live_opts):
+                    raise ValueError(f"option_index {opt_idx} out of range (0..{max(0, len(live_opts) - 1)})")
+                if write_in_active:
+                    self._send_keys_to_session(safe_name, meta, ["Escape"])
+                    sent_keys.append("Escape")
+                    time.sleep(0.12)
+                    live_screen = self._capture_session_screen(safe_name)
+                    live_tui = self._project_session_tui(safe_name, live_screen, meta=meta)
+                    live_dialog = live_tui.get("prompt_dialog")
+                    if not isinstance(live_dialog, dict):
+                        raise ValueError(f"dialog closed before selecting option on session {safe_name!r}")
+                    live_opts = list(live_dialog.get("options") or [])
+                    if opt_idx >= len(live_opts):
+                        raise ValueError(f"option_index {opt_idx} out of range (0..{max(0, len(live_opts) - 1)})")
+                    cur_sel = int(live_dialog.get("selected_index", 0))
+                if live_dialog.get("kind") == "question":
+                    keys_to_send = [*_nav_keys(cur_sel, opt_idx), "Enter"]
+                elif live_opts[opt_idx].get("keys"):
+                    keys_to_send = list(live_opts[opt_idx]["keys"])
+                else:
+                    keys_to_send = [*_nav_keys(cur_sel, opt_idx), "Enter"]
+                via = self._send_keys_to_session(safe_name, meta, keys_to_send)
+                sent_keys.extend(keys_to_send)
+            elif action == "multi_select":
+                raw_indices = body.get("selected_indices")
+                if not isinstance(raw_indices, list):
+                    raise ValueError("multi_select action requires selected_indices list")
+                raw_wi = body.get("write_in_text") if "write_in_text" in body else body.get("text")
+                write_in_text = ""
+                if raw_wi is not None and str(raw_wi) != "":
+                    write_in_text = self._validate_write_in_text(raw_wi)
+                desired: set[int] = set()
+                for item in raw_indices:
+                    idx = self._parse_strict_int(item, "selected_indices")
+                    if idx < 0 or idx >= len(live_opts):
+                        raise ValueError(f"selected_indices value {idx} out of range (0..{max(0, len(live_opts) - 1)})")
+                    if live_opts[idx].get("is_write_in"):
+                        raise ValueError(f"selected_indices value {idx} cannot target Write-in option")
+                    desired.add(idx)
+                write_in_idx = (
+                    int(live_dialog["write_in_index"])
+                    if live_dialog.get("write_in_index") is not None
+                    else None
+                )
+                if write_in_text and (write_in_idx is None or not (0 <= write_in_idx < len(live_opts))):
+                    raise ValueError("active dialog does not have a Write-in option")
+                if write_in_active:
+                    self._send_keys_to_session(safe_name, meta, ["Escape"])
+                    sent_keys.append("Escape")
+                    time.sleep(0.12)
+                    live_screen = self._capture_session_screen(safe_name)
+                    live_tui = self._project_session_tui(safe_name, live_screen, meta=meta)
+                    live_dialog = live_tui.get("prompt_dialog")
+                    if not isinstance(live_dialog, dict):
+                        raise ValueError(f"dialog closed before multi_select on session {safe_name!r}")
+                    live_opts = list(live_dialog.get("options") or [])
+                    cur_sel = int(live_dialog.get("selected_index", 0))
+                    write_in_idx = (
+                        int(live_dialog["write_in_index"])
+                        if live_dialog.get("write_in_index") is not None
+                        else None
+                    )
+                    if write_in_text and (write_in_idx is None or not (0 <= write_in_idx < len(live_opts))):
+                        raise ValueError("active dialog does not have a Write-in option")
+                cur = cur_sel
+                for idx, opt in enumerate(live_opts):
+                    if opt.get("is_write_in"):
+                        continue
+                    want_checked = idx in desired
+                    is_checked = bool(opt.get("checked"))
+                    if want_checked != is_checked:
+                        step_keys = [*_nav_keys(cur, idx), "Space"]
+                        via = self._send_keys_to_session(safe_name, meta, step_keys)
+                        sent_keys.extend(step_keys)
+                        cur = idx
+                        time.sleep(0.06)
+                if write_in_text:
+                    assert write_in_idx is not None
+                    open_keys = [*_nav_keys(cur, write_in_idx), "Enter"]
+                    via = self._send_keys_to_session(safe_name, meta, open_keys)
+                    sent_keys.extend(open_keys)
+                    time.sleep(0.18)
+                    via = self._send_literal_text_to_session(safe_name, meta, write_in_text, submit=True)
+                else:
+                    # On agy multi-select, pressing Enter while cursor is on `Write-in...` opens the
+                    # write-in box instead of submitting! Move cursor to a regular option first.
+                    submit_keys: list[str] = []
+                    if write_in_idx is not None and cur == write_in_idx:
+                        regular_idxs = [i for i, o in enumerate(live_opts) if not o.get("is_write_in")]
+                        target_regular = regular_idxs[-1] if regular_idxs else 0
+                        submit_keys.extend(_nav_keys(cur, target_regular))
+                    submit_keys.append("Enter")
+                    via = self._send_keys_to_session(safe_name, meta, submit_keys)
+                    sent_keys.extend(submit_keys)
+            elif action == "write_in":
+                raw_wi = body.get("text") if "text" in body else body.get("write_in_text")
+                write_in_text = self._validate_write_in_text(raw_wi)
+                if not write_in_active:
+                    wi_idx: Optional[int] = None
+                    if live_dialog.get("write_in_index") is not None:
+                        wi_idx = int(live_dialog["write_in_index"])
+                    elif body.get("option_index") is not None:
+                        wi_idx = self._parse_strict_int(body["option_index"], "option_index")
+                    elif live_opts:
+                        wi_idx = len(live_opts) - 1
+                    if wi_idx is None or not (0 <= wi_idx < len(live_opts)):
+                        raise ValueError("active dialog does not have a valid Write-in option")
+                    open_keys = [*_nav_keys(cur_sel, wi_idx), "Enter"]
+                    via = self._send_keys_to_session(safe_name, meta, open_keys)
+                    sent_keys.extend(open_keys)
+                    # Poll briefly for `Your answer:` write-in prompt before typing
+                    wi_deadline = time.monotonic() + 0.45
+                    last_chk_dlg: Any = live_dialog
+                    while time.monotonic() < wi_deadline:
+                        time.sleep(0.08)
+                        chk_screen = self._capture_session_screen(safe_name)
+                        chk_tui = self._project_session_tui(safe_name, chk_screen, meta=meta)
+                        last_chk_dlg = chk_tui.get("prompt_dialog")
+                        if isinstance(last_chk_dlg, dict) and last_chk_dlg.get("write_in_active"):
+                            break
+                        if last_chk_dlg is None:
+                            raise ValueError(f"dialog closed before Write-in input opened on session {safe_name!r}")
+                via = self._send_literal_text_to_session(safe_name, meta, write_in_text, submit=True)
+        else:
+            raise ValueError(f"unsupported dialog action: {action!r}")
 
-        if not via:
-            raise KeyError(f"session {safe_name!r} has no active tmux or PTY target")
-
-        # Refresh projected TUI state if possible and broadcast
-        screen = self._capture_session_screen(safe_name)
-        engine = str(self._session_meta(safe_name).get("engine") or "claude")
-        tui_state = _normalize_tui_state(self.tui_projector.project(screen, engine=engine))
-        self._last_tui_states[safe_name] = tui_state
-        self.broadcast_event("tui.state", {"session": safe_name, "tui_state": tui_state}, session=safe_name)
-        return {"ok": True, "session": safe_name, "keys": key_list, "via": via}
+        tui_state = self._refresh_tui_after_dialog_action(safe_name, meta, live_dialog, max_wait_s=0.5)
+        return {
+            "ok": True,
+            "session": safe_name,
+            "action": action,
+            "keys": sent_keys,
+            "via": via,
+            "tui_state": tui_state,
+            "prompt_dialog": tui_state.get("prompt_dialog"),
+        }
 
     def control_session(self, name: str, action: str, body: Mapping[str, Any]) -> dict[str, Any]:
         safe_name = _validate_worker_name(name)
@@ -6331,9 +7003,14 @@ class AgentSecDaemon:
             raw_st = str(meta.get("status") or meta.get("state") or "").lower()
             if raw_st not in ("shelved", "closed", "archived", "exited"):
                 session_names.append(wname)
+        for pty_info in self.pty_host.list_sessions():
+            pname = str(pty_info.get("name") or "")
+            if pname and pty_info.get("alive") and pname not in session_names:
+                session_names.append(pname)
 
         subtask_counts_changed = False
         metrics_changed = False
+        dialog_changed = False
         for sname in session_names:
             meta = self._session_meta(sname)
             src, tpath = self._resolve_transcript_source(sname, meta)
@@ -6404,19 +7081,25 @@ class AgentSecDaemon:
                         if prev_counts != new_counts:
                             subtask_counts_changed = True
 
-            if self._bridge_matches_meta(meta) or (shutil.which("tmux") and not meta.get("host")):
+            has_live_pty = bool(
+                (ps := self.pty_host.get_session(sname)) is not None and ps.is_alive()
+            )
+            if self._bridge_matches_meta(meta) or has_live_pty or (shutil.which("tmux") and not meta.get("host")):
                 screen = self._capture_session_screen(sname)
                 if screen:
-                    engine = str(meta.get("engine") or meta.get("agent") or "claude")
-                    tui = _normalize_tui_state(self.tui_projector.project(screen, engine=engine))
+                    tui = self._project_session_tui(sname, screen, meta=meta)
                     prev_tui = self._last_tui_states.get(sname)
                     if prev_tui != tui:
                         self._last_tui_states[sname] = tui
                         self.broadcast_event("tui.state", {"session": sname, "tui_state": tui}, session=sname)
-                        if tui.get("prompt_dialog") and (not prev_tui or prev_tui.get("prompt_dialog") != tui["prompt_dialog"]):
+                        prev_dlg = prev_tui.get("prompt_dialog") if prev_tui else None
+                        cur_dlg = tui.get("prompt_dialog")
+                        if prev_dlg != cur_dlg:
+                            dialog_changed = True
+                        if cur_dlg and prev_dlg != cur_dlg:
                             self.broadcast_event(
                                 "tui.dialog",
-                                {"session": sname, "dialog": tui["prompt_dialog"], "tui_state": tui},
+                                {"session": sname, "dialog": cur_dlg, "tui_state": tui},
                                 session=sname,
                             )
 
@@ -6432,7 +7115,7 @@ class AgentSecDaemon:
             if stale not in known_sessions:
                 self._last_metrics_sigs.pop(stale, None)
 
-        if (subtask_counts_changed or metrics_changed) and not changed:
+        if (subtask_counts_changed or metrics_changed or dialog_changed) and not changed:
             self.broadcast_event("state.updated", {"state": self.state_snapshot()})
 
     def _event_poller_loop(self) -> None:
@@ -7314,6 +7997,13 @@ class AgentSecDaemon:
                         sname = urllib.parse.unquote(m_stui.group(1))
                         keys = body.get("keys") if "keys" in body else body.get("key")
                         res = daemon.send_tui_action(sname, keys)
+                        self._send_json(res)
+                        return
+
+                    m_sdlg = re.match(r"^/api/sessions/([^/]+)/dialog$", path)
+                    if m_sdlg:
+                        sname = urllib.parse.unquote(m_sdlg.group(1))
+                        res = daemon.answer_dialog(sname, body)
                         self._send_json(res)
                         return
 

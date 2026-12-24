@@ -231,13 +231,61 @@ export interface TuiDialogOption {
   label: string;
   keys: string[];
   style?: 'primary' | 'secondary' | 'danger';
+  index?: number;
+  selected?: boolean;
+  checked?: boolean;
+  recommended?: boolean;
+  is_write_in?: boolean;
+  description?: string;
 }
 
 export interface TuiPromptDialog {
-  kind: 'permission' | 'question' | 'confirm' | string;
+  kind: 'permission' | 'question' | 'confirm' | 'trust' | 'choice' | string;
   title: string;
   command_or_detail: string;
   options: TuiDialogOption[];
+  question_index?: number;
+  question_total?: number;
+  selected_index?: number;
+  is_multi_select?: boolean;
+  has_write_in?: boolean;
+  write_in_index?: number;
+  write_in_active?: boolean;
+  write_in_draft?: string;
+  can_skip?: boolean;
+  can_back?: boolean;
+  can_next?: boolean;
+  can_review?: boolean;
+}
+
+export type SessionDialogAnswerAction =
+  | 'select'
+  | 'multi_select'
+  | 'write_in'
+  | 'skip'
+  | 'cancel'
+  | 'back'
+  | 'next'
+  | 'review'
+  | 'keys';
+
+export interface SessionDialogAnswerRequest {
+  action: SessionDialogAnswerAction;
+  option_index?: number;
+  selected_indices?: number[];
+  text?: string;
+  write_in_text?: string;
+  keys?: string[];
+}
+
+export interface SessionDialogAnswerResponse {
+  ok: boolean;
+  session?: string;
+  action?: string;
+  keys?: string[];
+  via?: string;
+  tui_state?: TuiState;
+  prompt_dialog?: TuiPromptDialog | null;
 }
 
 export interface TuiState {

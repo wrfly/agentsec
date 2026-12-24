@@ -25,6 +25,7 @@ import type {
   ServerProfile,
   ServerRuntimeEntry,
   SessionCommandsResponse,
+  SessionDialogAnswerRequest,
   SessionInspector,
   SessionStatus,
   SessionSummary,
@@ -643,6 +644,12 @@ interface WorkbenchState {
     serverId: string,
     sessionName: string,
     keys: string[],
+  ) => Promise<void>;
+  answerDialog: (payload: SessionDialogAnswerRequest) => Promise<void>;
+  answerDialogForSession: (
+    serverId: string,
+    sessionName: string,
+    payload: SessionDialogAnswerRequest,
   ) => Promise<void>;
   controlSession: (
     action: WorkerControlAction,
@@ -2127,8 +2134,55 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const client = clientsRegistry.get(serverId);
     if (!client) return;
     try {
-      await client.sendTuiAction(sessionName, keys);
-      // Optimistically clear dialog on session summary and refresh state
+      const res = await client.sendTuiAction(sessionName, keys);
+      if (res?.tui_state) {
+        const key = sessionCacheKey(serverId, sessionName);
+        const nextTui = res.tui_state;
+        const effectiveDialog = nextTui.prompt_dialog ?? null;
+        set((s) => {
+          const existing = s.turnsCache[key];
+          const nextTurnsCache = existing
+            ? {
+                ...s.turnsCache,
+                [key]: { ...existing, tui_state: nextTui },
+              }
+            : s.turnsCache;
+          const entry = s.servers[serverId];
+          let nextServers = s.servers;
+          if (entry?.state) {
+            nextServers = {
+              ...s.servers,
+              [serverId]: {
+                ...entry,
+                state: {
+                  ...entry.state,
+                  sessions: entry.state.sessions.map((sess) =>
+                    sess.name !== sessionName
+                      ? sess
+                      : {
+                          ...sess,
+                          pending_dialog: Boolean(effectiveDialog),
+                          prompt_dialog: effectiveDialog,
+                          ...(effectiveDialog
+                            ? { needs_user: true }
+                            : sess.status === 'waiting_permission'
+                              ? { needs_user: false }
+                              : {}),
+                          status: effectiveDialog
+                            ? ('waiting_permission' as const)
+                            : sess.status === 'waiting_permission'
+                              ? ('running' as const)
+                              : sess.status,
+                        },
+                  ),
+                },
+              },
+            };
+          }
+          return { turnsCache: nextTurnsCache, servers: nextServers };
+        });
+      }
+      // Refresh state in case worker status or queue changed
       const fresh = await client.getState().catch(() => null);
       if (fresh) {
         set((s) => {
@@ -2146,6 +2200,96 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         t('toast.tuiActionSent', { session: sessionName, keys: keys.join(' ') }),
         'success',
       );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      get().showToast(t('toast.tuiActionFailed', { error: msg }), 'error');
+      throw err;
+    }
+  },
+
+  async answerDialog(payload) {
+    const { selectedServerId, activeSessionName } = get();
+    await get().answerDialogForSession(selectedServerId, activeSessionName, payload);
+  },
+
+  async answerDialogForSession(serverId, sessionName, payload) {
+    const client = clientsRegistry.get(serverId);
+    if (!client) return;
+    try {
+      let nextTui: TuiState | undefined;
+      if (client.answerSessionDialog) {
+        const res = await client.answerSessionDialog(sessionName, payload);
+        nextTui = res?.tui_state;
+      } else if (payload.keys && payload.keys.length > 0) {
+        const res = await client.sendTuiAction(sessionName, payload.keys);
+        nextTui = res?.tui_state;
+      } else if (payload.action === 'skip' || payload.action === 'cancel') {
+        const res = await client.sendTuiAction(sessionName, ['Escape']);
+        nextTui = res?.tui_state;
+      } else {
+        throw new Error('Dialog endpoint unavailable on this client');
+      }
+
+      if (nextTui) {
+        const key = sessionCacheKey(serverId, sessionName);
+        const effectiveDialog = nextTui.prompt_dialog ?? null;
+        set((s) => {
+          const existing = s.turnsCache[key];
+          const nextTurnsCache = existing
+            ? {
+                ...s.turnsCache,
+                [key]: { ...existing, tui_state: nextTui },
+              }
+            : s.turnsCache;
+          const entry = s.servers[serverId];
+          let nextServers = s.servers;
+          if (entry?.state) {
+            nextServers = {
+              ...s.servers,
+              [serverId]: {
+                ...entry,
+                state: {
+                  ...entry.state,
+                  sessions: entry.state.sessions.map((sess) =>
+                    sess.name !== sessionName
+                      ? sess
+                      : {
+                          ...sess,
+                          pending_dialog: Boolean(effectiveDialog),
+                          prompt_dialog: effectiveDialog,
+                          ...(effectiveDialog
+                            ? { needs_user: true }
+                            : sess.status === 'waiting_permission'
+                              ? { needs_user: false }
+                              : {}),
+                          status: effectiveDialog
+                            ? ('waiting_permission' as const)
+                            : sess.status === 'waiting_permission'
+                              ? ('running' as const)
+                              : sess.status,
+                        },
+                  ),
+                },
+              },
+            };
+          }
+          return { turnsCache: nextTurnsCache, servers: nextServers };
+        });
+      }
+
+      const fresh = await client.getState().catch(() => null);
+      if (fresh) {
+        set((s) => {
+          const entry = s.servers[serverId];
+          if (!entry) return s;
+          return {
+            servers: {
+              ...s.servers,
+              [serverId]: { ...entry, state: fresh },
+            },
+          };
+        });
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       get().showToast(t('toast.tuiActionFailed', { error: msg }), 'error');
@@ -2889,6 +3033,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
               ...sess,
               pending_dialog: Boolean(effectiveDialog),
               prompt_dialog: effectiveDialog,
+              ...(effectiveDialog
+                ? { needs_user: true }
+                : sess.status === 'waiting_permission'
+                  ? { needs_user: false }
+                  : {}),
               status: effectiveDialog
                 ? ('waiting_permission' as const)
                 : sess.status === 'waiting_permission'
@@ -2943,8 +3092,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         };
       });
       if (event.type === 'tui.dialog' && dialog) {
+        const notifyTitle =
+          dialog.kind === 'question'
+            ? t('notify.questionTitle', { session: sessionName })
+            : t('notify.approvalTitle', { session: sessionName });
         void getDesktopBridge().showNotification({
-          title: t('notify.approvalTitle', { session: sessionName }),
+          title: notifyTitle,
           body: dialog.command_or_detail || dialog.title,
           serverId,
           sessionName,
