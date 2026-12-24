@@ -17,6 +17,13 @@ import {
   type ViewTab,
 } from '../store/workbenchStore';
 import { handleTitlebarDoubleClick } from '../utils/windowTitlebar';
+import {
+  buildCacheHitTooltip,
+  buildContextTooltip,
+  formatMetricPct,
+  getCacheHitSeverity,
+  getContextSeverity,
+} from '../utils/metrics';
 import { AttentionTriageBar } from './AttentionTriageBar';
 import { BootstrapStatusOverlay } from './BootstrapStatusOverlay';
 import { ComposerBar, formatCompactModelChip } from './ComposerBar';
@@ -122,6 +129,21 @@ export const MainWorkspace: React.FC = () => {
   const parentCrumb = parentCrumbIdx >= 0 ? navStack[parentCrumbIdx] : null;
   const currentCrumb = currentCrumbIdx >= 0 ? navStack[currentCrumbIdx] : null;
 
+  const hasCtxPct =
+    typeof sessionMeta?.context_pct === 'number' &&
+    Number.isFinite(sessionMeta.context_pct);
+  const hasCacheHit =
+    typeof sessionMeta?.cache_hit_rate === 'number' &&
+    Number.isFinite(sessionMeta.cache_hit_rate);
+  const ctxSeverity = hasCtxPct
+    ? getContextSeverity(sessionMeta!.context_pct!)
+    : 'normal';
+  const cacheSeverity = hasCacheHit
+    ? getCacheHitSeverity(sessionMeta!.cache_hit_rate!)
+    : 'good';
+  const ctxTooltip = hasCtxPct ? buildContextTooltip(t, sessionMeta!) : '';
+  const cacheTooltip = hasCacheHit ? buildCacheHitTooltip(t, sessionMeta!) : '';
+
   return (
     <main className="main-workspace" aria-label={t('topbar.workspaceAria')}>
       {/* Slim Modern Single-Row Top Bar (fixed 48px, zero wrap, zero overlap) */}
@@ -209,6 +231,38 @@ export const MainWorkspace: React.FC = () => {
             <span className="tui-dot" aria-hidden="true" />
             <span>{tuiStatusLabel}</span>
           </div>
+
+          {(hasCtxPct || hasCacheHit) && (
+            <div
+              className="topbar-session-metrics"
+              data-testid="topbar-session-metrics"
+            >
+              {hasCtxPct && (
+                <span
+                  className={`topbar-metric-pill mono ctx-${ctxSeverity}`}
+                  data-testid="topbar-ctx-badge"
+                  data-severity={ctxSeverity}
+                  title={ctxTooltip}
+                >
+                  {t('metrics.ctxBadge', {
+                    pct: formatMetricPct(sessionMeta!.context_pct!),
+                  })}
+                </span>
+              )}
+              {hasCacheHit && (
+                <span
+                  className={`topbar-metric-pill mono cache-${cacheSeverity}`}
+                  data-testid="topbar-cache-badge"
+                  data-severity={cacheSeverity}
+                  title={cacheTooltip}
+                >
+                  {t('metrics.cacheBadge', {
+                    pct: formatMetricPct(sessionMeta!.cache_hit_rate!),
+                  })}
+                </span>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="topbar-right">

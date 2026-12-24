@@ -39,6 +39,13 @@ import threading
 import time
 from typing import Any, Mapping, Optional, Sequence
 
+from core.usage_metrics import (
+    calc_cache_hit_pct,
+    calc_context_pct,
+    resolve_context_window,
+    safe_int,
+)
+
 
 # ---------- Constants & Regexes ----------
 
@@ -1059,6 +1066,52 @@ class _StreamState:
     agy_bg_step_key: Any = 0
     agy_bg_pending_turn: Optional[dict[str, Any]] = None
     agy_bg_pending_heading: str = ""
+    # Live token / context / cache metrics
+    metrics_input: int = 0
+    metrics_cache_creation: int = 0
+    metrics_cache_read: int = 0
+    metrics_output: int = 0
+    metrics_last_ctx: int = 0
+    metrics_reported_window: Optional[int] = None
+    metrics_claude_last_id: Optional[str] = None
+    metrics_claude_last_parts: tuple[int, int, int, int] = (0, 0, 0, 0)
+    metrics_codex_has_tot: bool = False
+
+
+def _build_stream_live_metrics(state: _StreamState) -> dict[str, Any]:
+    inp = state.metrics_input
+    cc = state.metrics_cache_creation
+    cr = state.metrics_cache_read
+    out = state.metrics_output
+    total = inp + cc + cr + out
+    ctx_tokens = state.metrics_last_ctx if state.metrics_last_ctx > 0 else None
+    ctx_window = (
+        resolve_context_window(
+            state.live_model or state.live_model_display,
+            state.source,
+            reported_window=state.metrics_reported_window,
+            observed_context_tokens=state.metrics_last_ctx,
+        )
+        if ctx_tokens is not None
+        else None
+    )
+    return {
+        "context_pct": calc_context_pct(ctx_tokens, ctx_window),
+        "context_tokens": ctx_tokens,
+        "context_window": ctx_window,
+        "cache_hit_rate": calc_cache_hit_pct(inp, cc, cr),
+        "tokens_total": total if total > 0 else None,
+        "token_breakdown": (
+            {
+                "input_tokens": inp,
+                "cache_creation_tokens": cc,
+                "cache_read_tokens": cr,
+                "output_tokens": out,
+            }
+            if total > 0
+            else None
+        ),
+    }
 
 
 # ---------- TranscriptStreamer ----------
@@ -1326,6 +1379,7 @@ class TranscriptStreamer:
                 "live_model": state.live_model,
                 "live_model_display": state.live_model_display or format_agy_model_display(state.live_model),
                 "live_actions": list(state.live_actions[-10:]),
+                "live_metrics": _build_stream_live_metrics(state),
             }
 
     def read_delta_turns(
@@ -1342,7 +1396,15 @@ class TranscriptStreamer:
             src = "agentsec"
         resolved = Path(path_or_id) if isinstance(path_or_id, Path) else self.resolve_source_path(src, path_or_id)
         if resolved is None or not resolved.is_file():
-            return {"source": src, "path": "", "offset": 0, "turns": [], "live_steps": [], "live_subtasks": []}
+            return {
+                "source": src,
+                "path": "",
+                "offset": 0,
+                "turns": [],
+                "live_steps": [],
+                "live_subtasks": [],
+                "live_metrics": _build_stream_live_metrics(_StreamState(source=src, path=Path(""))),
+            }
 
         real_path = resolved.resolve()
         key = (src, str(real_path))
@@ -1369,6 +1431,7 @@ class TranscriptStreamer:
                         "turns": [],
                         "live_steps": list(state.live_steps),
                         "live_subtasks": _clean_subtasks(state.live_subtasks),
+                        "live_metrics": _build_stream_live_metrics(state),
                     }
                 if same_stream:
                     before_fps = {t["turn_id"]: _turn_fingerprint(t) for t in state.turns}
@@ -1383,6 +1446,7 @@ class TranscriptStreamer:
                 "turns": delta,
                 "live_steps": res["live_steps"],
                 "live_subtasks": res["live_subtasks"],
+                "live_metrics": res["live_metrics"],
             }
 
     # ----- Incremental Reader Core -----
@@ -1600,6 +1664,17 @@ class TranscriptStreamer:
                 disp = format_agy_model_display(raw_m)
                 if disp != raw_m or prev_m != raw_m:
                     state.live_model_display = disp
+            p_in = safe_int(entry.get("input_tokens"))
+            p_cc = safe_int(entry.get("cache_creation_tokens") or entry.get("cache_creation_input_tokens"))
+            p_cr = safe_int(entry.get("cache_read_tokens") or entry.get("cache_read_input_tokens"))
+            p_out = safe_int(entry.get("output_tokens"))
+            if p_in or p_cc or p_cr or p_out:
+                state.metrics_input += p_in
+                state.metrics_cache_creation += p_cc
+                state.metrics_cache_read += p_cr
+                state.metrics_output += p_out
+                if p_in or p_cc or p_cr:
+                    state.metrics_last_ctx = p_in + p_cc + p_cr
             th = " ".join(str(entry.get("thinking") or "").split())
             if th:
                 state.live_thinking = th[:240]
@@ -2203,6 +2278,33 @@ class TranscriptStreamer:
             msg_id = msg_dict.get("id")
             if msg_dict.get("model"):
                 state.live_model = str(msg_dict["model"])
+            usage_dict = msg_dict.get("usage")
+            if isinstance(usage_dict, dict):
+                c_in = safe_int(usage_dict.get("input_tokens"))
+                c_cc = safe_int(usage_dict.get("cache_creation_input_tokens"))
+                split_cc = usage_dict.get("cache_creation")
+                if isinstance(split_cc, dict) and split_cc:
+                    s_cc = safe_int(split_cc.get("ephemeral_5m_input_tokens")) + safe_int(
+                        split_cc.get("ephemeral_1h_input_tokens")
+                    )
+                    if s_cc > 0 or c_cc == 0:
+                        c_cc = s_cc
+                c_cr = safe_int(usage_dict.get("cache_read_input_tokens"))
+                c_out = safe_int(usage_dict.get("output_tokens"))
+                if msg_id and str(msg_id) == state.metrics_claude_last_id:
+                    pi, pcc, pcr, pout = state.metrics_claude_last_parts
+                    state.metrics_input = max(0, state.metrics_input - pi)
+                    state.metrics_cache_creation = max(0, state.metrics_cache_creation - pcc)
+                    state.metrics_cache_read = max(0, state.metrics_cache_read - pcr)
+                    state.metrics_output = max(0, state.metrics_output - pout)
+                state.metrics_input += c_in
+                state.metrics_cache_creation += c_cc
+                state.metrics_cache_read += c_cr
+                state.metrics_output += c_out
+                state.metrics_claude_last_id = str(msg_id) if msg_id else None
+                state.metrics_claude_last_parts = (c_in, c_cc, c_cr, c_out)
+                if c_in or c_cc or c_cr:
+                    state.metrics_last_ctx = c_in + c_cc + c_cr
             raw_content = msg_dict.get("content") if "content" in msg_dict else entry.get("content")
 
             # Merge into active assistant turn if same message.id OR consecutive assistant/tool loop
@@ -2392,7 +2494,7 @@ class TranscriptStreamer:
                 self._consume_codex_event(state, payload, ts, line_no)
             return
 
-        if etype == "session_meta":
+        if etype in ("session_meta", "turn_context"):
             payload = entry.get("payload")
             if isinstance(payload, dict) and payload.get("model"):
                 state.live_model = str(payload["model"])
@@ -2621,6 +2723,38 @@ class TranscriptStreamer:
 
     def _consume_codex_event(self, state: _StreamState, payload: dict[str, Any], ts: str, line_no: int) -> None:
         ptype = str(payload.get("type") or "").lower()
+        if ptype == "token_count":
+            info = payload.get("info")
+            if isinstance(info, dict):
+                cw = info.get("model_context_window")
+                cw_int = safe_int(cw)
+                if cw_int > 0:
+                    state.metrics_reported_window = cw_int
+                last_u = info.get("last_token_usage")
+                if isinstance(last_u, dict):
+                    li = safe_int(last_u.get("input_tokens"))
+                    lc = safe_int(last_u.get("cached_input_tokens"))
+                    if li or lc:
+                        state.metrics_last_ctx = max(li, lc)
+                tot_u = info.get("total_token_usage")
+                if isinstance(tot_u, dict):
+                    ti = safe_int(tot_u.get("input_tokens"))
+                    tc = safe_int(tot_u.get("cached_input_tokens"))
+                    to = safe_int(tot_u.get("output_tokens"))
+                    uncached = max(0, ti - tc)
+                    if uncached or tc or to:
+                        state.metrics_codex_has_tot = True
+                        state.metrics_input = max(state.metrics_input, uncached)
+                        state.metrics_cache_read = max(state.metrics_cache_read, tc)
+                        state.metrics_output = max(state.metrics_output, to)
+                elif not state.metrics_codex_has_tot and isinstance(last_u, dict):
+                    li = safe_int(last_u.get("input_tokens"))
+                    lc = safe_int(last_u.get("cached_input_tokens"))
+                    lo = safe_int(last_u.get("output_tokens"))
+                    state.metrics_input += max(0, li - lc)
+                    state.metrics_cache_read += lc
+                    state.metrics_output += lo
+            return
         if ptype == "agent_reasoning":
             th = " ".join(str(payload.get("text") or payload.get("message") or "").split())
             if th:

@@ -24,6 +24,14 @@ import {
   useWorkbenchStore,
 } from '../store/workbenchStore';
 import type { ServerRuntimeEntry } from '../types/protocol';
+import {
+  buildCacheHitTooltip,
+  buildContextTooltip,
+  formatMetricPct,
+  formatTokenCount,
+  getCacheHitSeverity,
+  getContextSeverity,
+} from '../utils/metrics';
 import { formatQuotaResetTime } from './RightInspector';
 
 function getServerDotColor(entry?: ServerRuntimeEntry): string {
@@ -53,6 +61,7 @@ export const BottomStatusBar: React.FC = () => {
     serverOrder,
     activeServerId,
     selectedServerId,
+    activeSessionName,
     turnsCache,
     theme,
     memoryInsightsOpen,
@@ -315,6 +324,30 @@ export const BottomStatusBar: React.FC = () => {
     return undefined;
   }, [activeServerId, selectedServerId, visibleServerIds, servers]);
 
+  const activeSessionMeta = useMemo(() => {
+    const sessions = servers[selectedServerId]?.state?.sessions ?? [];
+    return sessions.find((s) => s.name === activeSessionName);
+  }, [servers, selectedServerId, activeSessionName]);
+
+  const hasSessionCtx =
+    typeof activeSessionMeta?.context_pct === 'number' &&
+    Number.isFinite(activeSessionMeta.context_pct);
+  const hasSessionCache =
+    typeof activeSessionMeta?.cache_hit_rate === 'number' &&
+    Number.isFinite(activeSessionMeta.cache_hit_rate);
+  const sessionCtxSeverity = hasSessionCtx
+    ? getContextSeverity(activeSessionMeta!.context_pct!)
+    : 'normal';
+  const sessionCacheSeverity = hasSessionCache
+    ? getCacheHitSeverity(activeSessionMeta!.cache_hit_rate!)
+    : 'good';
+  const sessionCtxTooltip = hasSessionCtx
+    ? buildContextTooltip(t, activeSessionMeta!)
+    : '';
+  const sessionCacheTooltip = hasSessionCache
+    ? buildCacheHitTooltip(t, activeSessionMeta!)
+    : '';
+
   const costTooltipDetail = useMemo(() => {
     if (!cost) return '';
     const parts: string[] = [
@@ -322,6 +355,23 @@ export const BottomStatusBar: React.FC = () => {
         cost.daily_budget_usd ? ` / $${cost.daily_budget_usd.toFixed(0)}` : ''
       }`,
     ];
+    if (
+      typeof cost.tokens_today === 'number' &&
+      Number.isFinite(cost.tokens_today) &&
+      cost.tokens_today > 0
+    ) {
+      parts.push(
+        t('metrics.todayTokens', { total: formatTokenCount(cost.tokens_today) }),
+      );
+    }
+    if (
+      typeof cost.cache_hit_rate === 'number' &&
+      Number.isFinite(cost.cache_hit_rate)
+    ) {
+      parts.push(
+        t('metrics.cacheBadge', { pct: formatMetricPct(cost.cache_hit_rate) }),
+      );
+    }
     if (cost.agy_5h_used_pct !== undefined) {
       const reset = formatQuotaResetTime(cost.agy_5h_reset_at);
       parts.push(`5h ${cost.agy_5h_used_pct}%${reset ? ` (${reset})` : ''}`);
@@ -331,7 +381,7 @@ export const BottomStatusBar: React.FC = () => {
       parts.push(`7d ${cost.agy_7d_used_pct}%${reset ? ` (${reset})` : ''}`);
     }
     return parts.join(' · ');
-  }, [cost]);
+  }, [cost, t]);
 
   const startRenameServer = (serverId: string, currentName: string) => {
     setRenamingServerId(serverId);
@@ -653,6 +703,40 @@ export const BottomStatusBar: React.FC = () => {
           </span>
         )}
 
+        {(hasSessionCtx || hasSessionCache) && (
+          <span
+            className="statusbar-item mono statusbar-session-metrics"
+            data-testid="statusbar-session-metrics"
+          >
+            {hasSessionCtx && (
+              <span
+                className={`statusbar-metric-ctx ctx-${sessionCtxSeverity}`}
+                data-testid="statusbar-ctx-metric"
+                data-severity={sessionCtxSeverity}
+                title={sessionCtxTooltip}
+              >
+                {t('metrics.ctxBadge', {
+                  pct: formatMetricPct(activeSessionMeta!.context_pct!),
+                })}
+              </span>
+            )}
+            {hasSessionCache && (
+              <span
+                className={`statusbar-metric-cache cache-${sessionCacheSeverity}${
+                  hasSessionCtx ? ' statusbar-quota-sep' : ''
+                }`}
+                data-testid="statusbar-session-cache-metric"
+                data-severity={sessionCacheSeverity}
+                title={sessionCacheTooltip}
+              >
+                {t('metrics.cacheBadge', {
+                  pct: formatMetricPct(activeSessionMeta!.cache_hit_rate!),
+                })}
+              </span>
+            )}
+          </span>
+        )}
+
         {cost && (
           <span
             className="statusbar-item mono statusbar-cost"
@@ -664,6 +748,19 @@ export const BottomStatusBar: React.FC = () => {
               {cost.today_usd.toFixed(2)}
               {cost.daily_budget_usd ? `/${cost.daily_budget_usd.toFixed(0)}` : ''}
             </span>
+            {typeof cost.cache_hit_rate === 'number' &&
+              Number.isFinite(cost.cache_hit_rate) && (
+                <span
+                  className={`statusbar-quota-sep statusbar-today-cache cache-${getCacheHitSeverity(
+                    cost.cache_hit_rate,
+                  )}`}
+                  data-testid="statusbar-today-cache"
+                >
+                  {t('metrics.cacheBadge', {
+                    pct: formatMetricPct(cost.cache_hit_rate),
+                  })}
+                </span>
+              )}
             {cost.agy_5h_used_pct !== undefined && (
               <span className="statusbar-quota-sep">5h {cost.agy_5h_used_pct}%</span>
             )}
