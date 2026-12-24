@@ -87,6 +87,7 @@ export interface SessionSummary {
   pending_dialog?: boolean;
   prompt_dialog?: TuiPromptDialog | null;
   raw_state?: string;
+  needs_user?: boolean;
   unread_count?: number;
   last_activity_at?: string;
   summary?: string;

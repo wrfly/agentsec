@@ -532,6 +532,173 @@ class UsageMetricsUnitTest(unittest.TestCase):
         finally:
             daemon.stop()
 
+    def test_claude_incomplete_first_line_does_not_crash(self) -> None:
+        iso_now = dt.datetime.now(dt.timezone.utc).isoformat()
+        proj = self.claude_dir / "projects" / "demo-proj"
+        proj.mkdir(parents=True, exist_ok=True)
+        main = proj / "partial-sid.jsonl"
+        line = json.dumps({
+            "type": "assistant",
+            "timestamp": iso_now,
+            "message": {
+                "id": "m1",
+                "model": "claude-sonnet-4-5",
+                "usage": {
+                    "input_tokens": 10_000,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 90_000,
+                    "output_tokens": 500,
+                },
+            },
+        })
+        # Write without trailing newline (simulates mid-write partial line)
+        main.write_text(line, encoding="utf-8")
+        m_partial = self.collector.collect_session_metrics(
+            engine="claude",
+            session_id="partial-sid",
+            agy_dir=self.agy_dir,
+            claude_dirs=[self.claude_dir],
+            codex_dirs=[self.codex_dir],
+        )
+        self.assertIsNone(m_partial["context_pct"])
+        self.assertIsNone(m_partial["cache_hit_rate"])
+
+        # Complete line with trailing newline -> incrementally picked up
+        main.write_text(line + "\n", encoding="utf-8")
+        m_done = self.collector.collect_session_metrics(
+            engine="claude",
+            session_id="partial-sid",
+            agy_dir=self.agy_dir,
+            claude_dirs=[self.claude_dir],
+            codex_dirs=[self.codex_dir],
+        )
+        self.assertEqual(m_done["context_pct"], 50.0)
+        self.assertEqual(m_done["cache_hit_rate"], 90.0)
+
+    def test_symlink_escape_and_corrupt_files_safely_rejected(self) -> None:
+        iso_now = dt.datetime.now(dt.timezone.utc).isoformat()
+        outside = self.root / "outside-secret"
+        outside.mkdir(parents=True, exist_ok=True)
+
+        # Outside Claude jsonl + symlink inside claude projects
+        ext_claude = outside / "leaked.jsonl"
+        ext_claude.write_text(
+            json.dumps({
+                "type": "assistant",
+                "timestamp": iso_now,
+                "message": {
+                    "id": "m1",
+                    "model": "claude-sonnet-4-5",
+                    "usage": {"input_tokens": 1_000, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 9_000, "output_tokens": 100},
+                },
+            }) + "\n",
+            encoding="utf-8",
+        )
+        proj = self.claude_dir / "projects" / "p1"
+        proj.mkdir(parents=True, exist_ok=True)
+        (proj / "symlink-claude.jsonl").symlink_to(ext_claude)
+
+        # Outside agy DB + symlink inside agy conversations
+        ext_db = outside / "ext.db"
+        _make_agy_db(ext_db, [(1527, "gemini-4-neon-high", time.time(), 10_000, 1_000, 90_000, "r1")])
+        (self.agy_dir / "conversations").mkdir(parents=True, exist_ok=True)
+        (self.agy_dir / "conversations" / "symlink-agy.db").symlink_to(ext_db)
+
+        # Outside codex rollout + symlink inside codex sessions
+        ext_codex = outside / "rollout-ext.jsonl"
+        ext_codex.write_text(
+            json.dumps({
+                "timestamp": iso_now,
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "model_context_window": 200_000,
+                        "last_token_usage": {"input_tokens": 50_000, "cached_input_tokens": 40_000, "output_tokens": 500},
+                        "total_token_usage": {"input_tokens": 50_000, "cached_input_tokens": 40_000, "output_tokens": 500},
+                    },
+                },
+            }) + "\n",
+            encoding="utf-8",
+        )
+        c_sess = self.codex_dir / "sessions" / "2026" / "12" / "24"
+        c_sess.mkdir(parents=True, exist_ok=True)
+        (c_sess / "rollout-2026-12-24-symlink-codex.jsonl").symlink_to(ext_codex)
+
+        # All symlink escapes must return empty/null metrics
+        for eng, sid in (("claude", "symlink-claude"), ("agy", "symlink-agy"), ("codex", "symlink-codex")):
+            m = self.collector.collect_session_metrics(
+                engine=eng,
+                session_id=sid,
+                agy_dir=self.agy_dir,
+                claude_dirs=[self.claude_dir],
+                codex_dirs=[self.codex_dir],
+            )
+            self.assertIsNone(m["context_pct"], f"symlink escape allowed for {eng}")
+            self.assertIsNone(m["cache_hit_rate"], f"symlink escape allowed for {eng}")
+
+        # Explicit transcript_path pointing outside allowed roots must also be rejected
+        m_ext_tp = self.collector.collect_session_metrics(
+            engine="claude",
+            session_id="any",
+            transcript_path=ext_claude,
+            agy_dir=self.agy_dir,
+            claude_dirs=[self.claude_dir],
+            codex_dirs=[self.codex_dir],
+        )
+        self.assertIsNone(m_ext_tp["cache_hit_rate"])
+
+        # Corrupt agy SQLite DB falls back gracefully to transcript.jsonl, and malformed token fields do not crash
+        (self.agy_dir / "conversations" / "corrupt-agy.db").write_bytes(b"not a sqlite database")
+        tpath = self.agy_dir / "brain" / "corrupt-agy" / ".system_generated" / "logs" / "transcript.jsonl"
+        tpath.parent.mkdir(parents=True, exist_ok=True)
+        tpath.write_text(
+            "\n".join([
+                "{broken json",
+                json.dumps({
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": iso_now,
+                    "input_tokens": "bad-str",
+                    "cache_read_tokens": {},
+                    "output_tokens": True,
+                }),
+                json.dumps({
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": iso_now,
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 20_000,
+                    "cache_read_tokens": 80_000,
+                    "output_tokens": 1_000,
+                }),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        m_fb = self.collector.collect_session_metrics(
+            engine="agy",
+            session_id="corrupt-agy",
+            agy_dir=self.agy_dir,
+            claude_dirs=[self.claude_dir],
+            codex_dirs=[self.codex_dir],
+        )
+        self.assertEqual(m_fb["context_pct"], 10.0)
+        self.assertEqual(m_fb["cache_hit_rate"], 80.0)
+
+        # Path with URI-special characters (`#`, `?`, space) in agy_dir still opens read-only safely
+        special_agy = self.root / "agy dir #1?v=2"
+        _make_agy_db(
+            special_agy / "conversations" / "special-sid.db",
+            [(1527, "gemini-4-neon-high", time.time(), 10_000, 500, 90_000, "sp1")],
+        )
+        m_sp = self.collector.collect_session_metrics(
+            engine="agy",
+            session_id="special-sid",
+            agy_dir=special_agy,
+            claude_dirs=[self.claude_dir],
+            codex_dirs=[self.codex_dir],
+        )
+        self.assertEqual(m_sp["context_pct"], 10.0)
+        self.assertEqual(m_sp["cache_hit_rate"], 90.0)
+
 
 if __name__ == "__main__":
     unittest.main()

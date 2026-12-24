@@ -19,6 +19,8 @@ import {
 import { useI18n } from '../i18n';
 import {
   formatShortServerName,
+  resolveEffectiveSessionStatus,
+  sessionCacheKey,
   useWorkbenchStore,
 } from '../store/workbenchStore';
 import type { ServerRuntimeEntry } from '../types/protocol';
@@ -60,6 +62,7 @@ export const BottomStatusBar: React.FC = () => {
     activeServerId,
     selectedServerId,
     activeSessionName,
+    turnsCache,
     theme,
     memoryInsightsOpen,
     settingsModalOpen,
@@ -289,18 +292,22 @@ export const BottomStatusBar: React.FC = () => {
       for (const s of sessions) {
         if (s.role === 'secretary' || s.name === 'secretary') continue;
         totalWorkers += 1;
-        if (s.status === 'running') running += 1;
+        const effStatus = resolveEffectiveSessionStatus(
+          s,
+          turnsCache[sessionCacheKey(sid, s.name)],
+        );
+        if (effStatus === 'running') running += 1;
         if (
-          s.status === 'waiting_permission' ||
-          s.status === 'blocked' ||
-          s.status === 'needs_attention'
+          effStatus === 'waiting_permission' ||
+          effStatus === 'blocked' ||
+          effStatus === 'needs_attention'
         ) {
           attention += 1;
         }
       }
     }
     return { workerCount: totalWorkers, runningCount: running, attentionCount: attention };
-  }, [visibleServerIds, servers]);
+  }, [visibleServerIds, servers, turnsCache]);
 
   const cost = useMemo(() => {
     if (activeServerId !== 'all' && servers[activeServerId]?.state?.cost) {
@@ -348,7 +355,11 @@ export const BottomStatusBar: React.FC = () => {
         cost.daily_budget_usd ? ` / $${cost.daily_budget_usd.toFixed(0)}` : ''
       }`,
     ];
-    if (typeof cost.tokens_today === 'number' && cost.tokens_today > 0) {
+    if (
+      typeof cost.tokens_today === 'number' &&
+      Number.isFinite(cost.tokens_today) &&
+      cost.tokens_today > 0
+    ) {
       parts.push(
         t('metrics.todayTokens', { total: formatTokenCount(cost.tokens_today) }),
       );

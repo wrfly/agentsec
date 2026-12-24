@@ -259,4 +259,31 @@ describe('Desktop Context & Cache Hit Rate UI', () => {
     // Cost glance itself still shows USD & 5h/7d quotas
     expect(screen.getByTestId('statusbar-cost-glance')).toHaveTextContent('6.42/20');
   });
+
+  it('handles NaN and Infinity metric values safely without rendering broken badges or bars', async () => {
+    render(<App />);
+    await screen.findByRole('heading', { name: '并行战线总览' });
+
+    seedLiveState({
+      contextPct: Number.NaN,
+      contextTokens: Number.POSITIVE_INFINITY,
+      contextWindow: 200_000,
+      sessionCacheHit: Number.NaN,
+      todayCacheHit: Number.NaN,
+      tokensToday: 150_000,
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('topbar-session-metrics')).not.toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('statusbar-session-metrics')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('statusbar-today-cache')).not.toBeInTheDocument();
+    // Inspector shows today's tokens only (without NaN% cache badge or leading separator)
+    const insp = screen.getByTestId('inspector-today-cache');
+    expect(insp).toHaveTextContent('今日 Token');
+    expect(insp).toHaveTextContent('150K tok');
+    expect(insp.textContent).not.toContain('NaN');
+    expect(insp.textContent).not.toContain('·');
+    expect(screen.queryByTestId('inspector-today-cache-pct')).not.toBeInTheDocument();
+  });
 });

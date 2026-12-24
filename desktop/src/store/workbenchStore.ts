@@ -1,6 +1,10 @@
 import { create } from 'zustand';
 import { getDesktopBridge } from '../api/bridge';
-import { HttpDaemonClient, type DaemonClient } from '../api/client';
+import {
+  HttpDaemonClient,
+  normalizeSessionStatus,
+  type DaemonClient,
+} from '../api/client';
 import { DEMO_SERVER_PROFILES, MockServerAdapter } from '../api/mockAdapter';
 import { t, useI18nStore } from '../i18n';
 import { useReviewStore } from '../review/reviewStore';
@@ -19,6 +23,7 @@ import type {
   ServerProfile,
   ServerRuntimeEntry,
   SessionInspector,
+  SessionStatus,
   SessionSummary,
   SessionTurnsResponse,
   SimRunRequest,
@@ -55,15 +60,226 @@ export interface ToastMessage {
   kind: 'info' | 'success' | 'error';
 }
 
+export interface PendingReplyEntry {
+  sentAt: number;
+  baselineAssistantTurnId: string | null;
+  sawActiveTui: boolean;
+}
+
 const clientsRegistry = new Map<string, DaemonClient>();
 const wsUnsubs = new Map<string, () => void>();
+const pendingReplyTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const attachmentPreviewRegistry = new Map<string, string>();
 let optimisticTurnCounter = 0;
+let lastPendingReplySentAt = 0;
 let bootstrapBridgeUnsub: (() => void) | null = null;
 let navigateBridgeUnsub: (() => void) | null = null;
 
 export const OPTIMISTIC_TURN_PREFIX = 'optimistic-user-';
 const OPTIMISTIC_TURN_TTL_MS = 20_000;
+export const PENDING_REPLY_TTL_MS = 20_000;
+
+function clearPendingReplyTimer(key: string): void {
+  const timer = pendingReplyTimers.get(key);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    pendingReplyTimers.delete(key);
+  }
+}
+
+function clearPendingReplyTimersForServer(serverId: string): void {
+  const prefix = `${serverId}::`;
+  for (const key of Array.from(pendingReplyTimers.keys())) {
+    if (key.startsWith(prefix)) {
+      clearPendingReplyTimer(key);
+    }
+  }
+}
+
+export function clearAllPendingReplyTimers(): void {
+  for (const timer of pendingReplyTimers.values()) {
+    clearTimeout(timer);
+  }
+  pendingReplyTimers.clear();
+}
+
+export function getActivePendingReplyTimerCount(): number {
+  return pendingReplyTimers.size;
+}
+
+const NON_THINKING_SESSION_STATUSES = new Set([
+  'done',
+  'shelved',
+  'exited',
+  'closed',
+  'archived',
+  'failed',
+  'error',
+  'api_error',
+  'blocked',
+  'stuck',
+  'waiting',
+  'waiting_permission',
+]);
+
+const NON_THINKING_RAW_STATES = new Set([
+  'DONE',
+  'SHELVED',
+  'EXITED',
+  'CLOSED',
+  'ARCHIVED',
+  'FAILED',
+  'ERROR',
+  'API_ERROR',
+  'BLOCKED',
+  'STUCK',
+  'WAITING',
+  'NEED_DECISION',
+  'WAITING_PERMISSION',
+]);
+
+const NON_THINKING_TUI_STATUSES = new Set([
+  'waiting_permission',
+  'error',
+  'failed',
+  'blocked',
+  'done',
+  'shelved',
+  'exited',
+]);
+
+export const ACTIVE_TUI_THINKING_STATUSES = new Set([
+  'thinking',
+  'tool',
+  'tool_running',
+  'streaming',
+  'running',
+  'typing',
+  'busy',
+]);
+
+export interface ThinkingBubbleInput {
+  session?: SessionSummary | null;
+  tuiState?: TuiState | null;
+  turns?: Turn[];
+  pendingReply?: boolean;
+}
+
+/**
+ * Determine whether the animated "Thinking..." chat bubble should be displayed
+ * at the bottom of the message stream for a session.
+ *
+ * Never shown when the session is idle/done/shelved/failed/blocked or waiting
+ * on a permission/prompt dialog. Shown smoothly while the agent is actively
+ * thinking/streaming/calling tools, or during the optimistic waiting window
+ * right after the user sends a message before the reply arrives.
+ */
+export function shouldShowThinkingBubble(input: ThinkingBubbleInput): boolean {
+  const { session, tuiState, turns, pendingReply } = input;
+
+  if (tuiState?.prompt_dialog || session?.prompt_dialog || session?.pending_dialog) {
+    return false;
+  }
+
+  const tuiStatus = String(tuiState?.status ?? '').trim().toLowerCase();
+  if (tuiStatus && NON_THINKING_TUI_STATUSES.has(tuiStatus)) {
+    return false;
+  }
+
+  const sessionStatus = String(session?.status ?? '').trim().toLowerCase();
+  const rawState = String(session?.raw_state ?? '').trim().toUpperCase();
+  if (
+    NON_THINKING_SESSION_STATUSES.has(sessionStatus) ||
+    NON_THINKING_RAW_STATES.has(rawState)
+  ) {
+    return false;
+  }
+
+  if (ACTIVE_TUI_THINKING_STATUSES.has(tuiStatus)) {
+    return true;
+  }
+
+  if (pendingReply) {
+    return true;
+  }
+
+  const tailTurn = turns && turns.length > 0 ? turns[turns.length - 1] : undefined;
+  if (
+    pendingReply === undefined &&
+    tailTurn &&
+    tailTurn.role === 'user' &&
+    tailTurn.turn_id.startsWith(OPTIMISTIC_TURN_PREFIX)
+  ) {
+    return true;
+  }
+
+  if (sessionStatus === 'running') {
+    if (session?.has_pty === false) return true;
+    if (!tuiStatus && session?.has_pty !== true) return true;
+  }
+
+  return false;
+}
+
+function getLastAssistantTurnId(turns: Turn[] | undefined): string | null {
+  if (!turns || turns.length === 0) return null;
+  for (let i = turns.length - 1; i >= 0; i -= 1) {
+    if (turns[i].role === 'assistant') {
+      return turns[i].turn_id;
+    }
+  }
+  return null;
+}
+
+function hasRunningToolCall(turn: Turn | undefined): boolean {
+  if (!turn || turn.role !== 'assistant') return false;
+  return (turn.blocks ?? []).some(
+    (b) =>
+      b.type === 'tool_group' &&
+      (b.tool_calls ?? []).some((tc) => tc.status === 'running'),
+  );
+}
+
+function omitPendingReplyKey(
+  map: Record<string, PendingReplyEntry>,
+  key: string,
+): Record<string, PendingReplyEntry> {
+  clearPendingReplyTimer(key);
+  if (!(key in map)) return map;
+  const next = { ...map };
+  delete next[key];
+  return next;
+}
+
+function reconcilePendingReplyAfterTurnsFetch(
+  map: Record<string, PendingReplyEntry>,
+  key: string,
+  resp: SessionTurnsResponse,
+): Record<string, PendingReplyEntry> {
+  const pending = map[key];
+  if (!pending) return map;
+
+  const tuiStatus = String(resp.tui_state?.status ?? '').trim().toLowerCase();
+  if (resp.tui_state?.prompt_dialog || NON_THINKING_TUI_STATUSES.has(tuiStatus)) {
+    return omitPendingReplyKey(map, key);
+  }
+  if (ACTIVE_TUI_THINKING_STATUSES.has(tuiStatus)) {
+    if (pending.sawActiveTui) return map;
+    return {
+      ...map,
+      [key]: { ...pending, sawActiveTui: true },
+    };
+  }
+  const latestAssistantId = getLastAssistantTurnId(resp.turns);
+  const lastTurn = resp.turns.length > 0 ? resp.turns[resp.turns.length - 1] : undefined;
+  const hasNewCompletedAssistantReply =
+    Boolean(latestAssistantId && latestAssistantId !== pending.baselineAssistantTurnId) &&
+    !hasRunningToolCall(lastTurn);
+  if (hasNewCompletedAssistantReply || (tuiStatus === 'idle' && pending.sawActiveTui)) {
+    return omitPendingReplyKey(map, key);
+  }
+  return map;
+}
 
 export function registerAttachmentPreview(filePath: string, dataUrl?: string): void {
   const p = String(filePath || '').trim();
@@ -332,6 +548,7 @@ interface WorkbenchState {
   helpModalOpen: boolean;
   helpModalTab: HelpModalTab;
   turnsCache: Record<string, SessionTurnsResponse>;
+  pendingReplyBySession: Record<string, PendingReplyEntry>;
   inspectorCache: Record<string, SessionInspector>;
   fileCache: Record<string, FileContentResponse>;
   modelsCatalogCache: Record<string, EngineModelCatalog>;
@@ -443,6 +660,7 @@ function cleanupAllClients(): void {
   }
   wsUnsubs.clear();
   clientsRegistry.clear();
+  clearAllPendingReplyTimers();
 }
 
 export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
@@ -477,6 +695,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   helpModalOpen: false,
   helpModalTab: 'shortcuts',
   turnsCache: {},
+  pendingReplyBySession: {},
   inspectorCache: {},
   fileCache: {},
   modelsCatalogCache: {},
@@ -810,6 +1029,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       viewTab: 'stream',
       selectedReportPath: null,
       turnsCache: {},
+      pendingReplyBySession: {},
       inspectorCache: {},
       fileCache: {},
       modelsCatalogCache: {},
@@ -967,6 +1187,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       viewTab: 'stream',
       selectedReportPath: null,
       turnsCache: {},
+      pendingReplyBySession: {},
       inspectorCache: {},
       fileCache: {},
       modelsCatalogCache: {},
@@ -1001,6 +1222,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         servers: {},
         serverOrder: [],
         turnsCache: {},
+        pendingReplyBySession: {},
         inspectorCache: {},
         fileCache: {},
       });
@@ -1184,6 +1406,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     wsUnsubs.get(serverId)?.();
     wsUnsubs.delete(serverId);
     clientsRegistry.delete(serverId);
+    clearPendingReplyTimersForServer(serverId);
     await bridge.disconnectServer(serverId);
     await bridge.removeServer(serverId);
 
@@ -1191,9 +1414,17 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const nextServers = { ...state.servers };
       delete nextServers[serverId];
       const nextOrder = state.serverOrder.filter((id) => id !== serverId);
+      const prefix = `${serverId}::`;
+      let nextPending = state.pendingReplyBySession;
+      for (const k of Object.keys(state.pendingReplyBySession)) {
+        if (k.startsWith(prefix)) {
+          nextPending = omitPendingReplyKey(nextPending, k);
+        }
+      }
       return {
         servers: nextServers,
         serverOrder: nextOrder,
+        pendingReplyBySession: nextPending,
         activeServerId:
           state.activeServerId === serverId ? 'all' : state.activeServerId,
       };
@@ -1252,11 +1483,18 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       set((state) => {
         const prevTurns = state.turnsCache[key]?.turns ?? [];
         const mergedTurns = reconcileOptimisticTurns(turns.turns, prevTurns);
+        const nextTurnsResp =
+          mergedTurns === turns.turns ? turns : { ...turns, turns: mergedTurns };
         return {
           turnsCache: {
             ...state.turnsCache,
-            [key]: mergedTurns === turns.turns ? turns : { ...turns, turns: mergedTurns },
+            [key]: nextTurnsResp,
           },
+          pendingReplyBySession: reconcilePendingReplyAfterTurnsFetch(
+            state.pendingReplyBySession,
+            key,
+            nextTurnsResp,
+          ),
           inspectorCache: { ...state.inspectorCache, [key]: mergedInspector },
           loadingSession: false,
         };
@@ -1604,11 +1842,70 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       }
     }
 
-    const sendRes = await client.sendMessage(activeSessionName, {
-      text: cleanText,
-      attachments: attList.length > 0 ? attList : undefined,
-      force: opts?.force,
-    });
+    const key = sessionCacheKey(selectedServerId, activeSessionName);
+    const baselineAssistantTurnId = getLastAssistantTurnId(
+      get().turnsCache[key]?.turns,
+    );
+    const nowMs = Math.max(Date.now(), lastPendingReplySentAt + 1);
+    lastPendingReplySentAt = nowMs;
+
+    const schedulePendingTimeout = () => {
+      clearPendingReplyTimer(key);
+      const timer = setTimeout(() => {
+        pendingReplyTimers.delete(key);
+        set((s) => {
+          const cur = s.pendingReplyBySession[key];
+          if (!cur || cur.sentAt !== nowMs) return s;
+          return {
+            pendingReplyBySession: omitPendingReplyKey(s.pendingReplyBySession, key),
+          };
+        });
+      }, PENDING_REPLY_TTL_MS);
+      pendingReplyTimers.set(key, timer);
+    };
+
+    // Enter optimistic pending-reply state immediately before network round-trip
+    // (critical for remote SSH or synchronous DirectSecretary sends)
+    set((s) => ({
+      pendingReplyBySession: {
+        ...s.pendingReplyBySession,
+        [key]: {
+          sentAt: nowMs,
+          baselineAssistantTurnId,
+          sawActiveTui: false,
+        },
+      },
+    }));
+    schedulePendingTimeout();
+
+    let sendRes: { ok: boolean; via?: string; attachments?: string[]; reply?: string };
+    try {
+      sendRes = await client.sendMessage(activeSessionName, {
+        text: cleanText,
+        attachments: attList.length > 0 ? attList : undefined,
+        force: opts?.force,
+      });
+    } catch (err) {
+      set((s) => {
+        const cur = s.pendingReplyBySession[key];
+        if (!cur || cur.sentAt !== nowMs) return s;
+        return {
+          pendingReplyBySession: omitPendingReplyKey(s.pendingReplyBySession, key),
+        };
+      });
+      throw err;
+    }
+
+    if (sendRes && sendRes.ok === false) {
+      set((s) => {
+        const cur = s.pendingReplyBySession[key];
+        if (!cur || cur.sentAt !== nowMs) return s;
+        return {
+          pendingReplyBySession: omitPendingReplyKey(s.pendingReplyBySession, key),
+        };
+      });
+      return;
+    }
 
     const resolvedFromServer = Array.isArray(sendRes?.attachments)
       ? sendRes.attachments.filter(Boolean)
@@ -1618,7 +1915,6 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       if (preview) registerAttachmentPreview(p, preview);
     });
 
-    const key = sessionCacheKey(selectedServerId, activeSessionName);
     const attPaths =
       resolvedFromServer.length > 0
         ? resolvedFromServer
@@ -1631,8 +1927,19 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         : '';
     const optimisticMd = `${cleanText}${attBlock}`.trim();
 
+    const latestAssistantAfterSend = getLastAssistantTurnId(
+      get().turnsCache[key]?.turns,
+    );
+    const hasSyncReply =
+      typeof sendRes?.reply === 'string' && sendRes.reply.trim().length > 0;
+    const alreadyRepliedDuringSend =
+      hasSyncReply ||
+      Boolean(
+        latestAssistantAfterSend &&
+          latestAssistantAfterSend !== baselineAssistantTurnId,
+      );
+
     if (optimisticMd) {
-      const nowMs = Date.now();
       optimisticTurnCounter += 1;
       const optTurn: Turn = {
         turn_id: `${OPTIMISTIC_TURN_PREFIX}${nowMs}-${optimisticTurnCounter}`,
@@ -1652,13 +1959,24 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         const existing = s.turnsCache[key];
         const curTurns = existing?.turns ?? [];
         const tail = curTurns[curTurns.length - 1];
+        const curPending = s.pendingReplyBySession[key];
+        let nextPendingReplyBySession = s.pendingReplyBySession;
+        if (alreadyRepliedDuringSend && curPending?.sentAt === nowMs) {
+          nextPendingReplyBySession = omitPendingReplyKey(
+            s.pendingReplyBySession,
+            key,
+          );
+        }
+
         if (
           tail &&
           tail.role === 'user' &&
           !tail.turn_id.startsWith(OPTIMISTIC_TURN_PREFIX) &&
           (!cleanText || normalizeTurnCoreText(tail) === cleanText.replace(/\s+/g, ' '))
         ) {
-          return s;
+          return nextPendingReplyBySession === s.pendingReplyBySession
+            ? s
+            : { pendingReplyBySession: nextPendingReplyBySession };
         }
         const baseResp: SessionTurnsResponse = existing ?? {
           session: activeSessionName,
@@ -1674,6 +1992,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
               turns: [...curTurns, optTurn],
             },
           },
+          pendingReplyBySession: nextPendingReplyBySession,
         };
       });
 
@@ -1686,16 +2005,31 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             set((s) => {
               const prev = s.turnsCache[key]?.turns ?? [];
               const merged = reconcileOptimisticTurns(fresh.turns, prev);
+              const nextTurnsResp =
+                merged === fresh.turns ? fresh : { ...fresh, turns: merged };
               return {
                 turnsCache: {
                   ...s.turnsCache,
-                  [key]: merged === fresh.turns ? fresh : { ...fresh, turns: merged },
+                  [key]: nextTurnsResp,
                 },
+                pendingReplyBySession: reconcilePendingReplyAfterTurnsFetch(
+                  s.pendingReplyBySession,
+                  key,
+                  nextTurnsResp,
+                ),
               };
             });
           })
           .catch(() => {});
       }, 650);
+    } else if (alreadyRepliedDuringSend) {
+      set((s) => {
+        const curPending = s.pendingReplyBySession[key];
+        if (!curPending || curPending.sentAt !== nowMs) return s;
+        return {
+          pendingReplyBySession: omitPendingReplyKey(s.pendingReplyBySession, key),
+        };
+      });
     }
   },
 
@@ -1739,6 +2073,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const client = clientsRegistry.get(selectedServerId);
     if (!client) return;
     await client.controlSession(activeSessionName, action, extra);
+    if (action === 'interrupt' || action === 'shelve' || action === 'close') {
+      const key = sessionCacheKey(selectedServerId, activeSessionName);
+      set((s) => ({
+        pendingReplyBySession: omitPendingReplyKey(s.pendingReplyBySession, key),
+      }));
+    }
     get().showToast(t('toast.controlExecuted', { action }), 'info');
   },
 
@@ -1905,6 +2245,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           await client.controlSession(sessionName, 'close');
           closedCount += 1;
           touchedServers.add(serverId);
+          const closedKey = sessionCacheKey(serverId, sessionName);
+          set((s) => ({
+            pendingReplyBySession: omitPendingReplyKey(
+              s.pendingReplyBySession,
+              closedKey,
+            ),
+          }));
         } catch {
           // continue closing remaining done workers
         }
@@ -2121,16 +2468,38 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const sessionName = event.session || String(payload.session || '');
 
     if (event.type === 'state.updated' && payload.state) {
-      const nextState = payload.state as DaemonState;
+      const rawNextState = payload.state as DaemonState;
+      const nextState: DaemonState = Array.isArray(rawNextState.sessions)
+        ? {
+            ...rawNextState,
+            sessions: rawNextState.sessions.map(normalizeSessionStatus),
+          }
+        : rawNextState;
       set((s) => {
         const entry = s.servers[serverId];
         if (!entry) return s;
         // Keep cached inspector children in sync when new delegated sub-workers appear/update
         let nextInspectorCache = s.inspectorCache;
+        let nextPendingReplyBySession = s.pendingReplyBySession;
         const sessions = nextState.sessions ?? [];
         for (const sess of sessions) {
+          const skey = sessionCacheKey(serverId, sess.name);
+          const sessStatus = String(sess.status ?? '').trim().toLowerCase();
+          const sessRaw = String(sess.raw_state ?? '').trim().toUpperCase();
+          if (
+            skey in nextPendingReplyBySession &&
+            (sess.pending_dialog ||
+              Boolean(sess.prompt_dialog) ||
+              NON_THINKING_SESSION_STATUSES.has(sessStatus) ||
+              NON_THINKING_RAW_STATES.has(sessRaw))
+          ) {
+            nextPendingReplyBySession = omitPendingReplyKey(
+              nextPendingReplyBySession,
+              skey,
+            );
+          }
           if (sess.role === 'secretary' || sess.name === 'secretary') continue;
-          const ikey = sessionCacheKey(serverId, sess.name);
+          const ikey = skey;
           const existingInsp = s.inspectorCache[ikey];
           if (!existingInsp) continue;
           const derivedChildren = sessions
@@ -2161,6 +2530,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             [serverId]: { ...entry, state: nextState },
           },
           inspectorCache: nextInspectorCache,
+          pendingReplyBySession: nextPendingReplyBySession,
         };
       });
       return;
@@ -2283,11 +2653,25 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           idx >= 0
             ? baseTurns.map((t, i) => (i === idx ? turn : t))
             : [...baseTurns, turn];
+        let nextPendingReplyBySession = s.pendingReplyBySession;
+        const pending = s.pendingReplyBySession[key];
+        if (
+          pending &&
+          turn.role === 'assistant' &&
+          turn.turn_id !== pending.baselineAssistantTurnId &&
+          !hasRunningToolCall(turn)
+        ) {
+          nextPendingReplyBySession = omitPendingReplyKey(
+            s.pendingReplyBySession,
+            key,
+          );
+        }
         return {
           turnsCache: {
             ...s.turnsCache,
             [key]: { ...existing, turns: nextTurns },
           },
+          pendingReplyBySession: nextPendingReplyBySession,
         };
       });
       return;
@@ -2342,9 +2726,41 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           };
         }
 
+        let nextPendingReplyBySession = s.pendingReplyBySession;
+        const pending = s.pendingReplyBySession[key];
+        if (pending) {
+          const effStatus = String(
+            nextTui?.status ?? (dialog ? 'waiting_permission' : ''),
+          )
+            .trim()
+            .toLowerCase();
+          if (
+            Boolean(nextTui?.prompt_dialog || dialog) ||
+            NON_THINKING_TUI_STATUSES.has(effStatus)
+          ) {
+            nextPendingReplyBySession = omitPendingReplyKey(
+              s.pendingReplyBySession,
+              key,
+            );
+          } else if (ACTIVE_TUI_THINKING_STATUSES.has(effStatus)) {
+            if (!pending.sawActiveTui) {
+              nextPendingReplyBySession = {
+                ...s.pendingReplyBySession,
+                [key]: { ...pending, sawActiveTui: true },
+              };
+            }
+          } else if (effStatus === 'idle' && pending.sawActiveTui) {
+            nextPendingReplyBySession = omitPendingReplyKey(
+              s.pendingReplyBySession,
+              key,
+            );
+          }
+        }
+
         return {
           turnsCache: nextTurnsCache,
           servers: nextServers,
+          pendingReplyBySession: nextPendingReplyBySession,
         };
       });
       if (event.type === 'tui.dialog' && dialog) {
@@ -2397,13 +2813,51 @@ export function getSessionPromptDialog(
   return turnsResp?.tui_state?.prompt_dialog ?? session.prompt_dialog ?? null;
 }
 
+/**
+ * Resolve the effective UI status for a session, ensuring normal `WAITING`
+ * (waiting on a background command / CI / async task) is grouped under `running`
+ * rather than `needs_attention` unless a permission/prompt dialog or explicit
+ * `needs_user` flag is active.
+ */
+export function resolveEffectiveSessionStatus(
+  session: SessionSummary,
+  turnsResp?: SessionTurnsResponse,
+): SessionStatus {
+  const statusStr = String(session.status || '').trim().toLowerCase();
+  const rawUpper = String(session.raw_state || '').trim().toUpperCase();
+  const hasDialog = Boolean(
+    getSessionPromptDialog(session, turnsResp) ||
+      session.pending_dialog ||
+      turnsResp?.tui_state?.status === 'waiting_permission',
+  );
+  const needsUser = Boolean(session.needs_user);
+
+  if (
+    (statusStr === 'waiting' ||
+      (statusStr === 'needs_attention' && rawUpper === 'WAITING')) &&
+    !hasDialog &&
+    !needsUser
+  ) {
+    return session.discuss ? 'discussing' : 'running';
+  }
+  const isTerminal = statusStr === 'shelved' || statusStr === 'exited';
+  const isAttention =
+    statusStr === 'waiting_permission' ||
+    statusStr === 'needs_attention' ||
+    statusStr === 'blocked';
+  if (!isTerminal && !isAttention && (hasDialog || needsUser)) {
+    return hasDialog ? 'waiting_permission' : 'needs_attention';
+  }
+  return session.status;
+}
+
 export function isSessionBlockedOrPermission(
   session: SessionSummary,
   turnsResp?: SessionTurnsResponse,
 ): boolean {
   if (getSessionPromptDialog(session, turnsResp)) return true;
   if (session.pending_dialog) return true;
-  const status = String(session.status || '').toLowerCase();
+  const status = String(resolveEffectiveSessionStatus(session, turnsResp) || '').toLowerCase();
   const raw = String(session.raw_state || '').toUpperCase();
   if (
     status === 'waiting_permission' ||
@@ -2437,7 +2891,9 @@ export function isSessionNeedsFocus(
   serverState?: DaemonState,
 ): boolean {
   if (isSessionBlockedOrPermission(session, turnsResp)) return true;
-  if (session.status === 'needs_attention') return true;
+  if (resolveEffectiveSessionStatus(session, turnsResp) === 'needs_attention') {
+    return true;
+  }
   if (hasUnresolvedDecisionForWorker(session.name, serverState?.decisions)) {
     return true;
   }
@@ -2504,8 +2960,10 @@ export function isClosableDoneWorker(
       if (!isChild) continue;
       visited.add(other.name);
 
-      const childStatus = String(other.status || '').toLowerCase();
       const childTurns = resolveTurns(other.name);
+      const childStatus = String(
+        resolveEffectiveSessionStatus(other, childTurns) || '',
+      ).toLowerCase();
       if (
         activeStatuses.has(childStatus) ||
         other.discuss ||

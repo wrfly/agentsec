@@ -500,8 +500,8 @@ export const RightInspector: React.FC = () => {
         </section>
       )}
 
-      {/* Dive into Workers: Steps, Internal Subtasks & Sub-Worker Tree */}
-      {(inspector || hasWorkerDetails) && (
+      {/* Dive into Workers: Steps, Internal Subtasks & Sub-Worker Tree (non-secretary workers only) */}
+      {!isSecretaryWindow && (inspector || hasWorkerDetails) && (
         <section className="inspector-section" data-testid="worker-subtasks-inspector">
           <div className="inspector-heading">
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
@@ -1003,63 +1003,72 @@ export const RightInspector: React.FC = () => {
             </div>
           )}
 
-          {((typeof cost.cache_hit_rate === 'number' &&
-            Number.isFinite(cost.cache_hit_rate)) ||
-            (typeof cost.tokens_today === 'number' && cost.tokens_today > 0)) && (
-            <div
-              style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11.5 }}
-              data-testid="inspector-today-cache"
-              title={buildCacheHitTooltip(t, {
-                cache_hit_rate: cost.cache_hit_rate,
-                tokens_total: cost.tokens_today,
-                token_breakdown: cost.token_breakdown_today,
-              })}
-            >
-              <div className="sidebar-title-row">
-                <span>
-                  {typeof cost.cache_hit_rate === 'number'
-                    ? t('inspector.todayCacheHit')
-                    : t('inspector.todayTokensLabel')}
-                </span>
-                <span className="mono inspector-cache-value">
-                  {typeof cost.cache_hit_rate === 'number' && (
-                    <span
-                      className={`inspector-cache-pct cache-${getCacheHitSeverity(
-                        cost.cache_hit_rate,
-                      )}`}
-                      data-testid="inspector-today-cache-pct"
-                    >
-                      {formatMetricPct(cost.cache_hit_rate)}
-                    </span>
-                  )}
-                  {typeof cost.tokens_today === 'number' && cost.tokens_today > 0 && (
-                    <span className="inspector-tokens-sub">
-                      {typeof cost.cache_hit_rate === 'number' ? ' · ' : ''}
-                      {t('metrics.todayTokens', {
-                        total: formatTokenCount(cost.tokens_today),
-                      })}
-                    </span>
-                  )}
-                </span>
-              </div>
-              {typeof cost.cache_hit_rate === 'number' && (
-                <div className="progress-track">
-                  <div
-                    className="progress-fill"
-                    style={{
-                      width: `${Math.max(0, Math.min(100, cost.cache_hit_rate))}%`,
-                      background:
-                        getCacheHitSeverity(cost.cache_hit_rate) === 'good'
-                          ? 'var(--green)'
-                          : getCacheHitSeverity(cost.cache_hit_rate) === 'warn'
-                            ? 'var(--amber)'
-                            : 'var(--red)',
-                    }}
-                  />
+          {(() => {
+            const hasTodayCache =
+              typeof cost.cache_hit_rate === 'number' &&
+              Number.isFinite(cost.cache_hit_rate);
+            const hasTodayTokens =
+              typeof cost.tokens_today === 'number' &&
+              Number.isFinite(cost.tokens_today) &&
+              cost.tokens_today > 0;
+            if (!hasTodayCache && !hasTodayTokens) return null;
+            const todayCacheRate = hasTodayCache ? cost.cache_hit_rate! : 0;
+            return (
+              <div
+                style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11.5 }}
+                data-testid="inspector-today-cache"
+                title={buildCacheHitTooltip(t, {
+                  cache_hit_rate: hasTodayCache ? todayCacheRate : null,
+                  tokens_total: hasTodayTokens ? cost.tokens_today : null,
+                  token_breakdown: cost.token_breakdown_today,
+                })}
+              >
+                <div className="sidebar-title-row">
+                  <span>
+                    {hasTodayCache
+                      ? t('inspector.todayCacheHit')
+                      : t('inspector.todayTokensLabel')}
+                  </span>
+                  <span className="mono inspector-cache-value">
+                    {hasTodayCache && (
+                      <span
+                        className={`inspector-cache-pct cache-${getCacheHitSeverity(
+                          todayCacheRate,
+                        )}`}
+                        data-testid="inspector-today-cache-pct"
+                      >
+                        {formatMetricPct(todayCacheRate)}
+                      </span>
+                    )}
+                    {hasTodayTokens && (
+                      <span className="inspector-tokens-sub">
+                        {hasTodayCache ? ' · ' : ''}
+                        {t('metrics.todayTokens', {
+                          total: formatTokenCount(cost.tokens_today),
+                        })}
+                      </span>
+                    )}
+                  </span>
                 </div>
-              )}
-            </div>
-          )}
+                {hasTodayCache && (
+                  <div className="progress-track">
+                    <div
+                      className="progress-fill"
+                      style={{
+                        width: `${Math.max(0, Math.min(100, todayCacheRate))}%`,
+                        background:
+                          getCacheHitSeverity(todayCacheRate) === 'good'
+                            ? 'var(--green)'
+                            : getCacheHitSeverity(todayCacheRate) === 'warn'
+                              ? 'var(--amber)'
+                              : 'var(--red)',
+                      }}
+                    />
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {cost.agy_5h_used_pct !== undefined && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11.5 }}>

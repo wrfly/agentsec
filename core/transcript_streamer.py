@@ -43,6 +43,7 @@ from core.usage_metrics import (
     calc_cache_hit_pct,
     calc_context_pct,
     resolve_context_window,
+    safe_int,
 )
 
 
@@ -1391,7 +1392,15 @@ class TranscriptStreamer:
             src = "agentsec"
         resolved = Path(path_or_id) if isinstance(path_or_id, Path) else self.resolve_source_path(src, path_or_id)
         if resolved is None or not resolved.is_file():
-            return {"source": src, "path": "", "offset": 0, "turns": [], "live_steps": [], "live_subtasks": []}
+            return {
+                "source": src,
+                "path": "",
+                "offset": 0,
+                "turns": [],
+                "live_steps": [],
+                "live_subtasks": [],
+                "live_metrics": _build_stream_live_metrics(_StreamState(source=src, path=Path(""))),
+            }
 
         real_path = resolved.resolve()
         key = (src, str(real_path))
@@ -1418,6 +1427,7 @@ class TranscriptStreamer:
                         "turns": [],
                         "live_steps": list(state.live_steps),
                         "live_subtasks": _clean_subtasks(state.live_subtasks),
+                        "live_metrics": _build_stream_live_metrics(state),
                     }
                 if same_stream:
                     before_fps = {t["turn_id"]: _turn_fingerprint(t) for t in state.turns}
@@ -1432,6 +1442,7 @@ class TranscriptStreamer:
                 "turns": delta,
                 "live_steps": res["live_steps"],
                 "live_subtasks": res["live_subtasks"],
+                "live_metrics": res["live_metrics"],
             }
 
     # ----- Incremental Reader Core -----
@@ -1664,10 +1675,10 @@ class TranscriptStreamer:
                 disp = format_agy_model_display(raw_m)
                 if disp != raw_m or prev_m != raw_m:
                     state.live_model_display = disp
-            p_in = int(entry.get("input_tokens") or 0)
-            p_cc = int(entry.get("cache_creation_tokens") or entry.get("cache_creation_input_tokens") or 0)
-            p_cr = int(entry.get("cache_read_tokens") or entry.get("cache_read_input_tokens") or 0)
-            p_out = int(entry.get("output_tokens") or 0)
+            p_in = safe_int(entry.get("input_tokens"))
+            p_cc = safe_int(entry.get("cache_creation_tokens") or entry.get("cache_creation_input_tokens"))
+            p_cr = safe_int(entry.get("cache_read_tokens") or entry.get("cache_read_input_tokens"))
+            p_out = safe_int(entry.get("output_tokens"))
             if p_in or p_cc or p_cr or p_out:
                 state.metrics_input += p_in
                 state.metrics_cache_creation += p_cc
@@ -2292,15 +2303,17 @@ class TranscriptStreamer:
                 state.live_model = str(msg_dict["model"])
             usage_dict = msg_dict.get("usage")
             if isinstance(usage_dict, dict):
-                c_in = int(usage_dict.get("input_tokens") or 0)
-                c_cc = int(usage_dict.get("cache_creation_input_tokens") or 0)
+                c_in = safe_int(usage_dict.get("input_tokens"))
+                c_cc = safe_int(usage_dict.get("cache_creation_input_tokens"))
                 split_cc = usage_dict.get("cache_creation")
                 if isinstance(split_cc, dict) and split_cc:
-                    c_cc = int(split_cc.get("ephemeral_5m_input_tokens") or 0) + int(
-                        split_cc.get("ephemeral_1h_input_tokens") or 0
+                    s_cc = safe_int(split_cc.get("ephemeral_5m_input_tokens")) + safe_int(
+                        split_cc.get("ephemeral_1h_input_tokens")
                     )
-                c_cr = int(usage_dict.get("cache_read_input_tokens") or 0)
-                c_out = int(usage_dict.get("output_tokens") or 0)
+                    if s_cc > 0 or c_cc == 0:
+                        c_cc = s_cc
+                c_cr = safe_int(usage_dict.get("cache_read_input_tokens"))
+                c_out = safe_int(usage_dict.get("output_tokens"))
                 if msg_id and str(msg_id) == state.metrics_claude_last_id:
                     pi, pcc, pcr, pout = state.metrics_claude_last_parts
                     state.metrics_input = max(0, state.metrics_input - pi)
@@ -2735,19 +2748,20 @@ class TranscriptStreamer:
             info = payload.get("info")
             if isinstance(info, dict):
                 cw = info.get("model_context_window")
-                if isinstance(cw, (int, float)) and cw > 0:
-                    state.metrics_reported_window = int(cw)
+                cw_int = safe_int(cw)
+                if cw_int > 0:
+                    state.metrics_reported_window = cw_int
                 last_u = info.get("last_token_usage")
                 if isinstance(last_u, dict):
-                    li = int(last_u.get("input_tokens") or 0)
-                    lc = int(last_u.get("cached_input_tokens") or 0)
+                    li = safe_int(last_u.get("input_tokens"))
+                    lc = safe_int(last_u.get("cached_input_tokens"))
                     if li or lc:
                         state.metrics_last_ctx = max(li, lc)
                 tot_u = info.get("total_token_usage")
                 if isinstance(tot_u, dict):
-                    ti = int(tot_u.get("input_tokens") or 0)
-                    tc = int(tot_u.get("cached_input_tokens") or 0)
-                    to = int(tot_u.get("output_tokens") or 0)
+                    ti = safe_int(tot_u.get("input_tokens"))
+                    tc = safe_int(tot_u.get("cached_input_tokens"))
+                    to = safe_int(tot_u.get("output_tokens"))
                     uncached = max(0, ti - tc)
                     if uncached or tc or to:
                         state.metrics_codex_has_tot = True
@@ -2755,9 +2769,9 @@ class TranscriptStreamer:
                         state.metrics_cache_read = max(state.metrics_cache_read, tc)
                         state.metrics_output = max(state.metrics_output, to)
                 elif not state.metrics_codex_has_tot and isinstance(last_u, dict):
-                    li = int(last_u.get("input_tokens") or 0)
-                    lc = int(last_u.get("cached_input_tokens") or 0)
-                    lo = int(last_u.get("output_tokens") or 0)
+                    li = safe_int(last_u.get("input_tokens"))
+                    lc = safe_int(last_u.get("cached_input_tokens"))
+                    lo = safe_int(last_u.get("output_tokens"))
                     state.metrics_input += max(0, li - lc)
                     state.metrics_cache_read += lc
                     state.metrics_output += lo

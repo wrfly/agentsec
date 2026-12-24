@@ -1,16 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
-  Check,
   ChevronDown,
-  Cpu,
   FileCode2,
   FileText,
-  Loader2,
   MessageSquare,
   PanelLeftOpen,
   PanelRightOpen,
-  RefreshCw,
   Terminal,
 } from 'lucide-react';
 import { getDesktopBridge } from '../api/bridge';
@@ -36,6 +32,7 @@ import { AttentionTriageBar } from './AttentionTriageBar';
 import { BootstrapStatusOverlay } from './BootstrapStatusOverlay';
 import { ComposerBar } from './ComposerBar';
 import { GitDiffView } from './GitDiffView';
+import { ModelPickerPopover } from './ModelPickerPopover';
 import { PermissionBanner } from './PermissionBanner';
 import { ReportView } from './ReportView';
 import {
@@ -140,13 +137,11 @@ export const MainWorkspace: React.FC = () => {
     fetchEngineModels,
   } = useWorkbenchStore();
 
-  const [customModelInput, setCustomModelInput] = useState('');
   const [switchingModel, setSwitchingModel] = useState(false);
   const modelWrapRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!modelPickerOpen) return;
-    setCustomModelInput('');
     const onMouseDown = (e: MouseEvent) => {
       if (modelWrapRef.current && !modelWrapRef.current.contains(e.target as Node)) {
         setModelPickerOpen(false);
@@ -225,15 +220,6 @@ export const MainWorkspace: React.FC = () => {
           m.id === 'default' ? { ...m, label: t('topbar.modelDefaultOption') } : m,
         );
 
-  const filterNeedle = customModelInput.trim().toLowerCase();
-  const visibleModels = filterNeedle
-    ? allEngineModels.filter(
-        (m) =>
-          m.id.toLowerCase().includes(filterNeedle) ||
-          m.label.toLowerCase().includes(filterNeedle),
-      )
-    : allEngineModels;
-
   useEffect(() => {
     if (!modelPickerOpen || !selectedServerId) return;
     void fetchEngineModels(selectedServerId, normCatalogEngine);
@@ -246,7 +232,6 @@ export const MainWorkspace: React.FC = () => {
     try {
       await switchSessionModel(clean);
       setModelPickerOpen(false);
-      setCustomModelInput('');
     } catch {
       // toast already shown by store
     } finally {
@@ -457,114 +442,20 @@ export const MainWorkspace: React.FC = () => {
             </button>
 
             {modelPickerOpen && (
-              <div
-                className="chrome-more-popover model-picker-popover"
-                role="menu"
-                aria-label={t('topbar.modelMenuAria')}
-              >
-                <div className="model-picker-header">
-                  <span>{t('topbar.modelMenuTitle')}</span>
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                    <span className="tag mono">{activeEngine}</span>
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      style={{ padding: '2px 4px' }}
-                      aria-label={t('topbar.modelRefreshAria')}
-                      title={t('topbar.modelRefreshTitle')}
-                      disabled={loadingModels}
-                      onClick={() =>
-                        void fetchEngineModels(selectedServerId, normCatalogEngine, {
-                          refresh: true,
-                        })
-                      }
-                    >
-                      <RefreshCw size={11} />
-                    </button>
-                  </span>
-                </div>
-
-                {loadingModels && !dynamicCatalog && (
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 6,
-                      padding: '6px 8px',
-                      fontSize: 11.5,
-                      color: 'var(--text-muted)',
-                    }}
-                  >
-                    <Loader2 size={12} />
-                    <span>{t('topbar.modelLoading', { engine: activeEngine })}</span>
-                  </div>
-                )}
-
-                <div className="model-picker-list">
-                  {visibleModels.map((preset) => {
-                    const isCurrent =
-                      activeModel.toLowerCase() === preset.id.toLowerCase() ||
-                      activeModel.toLowerCase() === preset.label.toLowerCase() ||
-                      (!activeModel && preset.id === 'default');
-                    return (
-                      <button
-                        key={preset.id}
-                        type="button"
-                        role="menuitem"
-                        className="chrome-menu-item"
-                        disabled={switchingModel}
-                        title={preset.id}
-                        onClick={() => void handleSelectModel(preset.id)}
-                      >
-                        <span className="chrome-menu-left">
-                          <Cpu size={12} style={{ opacity: 0.75, flexShrink: 0 }} />
-                          <span className="model-picker-item-label">{preset.label}</span>
-                        </span>
-                        <span className="chrome-menu-right">
-                          {preset.is_default && !isCurrent && (
-                            <span className="tag" style={{ fontSize: 10 }}>
-                              {t('common.default')}
-                            </span>
-                          )}
-                          {isCurrent && (
-                            <Check
-                              size={13}
-                              style={{ color: 'var(--accent)', flexShrink: 0 }}
-                            />
-                          )}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <div className="chrome-menu-divider" />
-
-                <form
-                  className="model-picker-custom"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    void handleSelectModel(customModelInput);
-                  }}
-                >
-                  <input
-                    className="input"
-                    style={{ fontSize: 12, padding: '4px 7px' }}
-                    aria-label={t('topbar.modelCustomAria')}
-                    placeholder={t('topbar.modelCustomPlaceholder')}
-                    value={customModelInput}
-                    disabled={switchingModel}
-                    onChange={(e) => setCustomModelInput(e.target.value)}
-                  />
-                  <button
-                    type="submit"
-                    className="btn btn-sm btn-primary"
-                    disabled={switchingModel || !customModelInput.trim()}
-                  >
-                    {t('common.switch')}
-                  </button>
-                </form>
-              </div>
+              <ModelPickerPopover
+                activeEngine={activeEngine}
+                activeModel={activeModel}
+                models={allEngineModels}
+                loading={loadingModels}
+                hasDynamicCatalog={Boolean(dynamicCatalog)}
+                switching={switchingModel}
+                onRefresh={() =>
+                  void fetchEngineModels(selectedServerId, normCatalogEngine, {
+                    refresh: true,
+                  })
+                }
+                onSelectModel={(modelId) => void handleSelectModel(modelId)}
+              />
             )}
           </div>
 

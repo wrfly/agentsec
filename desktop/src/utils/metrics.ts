@@ -61,8 +61,10 @@ export function buildContextTooltip(
   const pctStr = `${opts.context_pct.toFixed(1).replace(/\.0$/, '')}%`;
   if (
     typeof opts.context_tokens === 'number' &&
+    Number.isFinite(opts.context_tokens) &&
     opts.context_tokens > 0 &&
     typeof opts.context_window === 'number' &&
+    Number.isFinite(opts.context_window) &&
     opts.context_window > 0
   ) {
     return t('metrics.ctxTooltip', {
@@ -97,7 +99,11 @@ export function buildCacheHitTooltip(
       }),
     );
   }
-  if (typeof opts.tokens_total === 'number' && opts.tokens_total > 0) {
+  if (
+    typeof opts.tokens_total === 'number' &&
+    Number.isFinite(opts.tokens_total) &&
+    opts.tokens_total > 0
+  ) {
     parts.push(
       t('metrics.tokensTotal', {
         total: formatTokenCount(opts.tokens_total),

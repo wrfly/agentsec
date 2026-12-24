@@ -487,16 +487,20 @@ def _map_worker_status(meta: Mapping[str, Any], *, alive: bool, has_dialog: bool
     if has_dialog:
         return "needs_attention"
     raw = str(meta.get("status") or meta.get("state") or "").strip().lower()
-    discuss = bool(meta.get("discuss")) or str(meta.get("mode") or "").strip().lower() == "discuss"
     if raw in ("shelved",):
         return "shelved"
     if raw in ("closed", "archived", "exited"):
         return "exited"
-    if raw in ("need_decision", "waiting", "blocked", "stuck", "error", "failed", "needs_attention"):
+    if raw == "waiting_permission":
+        return "waiting_permission"
+    if bool(meta.get("needs_user")):
         return "needs_attention"
+    if raw in ("need_decision", "blocked", "stuck", "error", "api_error", "failed", "needs_attention"):
+        return "needs_attention"
+    discuss = bool(meta.get("discuss")) or str(meta.get("mode") or "").strip().lower() == "discuss"
     if discuss:
         return "discussing"
-    if raw in ("starting", "working", "running", "active"):
+    if raw in ("starting", "working", "running", "active", "progress", "waiting"):
         return "running"
     if raw in ("done", "idle"):
         return "idle"
@@ -1263,6 +1267,13 @@ def _cancel_reminder(home: Path, rem_id: str) -> bool:
         return changed
 
 
+def _finite_number(val: Any) -> Optional[float]:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    return f if (f == f and f != float("inf") and f != float("-inf")) else None
+
+
 def _read_cost_and_quota(
     home: Path,
     *,
@@ -1278,51 +1289,52 @@ def _read_cost_and_quota(
     budget = _read_json_file(home / "budget.json", None)
     if isinstance(budget, dict):
         for k in ("usd", "daily_budget_usd", "cap_usd", "limit_usd"):
-            if isinstance(budget.get(k), (int, float)):
-                daily_budget_usd = float(budget[k])
+            fv = _finite_number(budget.get(k))
+            if fv is not None:
+                daily_budget_usd = fv
                 break
-        if isinstance(budget.get("spent_usd"), (int, float)):
-            file_today_usd = float(budget["spent_usd"])
+        spent_fv = _finite_number(budget.get("spent_usd"))
+        if spent_fv is not None:
+            file_today_usd = spent_fv
 
     for fname in ("cost.json", "spend.json", "usage-today.json"):
         data = _read_json_file(home / fname, None)
         if isinstance(data, dict):
             for k in ("today_usd", "total_usd", "usd"):
-                if isinstance(data.get(k), (int, float)):
-                    file_today_usd = float(data[k])
+                fv = _finite_number(data.get(k))
+                if fv is not None:
+                    file_today_usd = fv
                     break
-            if daily_budget_usd is None and isinstance(data.get("daily_budget_usd"), (int, float)):
-                daily_budget_usd = float(data["daily_budget_usd"])
-            if isinstance(data.get("tokens_today"), (int, float)) and data["tokens_today"] > 0:
-                file_tokens_today = int(data["tokens_today"])
-            if isinstance(data.get("cache_hit_rate"), (int, float)):
-                file_cache_hit_rate = round(max(0.0, min(100.0, float(data["cache_hit_rate"]))), 1)
+            if daily_budget_usd is None:
+                bfv = _finite_number(data.get("daily_budget_usd"))
+                if bfv is not None:
+                    daily_budget_usd = bfv
+            tfv = _finite_number(data.get("tokens_today"))
+            if tfv is not None and tfv > 0:
+                file_tokens_today = int(tfv)
+            cfv = _finite_number(data.get("cache_hit_rate"))
+            if cfv is not None:
+                file_cache_hit_rate = round(max(0.0, min(100.0, cfv)), 1)
             if isinstance(data.get("token_breakdown_today"), dict):
                 file_breakdown = {
-                    k: int(v)
+                    k: int(fv)
                     for k, v in data["token_breakdown_today"].items()
-                    if isinstance(v, (int, float))
+                    if (fv := _finite_number(v)) is not None
                 }
             break
 
-    computed_usd = today_usage.get("computed_usd") if isinstance(today_usage, Mapping) else None
+    computed_usd = _finite_number(today_usage.get("computed_usd")) if isinstance(today_usage, Mapping) else None
     if file_today_usd is not None:
         today_usd = file_today_usd
-    elif isinstance(computed_usd, (int, float)):
-        today_usd = float(computed_usd)
+    elif computed_usd is not None:
+        today_usd = computed_usd
     else:
         today_usd = 0.0
 
-    tokens_today: Optional[int] = (
-        int(today_usage["tokens_today"])
-        if isinstance(today_usage, Mapping) and isinstance(today_usage.get("tokens_today"), (int, float))
-        else file_tokens_today
-    )
-    cache_hit_rate: Optional[float] = (
-        float(today_usage["cache_hit_rate"])
-        if isinstance(today_usage, Mapping) and isinstance(today_usage.get("cache_hit_rate"), (int, float))
-        else file_cache_hit_rate
-    )
+    usage_tok = _finite_number(today_usage.get("tokens_today")) if isinstance(today_usage, Mapping) else None
+    tokens_today: Optional[int] = int(usage_tok) if usage_tok is not None else file_tokens_today
+    usage_hit = _finite_number(today_usage.get("cache_hit_rate")) if isinstance(today_usage, Mapping) else None
+    cache_hit_rate: Optional[float] = usage_hit if usage_hit is not None else file_cache_hit_rate
     token_breakdown_today: Optional[dict[str, int]] = (
         dict(today_usage["token_breakdown_today"])
         if isinstance(today_usage, Mapping) and isinstance(today_usage.get("token_breakdown_today"), Mapping)
@@ -2017,6 +2029,7 @@ class AgentSecDaemon:
         self._seen_turn_ids: dict[str, set[str]] = {}
         self._last_subtask_counts: dict[str, tuple[int, int]] = {}
         self._last_inspector_sigs: dict[str, str] = {}
+        self._last_metrics_sigs: dict[str, str] = {}
 
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._server_thread: Optional[threading.Thread] = None
@@ -3332,6 +3345,7 @@ class AgentSecDaemon:
             claude_dirs=claude_dirs,
             codex_dirs=codex_dirs,
             claude_settings_path=claude_settings,
+            extra_roots=[self.home],
         )
 
     def _collect_today_usage(
@@ -3486,6 +3500,11 @@ class AgentSecDaemon:
                 "ssh_attach_cmd": attach_cmd,
                 **w_metrics,
             }
+            raw_state_val = str(meta.get("status") or meta.get("state") or "").strip()
+            if raw_state_val:
+                entry["raw_state"] = raw_state_val
+            if bool(meta.get("needs_user")):
+                entry["needs_user"] = True
             sub_counts = self._last_subtask_counts.get(name)
             if sub_counts and sub_counts[0] > 0:
                 entry["subtask_count"] = sub_counts[0]
@@ -5737,6 +5756,7 @@ class AgentSecDaemon:
                 session_names.append(wname)
 
         subtask_counts_changed = False
+        metrics_changed = False
         for sname in session_names:
             meta = self._session_meta(sname)
             src, tpath = self._resolve_transcript_source(sname, meta)
@@ -5744,7 +5764,8 @@ class AgentSecDaemon:
                 with contextlib.suppress(Exception):
                     delta = self.transcripts.read_delta_turns(src, tpath)
                     seen_set = self._seen_turn_ids.setdefault(sname, set())
-                    for raw_turn in delta.get("turns") or []:
+                    delta_turns = delta.get("turns") or []
+                    for raw_turn in delta_turns:
                         nt = _normalize_turn(raw_turn)
                         tid = nt["turn_id"]
                         ev_type = "turn.updated" if tid in seen_set else "turn.appended"
@@ -5752,6 +5773,16 @@ class AgentSecDaemon:
                         self.broadcast_event(ev_type, {"session": sname, "turn": nt}, session=sname)
 
                     if src in ("agy", "claude", "codex"):
+                        live_m = delta.get("live_metrics")
+                        if isinstance(live_m, dict):
+                            m_sig = json.dumps(live_m, sort_keys=True, ensure_ascii=False)
+                            prev_m_sig = self._last_metrics_sigs.get(sname)
+                            if prev_m_sig != m_sig:
+                                self._last_metrics_sigs[sname] = m_sig
+                                if prev_m_sig is not None or live_m.get("tokens_total") is not None:
+                                    metrics_changed = True
+                        if delta_turns:
+                            metrics_changed = True
                         norm_steps = [
                             {
                                 "index": i + 1,
@@ -5820,8 +5851,11 @@ class AgentSecDaemon:
         for stale in list(self._last_subtask_counts.keys()):
             if stale not in known_sessions:
                 self._last_subtask_counts.pop(stale, None)
+        for stale in list(self._last_metrics_sigs.keys()):
+            if stale not in known_sessions:
+                self._last_metrics_sigs.pop(stale, None)
 
-        if subtask_counts_changed:
+        if (subtask_counts_changed or metrics_changed) and not changed:
             self.broadcast_event("state.updated", {"state": self.state_snapshot()})
 
     def _event_poller_loop(self) -> None:
