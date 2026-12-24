@@ -499,9 +499,12 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
     const topbar = document.querySelector('header.topbar') as HTMLElement;
     expect(within(topbar).getByText('我的主力本')).toBeInTheDocument();
 
-    // Clear rename input -> restores default name ("Local Daemon")
-    fireEvent.click(within(dialog).getByRole('button', { name: '重命名服务器 我的主力本' }));
-    const resetInput = within(dialog).getByLabelText('编辑服务器名称');
+    // Reopen Settings -> Servers and clear rename input -> restores default name ("Local Daemon")
+    fireEvent.click(within(screen.getByTestId('bottom-statusbar')).getByRole('button', { name: '设置' }));
+    const reopenedDialog = await screen.findByRole('dialog', { name: '设置中心' });
+    fireEvent.click(within(reopenedDialog).getByRole('tab', { name: '服务器管理' }));
+    fireEvent.click(within(reopenedDialog).getByRole('button', { name: '重命名服务器 我的主力本' }));
+    const resetInput = within(reopenedDialog).getByLabelText('编辑服务器名称');
     fireEvent.change(resetInput, { target: { value: '   ' } });
     fireEvent.keyDown(resetInput, { key: 'Enter' });
 
