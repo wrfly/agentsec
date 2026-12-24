@@ -13,6 +13,7 @@ import {
   GitFork,
   Loader2,
   MinusCircle,
+  PanelRightClose,
   Plus,
   Repeat,
   Scale,
@@ -174,8 +175,10 @@ export const RightInspector: React.FC = () => {
     activeServerId,
     selectedServerId,
     activeSessionName,
+    rightInspectorOpen,
     turnsCache,
     inspectorCache,
+    toggleRightInspector,
     decideQueueItem,
     completeNotice,
     createReminder,
@@ -381,13 +384,28 @@ export const RightInspector: React.FC = () => {
       className="right-inspector"
       aria-label={isSecretaryWindow ? t('inspector.secretaryAria') : t('inspector.workerAria')}
     >
-      {/* In Web mode (no Electron WindowTitleBar), RightInspector is the rightmost pane
-          so the "⋮" menu anchors here at the top-right edge of the window. */}
-      {!isElectron && (
-        <div className="inspector-web-more-row">
-          <SessionMoreMenu />
+      <div className="inspector-topbar">
+        <span className="inspector-topbar-title">
+          {isSecretaryWindow ? t('inspector.secretaryAria') : t('inspector.workerAria')}
+        </span>
+        <div className="inspector-topbar-actions">
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost icon-only-btn pane-collapse-btn"
+            aria-label={t('topbar.rightCollapseAria')}
+            aria-pressed={rightInspectorOpen}
+            title={t('topbar.rightCollapseTitle')}
+            onClick={toggleRightInspector}
+          >
+            <PanelRightClose size={14} />
+          </button>
+          {/* In Web mode (no Electron WindowTitleBar), RightInspector is the rightmost pane
+              so the "⋮" menu anchors here at the top-right edge of the window. */}
+          {!isElectron && <SessionMoreMenu />}
         </div>
-      )}
+      </div>
+
+      <div className="inspector-body">
 
       {/* Decision Queue (Secretary only) */}
       {isSecretaryWindow && (
@@ -616,7 +634,7 @@ export const RightInspector: React.FC = () => {
                           )}
                           <span className="subtask-card-title">{sub.title}</span>
                         </span>
-                        <span className="tag">{formatSubtaskKind(sub.kind)}</span>
+                        <span className="tag subtask-kind-tag">{formatSubtaskKind(sub.kind)}</span>
                       </div>
                       {(sub.agent_type || sub.detail) && (
                         <div className="subtask-card-detail">
@@ -1023,6 +1041,7 @@ export const RightInspector: React.FC = () => {
           )}
         </section>
       )}
+      </div>
     </aside>
   );
 };

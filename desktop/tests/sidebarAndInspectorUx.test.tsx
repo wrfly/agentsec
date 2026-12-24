@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { App } from '../src/App';
@@ -6,6 +8,7 @@ import {
   ReportView,
   formatReportMtime,
 } from '../src/components/ReportView';
+import { RightInspector } from '../src/components/RightInspector';
 import {
   COLLAPSED_STATUS_GROUPS_STORAGE_KEY,
   SessionSidebar,
@@ -586,10 +589,10 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
     expect(within(topbar).queryByRole('button', { name: '收起左侧会话栏' })).not.toBeInTheDocument();
     expect(within(topbar).queryByRole('button', { name: '展开左侧会话栏' })).not.toBeInTheDocument();
 
-    // Right inspector expanded: strictly 1 collapse button total (in MainWorkspace topbar, 0 inside RightInspector)
+    // Right inspector expanded: strictly 1 collapse button total (inside RightInspector, 0 in MainWorkspace topbar - symmetric with left sidebar)
     expect(screen.getAllByRole('button', { name: '收起右侧信息栏' })).toHaveLength(1);
-    expect(within(topbar).getByRole('button', { name: '收起右侧信息栏' })).toBeInTheDocument();
-    expect(within(rightInspector).queryByRole('button', { name: /右侧信息栏/ })).not.toBeInTheDocument();
+    expect(within(rightInspector).getByRole('button', { name: '收起右侧信息栏' })).toBeInTheDocument();
+    expect(within(topbar).queryByRole('button', { name: /右侧信息栏/ })).not.toBeInTheDocument();
 
     // Collapse left sidebar via sidebar header button -> persisted, and topbar now reveals single expand button
     fireEvent.click(within(sidebar).getByRole('button', { name: '收起左侧会话栏' }));
@@ -614,17 +617,33 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
     expect(screen.getByLabelText('项目与会话列表')).toBeInTheDocument();
     expect(localStorage.getItem('agentsec.desktop.left_sidebar')).toBe('true');
 
-    // Collapse right inspector via topbar button -> persisted, single button switches to expand
-    fireEvent.click(within(topbar).getByRole('button', { name: '收起右侧信息栏' }));
+    // Collapse right inspector via RightInspector topbar button -> persisted, topbar reveals single expand button
+    fireEvent.click(within(rightInspector).getByRole('button', { name: '收起右侧信息栏' }));
     expect(screen.queryByLabelText('秘书与下钻工作台')).not.toBeInTheDocument();
     expect(localStorage.getItem('agentsec.desktop.right_inspector')).toBe('false');
-    expect(screen.getAllByRole('button', { name: '展开右侧信息栏' })).toHaveLength(1);
+    expect(screen.queryByRole('button', { name: '收起右侧信息栏' })).not.toBeInTheDocument();
+    const expandRightBtn = within(topbar).getByRole('button', { name: '展开右侧信息栏' });
+    expect(expandRightBtn).toBeInTheDocument();
 
-    // Re-expand right inspector via Ctrl+Shift+B shortcut -> persisted
+    // Clicking topbar expand button restores RightInspector and moves collapse button back inside RightInspector
+    fireEvent.click(expandRightBtn);
+    const restoredInspector = screen.getByLabelText('秘书与下钻工作台');
+    expect(restoredInspector).toBeInTheDocument();
+    expect(localStorage.getItem('agentsec.desktop.right_inspector')).toBe('true');
+    expect(within(restoredInspector).getByRole('button', { name: '收起右侧信息栏' })).toBeInTheDocument();
+    expect(within(topbar).queryByRole('button', { name: /右侧信息栏/ })).not.toBeInTheDocument();
+
+    // Collapse & re-expand right inspector via Ctrl+Shift+B shortcut -> persisted
     fireEvent.keyDown(window, { key: 'b', ctrlKey: true, shiftKey: true });
-    expect(screen.getByLabelText('秘书与下钻工作台')).toBeInTheDocument();
+    expect(screen.queryByLabelText('秘书与下钻工作台')).not.toBeInTheDocument();
+    expect(within(topbar).getByRole('button', { name: '展开右侧信息栏' })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'b', ctrlKey: true, shiftKey: true });
+    const reexpandedInspector = screen.getByLabelText('秘书与下钻工作台');
+    expect(reexpandedInspector).toBeInTheDocument();
     expect(localStorage.getItem('agentsec.desktop.right_inspector')).toBe('true');
     expect(screen.getAllByRole('button', { name: '收起右侧信息栏' })).toHaveLength(1);
+    expect(within(reexpandedInspector).getByRole('button', { name: '收起右侧信息栏' })).toBeInTheDocument();
+    expect(within(topbar).queryByRole('button', { name: /右侧信息栏/ })).not.toBeInTheDocument();
 
     // 3. Report list sidebar collapses/expands and persists across remount
     fireEvent.click(within(topbar).getByRole('tab', { name: /报告/ }));
@@ -714,5 +733,97 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
       useI18nStore.getState().setLocale('ru');
     });
     expect(titleEl()).toHaveTextContent('Все серверы');
+  });
+
+  it('preserves original case for server/project/session names and keeps subtask kind badge single-line without uppercase CSS transforms', () => {
+    useWorkbenchStore.setState({
+      mode: 'live',
+      activeServerId: 'all',
+      selectedServerId: 'srv-ubuntu',
+      activeSessionName: 'secretary',
+      serverOrder: ['srv-ubuntu'],
+      groupBy: 'server',
+      servers: {
+        'srv-ubuntu': {
+          profile: { id: 'srv-ubuntu', name: 'Ubuntu', kind: 'local' },
+          connectionStatus: 'connected',
+          state: {
+            server: {
+              server_id: 'srv-ubuntu',
+              hostname: 'Ubuntu',
+              platform: 'linux',
+              version: 'v1',
+              home: '/home/dev/.agentsec',
+            },
+            sessions: [
+              makeSession({ name: 'secretary', role: 'secretary', status: 'idle', repo_name: 'claudesec' }),
+              makeSession({ name: 'w-AgentLodge', status: 'running', repo_name: 'AgentLodge' }),
+              makeSession({ name: 'w-claudesec', status: 'running', repo_name: 'claudesec' }),
+              makeSession({ name: 'w-ipad', status: 'running', repo_name: 'ipad' }),
+            ],
+            decisions: [],
+            todos: [],
+            reminders: [],
+            updated_at: '2026-12-24T14:00:00Z',
+          },
+        },
+      },
+      inspectorCache: {
+        'srv-ubuntu::secretary': {
+          session: 'secretary',
+          worker_meta: { name: 'secretary', role: 'secretary', engine: 'agy' },
+          steps: [{ title: '校验大小写保留', status: 'done' }],
+          subtasks: [
+            {
+              id: 'bg-1',
+              kind: 'background_task',
+              title: 'watch-worker-events-long-command-name',
+              status: 'running',
+            },
+          ],
+          children: [],
+          leftovers: [],
+          reports: [],
+          git_diff: { repo_dir: '/home/dev/github/claudesec', branch: 'main', files: [] },
+        },
+      },
+    });
+
+    // 1. Sidebar server & project group headings preserve exact case (Ubuntu / AgentLodge / claudesec / ipad)
+    const { container: sidebarContainer } = render(<SessionSidebar />);
+    const serverHeadings = Array.from(
+      sidebarContainer.querySelectorAll('.group-heading'),
+    ).map((el) => el.textContent || '');
+    expect(serverHeadings.some((t) => t.includes('Ubuntu'))).toBe(true);
+    expect(serverHeadings.some((t) => t.includes('UBUNTU'))).toBe(false);
+
+    fireEvent.click(within(sidebarContainer).getByRole('tab', { name: '项目仓库' }));
+    const projectHeadings = Array.from(
+      sidebarContainer.querySelectorAll('.group-heading'),
+    ).map((el) => el.textContent || '');
+    expect(projectHeadings.some((t) => t.includes('AgentLodge'))).toBe(true);
+    expect(projectHeadings.some((t) => t.includes('claudesec'))).toBe(true);
+    expect(projectHeadings.some((t) => t.includes('ipad'))).toBe(true);
+    expect(projectHeadings.some((t) => /AGENTLODGE|CLAUDESEC|IPAD/.test(t))).toBe(false);
+
+    // 2. RightInspector preserves exact session name case ("secretary") and gives "后台任务" badge nowrap class
+    const { container: inspectorContainer } = render(<RightInspector />);
+    const workerSection = within(inspectorContainer).getByTestId('worker-subtasks-inspector');
+    const headingEl = workerSection.querySelector('.inspector-heading') as HTMLElement;
+    expect(headingEl.textContent).toContain('secretary');
+    expect(headingEl.textContent).not.toContain('SECRETARY');
+    const bgTag = within(workerSection).getByText('后台任务');
+    expect(bgTag).toHaveClass('tag', 'subtask-kind-tag');
+
+    // 3. theme.css must NOT apply `text-transform: uppercase` to group/inspector headings
+    //    and must keep `.subtask-kind-tag` single-line (`white-space: nowrap; flex-shrink: 0;`)
+    const themeCss = readFileSync(
+      resolve(__dirname, '../src/styles/theme.css'),
+      'utf8',
+    );
+    expect(themeCss).not.toMatch(/text-transform\s*:\s*uppercase/i);
+    const subtaskTagRule = themeCss.match(/\.subtask-kind-tag\s*\{[^}]*\}/);
+    expect(subtaskTagRule?.[0]).toMatch(/white-space\s*:\s*nowrap/);
+    expect(subtaskTagRule?.[0]).toMatch(/flex-shrink\s*:\s*0/);
   });
 });

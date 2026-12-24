@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import {
@@ -11,6 +13,7 @@ import {
   StreamView,
   extractBlockImages,
   formatTurnLocalTime,
+  isToolOnlyAssistantTurn,
 } from '../src/components/StreamView';
 import { TerminalDrawer } from '../src/components/TerminalDrawer';
 import { useReviewStore } from '../src/review/reviewStore';
@@ -424,5 +427,89 @@ describe('Secretary Chat Persistence, Local Time, Image Lightbox, 3-Role Bubbles
     // Verify client snapshot formatting integrates cleanly
     const dummyClient: Partial<DaemonClient> = {};
     expect(dummyClient).toBeDefined();
+  });
+
+  it('omits outer green assistant bubble for tool-only turns while keeping green bubble when reply content exists', async () => {
+    await useWorkbenchStore.getState().enterDemoMode();
+    const serverId = useWorkbenchStore.getState().selectedServerId;
+
+    const toolOnlyTurn: Turn = {
+      turn_id: 'a-tool-only',
+      role: 'assistant',
+      timestamp: '2026-12-24T13:59:00Z',
+      blocks: [
+        {
+          block_index: 0,
+          type: 'tool_group',
+          raw_markdown: '[2 tool calls]',
+          tool_calls: [
+            { id: 'tc-1', name: 'read_file', summary: 'Read theme.css', status: 'done' },
+            { id: 'tc-2', name: 'run_command', summary: 'Check git status', status: 'done' },
+          ],
+        },
+        {
+          block_index: 1,
+          type: 'markdown',
+          raw_markdown: '   \n  ',
+        },
+      ],
+    };
+
+    const replyWithToolsTurn: Turn = {
+      turn_id: 'a-with-reply',
+      role: 'assistant',
+      timestamp: '2026-12-24T14:00:00Z',
+      blocks: [
+        {
+          block_index: 0,
+          type: 'tool_group',
+          raw_markdown: '[1 tool call]',
+          tool_calls: [
+            { id: 'tc-3', name: 'edit_file', summary: 'Update theme.css', status: 'done' },
+          ],
+        },
+        {
+          block_index: 1,
+          type: 'markdown',
+          raw_markdown: '已去掉外层绿色气泡。',
+        },
+      ],
+    };
+
+    expect(isToolOnlyAssistantTurn(toolOnlyTurn)).toBe(true);
+    expect(isToolOnlyAssistantTurn(replyWithToolsTurn)).toBe(false);
+
+    const { container } = render(
+      <StreamView
+        serverId={serverId}
+        sessionName="secretary"
+        turns={[toolOnlyTurn, replyWithToolsTurn]}
+      />,
+    );
+
+    const rows = Array.from(container.querySelectorAll<HTMLElement>('.turn-row.assistant'));
+    expect(rows).toHaveLength(2);
+
+    // 1. Tool-only turn uses `.turn-card-tool-only`, displays yellow tool group directly, and keeps outside timestamp
+    const toolOnlyCard = rows[0].querySelector('article.turn-card.assistant');
+    expect(toolOnlyCard).toHaveClass('turn-card-tool-only');
+    expect(within(rows[0]).getByTestId('tool-group-block')).toHaveTextContent('执行工具（2 项）');
+    expect(rows[0].querySelector('time.turn-time-outside')).not.toBeNull();
+
+    // 2. Turn with actual text reply retains normal green assistant bubble (no `turn-card-tool-only`)
+    const replyCard = rows[1].querySelector('article.turn-card.assistant');
+    expect(replyCard).not.toHaveClass('turn-card-tool-only');
+    expect(within(rows[1]).getByText('已去掉外层绿色气泡。')).toBeInTheDocument();
+
+    // 3. CSS rule removes background, border, padding, and shadow for `.turn-card-tool-only`
+    const themeCss = readFileSync(
+      resolve(__dirname, '../src/styles/theme.css'),
+      'utf8',
+    );
+    const toolOnlyRule = themeCss.match(/\.turn-card\.assistant\.turn-card-tool-only\s*\{[^}]*\}/);
+    expect(toolOnlyRule?.[0]).toMatch(/background\s*:\s*transparent/);
+    expect(toolOnlyRule?.[0]).toMatch(/border\s*:\s*none/);
+    expect(toolOnlyRule?.[0]).toMatch(/padding\s*:\s*0/);
+    expect(toolOnlyRule?.[0]).toMatch(/box-shadow\s*:\s*none/);
   });
 });
