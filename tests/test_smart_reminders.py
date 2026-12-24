@@ -33,6 +33,8 @@ from core.cron_expr import next_cron_time, normalize_cron, parse_cron
 from core.daemon import AgentSecDaemon
 from core.reminder_parser import (
     _AGY_MODEL_CACHE,
+    _CONV_ID_RE,
+    OutputLimitExceeded,
     extract_json_object,
     parse_reminder_with_llm,
     validate_parsed_payload,
@@ -116,6 +118,12 @@ class CronExprTests(unittest.TestCase):
             next_cron_time("0 9 29 FEB *", base),
             dt.datetime(2028, 2, 29, 9, 0, 0, tzinfo=TZ_PLUS8),
         )
+        # Non-leap century boundary: 2100 is not a leap year -> skips to 2104-02-29
+        century_base = dt.datetime(2096, 3, 1, 0, 0, 0, tzinfo=TZ_PLUS8)
+        self.assertEqual(
+            next_cron_time("0 9 29 2 *", century_base),
+            dt.datetime(2104, 2, 29, 9, 0, 0, tzinfo=TZ_PLUS8),
+        )
 
     def test_dst_spring_forward_gap_skipped_cleanly(self):
         if ZoneInfo is None:
@@ -153,6 +161,8 @@ class CronExprTests(unittest.TestCase):
             "0 9 * * *\nrm -rf /",
             "0 9 1,,2 * *",
             "foo bar baz qux quux",
+            "０ 9 * * *",   # fullwidth non-ASCII digit rejected
+            "0 9 1/² * *",  # superscript digit rejected
         ]
         for expr in bad_exprs:
             with self.assertRaises(ValueError, msg=f"expected ValueError for {expr!r}"):
@@ -234,6 +244,31 @@ class AgentSecCronReminderTests(unittest.TestCase):
         )
         self.assertIn("secretary alerted", after["result"])
 
+        # Calling fire_due_reminders again in the SAME minute must NOT double-fire
+        delivered.clear()
+        orig_deliver2 = self.cs.deliver_reminder
+        self.cs.deliver_reminder = lambda rec: (delivered.append(dict(rec)), "secretary alerted")[1]
+        try:
+            fake_same_min = dt.datetime(2026, 12, 25, 9, 0, 45, tzinfo=TZ_PLUS8)
+
+            class FakeDateTime2(dt.datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return fake_same_min if tz is None else fake_same_min.astimezone(tz)
+
+            with mock.patch.object(self.cs.dt, "datetime", FakeDateTime2):
+                self.cs.fire_due_reminders()
+        finally:
+            self.cs.deliver_reminder = orig_deliver2
+        self.assertEqual(delivered, [])
+
+    def test_every_fixed_interval_remains_backward_compatible(self):
+        stdout = self._run_cli("remind", "--every", "1d", "--", "+1h", "secretary", "旧周期任务")
+        self.assertIn("r1:", stdout)
+        items = self.cs.read_reminders()
+        self.assertEqual(items[0]["every"], 86400)
+        self.assertNotIn("cron", items[0])
+
     def test_cmd_remind_rejects_every_plus_cron_and_invalid_cron(self):
         with self.assertRaises(SystemExit):
             self._run_cli("remind", "--every", "1d", "--cron", "0 9 * * 1-5", "--", "+30m", "secretary", "冲突")
@@ -260,7 +295,7 @@ class ReminderParserUnitTests(unittest.TestCase):
     def test_mock_agy_json_envelope_and_isolation_and_injection_defense(self):
         captured_calls = []
 
-        def fake_run(argv, **kwargs):
+        def fake_bounded(argv, **kwargs):
             captured_calls.append((argv, kwargs))
             if len(argv) >= 2 and argv[1] == "models":
                 return subprocess.CompletedProcess(
@@ -269,8 +304,6 @@ class ReminderParserUnitTests(unittest.TestCase):
                     stdout="gemini-4-neon-high   Gemini Neon (High)\ngemini-4-hydrogen-low  Gemini Hydrogen (Low)\n",
                     stderr="",
                 )
-            if len(argv) >= 2 and argv[1] == "conversations":
-                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
             envelope = {
                 "conversation_id": "abc12345-dead-beef-cafe-1234567890ab",
                 "status": "SUCCESS",
@@ -290,7 +323,8 @@ class ReminderParserUnitTests(unittest.TestCase):
 
         injected_input = "下周三去检查发布日志; $(rm -rf /) && --model evil"
         with mock.patch("core.reminder_parser.shutil.which", side_effect=lambda x: "/usr/bin/agy" if x == "agy" else None), \
-             mock.patch("core.reminder_parser.subprocess.run", side_effect=fake_run), \
+             mock.patch("core.reminder_parser._run_subprocess_bounded", side_effect=fake_bounded), \
+             mock.patch("core.reminder_parser._cleanup_agy_conversation_async") as m_clean, \
              mock.patch.dict(
                  os.environ,
                  {
@@ -300,6 +334,9 @@ class ReminderParserUnitTests(unittest.TestCase):
                      "ANTIGRAVITY_SOURCE_METADATA": '{"conversationId":"parent"}',
                      "ANTIGRAVITY_AGENTAPI_EXE": "/usr/bin/agy",
                      "CLAUDECODE": "1",
+                     "CLAUDE_CODE_ENTRYPOINT": "cli",
+                     "TMUX": "/tmp/tmux-1000/default,123,0",
+                     "TMUX_PANE": "%1",
                  },
              ):
             res = parse_reminder_with_llm(
@@ -315,23 +352,32 @@ class ReminderParserUnitTests(unittest.TestCase):
         self.assertEqual(res["text"], "检查发布日志")
         self.assertEqual(res["model"], "gemini-4-hydrogen-low")
         self.assertEqual(res["source"], "llm")
+        m_clean.assert_called_once_with("/usr/bin/agy", "abc12345-dead-beef-cafe-1234567890ab")
 
-        # Verify invocation security: shell=False, isolated tmp cwd, AGENTSEC_* stripped, -p=<prompt>
+        # Verify invocation security: isolated tmp cwd, AGENTSEC_*/ANTIGRAVITY_*/CLAUDE_CODE_*/TMUX* stripped, -p=<prompt>
         parse_call = next(c for c in captured_calls if any(a.startswith("-p=") for a in c[0]))
         argv, kwargs = parse_call
-        self.assertFalse(kwargs.get("shell", False))
         self.assertIn("--model", argv)
         self.assertEqual(argv[argv.index("--model") + 1], "gemini-4-hydrogen-low")
         self.assertIn("--disable-slash-commands", argv)
-        self.assertNotIn("AGENTSEC_WORKER", kwargs["env"])
-        self.assertNotIn("AGENTSEC_HOME", kwargs["env"])
-        self.assertNotIn("AGENTSEC_BRIDGE_SOCK", kwargs["env"])
-        self.assertNotIn("ANTIGRAVITY_SOURCE_METADATA", kwargs["env"])
-        self.assertNotIn("ANTIGRAVITY_AGENTAPI_EXE", kwargs["env"])
-        self.assertNotIn("CLAUDECODE", kwargs["env"])
+        for forbidden_var in (
+            "AGENTSEC_WORKER",
+            "AGENTSEC_HOME",
+            "AGENTSEC_BRIDGE_SOCK",
+            "ANTIGRAVITY_SOURCE_METADATA",
+            "ANTIGRAVITY_AGENTAPI_EXE",
+            "CLAUDECODE",
+            "CLAUDE_CODE_ENTRYPOINT",
+            "TMUX",
+            "TMUX_PANE",
+        ):
+            self.assertNotIn(forbidden_var, kwargs["env"])
         self.assertIn("agentsec-remparse-", kwargs["cwd"])
         # User input never became a separate flag token
         self.assertFalse(any(a == "evil" for a in argv))
+        # Leading-dash conversation IDs are rejected by _CONV_ID_RE
+        self.assertIsNone(_CONV_ID_RE.fullmatch("--all-conversations"))
+        self.assertIsNotNone(_CONV_ID_RE.fullmatch("abc12345-dead-beef"))
 
     def test_markdown_fenced_cron_and_claude_fallback(self):
         def fake_which(name):
@@ -341,7 +387,7 @@ class ReminderParserUnitTests(unittest.TestCase):
                 return "/usr/bin/claude"
             return None
 
-        def fake_run(argv, **kwargs):
+        def fake_bounded(argv, **kwargs):
             if argv[0] == "/usr/bin/agy":
                 if len(argv) > 1 and argv[1] == "models":
                     return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
@@ -351,7 +397,7 @@ class ReminderParserUnitTests(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, stdout=fenced, stderr="")
 
         with mock.patch("core.reminder_parser.shutil.which", side_effect=fake_which), \
-             mock.patch("core.reminder_parser.subprocess.run", side_effect=fake_run):
+             mock.patch("core.reminder_parser._run_subprocess_bounded", side_effect=fake_bounded):
             res = parse_reminder_with_llm("每月底提醒续费", now_iso=self.now_iso, tz="Asia/Shanghai")
 
         self.assertTrue(res["ok"])
@@ -359,7 +405,7 @@ class ReminderParserUnitTests(unittest.TestCase):
         self.assertEqual(res["when"], "2026-12-31 09:00")
         self.assertEqual(res["model"], "haiku")
 
-    def test_graceful_errors_on_malformed_json_timeout_past_time_and_no_cli(self):
+    def test_graceful_errors_on_malformed_json_timeout_overflow_past_time_and_no_cli(self):
         # 1. No CLI installed
         with mock.patch("core.reminder_parser.shutil.which", return_value=None):
             res = parse_reminder_with_llm("下周三开会", now_iso=self.now_iso)
@@ -368,23 +414,35 @@ class ReminderParserUnitTests(unittest.TestCase):
 
         # 2. Timeout
         with mock.patch("core.reminder_parser.shutil.which", side_effect=lambda x: "/usr/bin/agy" if x == "agy" else None), \
-             mock.patch("core.reminder_parser.subprocess.run", side_effect=subprocess.TimeoutExpired(["agy"], 15)):
+             mock.patch("core.reminder_parser._run_subprocess_bounded", side_effect=subprocess.TimeoutExpired(["agy"], 15)):
             res = parse_reminder_with_llm("下周三开会", now_iso=self.now_iso)
             self.assertFalse(res["ok"])
             self.assertEqual(res["error_code"], "timeout")
 
-        # 3. Malformed JSON
+        # 3. Output size overflow
+        with mock.patch("core.reminder_parser.shutil.which", side_effect=lambda x: "/usr/bin/agy" if x == "agy" else None), \
+             mock.patch("core.reminder_parser._run_subprocess_bounded", side_effect=OutputLimitExceeded("too big")):
+            res = parse_reminder_with_llm("下周三开会", now_iso=self.now_iso)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["error_code"], "output_too_large")
+
+        # 4. Malformed JSON
         with mock.patch("core.reminder_parser.shutil.which", side_effect=lambda x: "/usr/bin/claude" if x == "claude" else None), \
-             mock.patch("core.reminder_parser.subprocess.run", return_value=subprocess.CompletedProcess(["claude"], 0, stdout="Sorry, I cannot help.", stderr="")):
+             mock.patch("core.reminder_parser._run_subprocess_bounded", return_value=subprocess.CompletedProcess(["claude"], 0, stdout="Sorry, I cannot help.", stderr="")):
             res = parse_reminder_with_llm("下周三开会", now_iso=self.now_iso)
             self.assertFalse(res["ok"])
             self.assertEqual(res["error_code"], "invalid_json")
 
-        # 4. Payload validation catches past date, invalid cron, conflicting every+cron, bad target, leading dash text
+        # 5. Payload validation catches past date, invalid cron, conflicting every+cron, bad target, leading dash text,
+        # non-string types, and timedelta overflow
         now_dt = dt.datetime.fromisoformat(self.now_iso)
         self.assertEqual(
             validate_parsed_payload({"ok": True, "when": "2026-12-20 09:00", "text": "past"}, now_dt)["error_code"],
             "past_time",
+        )
+        self.assertEqual(
+            validate_parsed_payload({"ok": True, "when": "+99999999999999d", "text": "huge"}, now_dt)["error_code"],
+            "invalid_when",
         )
         self.assertEqual(
             validate_parsed_payload({"ok": True, "when": "2026-12-30 09:00", "cron": "0 9 31 2 *", "text": "x"}, now_dt)["error_code"],
@@ -402,6 +460,18 @@ class ReminderParserUnitTests(unittest.TestCase):
             validate_parsed_payload({"ok": True, "when": "2026-12-30 09:00", "text": "-bad"}, now_dt)["error_code"],
             "invalid_text",
         )
+        self.assertEqual(
+            validate_parsed_payload({"ok": True, "when": "2026-12-30 09:00", "text": ["not-a-str"]}, now_dt)["error_code"],
+            "invalid_text",
+        )
+        self.assertEqual(
+            validate_parsed_payload({"ok": True, "when": 12345, "text": "ok"}, now_dt)["error_code"],
+            "invalid_when",
+        )
+        self.assertEqual(
+            validate_parsed_payload({"ok": True, "when": "2026-12-30 09:00", "target": {"bad": 1}, "text": "ok"}, now_dt)["error_code"],
+            "invalid_target",
+        )
         # If cron is valid and model returned a slightly past `when`, auto-snap `when` to next cron trigger!
         snapped = validate_parsed_payload(
             {"ok": True, "when": "2026-12-24 09:00", "cron": "0 9 * * 1-5", "text": "看报表"},
@@ -409,6 +479,44 @@ class ReminderParserUnitTests(unittest.TestCase):
         )
         self.assertTrue(snapped["ok"])
         self.assertEqual(snapped["when"], "2026-12-25 09:00")
+
+    def test_real_subprocess_output_limit_and_env_isolation(self):
+        # 1. Real subprocess dumping >256 KiB is terminated immediately with output_too_large
+        res_big = parse_reminder_with_llm(
+            "每月底续费",
+            now_iso=self.now_iso,
+            config={"reminder_parse_cmd": [sys.executable, "-c", 'print("X" * (400 * 1024))']},
+        )
+        self.assertFalse(res_big["ok"])
+        self.assertEqual(res_big["error_code"], "output_too_large")
+
+        # 2. Real subprocess sees clean env (no AGENTSEC_*/ANTIGRAVITY_*/CLAUDE_CODE_*/TMUX*) and empty isolated cwd
+        inspect_script = (
+            "import json, os; "
+            "leaked = [k for k in os.environ if k.startswith(('AGENTSEC_', 'ANTIGRAVITY_', 'CLAUDE_CODE_')) or k in ('CLAUDECODE', 'TMUX', 'TMUX_PANE')]; "
+            "assert not leaked, f'leaked env: {leaked}'; "
+            "assert 'agentsec-remparse-' in os.getcwd(), os.getcwd(); "
+            "assert os.listdir('.') == [], os.listdir('.'); "
+            'print(json.dumps({"ok": True, "when": "2026-12-30 09:00", "every": "", "cron": "", "target": "secretary", "text": "隔离验证通过"}))'
+        )
+        with mock.patch.dict(
+            os.environ,
+            {
+                "AGENTSEC_WORKER": "as-leak",
+                "ANTIGRAVITY_CONVERSATION_ID": "conv-leak",
+                "CLAUDECODE": "1",
+                "CLAUDE_CODE_SSE_PORT": "9999",
+                "TMUX": "/tmp/tmux-fake",
+                "TMUX_PANE": "%99",
+            },
+        ):
+            res_iso = parse_reminder_with_llm(
+                "下周三验证隔离",
+                now_iso=self.now_iso,
+                config={"reminder_parse_cmd": [sys.executable, "-c", inspect_script]},
+            )
+        self.assertTrue(res_iso["ok"], res_iso)
+        self.assertEqual(res_iso["text"], "隔离验证通过")
 
     def test_custom_reminder_parse_cmd_from_config(self):
         py_script = (
@@ -523,6 +631,12 @@ class DaemonSmartReminderApiTests(unittest.TestCase):
         self.assertEqual(code2, 200)
         self.assertFalse(res2["ok"])
         self.assertEqual(res2["error_code"], "cli_unavailable")
+
+        # Invalid non-string payload fields return HTTP 200 structured error (never 500)
+        code3, res3 = self._req("POST", "/api/reminders/parse", {"text": ["not", "a", "string"]})
+        self.assertEqual(code3, 200)
+        self.assertFalse(res3["ok"])
+        self.assertEqual(res3["error_code"], "invalid_input")
 
 
 if __name__ == "__main__":

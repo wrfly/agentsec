@@ -5669,9 +5669,33 @@ class AgentSecDaemon:
 
     def parse_reminder_nl(self, body: Mapping[str, Any]) -> dict[str, Any]:
         """Parse a natural-language reminder via the lightweight local LLM fallback."""
-        text = str(body.get("text") or "").strip()
+        raw_text = body.get("text")
+        if raw_text is None:
+            text = ""
+        elif not isinstance(raw_text, str):
+            return {
+                "ok": False,
+                "reason": "text 参数必须为字符串",
+                "error_code": "invalid_input",
+            }
+        else:
+            text = raw_text.strip()
+
         now_iso = body.get("now_iso")
+        if now_iso is not None and not isinstance(now_iso, str):
+            return {
+                "ok": False,
+                "reason": "now_iso 参数必须为字符串",
+                "error_code": "invalid_input",
+            }
         tz = body.get("tz")
+        if tz is not None and not isinstance(tz, str):
+            return {
+                "ok": False,
+                "reason": "tz 参数必须为字符串",
+                "error_code": "invalid_input",
+            }
+
         cfg = _read_json_file(self.home / "config.json", {})
         if not isinstance(cfg, dict):
             cfg = {}
@@ -5685,13 +5709,20 @@ class AgentSecDaemon:
                         workers.append(name)
         except Exception:
             pass
-        return parse_reminder_with_llm(
-            text,
-            now_iso=str(now_iso) if now_iso is not None else None,
-            tz=str(tz) if tz is not None else None,
-            workers=workers,
-            config=cfg,
-        )
+        try:
+            return parse_reminder_with_llm(
+                text,
+                now_iso=now_iso,
+                tz=tz,
+                workers=workers,
+                config=cfg,
+            )
+        except Exception as exc:
+            return {
+                "ok": False,
+                "reason": f"智能解析服务内部错误：{exc}",
+                "error_code": "internal_error",
+            }
 
     def cancel_reminder(self, rid: str, *, allow_legacy: bool = False) -> dict[str, Any]:
         clean_rid = str(rid or "").strip()

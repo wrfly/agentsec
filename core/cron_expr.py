@@ -95,7 +95,7 @@ def _parse_atom(
         raise ValueError("empty cron value")
     if names and s in names:
         return names[s]
-    if not s.isdigit():
+    if not (s.isascii() and s.isdigit()):
         raise ValueError(f"invalid cron token {token!r}")
     val = int(s)
     max_val = 7 if is_dow else hi
@@ -138,7 +138,7 @@ def _parse_field(
             if len(sub) != 2 or not sub[0] or not sub[1]:
                 raise ValueError(f"invalid step syntax {part!r} in cron field {field!r}")
             base_part, step_part = sub[0].strip(), sub[1].strip()
-            if not step_part.isdigit():
+            if not (step_part.isascii() and step_part.isdigit()):
                 raise ValueError(f"invalid step value {step_part!r} in cron field {field!r}")
             step = int(step_part)
             if step <= 0:

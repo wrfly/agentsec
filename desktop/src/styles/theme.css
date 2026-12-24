@@ -3392,6 +3392,10 @@ button {
   gap: 8px;
 }
 
+.reminder-parse-preview.loading .spin {
+  animation: bootstrap-spin 1s linear infinite;
+}
+
 .reminder-parse-meta-row {
   display: flex;
   align-items: center;

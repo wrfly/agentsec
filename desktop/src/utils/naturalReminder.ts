@@ -509,8 +509,8 @@ export function parseNaturalReminder(
       return { matched: true, rest: s.slice(m[0].length) };
     }
 
-    // 每周一 / 每星期三 / 每礼拜五
-    m = /^每(?:周|星期|礼拜)([一二三四五六日天])\s*/.exec(s);
+    // 每周一 / 每星期三 / 每礼拜五 (skip multi-weekday / range expressions like 每周一三五, 每周一、三、五, 每周一到周五 -> let Tier 2 cron parser handle)
+    m = /^每(?:周|星期|礼拜)([一二三四五六日天])(?![一二三四五六日天]|[、,，/和及与跟到至\-~]\s*(?:周|星期|礼拜)?[一二三四五六日天])\s*/.exec(s);
     if (m) {
       const wd = WEEKDAY_CHAR_TO_NUM[m[1]];
       if (wd !== undefined) {
@@ -521,8 +521,8 @@ export function parseNaturalReminder(
       }
     }
 
-    // 每周 / 每隔N周
-    m = /^每(?:隔)?(\d+|[一二两兩三四五六七八九十]+)?\s*(?:个)?(?:周|星期)\s*/.exec(s);
+    // 每周 / 每隔N周 (do not swallow 每周末 or multi-weekday prefixes like 每周一三五)
+    m = /^每(?:隔)?(\d+|[一二两兩三四五六七八九十]+)?\s*(?:个)?(?:周|星期)(?![一二三四五六日天末])\s*/.exec(s);
     if (m) {
       const n = m[1] ? parseChineseOrArabicNumber(m[1]) : 1;
       if (n && n > 0) {

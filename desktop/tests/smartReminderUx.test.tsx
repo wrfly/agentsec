@@ -8,6 +8,7 @@ import {
   formatWhenDisplay,
   isValidCronExpression,
   isValidManualWhen,
+  parseNaturalReminder,
 } from '../src/utils/naturalReminder';
 import type { ParseReminderResponse } from '../src/types/protocol';
 
@@ -63,6 +64,29 @@ describe('Cron formatting & validation helpers', () => {
     expect(isValidManualWhen('2026-02-30 09:00')).toBe(false);
     expect(isValidManualWhen('-30m')).toBe(false);
     expect(formatWhenDisplay('2026-12-25 09:00', now)).toBe('明天 09:00');
+  });
+
+  it('defers multi-weekday and weekend expressions to Tier 2 instead of garbling in Tier 1', () => {
+    const now = new Date(2026, 11, 24, 15, 0, 0, 0);
+    // Multi-weekday / range / weekend must NOT be swallowed by single-weekday Tier 1 regex
+    expect(parseNaturalReminder('每周一三五下午3点周例会', { now }).ok).toBe(false);
+    expect(parseNaturalReminder('每周一、三、五下午3点周例会', { now }).ok).toBe(false);
+    expect(parseNaturalReminder('每周一到周五早上9点看报表', { now }).ok).toBe(false);
+    expect(parseNaturalReminder('每周末9点打扫卫生', { now }).ok).toBe(false);
+
+    // Single-weekday & simple weekly still resolve instantaneously in Tier 1
+    const single = parseNaturalReminder('每周一 10点开会', { now });
+    expect(single.ok).toBe(true);
+    if (single.ok) {
+      expect(single.every).toBe('7d');
+      expect(single.text).toBe('开会');
+    }
+    const weekly = parseNaturalReminder('每周提醒我写周报', { now });
+    expect(weekly.ok).toBe(true);
+    if (weekly.ok) {
+      expect(weekly.every).toBe('7d');
+      expect(weekly.text).toBe('写周报');
+    }
   });
 });
 
@@ -230,5 +254,27 @@ describe('Two-tier Smart Reminder UX in RightInspector', () => {
         }),
       );
     });
+  });
+
+  it('shows inline conflict error when both every and cron overrides are entered', async () => {
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole('region', { name: '定时任务' })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '新建提醒' }));
+    fireEvent.change(screen.getByLabelText('自然语言提醒'), {
+      target: { value: '30分钟后提醒我喝水' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '微调时间/周期/对象' }));
+    fireEvent.change(screen.getByLabelText('重复周期微调'), {
+      target: { value: '1d' },
+    });
+    fireEvent.change(screen.getByLabelText('Cron 循环微调'), {
+      target: { value: '0 9 * * 1-5' },
+    });
+
+    expect(screen.getByText(/不能同时设置/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '创建提醒' })).toBeDisabled();
   });
 });

@@ -42,13 +42,18 @@ MIN_TIMEOUT_SEC = 3.0
 MAX_TIMEOUT_SEC = 30.0
 MAX_INPUT_CHARS = 500
 MAX_WORKERS_IN_PROMPT = 40
+MAX_OUTPUT_BYTES = 256 * 1024  # 256 KiB hard cap per subprocess stream
 
 _EVERY_RE = re.compile(r"^[1-9]\d*[mhd]$")
 _TARGET_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 _MODEL_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/@+-]{0,127}$")
-_CONV_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{8,80}$")
+_CONV_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{7,79}$")
 _REL_WHEN_RE = re.compile(r"^\+(\d+)([smhd])$")
 _YMD_HM_RE = re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?$")
+
+
+class OutputLimitExceeded(RuntimeError):
+    """Raised when a parser subprocess exceeds MAX_OUTPUT_BYTES."""
 
 _EN_WEEKDAYS = (
     "Monday",
@@ -79,13 +84,14 @@ _AGY_MODEL_CACHE_TTL = 300.0
 
 
 def _clean_subprocess_env() -> dict[str, str]:
-    """Strip agentsec/antigravity/nested-session env vars so helper CLIs never trigger hooks or guards."""
+    """Strip agentsec/antigravity/nested-session/tmux env vars so helper CLIs never trigger hooks or guards."""
     return {
         k: v
         for k, v in os.environ.items()
         if not k.startswith("AGENTSEC_")
         and not k.startswith("ANTIGRAVITY_")
-        and k != "CLAUDECODE"
+        and not k.startswith("CLAUDE_CODE_")
+        and k not in ("CLAUDECODE", "TMUX", "TMUX_PANE")
     }
 
 
@@ -104,7 +110,7 @@ def _resolve_reference_now(now_iso: Optional[str], tz: Optional[str]) -> tuple[d
         raw = now_iso.strip().replace("Z", "+00:00")
         try:
             parsed = dt.datetime.fromisoformat(raw)
-        except ValueError:
+        except (ValueError, OverflowError):
             parsed = dt.datetime.now().astimezone()
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=tz_obj or dt.datetime.now().astimezone().tzinfo)
@@ -178,14 +184,10 @@ def _discover_light_agy_model(agy_bin: str) -> Optional[str]:
 
     picked: Optional[str] = None
     try:
-        proc = subprocess.run(
+        proc = _run_cli_isolated(
             [agy_bin, "models"],
-            shell=False,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=5.0,
-            env=_clean_subprocess_env(),
+            stdin_text=None,
+            timeout_sec=5.0,
         )
         if proc.returncode == 0 and proc.stdout:
             model_ids: list[str] = []
@@ -202,7 +204,7 @@ def _discover_light_agy_model(agy_bin: str) -> Optional[str]:
                 if match:
                     picked = match
                     break
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, OutputLimitExceeded):
         picked = None
 
     with _AGY_MODEL_CACHE_LOCK:
@@ -218,15 +220,17 @@ def _cleanup_agy_conversation_async(agy_bin: str, conversation_id: str) -> None:
 
     def _worker() -> None:
         with contextlib.suppress(Exception):
-            subprocess.run(
-                [agy_bin, "conversations", "clean", "--yes", cid],
-                shell=False,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=8.0,
-                env=_clean_subprocess_env(),
-            )
+            with tempfile.TemporaryDirectory(prefix="agentsec-remclean-") as tmpdir:
+                subprocess.run(
+                    [agy_bin, "conversations", "clean", "--yes", cid],
+                    shell=False,
+                    cwd=tmpdir,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=8.0,
+                    env=_clean_subprocess_env(),
+                )
 
     threading.Thread(target=_worker, name="agentsec-remparse-clean", daemon=True).start()
 
@@ -249,7 +253,7 @@ def _unwrap_cli_output(raw_stdout: str) -> tuple[str, Optional[str]]:
 def extract_json_object(raw_text: str) -> Optional[dict[str, Any]]:
     """Extract the first JSON object from plain text or markdown code fences."""
     s = (raw_text or "").strip()
-    if not s:
+    if not s or len(s) > MAX_OUTPUT_BYTES:
         return None
 
     # 1. Direct JSON object
@@ -298,7 +302,10 @@ def _parse_model_when(when_raw: str, now_dt: dt.datetime) -> dt.datetime:
         if amount <= 0:
             raise ValueError("relative time must be positive")
         unit = {"s": "seconds", "m": "minutes", "h": "hours", "d": "days"}[m_rel.group(2)]
-        return now_dt + dt.timedelta(**{unit: amount})
+        try:
+            return now_dt + dt.timedelta(**{unit: amount})
+        except OverflowError as exc:
+            raise ValueError("relative time out of range") from exc
 
     m_ymd = _YMD_HM_RE.fullmatch(w)
     if m_ymd:
@@ -307,7 +314,10 @@ def _parse_model_when(when_raw: str, now_dt: dt.datetime) -> dt.datetime:
         sec = int(m_ymd.group(6)) if m_ymd.group(6) else 0
         return dt.datetime(year, month, day, hour, minute, sec, tzinfo=now_dt.tzinfo)
 
-    parsed = dt.datetime.fromisoformat(w.replace("Z", "+00:00"))
+    try:
+        parsed = dt.datetime.fromisoformat(w.replace("Z", "+00:00"))
+    except OverflowError as exc:
+        raise ValueError("timestamp out of range") from exc
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=now_dt.tzinfo)
     return parsed.astimezone(now_dt.tzinfo)
@@ -320,7 +330,8 @@ def validate_parsed_payload(
     """Strictly validate and normalize the JSON dict returned by the lightweight LLM."""
     ok_val = payload.get("ok")
     if ok_val is False:
-        reason = str(payload.get("reason") or "").strip() or "未能识别提醒时间或内容"
+        raw_reason = payload.get("reason")
+        reason = raw_reason.strip() if isinstance(raw_reason, str) and raw_reason.strip() else "未能识别提醒时间或内容"
         return {"ok": False, "reason": reason[:300], "error_code": "unparseable"}
     if ok_val is not True:
         return {
@@ -329,8 +340,15 @@ def validate_parsed_payload(
             "error_code": "invalid_payload",
         }
 
-    text = str(payload.get("text") or "").strip()
-    if not text or text.startswith("-") or "\x00" in text:
+    raw_text = payload.get("text")
+    if not isinstance(raw_text, str) or "\x00" in raw_text:
+        return {
+            "ok": False,
+            "reason": "解析出的提醒内容无效或为空",
+            "error_code": "invalid_text",
+        }
+    text = " ".join(raw_text.split()).strip()
+    if not text or text.startswith("-"):
         return {
             "ok": False,
             "reason": "解析出的提醒内容无效或为空",
@@ -339,7 +357,16 @@ def validate_parsed_payload(
     text = text[:500]
 
     target_raw = payload.get("target")
-    target = "secretary" if target_raw is None or str(target_raw).strip() == "" else str(target_raw).strip()
+    if target_raw is None:
+        target = "secretary"
+    elif isinstance(target_raw, str):
+        target = target_raw.strip() or "secretary"
+    else:
+        return {
+            "ok": False,
+            "reason": "解析出的目标对象类型无效",
+            "error_code": "invalid_target",
+        }
     if not _TARGET_RE.fullmatch(target):
         return {
             "ok": False,
@@ -347,8 +374,30 @@ def validate_parsed_payload(
             "error_code": "invalid_target",
         }
 
-    every_raw = str(payload.get("every") or "").strip()
-    cron_raw = str(payload.get("cron") or "").strip()
+    every_val = payload.get("every")
+    if every_val is not None and not isinstance(every_val, str):
+        return {
+            "ok": False,
+            "reason": "解析出的重复周期类型无效",
+            "error_code": "invalid_every",
+        }
+    cron_val = payload.get("cron")
+    if cron_val is not None and not isinstance(cron_val, str):
+        return {
+            "ok": False,
+            "reason": "解析出的 cron 表达式类型无效",
+            "error_code": "invalid_cron",
+        }
+    when_val = payload.get("when")
+    if when_val is not None and not isinstance(when_val, str):
+        return {
+            "ok": False,
+            "reason": "解析出的触发时间类型无效",
+            "error_code": "invalid_when",
+        }
+
+    every_raw = (every_val or "").strip()
+    cron_raw = (cron_val or "").strip()
 
     if every_raw and cron_raw:
         return {
@@ -378,23 +427,38 @@ def validate_parsed_payload(
                 "error_code": "invalid_cron",
             }
 
-    when_raw = str(payload.get("when") or "").strip()
+    def _safe_next_cron() -> tuple[Optional[dt.datetime], Optional[dict[str, Any]]]:
+        try:
+            return next_cron_time(cron, now_dt), None
+        except (ValueError, OverflowError) as exc:
+            return None, {
+                "ok": False,
+                "reason": f"无法计算下一次 cron 触发时间: {exc}",
+                "error_code": "invalid_cron",
+            }
+
+    when_raw = (when_val or "").strip()
     due_dt: Optional[dt.datetime] = None
     if when_raw:
         try:
             due_dt = _parse_model_when(when_raw, now_dt)
-        except ValueError:
+        except (ValueError, OverflowError):
             if cron:
-                due_dt = next_cron_time(cron, now_dt)
+                due_dt, err = _safe_next_cron()
+                if err is not None:
+                    return err
             else:
                 return {
                     "ok": False,
                     "reason": f"解析出的触发时间无效: {when_raw!r}",
                     "error_code": "invalid_when",
                 }
+        assert due_dt is not None
         if due_dt < now_dt - dt.timedelta(seconds=60):
             if cron:
-                due_dt = next_cron_time(cron, now_dt)
+                due_dt, err = _safe_next_cron()
+                if err is not None:
+                    return err
             else:
                 return {
                     "ok": False,
@@ -402,7 +466,9 @@ def validate_parsed_payload(
                     "error_code": "past_time",
                 }
     elif cron:
-        due_dt = next_cron_time(cron, now_dt)
+        due_dt, err = _safe_next_cron()
+        if err is not None:
+            return err
     else:
         return {
             "ok": False,
@@ -410,6 +476,7 @@ def validate_parsed_payload(
             "error_code": "missing_when",
         }
 
+    assert due_dt is not None
     return {
         "ok": True,
         "when": due_dt.strftime("%Y-%m-%d %H:%M"),
@@ -452,24 +519,112 @@ def _build_custom_cmd_argv(
     return argv, (None if used_placeholder else prompt)
 
 
+def _run_subprocess_bounded(
+    argv: list[str],
+    *,
+    cwd: str,
+    env: Mapping[str, str],
+    stdin_text: Optional[str],
+    timeout_sec: float,
+    max_output_bytes: int = MAX_OUTPUT_BYTES,
+) -> subprocess.CompletedProcess[str]:
+    """Run a subprocess with shell=False, timeout, and hard stdout/stderr byte cap."""
+    proc = subprocess.Popen(
+        argv,
+        shell=False,
+        cwd=cwd,
+        env=dict(env),
+        stdin=(subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    overflow = threading.Event()
+
+    def _reader(stream: Any, chunks: list[bytes]) -> None:
+        total = 0
+        try:
+            while True:
+                chunk = stream.read(8192)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_output_bytes:
+                    overflow.set()
+                    with contextlib.suppress(OSError):
+                        proc.kill()
+                    break
+                chunks.append(chunk)
+        except (OSError, ValueError):
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                stream.close()
+
+    def _writer() -> None:
+        assert proc.stdin is not None
+        try:
+            if stdin_text:
+                proc.stdin.write(stdin_text.encode("utf-8"))
+            proc.stdin.flush()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+
+    t_out = threading.Thread(target=_reader, args=(proc.stdout, out_chunks), daemon=True)
+    t_err = threading.Thread(target=_reader, args=(proc.stderr, err_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+    t_in: Optional[threading.Thread] = None
+    if stdin_text is not None:
+        t_in = threading.Thread(target=_writer, daemon=True)
+        t_in.start()
+
+    try:
+        proc.wait(timeout=timeout_sec)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            proc.kill()
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=2.0)
+        t_out.join(timeout=1.0)
+        t_err.join(timeout=1.0)
+        if t_in is not None:
+            t_in.join(timeout=1.0)
+        raise
+
+    t_out.join(timeout=1.0)
+    t_err.join(timeout=1.0)
+    if t_in is not None:
+        t_in.join(timeout=1.0)
+
+    if overflow.is_set():
+        raise OutputLimitExceeded(f"subprocess output exceeded {max_output_bytes} bytes")
+
+    stdout_str = b"".join(out_chunks).decode("utf-8", errors="replace")
+    stderr_str = b"".join(err_chunks).decode("utf-8", errors="replace")
+    return subprocess.CompletedProcess(argv, proc.returncode, stdout_str, stderr_str)
+
+
 def _run_cli_isolated(
     argv: list[str],
     *,
     stdin_text: Optional[str],
     timeout_sec: float,
+    max_output_bytes: int = MAX_OUTPUT_BYTES,
 ) -> subprocess.CompletedProcess[str]:
-    """Execute a CLI command in an empty temp dir with sanitized environment and no shell."""
+    """Execute a CLI command in an empty temp dir with sanitized environment, bounded output, and no shell."""
     with tempfile.TemporaryDirectory(prefix="agentsec-remparse-") as tmpdir:
-        return subprocess.run(
+        return _run_subprocess_bounded(
             argv,
-            shell=False,
             cwd=tmpdir,
             env=_clean_subprocess_env(),
-            input=stdin_text,
-            stdin=(subprocess.DEVNULL if stdin_text is None else None),
-            capture_output=True,
-            text=True,
-            timeout=timeout_sec,
+            stdin_text=stdin_text,
+            timeout_sec=timeout_sec,
+            max_output_bytes=max_output_bytes,
         )
 
 
@@ -498,6 +653,8 @@ def _try_run_agy(
         proc = _run_cli_isolated(argv, stdin_text=None, timeout_sec=timeout_sec + 2.0)
     except subprocess.TimeoutExpired:
         return None, model, "agy timeout"
+    except OutputLimitExceeded:
+        return None, model, "agy output_too_large"
     except OSError as exc:
         return None, model, f"agy exec error: {exc}"
 
@@ -536,6 +693,8 @@ def _try_run_claude(
         proc = _run_cli_isolated(argv, stdin_text=prompt, timeout_sec=timeout_sec)
     except subprocess.TimeoutExpired:
         return None, model, "claude timeout"
+    except OutputLimitExceeded:
+        return None, model, "claude output_too_large"
     except OSError as exc:
         return None, model, f"claude exec error: {exc}"
 
@@ -625,6 +784,12 @@ def parse_reminder_with_llm(
                 "reason": f"智能解析超时（>{int(eff_timeout)}s），请重试或手动微调时间",
                 "error_code": "timeout",
             }
+        except OutputLimitExceeded:
+            return {
+                "ok": False,
+                "reason": "智能解析输出超出安全大小上限，请重试或展开「微调」手动设置",
+                "error_code": "output_too_large",
+            }
         except (ValueError, FileNotFoundError, OSError) as exc:
             return {
                 "ok": False,
@@ -642,6 +807,7 @@ def parse_reminder_with_llm(
             }
 
         timed_out = False
+        too_large = False
         if agy_bin:
             raw_response, model_used, err = _try_run_agy(
                 agy_bin,
@@ -653,6 +819,8 @@ def parse_reminder_with_llm(
                 errors.append(err)
                 if "timeout" in err.lower():
                     timed_out = True
+                if "output_too_large" in err.lower():
+                    too_large = True
 
         if raw_response is None and claude_bin:
             # If user configured an agy-specific gemini model, don't force it on claude fallback
@@ -671,8 +839,16 @@ def parse_reminder_with_llm(
                 errors.append(err)
                 if "timeout" in err.lower():
                     timed_out = True
+                if "output_too_large" in err.lower():
+                    too_large = True
 
         if raw_response is None:
+            if too_large:
+                return {
+                    "ok": False,
+                    "reason": "智能解析输出超出安全大小上限，请重试或展开「微调」手动设置",
+                    "error_code": "output_too_large",
+                }
             if timed_out:
                 return {
                     "ok": False,

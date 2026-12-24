@@ -531,6 +531,16 @@ export const RightInspector: React.FC = () => {
     !effectiveCron || isValidCronExpression(effectiveCron);
   const hasConflictRepeat = Boolean(effectiveEvery && effectiveCron);
 
+  const overrideValidationError = !effectiveWhenValid
+    ? t('inspector.reminderInvalidWhenError')
+    : hasConflictRepeat
+      ? t('inspector.reminderConflictRepeatError')
+      : !effectiveEveryValid
+        ? t('inspector.reminderInvalidEveryError')
+        : !effectiveCronValid
+          ? t('inspector.reminderInvalidCronError')
+          : '';
+
   const effectivePreview = useMemo(() => {
     if (!resolvedReminder) return '';
     const timeLabel = trimmedWhenOverride
@@ -1277,8 +1287,10 @@ export const RightInspector: React.FC = () => {
               </div>
             )}
 
-            {remError && (
-              <div style={{ fontSize: 11.5, color: 'var(--red)' }}>{remError}</div>
+            {(remError || overrideValidationError) && (
+              <div style={{ fontSize: 11.5, color: 'var(--red)' }}>
+                {remError || overrideValidationError}
+              </div>
             )}
 
             <div className="sidebar-title-row">
