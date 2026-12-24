@@ -509,8 +509,8 @@ export function parseNaturalReminder(
       return { matched: true, rest: s.slice(m[0].length) };
     }
 
-    // 每周一 / 每星期三 / 每礼拜五
-    m = /^每(?:周|星期|礼拜)([一二三四五六日天])\s*/.exec(s);
+    // 每周一 / 每星期三 / 每礼拜五 (skip multi-weekday / range expressions like 每周一三五, 每周一、三、五, 每周一到周五 -> let Tier 2 cron parser handle)
+    m = /^每(?:周|星期|礼拜)([一二三四五六日天])(?![一二三四五六日天]|[、,，/和及与跟到至\-~]\s*(?:周|星期|礼拜)?[一二三四五六日天])\s*/.exec(s);
     if (m) {
       const wd = WEEKDAY_CHAR_TO_NUM[m[1]];
       if (wd !== undefined) {
@@ -521,8 +521,8 @@ export function parseNaturalReminder(
       }
     }
 
-    // 每周 / 每隔N周
-    m = /^每(?:隔)?(\d+|[一二两兩三四五六七八九十]+)?\s*(?:个)?(?:周|星期)\s*/.exec(s);
+    // 每周 / 每隔N周 (do not swallow 每周末 or multi-weekday prefixes like 每周一三五)
+    m = /^每(?:隔)?(\d+|[一二两兩三四五六七八九十]+)?\s*(?:个)?(?:周|星期)(?![一二三四五六日天末])\s*/.exec(s);
     if (m) {
       const n = m[1] ? parseChineseOrArabicNumber(m[1]) : 1;
       if (n && n > 0) {
@@ -1137,4 +1137,261 @@ export function parseNaturalReminder(
     timeDisplay: formatAbsoluteTimeDisplay(dueDate, now),
     weekdayHint: everyDisplayHintWeekday,
   });
+}
+
+// ---------- Cron validation, human-readable display & manual time helpers ----------
+
+const CRON_MONTH_NAMES: Record<string, number> = {
+  jan: 1,
+  feb: 2,
+  mar: 3,
+  apr: 4,
+  may: 5,
+  jun: 6,
+  jul: 7,
+  aug: 8,
+  sep: 9,
+  oct: 10,
+  nov: 11,
+  dec: 12,
+};
+
+const CRON_DOW_NAMES: Record<string, number> = {
+  sun: 0,
+  mon: 1,
+  tue: 2,
+  wed: 3,
+  thu: 4,
+  fri: 5,
+  sat: 6,
+};
+
+function parseCronAtomClient(
+  raw: string,
+  lo: number,
+  hi: number,
+  names?: Record<string, number>,
+  isDow = false,
+): number | null {
+  const s = raw.trim().toLowerCase();
+  if (!s) return null;
+  if (names && names[s] !== undefined) return names[s];
+  if (!/^\d+$/.test(s)) return null;
+  const n = Number.parseInt(s, 10);
+  const maxVal = isDow ? 7 : hi;
+  if (n < lo || n > maxVal) return null;
+  return n;
+}
+
+function validateCronFieldClient(
+  field: string,
+  lo: number,
+  hi: number,
+  opts?: { names?: Record<string, number>; allowLast?: boolean; isDow?: boolean },
+): boolean {
+  const raw = field.trim();
+  if (!raw) return false;
+  const parts = raw.split(',');
+  for (const rawPart of parts) {
+    const part = rawPart.trim();
+    if (!part) return false;
+    if (opts?.allowLast && part.toUpperCase() === 'L') continue;
+    let base = part;
+    if (part.includes('/')) {
+      const sub = part.split('/');
+      if (sub.length !== 2 || !sub[0] || !/^[1-9]\d*$/.test(sub[1].trim())) return false;
+      base = sub[0].trim();
+    }
+    if (opts?.allowLast && base.toUpperCase().includes('L')) return false;
+    if (base === '*') continue;
+    if (base.includes('-')) {
+      const bounds = base.split('-');
+      if (bounds.length !== 2) return false;
+      const a = parseCronAtomClient(bounds[0], lo, hi, opts?.names, opts?.isDow);
+      let b = parseCronAtomClient(bounds[1], lo, hi, opts?.names, opts?.isDow);
+      if (a === null || b === null) return false;
+      if (opts?.isDow && b === 0 && a > 0) b = 7;
+      if (a > b) return false;
+      continue;
+    }
+    if (parseCronAtomClient(base, lo, hi, opts?.names, opts?.isDow) === null) return false;
+  }
+  return true;
+}
+
+/**
+ * Lightweight client-side syntax validation for 5-field cron expressions
+ * (matching `core/cron_expr.py` rules, including month-end `L` and weekday names).
+ */
+export function isValidCronExpression(raw: string): boolean {
+  const cleaned = (raw || '').trim().replace(/\s+/g, ' ');
+  if (!cleaned || cleaned.startsWith('-') || /[\r\n\0]/.test(cleaned)) return false;
+  const fields = cleaned.split(' ');
+  if (fields.length !== 5) return false;
+  return (
+    validateCronFieldClient(fields[0], 0, 59) &&
+    validateCronFieldClient(fields[1], 0, 23) &&
+    validateCronFieldClient(fields[2], 1, 31, { allowLast: true }) &&
+    validateCronFieldClient(fields[3], 1, 12, { names: CRON_MONTH_NAMES }) &&
+    validateCronFieldClient(fields[4], 0, 6, { names: CRON_DOW_NAMES, isDow: true })
+  );
+}
+
+function expandSimpleDowList(dowField: string): number[] | null {
+  const parts = dowField.trim().split(',');
+  const out: number[] = [];
+  for (const rawPart of parts) {
+    const p = rawPart.trim();
+    if (!p || p.includes('/')) return null;
+    if (p.includes('-')) {
+      const [aRaw, bRaw] = p.split('-');
+      const a = parseCronAtomClient(aRaw, 0, 6, CRON_DOW_NAMES, true);
+      let b = parseCronAtomClient(bRaw, 0, 6, CRON_DOW_NAMES, true);
+      if (a === null || b === null) return null;
+      if (b === 0 && a > 0) b = 7;
+      if (a > b) return null;
+      for (let d = a; d <= b; d++) {
+        const norm = d === 7 ? 0 : d;
+        if (!out.includes(norm)) out.push(norm);
+      }
+    } else {
+      const v = parseCronAtomClient(p, 0, 6, CRON_DOW_NAMES, true);
+      if (v === null) return null;
+      const norm = v === 7 ? 0 : v;
+      if (!out.includes(norm)) out.push(norm);
+    }
+  }
+  return out.length > 0 ? out : null;
+}
+
+/**
+ * Format a 5-field cron expression into a concise localized human-readable summary
+ * (e.g. "每个工作日 09:00", "每周一、三、五 15:00", "每月底 09:00"), falling back
+ * to "Cron: <expr>" for complex schedules.
+ */
+export function formatCronDisplay(rawCron?: string): string {
+  const cron = (rawCron || '').trim().replace(/\s+/g, ' ');
+  if (!cron) return '';
+  const fields = cron.split(' ');
+  if (fields.length !== 5) return t('nlReminder.cronGeneric', { cron });
+  const [minF, hourF, domF, monF, dowF] = fields;
+
+  if (/^\d{1,2}$/.test(minF) && /^\d{1,2}$/.test(hourF) && monF === '*') {
+    const minute = Number.parseInt(minF, 10);
+    const hour = Number.parseInt(hourF, 10);
+    if (minute >= 0 && minute <= 59 && hour >= 0 && hour <= 23) {
+      const hhmm = `${pad2(hour)}:${pad2(minute)}`;
+
+      // Last day of month: `M H L * *`
+      if (domF.toUpperCase() === 'L' && dowF === '*') {
+        return t('nlReminder.cronMonthEnd', { time: hhmm });
+      }
+      // Fixed day of month: `M H D * *`
+      if (/^\d{1,2}$/.test(domF) && dowF === '*') {
+        const dayNum = Number.parseInt(domF, 10);
+        if (dayNum >= 1 && dayNum <= 31) {
+          return t('nlReminder.cronMonthlyDay', { day: String(dayNum), time: hhmm });
+        }
+      }
+      // Daily: `M H * * *`
+      if (domF === '*' && dowF === '*') {
+        return t('nlReminder.cronDailyAt', { time: hhmm });
+      }
+      // Weekday patterns: `M H * * <dow>`
+      if (domF === '*' && dowF !== '*') {
+        const days = expandSimpleDowList(dowF);
+        if (days) {
+          const sortedKey = [...days].sort((a, b) => a - b).join(',');
+          if (sortedKey === '1,2,3,4,5') {
+            return t('nlReminder.cronWeekdays', { time: hhmm });
+          }
+          if (sortedKey === '0,6') {
+            return t('nlReminder.cronWeekends', { time: hhmm });
+          }
+          if (days.length === 1) {
+            return `${t('nlReminder.weeklyOnDay', { weekday: getWeekdayName(days[0]) })} ${hhmm}`;
+          }
+          const sep = t('nlReminder.weekdaySep');
+          const dayLabels = days.map((d) => getWeekdayName(d)).join(sep);
+          return t('nlReminder.cronWeekdaysList', { days: dayLabels, time: hhmm });
+        }
+      }
+    }
+  }
+
+  return t('nlReminder.cronGeneric', { cron });
+}
+
+/**
+ * Format a concrete backend `when` string (`YYYY-MM-DD HH:MM`, `+30m`, `HH:MM`, or ISO)
+ * into a localized preview time string.
+ */
+export function formatWhenDisplay(rawWhen: string, now = new Date()): string {
+  const s = (rawWhen || '').trim();
+  if (!s) return '';
+  const rel = /^\+(\d+)([smhd])$/i.exec(s);
+  if (rel) {
+    const amount = Number.parseInt(rel[1], 10);
+    const unit = rel[2].toLowerCase() as 's' | 'm' | 'h' | 'd';
+    const mult = { s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 }[unit];
+    const due = new Date(now.getTime() + amount * mult);
+    return t('nlReminder.inRelative', {
+      amount,
+      unit: getUnitLabel(unit),
+      time: `${pad2(due.getHours())}:${pad2(due.getMinutes())}`,
+    });
+  }
+  const ymd = /^(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{2})(?::\d{2})?$/.exec(s);
+  if (ymd) {
+    const due = new Date(
+      Number(ymd[1]),
+      Number(ymd[2]) - 1,
+      Number(ymd[3]),
+      Number(ymd[4]),
+      Number(ymd[5]),
+      0,
+      0,
+    );
+    if (!Number.isNaN(due.getTime())) {
+      return formatAbsoluteTimeDisplay(due, now);
+    }
+  }
+  const hm = /^(\d{1,2}):(\d{2})$/.exec(s);
+  if (hm) {
+    const due = new Date(now.getFullYear(), now.getMonth(), now.getDate(), Number(hm[1]), Number(hm[2]), 0, 0);
+    if (due.getTime() <= now.getTime()) due.setDate(due.getDate() + 1);
+    return formatAbsoluteTimeDisplay(due, now);
+  }
+  const parsed = new Date(s);
+  if (!Number.isNaN(parsed.getTime())) {
+    return formatAbsoluteTimeDisplay(parsed, now);
+  }
+  return s;
+}
+
+/** Validate manual `when` override syntax compatible with `bin/agentsec parse_when()`. */
+export function isValidManualWhen(raw: string): boolean {
+  const s = (raw || '').trim();
+  if (!s || s.startsWith('-') || /[\r\n\0]/.test(s)) return false;
+  if (/^\+[1-9]\d*[smhd]$/i.test(s)) return true;
+  const hm = /^(\d{1,2}):(\d{2})[Zz]?$/.exec(s);
+  if (hm) {
+    const h = Number(hm[1]);
+    const m = Number(hm[2]);
+    return h >= 0 && h <= 23 && m >= 0 && m <= 59;
+  }
+  const ymd = /^(?:(\d{4})-)?(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?[Zz]?$/.exec(s);
+  if (ymd) {
+    const year = ymd[1] ? Number(ymd[1]) : new Date().getFullYear();
+    const mon = Number(ymd[2]);
+    const day = Number(ymd[3]);
+    const h = Number(ymd[4]);
+    const m = Number(ymd[5]);
+    if (mon < 1 || mon > 12 || day < 1 || day > 31 || h < 0 || h > 23 || m < 0 || m > 59) {
+      return false;
+    }
+    const d = new Date(year, mon - 1, day, h, m, 0, 0);
+    return d.getFullYear() === year && d.getMonth() === mon - 1 && d.getDate() === day;
+  }
+  return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(s) && !Number.isNaN(Date.parse(s));
 }

@@ -3381,6 +3381,42 @@ button {
   color: var(--amber);
 }
 
+.reminder-parse-preview.pending,
+.reminder-parse-preview.loading {
+  background: var(--bg-elevated);
+  border-color: var(--border-subtle);
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.reminder-parse-preview.loading .spin {
+  animation: bootstrap-spin 1s linear infinite;
+}
+
+.reminder-parse-meta-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 4px;
+}
+
+.reminder-parse-error-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.reminder-override-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
 .reminder-parse-examples {
   margin-top: 3px;
   font-size: 10.5px;

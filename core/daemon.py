@@ -56,7 +56,9 @@ import uuid
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 from core.attachments import AttachmentService, validate_ssh_host
+from core.cron_expr import next_cron_time, normalize_cron
 from core.direct_secretary import DirectApiSecretaryRuntime
+from core.reminder_parser import parse_reminder_with_llm
 from core.host import RemoteSessionHost
 from core.memory_engine import (
     MemoryEngine,
@@ -1346,6 +1348,11 @@ def _read_reminders(home: Path) -> list[dict[str, Any]]:
             item["every"] = every_str
         else:
             item.pop("every", None)
+        cron_raw = item.get("cron")
+        if isinstance(cron_raw, str) and cron_raw.strip():
+            item["cron"] = cron_raw.strip()
+        else:
+            item.pop("cron", None)
         indexed_out.append((idx, item))
     indexed_out.sort(key=lambda pair: _reminder_sort_key(pair[1], pair[0]))
     return [item for _, item in indexed_out]
@@ -5597,8 +5604,6 @@ class AgentSecDaemon:
 
     def create_reminder(self, body: Mapping[str, Any]) -> dict[str, Any]:
         when = str(body.get("when") or "").strip()
-        if not when or when.startswith("-") or any(c in when for c in ("\n", "\r", "\x00")):
-            raise ValueError("invalid reminder time: 'when' is required and must not start with '-'")
         target_raw = body.get("target")
         if target_raw is None:
             target = "secretary"
@@ -5617,9 +5622,27 @@ class AgentSecDaemon:
                 )
             every = every_s
 
+        cron_raw = body.get("cron")
+        cron: Optional[str] = None
+        if cron_raw is not None and str(cron_raw).strip() != "":
+            cron = normalize_cron(str(cron_raw))
+
+        if every and cron:
+            raise ValueError("cannot specify both 'every' and 'cron' on the same reminder")
+
+        if not when or when.lower() in ("auto", "next"):
+            if cron:
+                when = next_cron_time(cron, datetime.now().astimezone()).strftime("%Y-%m-%d %H:%M")
+            else:
+                raise ValueError("invalid reminder time: 'when' is required and must not start with '-'")
+        elif when.startswith("-") or any(c in when for c in ("\n", "\r", "\x00")):
+            raise ValueError("invalid reminder time: 'when' is required and must not start with '-'")
+
         cli_args = ["remind"]
         if every:
             cli_args += ["--every", every]
+        elif cron:
+            cli_args += ["--cron", cron]
         cli_args += ["--", when, target, text]
         res = self._run_cli_action(cli_args)
         if not res.get("ok"):
@@ -5643,6 +5666,63 @@ class AgentSecDaemon:
             "reminders": reminders_after,
             "stdout": res.get("stdout", ""),
         }
+
+    def parse_reminder_nl(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Parse a natural-language reminder via the lightweight local LLM fallback."""
+        raw_text = body.get("text")
+        if raw_text is None:
+            text = ""
+        elif not isinstance(raw_text, str):
+            return {
+                "ok": False,
+                "reason": "text 参数必须为字符串",
+                "error_code": "invalid_input",
+            }
+        else:
+            text = raw_text.strip()
+
+        now_iso = body.get("now_iso")
+        if now_iso is not None and not isinstance(now_iso, str):
+            return {
+                "ok": False,
+                "reason": "now_iso 参数必须为字符串",
+                "error_code": "invalid_input",
+            }
+        tz = body.get("tz")
+        if tz is not None and not isinstance(tz, str):
+            return {
+                "ok": False,
+                "reason": "tz 参数必须为字符串",
+                "error_code": "invalid_input",
+            }
+
+        cfg = _read_json_file(self.home / "config.json", {})
+        if not isinstance(cfg, dict):
+            cfg = {}
+        workers: list[str] = ["secretary"]
+        try:
+            snap = self.state_snapshot()
+            for sess in snap.get("sessions") or []:
+                if isinstance(sess, dict):
+                    name = str(sess.get("name") or "").strip()
+                    if name and name not in workers:
+                        workers.append(name)
+        except Exception:
+            pass
+        try:
+            return parse_reminder_with_llm(
+                text,
+                now_iso=now_iso,
+                tz=tz,
+                workers=workers,
+                config=cfg,
+            )
+        except Exception as exc:
+            return {
+                "ok": False,
+                "reason": f"智能解析服务内部错误：{exc}",
+                "error_code": "internal_error",
+            }
 
     def cancel_reminder(self, rid: str, *, allow_legacy: bool = False) -> dict[str, Any]:
         clean_rid = str(rid or "").strip()
@@ -7265,6 +7345,11 @@ class AgentSecDaemon:
                     if path == "/api/attachments":
                         res = daemon.upload_attachment(body)
                         self._send_json(res, status=HTTPStatus.CREATED)
+                        return
+
+                    if path == "/api/reminders/parse":
+                        res = daemon.parse_reminder_nl(body)
+                        self._send_json(res)
                         return
 
                     if path == "/api/reminders":

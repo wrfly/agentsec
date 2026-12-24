@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUpLeft,
@@ -18,6 +18,7 @@ import {
   Repeat,
   Scale,
   SlidersHorizontal,
+  Sparkles,
   Terminal,
   X,
   XCircle,
@@ -29,7 +30,13 @@ import {
   sessionCacheKey,
   useWorkbenchStore,
 } from '../store/workbenchStore';
-import { parseNaturalReminder } from '../utils/naturalReminder';
+import {
+  formatCronDisplay,
+  formatWhenDisplay,
+  isValidCronExpression,
+  isValidManualWhen,
+  parseNaturalReminder,
+} from '../utils/naturalReminder';
 import {
   buildCacheHitTooltip,
   formatMetricPct,
@@ -39,6 +46,7 @@ import {
 import { isSafeExternalHttpUrl } from '../utils/url';
 import { SessionMoreMenu } from './SessionMoreMenu';
 import type {
+  ParseReminderResponse,
   SessionInspector,
   SessionSummary,
   SessionTurnsResponse,
@@ -172,6 +180,24 @@ function formatEveryBadge(
   return s.startsWith('每') ? s : translate('inspector.reminderEveryBadge', { every: s });
 }
 
+function toLocalIsoString(d: Date): string {
+  const offsetMin = -d.getTimezoneOffset();
+  const sign = offsetMin >= 0 ? '+' : '-';
+  const abs = Math.abs(offsetMin);
+  const oh = pad2(Math.floor(abs / 60));
+  const om = pad2(abs % 60);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}${sign}${oh}:${om}`;
+}
+
+const AI_PARSE_DEBOUNCE_MS = 650;
+
+interface AiParseState {
+  status: 'idle' | 'loading' | 'ok' | 'error';
+  input: string;
+  result?: ParseReminderResponse;
+  reason?: string;
+}
+
 export const RightInspector: React.FC = () => {
   const { t } = useI18n();
   const isElectron = getDesktopBridge().isElectron;
@@ -188,6 +214,7 @@ export const RightInspector: React.FC = () => {
     decideQueueItem,
     completeNotice,
     createReminder,
+    parseReminder,
     cancelReminder,
     diveIntoWorker,
     selectSession,
@@ -197,10 +224,19 @@ export const RightInspector: React.FC = () => {
   const [reminderFormOpen, setReminderFormOpen] = useState(false);
   const [remInput, setRemInput] = useState('');
   const [remShowOverride, setRemShowOverride] = useState(false);
+  const [remWhenOverride, setRemWhenOverride] = useState('');
   const [remTargetOverride, setRemTargetOverride] = useState('');
   const [remEveryOverride, setRemEveryOverride] = useState('');
+  const [remCronOverride, setRemCronOverride] = useState('');
   const [remError, setRemError] = useState('');
   const [remSubmitting, setRemSubmitting] = useState(false);
+  const [aiParseState, setAiParseState] = useState<AiParseState>({
+    status: 'idle',
+    input: '',
+  });
+  const aiAbortRef = useRef<AbortController | null>(null);
+  const aiTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const aiReqIdRef = useRef(0);
 
   const visibleServerIds =
     activeServerId === 'all' ? serverOrder : [activeServerId];
@@ -293,71 +329,342 @@ export const RightInspector: React.FC = () => {
     [servers, targetServerId],
   );
 
-  const parsedReminder = useMemo(() => {
-    if (!remInput.trim()) return null;
-    return parseNaturalReminder(remInput, {
+  const trimmedRemInput = remInput.trim();
+
+  const localParsedReminder = useMemo(() => {
+    if (!trimmedRemInput) return null;
+    return parseNaturalReminder(trimmedRemInput, {
       knownSessions: targetSessions,
       defaultTarget: 'secretary',
     });
-  }, [remInput, targetSessions, t]);
+  }, [trimmedRemInput, targetSessions, t]);
 
-  const effectiveTarget = parsedReminder?.ok
-    ? remTargetOverride.trim() || parsedReminder.target
-    : remTargetOverride.trim() || 'secretary';
+  const cancelPendingAiParse = useCallback(() => {
+    if (aiTimerRef.current !== null) {
+      clearTimeout(aiTimerRef.current);
+      aiTimerRef.current = null;
+    }
+    if (aiAbortRef.current) {
+      aiAbortRef.current.abort();
+      aiAbortRef.current = null;
+    }
+  }, []);
 
-  const effectiveEvery = parsedReminder?.ok
-    ? remEveryOverride.trim() || parsedReminder.every || ''
-    : remEveryOverride.trim();
+  const triggerAiParse = useCallback(
+    async (rawText: string): Promise<ParseReminderResponse | null> => {
+      const clean = rawText.trim();
+      if (!clean || !targetServerId) return null;
+      cancelPendingAiParse();
+      const controller = new AbortController();
+      aiAbortRef.current = controller;
+      const reqId = ++aiReqIdRef.current;
+
+      setAiParseState({ status: 'loading', input: clean });
+      try {
+        const tz =
+          typeof Intl !== 'undefined'
+            ? Intl.DateTimeFormat().resolvedOptions().timeZone
+            : undefined;
+        const res = await parseReminder(
+          targetServerId,
+          {
+            text: clean,
+            now_iso: toLocalIsoString(new Date()),
+            ...(tz ? { tz } : {}),
+          },
+          { signal: controller.signal },
+        );
+        if (controller.signal.aborted || reqId !== aiReqIdRef.current) {
+          return null;
+        }
+        if (res.ok) {
+          setAiParseState({ status: 'ok', input: clean, result: res });
+        } else {
+          setAiParseState({
+            status: 'error',
+            input: clean,
+            reason: res.reason || t('nlReminder.errUnrecognizedTime'),
+          });
+        }
+        return res;
+      } catch (err) {
+        if (
+          controller.signal.aborted ||
+          reqId !== aiReqIdRef.current ||
+          (err instanceof Error && err.name === 'AbortError')
+        ) {
+          return null;
+        }
+        const reason = err instanceof Error ? err.message : String(err);
+        setAiParseState({
+          status: 'error',
+          input: clean,
+          reason: reason || t('nlReminder.errUnrecognizedTime'),
+        });
+        return { ok: false, reason };
+      } finally {
+        if (aiAbortRef.current === controller) {
+          aiAbortRef.current = null;
+        }
+      }
+    },
+    [cancelPendingAiParse, parseReminder, targetServerId, t],
+  );
+
+  // Tier 2 auto-debounce: when Tier 1 local regex cannot parse a non-empty input,
+  // wait ~650ms then invoke POST /api/reminders/parse with AbortController cancellation.
+  useEffect(() => {
+    cancelPendingAiParse();
+    if (!reminderFormOpen || !trimmedRemInput || localParsedReminder?.ok || !targetServerId) {
+      setAiParseState((prev) =>
+        prev.status === 'idle' && prev.input === '' ? prev : { status: 'idle', input: '' },
+      );
+      return;
+    }
+
+    setAiParseState({ status: 'idle', input: trimmedRemInput });
+    aiTimerRef.current = setTimeout(() => {
+      aiTimerRef.current = null;
+      void triggerAiParse(trimmedRemInput);
+    }, AI_PARSE_DEBOUNCE_MS);
+
+    return () => {
+      cancelPendingAiParse();
+    };
+  }, [
+    reminderFormOpen,
+    trimmedRemInput,
+    localParsedReminder?.ok,
+    targetServerId,
+    cancelPendingAiParse,
+    triggerAiParse,
+  ]);
+
+  const activeAiResult =
+    !localParsedReminder?.ok &&
+    aiParseState.status === 'ok' &&
+    aiParseState.input === trimmedRemInput &&
+    aiParseState.result?.ok
+      ? aiParseState.result
+      : null;
+
+  const trimmedWhenOverride = remWhenOverride.trim();
+  const trimmedEveryOverride = remEveryOverride.trim();
+  const trimmedCronOverride = remCronOverride.trim();
+
+  const effectiveWhenValid =
+    !trimmedWhenOverride || isValidManualWhen(trimmedWhenOverride);
+  const manualScheduleReady = Boolean(
+    trimmedRemInput &&
+      ((trimmedWhenOverride && effectiveWhenValid) ||
+        (trimmedCronOverride && isValidCronExpression(trimmedCronOverride))),
+  );
+
+  const resolvedReminder = useMemo(() => {
+    if (localParsedReminder?.ok) {
+      return {
+        source: 'local' as const,
+        when: localParsedReminder.when,
+        every: localParsedReminder.every || '',
+        cron: '',
+        target: localParsedReminder.target,
+        text: localParsedReminder.text,
+        timeDisplay: localParsedReminder.timeDisplay,
+        repeatDisplay: localParsedReminder.repeatDisplay,
+        model: undefined as string | undefined,
+      };
+    }
+    if (activeAiResult && activeAiResult.text) {
+      return {
+        source: 'llm' as const,
+        when: (activeAiResult.when || '').trim(),
+        every: (activeAiResult.every || '').trim(),
+        cron: (activeAiResult.cron || '').trim(),
+        target: (activeAiResult.target || 'secretary').trim() || 'secretary',
+        text: activeAiResult.text.trim(),
+        timeDisplay: activeAiResult.when ? formatWhenDisplay(activeAiResult.when) : '',
+        repeatDisplay: '',
+        model: activeAiResult.model,
+      };
+    }
+    if (manualScheduleReady) {
+      return {
+        source: 'manual' as const,
+        when: trimmedWhenOverride || 'auto',
+        every: '',
+        cron: '',
+        target: 'secretary',
+        text: trimmedRemInput,
+        timeDisplay: trimmedWhenOverride ? formatWhenDisplay(trimmedWhenOverride) : '',
+        repeatDisplay: '',
+        model: undefined as string | undefined,
+      };
+    }
+    return null;
+  }, [
+    localParsedReminder,
+    activeAiResult,
+    manualScheduleReady,
+    trimmedWhenOverride,
+    trimmedRemInput,
+  ]);
+
+  const effectiveWhen = trimmedWhenOverride || resolvedReminder?.when || '';
+  const effectiveTarget =
+    remTargetOverride.trim() || resolvedReminder?.target || 'secretary';
+
+  const effectiveEvery = trimmedEveryOverride
+    ? trimmedEveryOverride
+    : trimmedCronOverride
+      ? ''
+      : resolvedReminder?.every || '';
+
+  const effectiveCron = trimmedCronOverride
+    ? trimmedCronOverride
+    : trimmedEveryOverride
+      ? ''
+      : resolvedReminder?.cron || '';
 
   const effectiveEveryValid =
-    !effectiveEvery || /^\d+[mhd]$/.test(effectiveEvery);
+    !effectiveEvery || /^[1-9]\d*[mhd]$/.test(effectiveEvery);
+  const effectiveCronValid =
+    !effectiveCron || isValidCronExpression(effectiveCron);
+  const hasConflictRepeat = Boolean(effectiveEvery && effectiveCron);
+
+  const overrideValidationError = !effectiveWhenValid
+    ? t('inspector.reminderInvalidWhenError')
+    : hasConflictRepeat
+      ? t('inspector.reminderConflictRepeatError')
+      : !effectiveEveryValid
+        ? t('inspector.reminderInvalidEveryError')
+        : !effectiveCronValid
+          ? t('inspector.reminderInvalidCronError')
+          : '';
 
   const effectivePreview = useMemo(() => {
-    if (!parsedReminder?.ok) return '';
-    const repeatLabel = remEveryOverride.trim()
-      ? effectiveEveryValid
-        ? formatEveryBadge(remEveryOverride.trim(), t)
-        : t('inspector.reminderInvalidEveryBadge', { every: remEveryOverride.trim() })
-      : parsedReminder.repeatDisplay;
+    if (!resolvedReminder) return '';
+    const timeLabel = trimmedWhenOverride
+      ? effectiveWhenValid
+        ? formatWhenDisplay(trimmedWhenOverride)
+        : trimmedWhenOverride
+      : resolvedReminder.timeDisplay ||
+        (effectiveWhen && effectiveWhen !== 'auto'
+          ? formatWhenDisplay(effectiveWhen)
+          : effectiveCron
+            ? formatCronDisplay(effectiveCron)
+            : '');
+
+    let repeatLabel: string;
+    if (trimmedEveryOverride) {
+      repeatLabel = effectiveEveryValid
+        ? formatEveryBadge(trimmedEveryOverride, t)
+        : t('inspector.reminderInvalidEveryBadge', { every: trimmedEveryOverride });
+    } else if (trimmedCronOverride) {
+      repeatLabel = effectiveCronValid
+        ? formatCronDisplay(trimmedCronOverride)
+        : t('inspector.reminderInvalidCronBadge', { cron: trimmedCronOverride });
+    } else if (resolvedReminder.cron) {
+      repeatLabel = formatCronDisplay(resolvedReminder.cron);
+    } else if (resolvedReminder.repeatDisplay) {
+      repeatLabel = resolvedReminder.repeatDisplay;
+    } else if (resolvedReminder.every) {
+      repeatLabel = formatEveryBadge(resolvedReminder.every, t);
+    } else {
+      repeatLabel = t('nlReminder.once');
+    }
+
     return t('inspector.reminderPreview', {
-      time: parsedReminder.timeDisplay,
+      time: timeLabel,
       repeat: repeatLabel,
       target: effectiveTarget,
-      text: parsedReminder.text,
+      text: resolvedReminder.text,
     });
-  }, [parsedReminder, remEveryOverride, effectiveEveryValid, effectiveTarget, t]);
+  }, [
+    resolvedReminder,
+    trimmedWhenOverride,
+    effectiveWhenValid,
+    effectiveWhen,
+    effectiveCron,
+    trimmedEveryOverride,
+    effectiveEveryValid,
+    trimmedCronOverride,
+    effectiveCronValid,
+    effectiveTarget,
+    t,
+  ]);
+
+  const canTriggerImmediateParse = Boolean(
+    trimmedRemInput &&
+      !resolvedReminder &&
+      aiParseState.status === 'idle' &&
+      !remSubmitting,
+  );
 
   const canSubmitReminder = Boolean(
-    parsedReminder?.ok && effectiveEveryValid && !remSubmitting,
+    !remSubmitting &&
+      aiParseState.status !== 'loading' &&
+      ((resolvedReminder &&
+        effectiveWhenValid &&
+        effectiveEveryValid &&
+        effectiveCronValid &&
+        !hasConflictRepeat) ||
+        canTriggerImmediateParse),
   );
 
   const handleCreateReminder = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!parsedReminder || !parsedReminder.ok) {
-      setRemError(parsedReminder?.reason || t('inspector.reminderEmptyInputError'));
-      return;
-    }
-    if (!effectiveEveryValid) {
-      setRemError(t('inspector.reminderInvalidEveryError'));
+    if (!trimmedRemInput) {
+      setRemError(t('inspector.reminderEmptyInputError'));
       return;
     }
     if (!targetServerId) {
       setRemError(t('inspector.reminderNoServerError'));
       return;
     }
+
+    // If Tier 1 failed and Tier 2 hasn't finished yet, pressing Enter / clicking Create
+    // triggers immediate smart parse first so the user can review the parsed preview.
+    if (!resolvedReminder) {
+      setRemError('');
+      await triggerAiParse(trimmedRemInput);
+      return;
+    }
+
+    if (!effectiveWhenValid) {
+      setRemError(t('inspector.reminderInvalidWhenError'));
+      return;
+    }
+    if (!effectiveEveryValid) {
+      setRemError(t('inspector.reminderInvalidEveryError'));
+      return;
+    }
+    if (!effectiveCronValid) {
+      setRemError(t('inspector.reminderInvalidCronError'));
+      return;
+    }
+    if (hasConflictRepeat) {
+      setRemError(t('inspector.reminderConflictRepeatError'));
+      return;
+    }
+
     setRemError('');
     setRemSubmitting(true);
     try {
       await createReminder(targetServerId, {
-        when: parsedReminder.when,
+        when: effectiveWhen || 'auto',
         target: effectiveTarget,
-        text: parsedReminder.text,
+        text: resolvedReminder.text,
         ...(effectiveEvery ? { every: effectiveEvery } : {}),
+        ...(effectiveCron ? { cron: effectiveCron } : {}),
       });
+      cancelPendingAiParse();
       setRemInput('');
+      setRemWhenOverride('');
       setRemTargetOverride('');
       setRemEveryOverride('');
+      setRemCronOverride('');
       setRemShowOverride(false);
+      setAiParseState({ status: 'idle', input: '' });
       setReminderFormOpen(false);
     } catch (err) {
       setRemError(err instanceof Error ? err.message : String(err));
@@ -836,62 +1143,154 @@ export const RightInspector: React.FC = () => {
               autoFocus
             />
 
-            {!remInput.trim() ? (
+            {!trimmedRemInput ? (
               <div className="reminder-parse-hint">
                 {t('inspector.reminderHint')}
               </div>
-            ) : parsedReminder?.ok ? (
+            ) : resolvedReminder ? (
               <div
                 className="reminder-parse-preview ok"
                 data-testid="reminder-parse-preview"
               >
-                {effectivePreview}
+                <div>{effectivePreview}</div>
+                {(resolvedReminder.source === 'llm' || effectiveCron) && (
+                  <div className="reminder-parse-meta-row">
+                    {resolvedReminder.source === 'llm' && (
+                      <span
+                        className="tag"
+                        title={resolvedReminder.model || undefined}
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}
+                      >
+                        <Sparkles size={10} />
+                        <span>{t('inspector.reminderAiBadge')}</span>
+                      </span>
+                    )}
+                    {effectiveCron && effectiveCronValid && (
+                      <span className="tag ok mono" title={`cron: ${effectiveCron}`}>
+                        {effectiveCron}
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+            ) : aiParseState.status === 'loading' ? (
+              <div
+                className="reminder-parse-preview loading"
+                data-testid="reminder-parse-loading"
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                  <Loader2 size={12} className="spin" />
+                  <span>{t('inspector.reminderAiParsing')}</span>
+                </span>
+              </div>
+            ) : aiParseState.status === 'idle' ? (
+              <div
+                className="reminder-parse-preview pending"
+                data-testid="reminder-parse-pending"
+              >
+                <span>{t('inspector.reminderAiPending')}</span>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ flexShrink: 0, padding: '2px 7px', fontSize: 11 }}
+                  onClick={() => void triggerAiParse(trimmedRemInput)}
+                >
+                  <Sparkles size={10} />
+                  <span>{t('inspector.reminderSmartParseBtn')}</span>
+                </button>
               </div>
             ) : (
               <div
                 className="reminder-parse-preview error"
                 data-testid="reminder-parse-error"
               >
-                <div>{parsedReminder?.reason}</div>
+                <div className="reminder-parse-error-row">
+                  <div>
+                    {aiParseState.reason ||
+                      (localParsedReminder && !localParsedReminder.ok
+                        ? localParsedReminder.reason
+                        : '')}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ flexShrink: 0, padding: '2px 7px', fontSize: 11 }}
+                    onClick={() => void triggerAiParse(trimmedRemInput)}
+                  >
+                    <Sparkles size={10} />
+                    <span>{t('inspector.reminderSmartParseBtn')}</span>
+                  </button>
+                </div>
                 <div className="reminder-parse-examples">
-                  {t('inspector.reminderExamples')}
+                  {t('inspector.reminderManualHint')}
                 </div>
               </div>
             )}
 
             {remShowOverride && (
-              <div className="reminder-form-row">
-                <div>
+              <div className="reminder-override-grid">
+                <div className="reminder-form-row">
                   <input
                     className="input"
                     style={{ fontSize: 11.5, padding: '4px 7px' }}
-                    list="reminder-target-sessions"
-                    aria-label={t('inspector.reminderTargetAria')}
-                    placeholder={t('inspector.reminderTargetPlaceholder', {
-                      target: parsedReminder?.ok ? parsedReminder.target : 'secretary',
-                    })}
-                    value={remTargetOverride}
-                    onChange={(e) => setRemTargetOverride(e.target.value)}
+                    aria-label={t('inspector.reminderWhenAria')}
+                    placeholder={t('inspector.reminderWhenPlaceholder')}
+                    value={remWhenOverride}
+                    onChange={(e) => {
+                      setRemWhenOverride(e.target.value);
+                      if (remError) setRemError('');
+                    }}
                   />
-                  <datalist id="reminder-target-sessions">
-                    {targetSessions.map((sname) => (
-                      <option key={sname} value={sname} />
-                    ))}
-                  </datalist>
+                  <div>
+                    <input
+                      className="input"
+                      style={{ fontSize: 11.5, padding: '4px 7px' }}
+                      list="reminder-target-sessions"
+                      aria-label={t('inspector.reminderTargetAria')}
+                      placeholder={t('inspector.reminderTargetPlaceholder', {
+                        target: resolvedReminder?.target || 'secretary',
+                      })}
+                      value={remTargetOverride}
+                      onChange={(e) => setRemTargetOverride(e.target.value)}
+                    />
+                    <datalist id="reminder-target-sessions">
+                      {targetSessions.map((sname) => (
+                        <option key={sname} value={sname} />
+                      ))}
+                    </datalist>
+                  </div>
                 </div>
-                <input
-                  className="input"
-                  style={{ fontSize: 11.5, padding: '4px 7px' }}
-                  aria-label={t('inspector.reminderEveryAria')}
-                  placeholder={t('inspector.reminderEveryPlaceholder')}
-                  value={remEveryOverride}
-                  onChange={(e) => setRemEveryOverride(e.target.value)}
-                />
+                <div className="reminder-form-row">
+                  <input
+                    className="input"
+                    style={{ fontSize: 11.5, padding: '4px 7px' }}
+                    aria-label={t('inspector.reminderEveryAria')}
+                    placeholder={t('inspector.reminderEveryPlaceholder')}
+                    value={remEveryOverride}
+                    onChange={(e) => {
+                      setRemEveryOverride(e.target.value);
+                      if (remError) setRemError('');
+                    }}
+                  />
+                  <input
+                    className="input"
+                    style={{ fontSize: 11.5, padding: '4px 7px' }}
+                    aria-label={t('inspector.reminderCronAria')}
+                    placeholder={t('inspector.reminderCronPlaceholder')}
+                    value={remCronOverride}
+                    onChange={(e) => {
+                      setRemCronOverride(e.target.value);
+                      if (remError) setRemError('');
+                    }}
+                  />
+                </div>
               </div>
             )}
 
-            {remError && (
-              <div style={{ fontSize: 11.5, color: 'var(--red)' }}>{remError}</div>
+            {(remError || overrideValidationError) && (
+              <div style={{ fontSize: 11.5, color: 'var(--red)' }}>
+                {remError || overrideValidationError}
+              </div>
             )}
 
             <div className="sidebar-title-row">
@@ -928,7 +1327,9 @@ export const RightInspector: React.FC = () => {
                 >
                   {remSubmitting
                     ? t('inspector.reminderCreating')
-                    : t('inspector.reminderCreate')}
+                    : aiParseState.status === 'loading'
+                      ? t('inspector.reminderAiParsing')
+                      : t('inspector.reminderCreate')}
                 </button>
               </div>
             </div>
@@ -953,6 +1354,16 @@ export const RightInspector: React.FC = () => {
                       <span className="tag ok" style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
                         <Repeat size={10} />
                         <span>{formatEveryBadge(item.every, t)}</span>
+                      </span>
+                    )}
+                    {item.cron && !item.every && (
+                      <span
+                        className="tag ok"
+                        title={`cron: ${item.cron}`}
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}
+                      >
+                        <Repeat size={10} />
+                        <span>{formatCronDisplay(item.cron)}</span>
                       </span>
                     )}
                     <span className="tag">{item.target || 'secretary'}</span>
