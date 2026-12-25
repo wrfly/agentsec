@@ -14,8 +14,10 @@ Distilled and upgraded from the proven screen-parsing primitives in `bin/agentse
 from __future__ import annotations
 
 import hashlib
+import os
+from pathlib import Path
 import re
-from typing import Any, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 
 # ---------- ANSI SGR / Escape Parsing ----------
@@ -230,6 +232,31 @@ TRUST_DIALOG_RE = re.compile(
     r"|Do you trust|Trust this (?:folder|workspace|directory|project)|Hooks need review",
     re.I,
 )
+_HOOKS_REVIEW_RE = re.compile(r"Hooks\s+need\s+review", re.I)
+_WORKSPACE_TRUST_RE = re.compile(
+    r"^\s*Accessing workspace:(?:\s+\S.*)?$"
+    r"|Trust\s+this\s+(?:folder|workspace|directory|project)"
+    r"|Do\s+you\s+trust\s+(?:the\s+(?:contents|files)\s+(?:of|in)\s+this\s+(?:project|folder|workspace|directory)|this\s+(?:folder|workspace|directory|project))"
+    r"|Is\s+this\s+a\s+project\s+you\s+(?:created\s+or\s+one\s+you\s+)?trust",
+    re.I,
+)
+_WORKSPACE_TRUST_OPT_RE = re.compile(
+    r"Yes,\s*I\s+trust\s+this\s+(?:folder|workspace|directory|project)"
+    r"|Trust\s+this\s+(?:folder|workspace|directory|project)"
+    r"|Yes,\s*proceed",
+    re.I,
+)
+_ACCESSING_WORKSPACE_LINE_RE = re.compile(r"^\s*Accessing\s+workspace:\s*(.*)$", re.I)
+_INLINE_TRUST_PATH_RE = re.compile(
+    r"\bTrust\s+(?:this\s+)?(?:folder|workspace|directory|project)[:\s]+((?:~/|/|~(?=$|\s)|[A-Za-z]:\\)[^\n\"']+)",
+    re.I,
+)
+_SHELL_META_RE = re.compile(r"(?:&&|\|\||[;|`$<>])")
+_USER_HOME_PREFIX_RE = re.compile(r"^(?:/home/[^/]+|/Users/[^/]+|/root)(?=/|$)")
+_AGENTSEC_WORK_DIR_RE = re.compile(
+    r"^(?:~|/home/[^/]+|/Users/[^/]+|/root)/\.(?:agentsec|claudesec)/work/([^/]+)(?:/(.*))?$"
+)
+_WIN_PATH_RE = re.compile(r"^[A-Za-z]:\\")
 PERMISSION_DIALOG_RE = re.compile(
     r"Do you want to|Overwrite file|Allow\s+(?:once|all|this)|Always allow|"
     r"Would you like to run|Run (?:shell )?command\?|Execute command|Approve|"
@@ -1248,12 +1275,362 @@ def _detect_prompt_dialog(
         title = footer_lines[0].strip() if footer_lines else kind
 
     command_or_detail = "\n".join(detail_lines[-6:]).strip()
-    return {
+    dlg: dict[str, Any] = {
         "kind": kind,
         "title": title,
         "command_or_detail": command_or_detail,
         "options": options,
     }
+    if kind == "trust" and is_workspace_trust_dialog(dlg):
+        dlg["workspace_trust"] = True
+        trust_path = extract_workspace_trust_path(header_lines)
+        if trust_path:
+            dlg["trust_path"] = trust_path
+    return dlg
+
+
+def _strip_box_side_borders(line: str) -> str:
+    s = line.strip()
+    while s and s[0] in "│┃|":
+        s = s[1:].strip()
+    while s and s[-1] in "│┃|":
+        s = s[:-1].strip()
+    return s
+
+
+def _clean_candidate_path(raw: str) -> str:
+    cand = _strip_box_side_borders(raw).strip().strip("\"'`")
+    if not cand:
+        return ""
+    # Trim trailing sentence punctuation (but preserve ellipsis `...` / `…`)
+    if not cand.endswith(("...", "…")):
+        cand = cand.rstrip("?,")
+    if not (cand == "~" or cand.startswith(("~/", "/")) or _WIN_PATH_RE.match(cand)):
+        return ""
+    if _SHELL_META_RE.search(cand):
+        return ""
+    # Reject prose sentences that happen to start with a path-like prefix
+    if not cand.endswith(("...", "…")) and re.search(r"\s+[A-Za-z]+\.$", cand):
+        return ""
+    return cand
+
+
+def extract_workspace_trust_path(lines: Sequence[str] | str) -> str:
+    """Extract the target workspace path from a workspace-trust modal dialog, or return ''."""
+    raw_lines = lines.splitlines() if isinstance(lines, str) else list(lines)
+    cleaned = [_strip_box_side_borders(str(l)) for l in raw_lines]
+    non_empty = [l for l in cleaned if l]
+    if not non_empty:
+        return ""
+
+    # 1. Explicit `Accessing workspace:` line (same line or immediately following non-empty line)
+    for idx, line in enumerate(non_empty):
+        m = _ACCESSING_WORKSPACE_LINE_RE.match(line)
+        if not m:
+            continue
+        same_line = _clean_candidate_path(m.group(1))
+        if same_line:
+            return same_line
+        if idx + 1 < len(non_empty):
+            next_line = _clean_candidate_path(non_empty[idx + 1])
+            if next_line:
+                return next_line
+
+    # 2. Inline `Trust this folder: /path` or `Trust workspace /path`
+    for line in non_empty:
+        m = _INLINE_TRUST_PATH_RE.search(line)
+        if m:
+            cand = _clean_candidate_path(m.group(1))
+            if cand:
+                return cand
+
+    # 3. Standalone filesystem path line inside a trust dialog
+    for line in non_empty:
+        if _ACCESSING_WORKSPACE_LINE_RE.match(line):
+            continue
+        cand = _clean_candidate_path(line)
+        if cand:
+            return cand
+
+    return ""
+
+
+def is_workspace_trust_dialog(dialog: Optional[Mapping[str, Any]]) -> bool:
+    """True when `dialog` is a workspace/folder trust prompt (excluding `Hooks need review` & `question`)."""
+    if not isinstance(dialog, Mapping):
+        return False
+    kind = str(dialog.get("kind") or "").strip().lower()
+    if kind == "question":
+        return False
+    title = str(dialog.get("title") or "")
+    detail = str(dialog.get("command_or_detail") or "")
+    combined = f"{title}\n{detail}"
+    if _HOOKS_REVIEW_RE.search(combined):
+        return False
+    if bool(dialog.get("workspace_trust")):
+        return True
+    if _WORKSPACE_TRUST_RE.search(combined):
+        return True
+    if kind == "trust" and re.search(r"Do\s+you\s+trust", combined, re.I):
+        opt_labels = " ".join(
+            str(o.get("label") or "")
+            for o in (dialog.get("options") or [])
+            if isinstance(o, Mapping)
+        )
+        if _WORKSPACE_TRUST_OPT_RE.search(opt_labels):
+            return True
+    return False
+
+
+def _is_bare_root_or_home(path_str: str) -> bool:
+    norm = os.path.normpath(path_str).rstrip("/") or "/"
+    if norm in ("/", "~", "/root"):
+        return True
+    if re.fullmatch(r"/(?:home|Users)/[^/]+", norm):
+        return True
+    try:
+        home_norm = os.path.normpath(str(Path.home())).rstrip("/") or "/"
+        home_real = os.path.realpath(home_norm).rstrip("/") or "/"
+        if norm in (home_norm, home_real):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _home_relative_suffix(path_str: str) -> Optional[str]:
+    s = path_str.strip()
+    if s == "~":
+        return ""
+    if s.startswith("~/"):
+        rel = os.path.normpath(s[2:])
+        return "" if rel == "." else rel.strip("/")
+    norm = os.path.normpath(s)
+    m = _USER_HOME_PREFIX_RE.match(norm)
+    if m:
+        rest = norm[m.end():].strip("/")
+        return rest
+    try:
+        home_norm = os.path.normpath(str(Path.home())).rstrip("/")
+        if norm == home_norm:
+            return ""
+        if norm.startswith(home_norm + "/"):
+            return norm[len(home_norm) + 1:].strip("/")
+    except Exception:
+        pass
+    return None
+
+
+def _path_variants(path_str: str) -> set[str]:
+    raw = path_str.strip()
+    if not raw:
+        return set()
+    out: set[str] = set()
+    if raw == "~" or raw.startswith("~/"):
+        out.add(os.path.normpath(raw))
+    expanded = os.path.expanduser(raw)
+    norm_exp = os.path.normpath(expanded)
+    out.add(norm_exp)
+    try:
+        real_exp = os.path.realpath(expanded)
+        if real_exp:
+            out.add(os.path.normpath(real_exp))
+    except OSError:
+        pass
+    return out
+
+
+def _path_matches_target_dir(
+    cand_path: str,
+    target_dir: str,
+    *,
+    allow_subdir: bool,
+) -> bool:
+    raw_cand = cand_path.strip()
+    raw_target = target_dir.strip()
+    if not raw_cand or not raw_target:
+        return False
+
+    is_truncated = raw_cand.endswith(("...", "…"))
+    trunc_prefix = (
+        raw_cand[:-3] if raw_cand.endswith("...")
+        else (raw_cand[:-1] if raw_cand.endswith("…") else "")
+    )
+
+    target_vars = _path_variants(raw_target)
+    if is_truncated:
+        if not trunc_prefix or ".." in trunc_prefix.split("/"):
+            return False
+        pfx_vars = {trunc_prefix}
+        if trunc_prefix.startswith("~/"):
+            pfx_vars.add(os.path.expanduser(trunc_prefix))
+        for t in target_vars:
+            t_clean = t.rstrip("/") or "/"
+            parent = os.path.dirname(t_clean)
+            min_len = len(parent.rstrip("/")) + 2 if parent != "/" else 2
+            for pfx in pfx_vars:
+                if len(pfx) >= min_len and t_clean.startswith(pfx):
+                    return True
+        if raw_cand.startswith("~/") or raw_target.startswith("~/"):
+            cand_rel = _home_relative_suffix(trunc_prefix)
+            tgt_rel = _home_relative_suffix(raw_target)
+            if cand_rel is not None and tgt_rel is not None and "/" in tgt_rel:
+                parent_rel = os.path.dirname(tgt_rel)
+                if len(cand_rel) >= len(parent_rel) + 2 and tgt_rel.startswith(cand_rel):
+                    return True
+        return False
+
+    cand_vars = _path_variants(raw_cand)
+    if cand_vars & target_vars:
+        return True
+
+    # Cross-user `~` comparison only when at least one side explicitly used `~`
+    if raw_cand == "~" or raw_cand.startswith("~/") or raw_target == "~" or raw_target.startswith("~/"):
+        c_rel = _home_relative_suffix(raw_cand)
+        t_rel = _home_relative_suffix(raw_target)
+        if c_rel is not None and t_rel is not None:
+            if c_rel == t_rel:
+                return True
+            if allow_subdir and t_rel and c_rel.startswith(t_rel + "/"):
+                return True
+
+    if allow_subdir:
+        for t in target_vars:
+            if _is_bare_root_or_home(t):
+                continue
+            t_prefix = t.rstrip("/") + "/"
+            for c in cand_vars:
+                if c.startswith(t_prefix):
+                    return True
+    return False
+
+
+def is_own_workspace_path(
+    trust_path: str,
+    *,
+    session_name: str = "",
+    registered_dir: str = "",
+    state_home: Optional[str | Path] = None,
+    is_secretary: bool = False,
+) -> bool:
+    """Return True iff `trust_path` belongs to the session's own registered or standard work dir.
+
+    Never matches unexpected directories (e.g. `/etc`, other workers' work dirs, parent dirs,
+    or path traversal escapes).
+    """
+    raw = _clean_candidate_path(trust_path)
+    if not raw:
+        return False
+
+    sname = str(session_name or "").strip()
+    sec = bool(is_secretary or sname == "secretary")
+    reg_dir = str(registered_dir or "").strip()
+
+    if sec:
+        if reg_dir and _path_matches_target_dir(
+            raw, reg_dir, allow_subdir=not _is_bare_root_or_home(reg_dir)
+        ):
+            return True
+        if state_home:
+            st_str = str(state_home)
+            if _path_matches_target_dir(raw, st_str, allow_subdir=not _is_bare_root_or_home(st_str)):
+                return True
+        # Secretary auto-accepts bare home dir (`~`, `/home/<user>`, `/Users/<user>`, `/root`) only (no subdirs)
+        if not raw.endswith(("...", "…")):
+            norm_raw = os.path.normpath(raw)
+            if _is_bare_root_or_home(norm_raw) and norm_raw != "/":
+                return True
+        return False
+
+    # 1. Worker's registered working directory (`--dir`)
+    if reg_dir and _path_matches_target_dir(
+        raw, reg_dir, allow_subdir=not _is_bare_root_or_home(reg_dir)
+    ):
+        return True
+
+    if not sname:
+        return False
+
+    # 2. Standard worker work directories: `<state_home>/work/<name>`, `~/.agentsec/work/<name>`, `~/.claudesec/work/<name>`
+    candidate_work_dirs: list[str] = [
+        f"~/.agentsec/work/{sname}",
+        f"~/.claudesec/work/{sname}",
+    ]
+    if state_home:
+        candidate_work_dirs.insert(0, str(Path(state_home) / "work" / sname))
+    for wdir in candidate_work_dirs:
+        if _path_matches_target_dir(raw, wdir, allow_subdir=True):
+            return True
+
+    # 3. Remote / other-user home paths like `/home/mr/.agentsec/work/<name>` (incl. ellipsis truncation)
+    is_truncated = raw.endswith(("...", "…"))
+    if is_truncated:
+        trunc_prefix = raw[:-3] if raw.endswith("...") else raw[:-1]
+        if ".." not in trunc_prefix.split("/"):
+            m = _AGENTSEC_WORK_DIR_RE.match(trunc_prefix)
+            if m:
+                wpart = m.group(1)
+                subpart = m.group(2)
+                if wpart == sname:
+                    return True
+                min_pfx = min(4, len(sname))
+                if subpart is None and len(wpart) >= min_pfx and sname.startswith(wpart):
+                    return True
+    else:
+        norm_raw = os.path.normpath(raw)
+        m = _AGENTSEC_WORK_DIR_RE.match(norm_raw)
+        if m and m.group(1) == sname:
+            return True
+
+    return False
+
+
+def classify_workspace_trust_dialog(
+    dialog: Mapping[str, Any],
+    *,
+    session_name: str = "",
+    registered_dir: str = "",
+    state_home: Optional[str | Path] = None,
+    raw_status: str = "",
+    is_secretary: bool = False,
+    simulated_trust_scenario: bool = False,
+) -> dict[str, Any]:
+    """Enrich a projected prompt dialog with `workspace_trust`, `trust_path`, and `auto_handled`.
+
+    Marks `auto_handled=True` ONLY when the dialog is a workspace folder trust prompt for the
+    session's own workspace directory (or a pathless workspace trust prompt during `STARTING`),
+    and never for unexpected directories, `Hooks need review`, permission prompts, `ask_question`,
+    or explicit `agy_trust_dialog` simulation exercises.
+    """
+    out = dict(dialog)
+    if not is_workspace_trust_dialog(out):
+        return out
+
+    out["workspace_trust"] = True
+    trust_path = str(out.get("trust_path") or "").strip()
+    if not trust_path:
+        trust_path = extract_workspace_trust_path(
+            f"{out.get('command_or_detail') or ''}\n{out.get('title') or ''}"
+        )
+        if trust_path:
+            out["trust_path"] = trust_path
+
+    if simulated_trust_scenario:
+        return out
+
+    if trust_path:
+        if is_own_workspace_path(
+            trust_path,
+            session_name=session_name,
+            registered_dir=registered_dir,
+            state_home=state_home,
+            is_secretary=is_secretary,
+        ):
+            out["auto_handled"] = True
+    elif str(raw_status or "").strip().lower() == "starting":
+        out["auto_handled"] = True
+
+    return out
 
 
 def _box_has_user_draft(box_lines: Sequence[str]) -> bool:
