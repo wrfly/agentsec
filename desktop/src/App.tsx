@@ -91,7 +91,9 @@ export const App: React.FC = () => {
       if (isShellToggleShortcut(e)) {
         e.preventDefault();
         e.stopPropagation();
-        void toggleShellDrawer();
+        if (!e.repeat) {
+          void toggleShellDrawer();
+        }
       }
     };
     window.addEventListener('keydown', onShellShortcutCapture, true);
@@ -177,7 +179,6 @@ export const App: React.FC = () => {
     openSettingsModal,
     setSettingsModalOpen,
     toggleTerminalDrawer,
-    toggleShellDrawer,
     toggleLeftSidebar,
     toggleRightInspector,
     popBreadcrumb,

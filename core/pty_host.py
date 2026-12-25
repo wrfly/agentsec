@@ -51,6 +51,7 @@ INTERNAL_SHELL_ENV_EXACT = frozenset({
     "AGENTSEC_WORKER",
     "AGENTSEC_HOME",
     "AGENTSEC_TOKEN",
+    "ANTIGRAVITY",
     "CLAUDECODE",
     "CLAUDE_CODE_ENTRYPOINT",
     "TMUX",
@@ -62,6 +63,7 @@ INTERNAL_SHELL_ENV_PREFIXES = (
     "ANTIGRAVITY_",
     "CLAUDECODE_",
     "CLAUDE_CODE_",
+    "TMUX_",
 )
 
 
@@ -120,11 +122,16 @@ def resolve_local_cwd(
     """Validate and resolve a local working directory, falling back to `$HOME` if missing/invalid."""
     fallback = resolve_local_home(base_env)
     raw = str(cwd or "").strip()
-    if not raw or "\x00" in raw:
+    if not raw or "\x00" in raw or "\r" in raw or "\n" in raw:
         return fallback
-    candidate = raw
-    if raw == "~" or raw.startswith("~/"):
-        candidate = os.path.join(fallback, raw[2:]) if raw.startswith("~/") else fallback
+    if raw == "~":
+        candidate = fallback
+    elif raw.startswith("~/"):
+        candidate = os.path.join(fallback, raw[2:])
+    elif os.path.isabs(raw):
+        candidate = raw
+    else:
+        return fallback
     with contextlib.suppress(OSError):
         if os.path.isdir(candidate):
             return os.path.abspath(candidate)
@@ -392,6 +399,19 @@ class PosixPtyBackend(PtyBackend):
             fcntl.ioctl(master_fd, termios.TIOCSWINSZ, winsize)
 
     def kill_process_tree(self, proc: subprocess.Popen[Any], pgid: Optional[int], grace: float = 1.5) -> None:
+        def _pgid_alive(gid: Optional[int]) -> bool:
+            if gid is None:
+                return False
+            try:
+                os.killpg(gid, 0)
+                return True
+            except ProcessLookupError:
+                return False
+            except PermissionError:
+                return True
+            except OSError:
+                return False
+
         if proc.poll() is not None:
             with contextlib.suppress(subprocess.TimeoutExpired, OSError):
                 proc.wait(timeout=0.5)
@@ -411,15 +431,18 @@ class PosixPtyBackend(PtyBackend):
             with contextlib.suppress(OSError):
                 proc.terminate()
 
+        reaped = False
         deadline = time.monotonic() + max(0.1, float(grace))
         while time.monotonic() < deadline:
-            if proc.poll() is not None:
+            if not reaped and proc.poll() is not None:
                 with contextlib.suppress(subprocess.TimeoutExpired, OSError):
                     proc.wait(timeout=0.5)
+                reaped = True
+            if reaped and not _pgid_alive(pgid):
                 return
             time.sleep(0.05)
 
-        if proc.poll() is None:
+        if proc.poll() is None or _pgid_alive(pgid):
             if pgid is not None:
                 with contextlib.suppress(OSError):
                     os.killpg(pgid, signal.SIGKILL)

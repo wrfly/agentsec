@@ -197,6 +197,20 @@ describe('VS Code-style Integrated Shell Drawer (Ctrl+`, Multi-Tab, Keep-Alive &
       ),
     ).toBe(false);
 
+    // Repeated Ctrl+` keydown (holding key down) must be suppressed without flickering drawer
+    const repeatEvent = new KeyboardEvent('keydown', {
+      key: '`',
+      code: 'Backquote',
+      ctrlKey: true,
+      altKey: false,
+      metaKey: false,
+      repeat: true,
+      cancelable: true,
+    });
+    window.dispatchEvent(repeatEvent);
+    expect(repeatEvent.defaultPrevented).toBe(true);
+    expect(useWorkbenchStore.getState().shellDrawerOpen).toBe(true);
+
     // Press Ctrl+` again -> hides panel WITHOUT calling deleteShell or disposing xterm!
     fireEvent.keyDown(window, {
       key: '`',

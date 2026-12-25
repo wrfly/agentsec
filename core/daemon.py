@@ -3628,8 +3628,8 @@ class AgentSecDaemon:
         (HTTP 400), and rejects unregistered hosts with PathAccessError (HTTP 403).
         """
         raw_req = str(requested_host or "").strip()
-        validated_req = _validate_ssh_target(raw_req)
-        req_alias = str(host_alias or "").strip()
+        validated_req = validate_ssh_host(_validate_ssh_target(raw_req))
+        _ = host_alias  # Never trust caller-supplied alias for config lookup or privilege mapping
 
         cfg = self._read_config()
         hosts_cfg = cfg.get("hosts") if isinstance(cfg.get("hosts"), Mapping) else {}
@@ -3679,9 +3679,9 @@ class AgentSecDaemon:
                     continue
                 if validated_req == w_host or (w_alias and validated_req == w_alias):
                     matched_target = w_host
-                    matched_alias = w_alias or req_alias
-                    if matched_alias and matched_alias in configured_by_alias:
-                        matched_entry = configured_by_alias[matched_alias]
+                    matched_alias = w_alias
+                    if w_alias and w_alias in configured_by_alias:
+                        matched_entry = configured_by_alias[w_alias]
                     elif matched_target in configured_by_target:
                         cfg_alias, matched_entry = configured_by_target[matched_target]
                         matched_alias = matched_alias or cfg_alias
@@ -3691,7 +3691,7 @@ class AgentSecDaemon:
             raise PathAccessError(f"remote host {validated_req!r} is not registered")
 
         # Re-validate resolved target & SSH options via RemoteSessionHost (blocks leading '-' / bad chars)
-        safe_target = _validate_ssh_target(matched_target)
+        safe_target = validate_ssh_host(_validate_ssh_target(matched_target))
         raw_opts = matched_entry.get("ssh_options")
         ssh_opts = [str(o) for o in raw_opts] if isinstance(raw_opts, (list, tuple)) else ()
         port_val = matched_entry.get("port")
@@ -7917,7 +7917,7 @@ class AgentSecDaemon:
                 rows_q = (query.get("rows") or [None])[0]
                 if cols_q and rows_q:
                     with contextlib.suppress(Exception):
-                        sh.pty.resize(int(cols_q), int(rows_q))
+                        daemon.shell_manager.resize_shell(sh.id, int(cols_q), int(rows_q))
 
                 replay_q = (query.get("replay") or ["1"])[0].strip().lower()
                 want_replay = replay_q not in ("0", "false", "no")
@@ -8012,6 +8012,8 @@ class AgentSecDaemon:
                         elif payload and sh.pty.is_alive():
                             with contextlib.suppress(Exception):
                                 sh.pty.write(payload)
+                except (WebSocketClosed, OSError):
+                    pass
                 finally:
                     # Keep the interactive shell PTY alive across WebSocket disconnects!
                     # Termination only happens on DELETE /api/shells/<id> or daemon shutdown.

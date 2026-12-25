@@ -211,6 +211,8 @@ class TestShellEnvAndPathHelpers(unittest.TestCase):
             "CLAUDE_CODE_ENTRYPOINT": "cli",
             "TMUX": "/tmp/tmux-1000/default,123,0",
             "TMUX_PANE": "%4",
+            "TMUX_TMPDIR": "/tmp/tmux-custom",
+            "TMUX_CUSTOM_FLAG": "1",
             "TERM": "dumb",
         }
         clean = build_clean_shell_env(dirty, cwd="/tmp")
@@ -224,6 +226,8 @@ class TestShellEnvAndPathHelpers(unittest.TestCase):
             "CLAUDE_CODE_ENTRYPOINT",
             "TMUX",
             "TMUX_PANE",
+            "TMUX_TMPDIR",
+            "TMUX_CUSTOM_FLAG",
         ):
             self.assertNotIn(forbidden, clean)
         self.assertEqual(clean["TERM"], "xterm-256color")
@@ -243,6 +247,8 @@ class TestShellEnvAndPathHelpers(unittest.TestCase):
             self.assertEqual(resolve_local_cwd(str(Path(tmp) / "does-not-exist"), base_env=env), str(fake_home.resolve()))
             self.assertEqual(resolve_local_cwd("~/nonexistent", base_env=env), str(fake_home.resolve()))
             self.assertEqual(resolve_local_cwd("/tmp/\x00bad", base_env=env), str(fake_home.resolve()))
+            self.assertEqual(resolve_local_cwd(".", base_env=env), str(fake_home.resolve()))
+            self.assertEqual(resolve_local_cwd("../etc", base_env=env), str(fake_home.resolve()))
             self.assertEqual(resolve_local_cwd("", base_env=env), str(fake_home.resolve()))
 
     def test_resolve_default_shell_uses_valid_env_shell_and_falls_back_safely(self):
@@ -282,7 +288,13 @@ class TestInteractiveShellDaemonEndToEnd(unittest.TestCase):
                         "host_alias": "ops-edge",
                         "dir": "/srv/app",
                         "status": "running",
-                    }
+                    },
+                    "rw-2": {
+                        "name": "rw-2",
+                        "host": "plain@10.0.0.100",
+                        "dir": "/srv/plain",
+                        "status": "running",
+                    },
                 }
             }),
             encoding="utf-8",
@@ -305,10 +317,16 @@ class TestInteractiveShellDaemonEndToEnd(unittest.TestCase):
     def test_auth_required_on_shell_endpoints(self):
         code_get, _ = _http_json(f"{self.base_url}/api/shells")
         self.assertEqual(code_get, 401)
+        # Query-string token must be rejected on REST /api/shells (Bearer header required)
+        code_get_q, _ = _http_json(f"{self.base_url}/api/shells?token={self.token}")
+        self.assertEqual(code_get_q, 401)
         code_post, _ = _http_json(f"{self.base_url}/api/shells", method="POST", body={})
         self.assertEqual(code_post, 401)
         code_del, _ = _http_json(f"{self.base_url}/api/shells/sh-12345678", method="DELETE")
         self.assertEqual(code_del, 401)
+        # WebSocket /ws/shell/<id> without token must be rejected with 401
+        code_ws, _ = _http_json(f"{self.base_url}/ws/shell/sh-12345678")
+        self.assertEqual(code_ws, 401)
 
     def test_real_shell_pty_env_stripping_cwd_utf8_resize_keepalive_and_cleanup(self):
         injected_env = {
@@ -455,11 +473,12 @@ class TestInteractiveShellDaemonEndToEnd(unittest.TestCase):
         self.assertEqual(code_del, 200)
 
     def test_remote_host_whitelist_and_injection_defense(self):
-        # 1. Option injection via leading '-' -> 400 Bad Request
+        # 1. Option / shell-metacharacter injection -> 400 Bad Request
         for bad_host in (
             "-oProxyCommand=id",
             "-Jevil@host",
             "--version",
+            "user@-evil",
             "ubuntu@host;id",
             "ubuntu@host\nid",
             "ubuntu@host /bin/sh",
@@ -470,9 +489,7 @@ class TestInteractiveShellDaemonEndToEnd(unittest.TestCase):
                 token=self.token,
                 body={"host": bad_host, "cwd": "/tmp"},
             )
-            self.assertIn(code, (400, 403), f"expected 400/403 for {bad_host!r}, got {code}: {resp}")
-            if bad_host.startswith("-") or any(c.isspace() for c in bad_host):
-                self.assertEqual(code, 400, f"option/whitespace injection must be 400 for {bad_host!r}")
+            self.assertEqual(code, 400, f"expected 400 for {bad_host!r}, got {code}: {resp}")
 
         # 2. Unregistered host -> 403 Forbidden
         code_unreg, _ = _http_json(
@@ -529,8 +546,16 @@ class TestInteractiveShellDaemonEndToEnd(unittest.TestCase):
                 body={"host": "ops-edge", "cwd": "/srv/app"},
             )
             self.assertEqual(code_ok2, 201, r2)
+            # Caller-supplied host_alias must NOT hijack another configured host's SSH options/identity_file
+            code_ok3, r3 = _http_json(
+                f"{self.base_url}/api/shells",
+                method="POST",
+                token=self.token,
+                body={"host": "plain@10.0.0.100", "host_alias": "gpu-box", "cwd": "/srv/plain"},
+            )
+            self.assertEqual(code_ok3, 201, r3)
 
-        self.assertEqual(len(captured_calls), 2)
+        self.assertEqual(len(captured_calls), 3)
         c1 = captured_calls[0]
         self.assertEqual(c1["host"], "dev@10.0.0.42")
         self.assertEqual(c1["host_alias"], "gpu-box")
@@ -553,13 +578,61 @@ class TestInteractiveShellDaemonEndToEnd(unittest.TestCase):
         self.assertEqual(argv2[sep_idx2 + 1], "ops@10.0.0.99")
         self.assertIn("cd -- /srv/app", argv2[sep_idx2 + 2])
 
+        c3 = captured_calls[2]
+        self.assertEqual(c3["host"], "plain@10.0.0.100")
+        self.assertEqual(c3["host_alias"], "")
+        self.assertNotIn("-i", c3["argv"])
+        self.assertNotIn("2222", c3["argv"])
+
         # Clean up spawned dummy local shells
-        for resp in (r1, r2):
+        for resp in (r1, r2, r3):
             _http_json(
                 f"{self.base_url}/api/shells/{resp['shell']['id']}",
                 method="DELETE",
                 token=self.token,
             )
+
+    def test_delete_shell_sigkills_stubborn_pgid_child_ignoring_hup_and_term(self):
+        # Launch a shell with a child process in the same process group that ignores SIGHUP & SIGTERM.
+        stubborn_script = (
+            "python3 -c 'import os, signal, time; "
+            "signal.signal(signal.SIGHUP, signal.SIG_IGN); "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "print(f\"STUBBORN_PID={os.getpid()} STUBBORN_READY\", flush=True); "
+            "time.sleep(60)' & wait"
+        )
+        sh = self.daemon.shell_manager.create_local_shell(
+            cwd=str(self.work_dir),
+            shell_argv=["/bin/sh", "-c", stubborn_script],
+        )
+        shell_pid = sh.pty.pid
+        ws = _RawWsClient("127.0.0.1", self.port, f"/ws/shell/{sh.id}?token={self.token}")
+        try:
+            out = ws.collect_output_until("STUBBORN_READY", timeout=5.0)
+        finally:
+            ws.close()
+        stubborn_pid = 0
+        for line in out.replace("\r", "\n").splitlines():
+            if "STUBBORN_PID=" in line and "STUBBORN_READY" in line:
+                tail = line.split("STUBBORN_PID=", 1)[1].split()[0].strip()
+                if tail.isdigit():
+                    stubborn_pid = int(tail)
+        self.assertGreater(stubborn_pid, 0, f"failed to parse STUBBORN_PID from {out!r}")
+        self.assertTrue(_is_pid_alive_and_not_zombie(stubborn_pid))
+
+        code_del, _ = _http_json(
+            f"{self.base_url}/api/shells/{sh.id}",
+            method="DELETE",
+            token=self.token,
+        )
+        self.assertEqual(code_del, 200)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and (
+            _pid_exists_at_all(shell_pid) or _pid_exists_at_all(stubborn_pid)
+        ):
+            time.sleep(0.05)
+        self.assertFalse(_pid_exists_at_all(shell_pid), f"shell pid {shell_pid} lingered")
+        self.assertFalse(_pid_exists_at_all(stubborn_pid), f"stubborn child {stubborn_pid} survived SIGKILL")
 
     def test_daemon_stop_cleans_up_all_running_shells(self):
         code, created = _http_json(
