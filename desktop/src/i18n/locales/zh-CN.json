@@ -233,6 +233,12 @@
   "stream.batchReviewExpandQuote": "展开引用",
   "stream.batchReviewCollapseQuote": "收起引用",
   "stream.batchReviewMoreItems": "另有 {count} 条批注",
+  "stream.reply": "回复",
+  "stream.replyTitle": "引用回复此消息",
+  "stream.replyAria": "回复此消息",
+  "stream.replyAuthorSelf": "我",
+  "stream.replyJumpTitle": "点击定位原消息",
+  "stream.replyJumpAria": "跳转到被引用的原消息：{excerpt}",
 
   "composer.draftConflictMessage": "目标终端内有未发送的草稿，为避免误拼已暂缓注入。",
   "composer.draftConflictToast": "终端输入框中存在未发送草稿，请确认是否强制发送",
@@ -273,6 +279,10 @@
   "composer.voiceMicUnavailable": "当前环境不支持麦克风录音接口",
   "composer.voiceEmptyResult": "未识别到有效语音内容",
   "composer.voiceFailed": "语音输入失败：{error}",
+  "composer.replyBarAria": "待回复引用预览",
+  "composer.replyingTo": "回复 {author}",
+  "composer.replyCancelAria": "取消引用回复",
+  "composer.replyCancelTitle": "取消引用（输入框为空时可按 Esc）",
 
   "terminal.ariaLabel": "原生 PTY 终端抽屉",
   "terminal.resizeAria": "拖拽调整终端高度",
