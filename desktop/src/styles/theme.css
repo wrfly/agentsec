@@ -3053,6 +3053,42 @@ button {
   max-width: 880px;
 }
 
+.composer-dialog-guard {
+  width: 100%;
+  max-width: 880px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: 12px;
+  background: var(--amber-soft);
+  border: 1px solid rgba(245, 158, 11, 0.42);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.composer-dialog-guard-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.composer-dialog-guard-icon {
+  color: var(--amber);
+  flex-shrink: 0;
+}
+
+.composer-capsule.is-dialog-blocked {
+  border-color: rgba(245, 158, 11, 0.45);
+}
+
+[data-theme='light'] .composer-capsule.is-dialog-blocked {
+  border-color: rgba(217, 119, 6, 0.4);
+}
+
 .composer-capsule-anchor {
   position: relative;
   width: 100%;

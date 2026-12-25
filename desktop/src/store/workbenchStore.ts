@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { getDesktopBridge } from '../api/bridge';
 import {
+  DaemonHttpError,
   HttpDaemonClient,
   normalizeSessionStatus,
   type DaemonClient,
@@ -1972,6 +1973,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           pendingReplyBySession: omitPendingReplyKey(s.pendingReplyBySession, key),
         };
       });
+      if (
+        err instanceof DaemonHttpError &&
+        err.status === 409 &&
+        (err.reason === 'dialog_active' || /\bdialog_active\b/.test(err.body || err.message))
+      ) {
+        void get().refreshActiveSession();
+      }
       throw err;
     }
 
@@ -1983,6 +1991,21 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           pendingReplyBySession: omitPendingReplyKey(s.pendingReplyBySession, key),
         };
       });
+      if (sendRes.reason === 'dialog_active') {
+        void get().refreshActiveSession();
+        throw new DaemonHttpError(
+          409,
+          `/api/sessions/${encodeURIComponent(activeSessionName)}/send`,
+          JSON.stringify(sendRes),
+        );
+      }
+      if (sendRes.reason === 'user_draft_present') {
+        throw new DaemonHttpError(
+          409,
+          `/api/sessions/${encodeURIComponent(activeSessionName)}/send`,
+          JSON.stringify(sendRes),
+        );
+      }
       return;
     }
 
@@ -3174,6 +3197,18 @@ export function getSessionPromptDialog(
   turnsResp?: SessionTurnsResponse,
 ): TuiPromptDialog | null {
   return turnsResp?.tui_state?.prompt_dialog ?? session.prompt_dialog ?? null;
+}
+
+export function hasActiveSessionDialog(
+  session?: SessionSummary | null,
+  turnsResp?: SessionTurnsResponse,
+): boolean {
+  if (session && getSessionPromptDialog(session, turnsResp)) return true;
+  if (turnsResp?.tui_state?.prompt_dialog) return true;
+  if (session?.pending_dialog) return true;
+  if (turnsResp?.tui_state?.status === 'waiting_permission') return true;
+  if (String(session?.status || '').toLowerCase() === 'waiting_permission') return true;
+  return false;
 }
 
 /**

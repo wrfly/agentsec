@@ -236,6 +236,11 @@
 
   "composer.draftConflictMessage": "目标终端内有未发送的草稿，为避免误拼已暂缓注入。",
   "composer.draftConflictToast": "终端输入框中存在未发送草稿，请确认是否强制发送",
+  "composer.dialogActiveQuestionHint": "请先处理上方的选择框，或点跳过后再发送",
+  "composer.dialogActivePermissionHint": "请先处理上方的确认框，或点跳过后再发送",
+  "composer.dialogActiveConflictMessage": "目标终端当前有活跃弹窗（选择框或确认框），已暂停发送并保留草稿与附件；请先处理或跳过后再发送。",
+  "composer.dialogActiveToast": "终端存在待处理弹窗，已拦截发送并保留你的草稿与附件",
+  "composer.dialogActiveSendTitle": "当前存在活跃弹窗，请先处理或跳过后再发送",
   "composer.forceSend": "强制发送",
   "composer.sendFailed": "发送失败：{error}",
   "composer.removeAttachmentAria": "移除附件 {filename}",
