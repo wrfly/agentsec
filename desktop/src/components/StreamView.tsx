@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowDown,
   Bot,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -15,6 +16,7 @@ import {
   Loader2,
   Maximize2,
   Paperclip,
+  Sparkles,
   Wrench,
   X,
   XCircle,
@@ -24,6 +26,7 @@ import { buildCommentAnchor, getDomRangeTextOffsets } from '../review/anchoring'
 import {
   isBatchReviewHeading,
   isBatchReviewTurn,
+  parseBatchReviewText,
   parseBatchReviewTurn,
   type ParsedBatchReviewMessage,
 } from '../review/batchReviewParser';
@@ -32,6 +35,7 @@ import {
   findReplySourceTurnId,
   isReplyQuoteHeading,
   isReplyQuoteTurn,
+  parseReplyQuoteText,
   parseReplyQuoteTurn,
   type ParsedReplyQuoteMessage,
   type ReplyTarget,
@@ -46,11 +50,18 @@ import { formatCircledNumber, makeDraftKey, useReviewStore } from '../review/rev
 import {
   getCachedAttachmentPreview,
   getDaemonClient,
+  getSessionPromptDialog,
   sessionCacheKey,
   shouldShowThinkingBubble,
   useWorkbenchStore,
+  type PendingOutgoingMessage,
 } from '../store/workbenchStore';
-import type { Turn, TurnBlock } from '../types/protocol';
+import type { Turn, TurnBlock, UploadedAttachment } from '../types/protocol';
+import {
+  extractChatChoices,
+  formatQuickChoiceReply,
+  type ExtractedChoiceSet,
+} from '../utils/choiceExtractor';
 import { HighlightedCodeBlock, MarkdownRenderer, parseFencedCodeBlock } from './MarkdownRenderer';
 import {
   SelectionAnnotationOverlay,
@@ -58,6 +69,7 @@ import {
 } from './SelectionAnnotationOverlay';
 
 const NEAR_BOTTOM_THRESHOLD_PX = 96;
+const EMPTY_PENDING_OUTGOING: PendingOutgoingMessage[] = [];
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif)$/i;
 const RASTER_DATA_IMAGE_RE = /^data:image\/(?:png|jpe?g|webp|gif);/i;
 const BARE_TIME_RE = /^\d{1,2}:\d{2}(?::\d{2})?$/;
@@ -649,12 +661,30 @@ const ReplyQuoteBubble: React.FC<{
   serverId: string;
   onJumpToTurn: (turnId: string) => void;
   onPreviewImage: (src: string, filename: string, rawPath: string) => void;
-}> = ({ parsed, sourceTurnId, serverId, onJumpToTurn, onPreviewImage }) => {
+  extraImagePaths?: string[];
+  extraOtherAttachments?: UploadedAttachment[];
+}> = ({
+  parsed,
+  sourceTurnId,
+  serverId,
+  onJumpToTurn,
+  onPreviewImage,
+  extraImagePaths,
+  extraOtherAttachments,
+}) => {
   const { t } = useI18n();
   const { cleanMarkdown, imagePaths } = useMemo(
     () => extractBlockImages(parsed.body),
     [parsed.body],
   );
+  const allImagePaths = useMemo(() => {
+    if (!extraImagePaths || extraImagePaths.length === 0) return imagePaths;
+    const merged = [...imagePaths];
+    for (const p of extraImagePaths) {
+      if (p && !merged.includes(p)) merged.push(p);
+    }
+    return merged;
+  }, [imagePaths, extraImagePaths]);
 
   return (
     <div className="reply-quote-bubble" data-testid="reply-quote-bubble">
@@ -683,9 +713,9 @@ const ReplyQuoteBubble: React.FC<{
         </div>
       )}
 
-      {imagePaths.length > 0 && (
+      {allImagePaths.length > 0 && (
         <div className="chat-image-gallery" data-testid="chat-image-gallery">
-          {imagePaths.map((imgPath) => (
+          {allImagePaths.map((imgPath) => (
             <ChatImageThumb
               key={imgPath}
               serverId={serverId}
@@ -694,6 +724,202 @@ const ReplyQuoteBubble: React.FC<{
             />
           ))}
         </div>
+      )}
+
+      {extraOtherAttachments && extraOtherAttachments.length > 0 && (
+        <div className="batch-review-attachment-chips">
+          {extraOtherAttachments.map((att, idx) => {
+            const fullPath = att.remote_path || att.path || att.filename;
+            const label = att.filename || getFileBasename(fullPath);
+            return (
+              <span
+                key={att.id || `${label}-${idx}`}
+                className="batch-review-file-chip mono"
+                title={fullPath}
+              >
+                <Paperclip size={11} style={{ flexShrink: 0 }} />
+                <span>{label}</span>
+              </span>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+};
+
+const PendingOutgoingBubble: React.FC<{
+  item: PendingOutgoingMessage;
+  serverId: string;
+  sessionKey: string;
+  visibleTurns: Turn[];
+  onJumpToTurn: (turnId: string) => void;
+  onPreviewImage: (src: string, filename: string, rawPath: string) => void;
+}> = ({ item, serverId, sessionKey, visibleTurns, onJumpToTurn, onPreviewImage }) => {
+  const { t } = useI18n();
+  const isoTimestamp = useMemo(
+    () => new Date(item.createdAt).toISOString(),
+    [item.createdAt],
+  );
+  const localTime = useMemo(
+    () => formatTurnLocalTime(isoTimestamp),
+    [isoTimestamp],
+  );
+  const parsedBatchReview = useMemo(
+    () => parseBatchReviewText(item.text),
+    [item.text],
+  );
+  const parsedReplyQuote = useMemo(
+    () => (parsedBatchReview ? null : parseReplyQuoteText(item.text)),
+    [item.text, parsedBatchReview],
+  );
+  const replySourceTurnId = useMemo(
+    () =>
+      parsedReplyQuote
+        ? findReplySourceTurnId(
+            visibleTurns,
+            visibleTurns.length,
+            parsedReplyQuote,
+            sessionKey,
+          )
+        : null,
+    [visibleTurns, parsedReplyQuote, sessionKey],
+  );
+
+  const { cleanMarkdown, imagePaths, otherAttachments } = useMemo(() => {
+    if (parsedBatchReview) {
+      return { cleanMarkdown: '', imagePaths: [] as string[], otherAttachments: [] as UploadedAttachment[] };
+    }
+    const extracted = parsedReplyQuote
+      ? { cleanMarkdown: '', imagePaths: [] as string[] }
+      : extractBlockImages(item.text);
+    const images = [...extracted.imagePaths];
+    const others: UploadedAttachment[] = [];
+
+    for (const att of item.attachments ?? []) {
+      const candidate =
+        att.remote_path || att.path || att.preview_data_url || '';
+      const isImg =
+        String(att.mime_type || '').toLowerCase().startsWith('image/') ||
+        isLocalOrDataImageRef(candidate);
+      if (isImg && candidate) {
+        if (!images.includes(candidate)) {
+          images.push(candidate);
+        }
+      } else if (att.filename || att.remote_path || att.path) {
+        others.push(att);
+      }
+    }
+
+    return {
+      cleanMarkdown: extracted.cleanMarkdown,
+      imagePaths: images,
+      otherAttachments: others,
+    };
+  }, [item.text, item.attachments, parsedBatchReview, parsedReplyQuote]);
+
+  const statusLabel =
+    item.status === 'sending'
+      ? t('stream.outgoingSending')
+      : t('stream.outgoingQueued');
+
+  return (
+    <div
+      className={`turn-row user turn-row-pending is-${item.status}`}
+      data-testid="pending-outgoing-bubble"
+      data-pending-status={item.status}
+      data-client-id={item.clientId}
+    >
+      <article
+        className={`turn-card user turn-card-pending is-${item.status}${
+          parsedBatchReview ? ' turn-card-batch-review' : ''
+        }${parsedReplyQuote ? ' turn-card-reply-quote' : ''}`}
+        aria-busy={item.status === 'sending'}
+      >
+        {parsedBatchReview ? (
+          <BatchReviewBubble
+            parsed={parsedBatchReview}
+            serverId={serverId}
+            onPreviewImage={onPreviewImage}
+          />
+        ) : parsedReplyQuote ? (
+          <ReplyQuoteBubble
+            parsed={parsedReplyQuote}
+            sourceTurnId={replySourceTurnId}
+            serverId={serverId}
+            onJumpToTurn={onJumpToTurn}
+            onPreviewImage={onPreviewImage}
+            extraImagePaths={imagePaths}
+            extraOtherAttachments={otherAttachments}
+          />
+        ) : (
+          <div className="block-wrapper">
+            {cleanMarkdown && <MarkdownRenderer markdown={cleanMarkdown} />}
+
+            {imagePaths.length > 0 && (
+              <div className="chat-image-gallery" data-testid="chat-image-gallery">
+                {imagePaths.map((imgPath) => (
+                  <ChatImageThumb
+                    key={imgPath}
+                    serverId={serverId}
+                    imagePath={imgPath}
+                    onPreview={onPreviewImage}
+                  />
+                ))}
+              </div>
+            )}
+
+            {otherAttachments.length > 0 && (
+              <div className="batch-review-attachment-chips">
+                {otherAttachments.map((att, idx) => {
+                  const fullPath = att.remote_path || att.path || att.filename;
+                  const label = att.filename || getFileBasename(fullPath);
+                  return (
+                    <span
+                      key={att.id || `${label}-${idx}`}
+                      className="batch-review-file-chip mono"
+                      title={fullPath}
+                    >
+                      <Paperclip size={11} style={{ flexShrink: 0 }} />
+                      <span>{label}</span>
+                    </span>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        <div
+          className="pending-outgoing-footer"
+          data-testid="pending-outgoing-status"
+          role="status"
+          aria-live="polite"
+        >
+          {item.status === 'sending' ? (
+            <Loader2
+              size={11}
+              className="pending-outgoing-status-icon is-spinning"
+              aria-hidden="true"
+            />
+          ) : (
+            <Clock
+              size={11}
+              className="pending-outgoing-status-icon"
+              aria-hidden="true"
+            />
+          )}
+          <span>{statusLabel}</span>
+        </div>
+      </article>
+      {localTime.display && (
+        <time
+          className="mono turn-time turn-time-outside"
+          dateTime={isoTimestamp}
+          title={localTime.full}
+        >
+          {localTime.display}
+        </time>
       )}
     </div>
   );
@@ -720,9 +946,17 @@ export const StreamView: React.FC<StreamViewProps> = ({
   const sessionMeta = useWorkbenchStore((s) =>
     s.servers[serverId]?.state?.sessions.find((sess) => sess.name === sessionName),
   );
-  const tuiState = useWorkbenchStore((s) => s.turnsCache[sessionKey]?.tui_state);
+  const turnsResp = useWorkbenchStore((s) => s.turnsCache[sessionKey]);
+  const tuiState = turnsResp?.tui_state;
+  const activeDialog = sessionMeta
+    ? getSessionPromptDialog(sessionMeta, turnsResp)
+    : (tuiState?.prompt_dialog ?? null);
+  const hasActiveQuestionDialog = activeDialog?.kind === 'question';
   const hasPendingReply = useWorkbenchStore((s) =>
     Boolean(s.pendingReplyBySession[sessionKey]),
+  );
+  const pendingOutgoing = useWorkbenchStore(
+    (s) => s.pendingOutgoingBySession[sessionKey] ?? EMPTY_PENDING_OUTGOING,
   );
   const showThinking = useMemo(
     () =>
@@ -751,6 +985,9 @@ export const StreamView: React.FC<StreamViewProps> = ({
   const isNearBottomRef = useRef<boolean>(true);
   const prevTurnsRef = useRef<Turn[]>(turns);
   const prevShowThinkingRef = useRef<boolean>(showThinking);
+  const prevPendingIdsRef = useRef<string[]>(
+    pendingOutgoing.map((p) => p.clientId),
+  );
   const [showJumpBottom, setShowJumpBottom] = useState(false);
   const [lightbox, setLightbox] = useState<LightboxState | null>(null);
 
@@ -760,10 +997,97 @@ export const StreamView: React.FC<StreamViewProps> = ({
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [highlightedTurnId, setHighlightedTurnId] = useState<string | null>(null);
   const [pendingSelection, setPendingSelection] = useState<PendingSelection | null>(null);
+  const [quickChoiceState, setQuickChoiceState] = useState<{
+    turnId: string;
+    key: string;
+    reply: string;
+    status: 'submitting' | 'submitted';
+  } | null>(null);
+  const quickChoiceLockRef = useRef(false);
+  const quickChoiceReqIdRef = useRef(0);
 
   const visibleTurns = useMemo(
     () => turns.filter((turn) => !isInternalBackgroundSystemTurn(turn)),
     [turns],
+  );
+
+  const latestQuickChoices = useMemo<{
+    turnId: string;
+    extracted: ExtractedChoiceSet;
+  } | null>(() => {
+    if (hasActiveQuestionDialog) return null;
+    let lastDialogueTurn: Turn | null = null;
+    for (let i = visibleTurns.length - 1; i >= 0; i -= 1) {
+      const turn = visibleTurns[i];
+      if (turn.role === 'user' || turn.role === 'assistant') {
+        lastDialogueTurn = turn;
+        break;
+      }
+    }
+    if (!lastDialogueTurn || lastDialogueTurn.role !== 'assistant') {
+      return null;
+    }
+    const markdownParts: string[] = [];
+    for (const block of lastDialogueTurn.blocks) {
+      if (
+        block.type === 'tool_group' ||
+        block.type === 'code' ||
+        block.type === 'report'
+      ) {
+        continue;
+      }
+      const { cleanMarkdown } = extractBlockImages(block.raw_markdown);
+      if (cleanMarkdown) {
+        markdownParts.push(cleanMarkdown);
+      }
+    }
+    const joined = markdownParts.join('\n\n').trim();
+    if (!joined) return null;
+    const extracted = extractChatChoices(joined);
+    if (!extracted) return null;
+    return {
+      turnId: lastDialogueTurn.turn_id,
+      extracted,
+    };
+  }, [hasActiveQuestionDialog, visibleTurns]);
+
+  const handleQuickChoiceClick = useCallback(
+    async (
+      turnId: string,
+      decisionNumber: number | undefined,
+      choiceKey: string,
+    ) => {
+      if (quickChoiceLockRef.current) return;
+      if (quickChoiceState && quickChoiceState.turnId === turnId) return;
+      const reply = formatQuickChoiceReply(decisionNumber, choiceKey);
+      const reqId = ++quickChoiceReqIdRef.current;
+      quickChoiceLockRef.current = true;
+      setQuickChoiceState({
+        turnId,
+        key: choiceKey,
+        reply,
+        status: 'submitting',
+      });
+      try {
+        await sendMessage(reply);
+        if (quickChoiceReqIdRef.current !== reqId) return;
+        setQuickChoiceState((prev) =>
+          prev && prev.turnId === turnId && prev.key === choiceKey
+            ? { ...prev, status: 'submitted' }
+            : prev,
+        );
+      } catch {
+        if (quickChoiceReqIdRef.current !== reqId) return;
+        setQuickChoiceState((prev) =>
+          prev && prev.turnId === turnId && prev.key === choiceKey ? null : prev,
+        );
+      } finally {
+        if (quickChoiceReqIdRef.current === reqId) {
+          quickChoiceLockRef.current = false;
+        }
+      }
+    },
+    [quickChoiceState, sendMessage],
   );
   const setBlockRef = useCallback((key: string, el: HTMLElement | null) => {
     if (el) blockElsRef.current.set(key, el);
@@ -849,6 +1173,9 @@ export const StreamView: React.FC<StreamViewProps> = ({
     setShowJumpBottom(false);
     setPendingSelection(null);
     setLightbox(null);
+    quickChoiceReqIdRef.current += 1;
+    setQuickChoiceState(null);
+    quickChoiceLockRef.current = false;
     setHighlightedTurnId(null);
     if (highlightTimerRef.current !== null) {
       clearTimeout(highlightTimerRef.current);
@@ -856,25 +1183,50 @@ export const StreamView: React.FC<StreamViewProps> = ({
     }
     prevTurnsRef.current = turns;
     prevShowThinkingRef.current = showThinking;
-    if (turns.length === 0 && !showThinking) {
+    prevPendingIdsRef.current = pendingOutgoing.map((p) => p.clientId);
+    if (turns.length === 0 && pendingOutgoing.length === 0 && !showThinking) {
       initialScrolledSessionRef.current = null;
     }
   }, [sessionKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Auto-scroll to bottom on initial session load / switch, smart follow-scroll on new turns
-  // and smooth stick-to-bottom when the dynamic thinking bubble appears
+  useEffect(() => {
+    setQuickChoiceState((prev) => {
+      if (!prev) return null;
+      if (!latestQuickChoices || prev.turnId !== latestQuickChoices.turnId) {
+        return null;
+      }
+      return prev;
+    });
+  }, [latestQuickChoices?.turnId]);
+
+  // Auto-scroll to bottom on initial session load / switch, immediate scroll on new
+  // optimistic outgoing bubble, smart follow-scroll on new turns, and smooth
+  // stick-to-bottom when the dynamic thinking bubble appears
   useEffect(() => {
     const turnsChanged = prevTurnsRef.current !== turns;
     const thinkingAppeared = !prevShowThinkingRef.current && showThinking;
+    const prevPendingSet = new Set(prevPendingIdsRef.current);
+    const hasNewPendingOutgoing = pendingOutgoing.some(
+      (p) => !prevPendingSet.has(p.clientId),
+    );
     prevTurnsRef.current = turns;
     prevShowThinkingRef.current = showThinking;
+    prevPendingIdsRef.current = pendingOutgoing.map((p) => p.clientId);
 
     const el = scrollPaneRef.current;
-    if (!el || (turns.length === 0 && !showThinking)) return;
+    if (!el || (turns.length === 0 && pendingOutgoing.length === 0 && !showThinking)) return;
 
     if (initialScrolledSessionRef.current !== sessionKey) {
       el.scrollTop = el.scrollHeight;
       initialScrolledSessionRef.current = sessionKey;
+      isNearBottomRef.current = true;
+      setShowJumpBottom(false);
+      return;
+    }
+
+    // Always scroll to bottom immediately when the user just sent a new message
+    if (hasNewPendingOutgoing) {
+      el.scrollTop = el.scrollHeight;
       isNearBottomRef.current = true;
       setShowJumpBottom(false);
       return;
@@ -900,7 +1252,7 @@ export const StreamView: React.FC<StreamViewProps> = ({
     } else if (turnsChanged) {
       setShowJumpBottom(true);
     }
-  }, [sessionKey, turns, showThinking, pendingSelection]);
+  }, [sessionKey, turns, pendingOutgoing, showThinking, pendingSelection]);
 
   // Apply Chromium CSS Custom Highlights API (zero DOM mutation)
   useEffect(() => {
@@ -995,7 +1347,7 @@ export const StreamView: React.FC<StreamViewProps> = ({
         onScroll={handleScroll}
         onMouseUp={handleMouseUp}
       >
-        {visibleTurns.length === 0 && !showThinking ? (
+        {visibleTurns.length === 0 && pendingOutgoing.length === 0 && !showThinking ? (
           <div style={{ color: 'var(--text-muted)', padding: '32px 0', textAlign: 'center' }}>
             {t('stream.emptyBeforeKbd')} <span className="kbd">⌘J</span> {t('stream.emptyAfterKbd')}
           </div>
@@ -1016,6 +1368,12 @@ export const StreamView: React.FC<StreamViewProps> = ({
             );
             const parsedBatchReview =
               turn.role === 'user' ? parseBatchReviewTurn(turn) : null;
+            const turnQuickChoices =
+              !isToolOnly &&
+              latestQuickChoices &&
+              latestQuickChoices.turnId === turn.turn_id
+                ? latestQuickChoices.extracted
+                : null;
             const parsedReplyQuote =
               turn.role === 'user' && !parsedBatchReview
                 ? parseReplyQuoteTurn(turn)
@@ -1204,6 +1562,138 @@ export const StreamView: React.FC<StreamViewProps> = ({
                       </div>
                     );
                     })}
+
+                    {turnQuickChoices && (
+                      <div
+                        className="quick-choice-bar"
+                        role="group"
+                        aria-label={t('quickChoice.chatGroupAria')}
+                        data-testid="chat-quick-choices"
+                        data-decision-number={
+                          turnQuickChoices.decisionNumber !== undefined
+                            ? String(turnQuickChoices.decisionNumber)
+                            : undefined
+                        }
+                      >
+                        <div className="quick-choice-list">
+                          {turnQuickChoices.choices.map((choice) => {
+                            const reply = formatQuickChoiceReply(
+                              turnQuickChoices.decisionNumber,
+                              choice.key,
+                            );
+                            const isLocked = Boolean(
+                              quickChoiceState &&
+                                quickChoiceState.turnId === turn.turn_id,
+                            );
+                            const isThisActive = Boolean(
+                              quickChoiceState &&
+                                quickChoiceState.turnId === turn.turn_id &&
+                                quickChoiceState.key === choice.key,
+                            );
+                            const isThisSubmitting =
+                              isThisActive &&
+                              quickChoiceState?.status === 'submitting';
+                            const isThisSubmitted =
+                              isThisActive &&
+                              quickChoiceState?.status === 'submitted';
+
+                            return (
+                              <button
+                                key={choice.key}
+                                type="button"
+                                className={`quick-choice-btn${
+                                  choice.recommended ? ' recommended' : ''
+                                }${isThisSubmitted ? ' submitted' : ''}${
+                                  isThisSubmitting ? ' submitting' : ''
+                                }`}
+                                disabled={isLocked}
+                                title={choice.fullText}
+                                data-choice-key={choice.key}
+                                data-recommended={
+                                  choice.recommended ? 'true' : undefined
+                                }
+                                aria-label={
+                                  choice.recommended
+                                    ? t('quickChoice.chatBtnRecommendedAria', {
+                                        key: choice.key,
+                                        label: choice.label,
+                                        reply,
+                                      })
+                                    : t('quickChoice.chatBtnAria', {
+                                        key: choice.key,
+                                        label: choice.label,
+                                        reply,
+                                      })
+                                }
+                                onClick={() =>
+                                  void handleQuickChoiceClick(
+                                    turn.turn_id,
+                                    turnQuickChoices.decisionNumber,
+                                    choice.key,
+                                  )
+                                }
+                              >
+                                <span
+                                  className="quick-choice-key mono"
+                                  aria-hidden="true"
+                                >
+                                  {isThisSubmitting ? (
+                                    <Loader2 size={11} className="spin" />
+                                  ) : isThisSubmitted ? (
+                                    <Check size={11} />
+                                  ) : (
+                                    choice.key
+                                  )}
+                                </span>
+                                <span className="quick-choice-label">
+                                  {choice.label}
+                                </span>
+                                {choice.recommended && (
+                                  <span className="quick-choice-rec-badge">
+                                    <Sparkles size={10} aria-hidden="true" />
+                                    <span>{t('quickChoice.recommended')}</span>
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        {quickChoiceState &&
+                          quickChoiceState.turnId === turn.turn_id && (
+                            <div
+                              className="quick-choice-status"
+                              role="status"
+                              aria-live="polite"
+                              data-testid="chat-quick-choice-status"
+                            >
+                              {quickChoiceState.status === 'submitting' ? (
+                                <>
+                                  <Loader2
+                                    size={11}
+                                    className="spin"
+                                    aria-hidden="true"
+                                  />
+                                  <span>
+                                    {t('quickChoice.sending', {
+                                      reply: quickChoiceState.reply,
+                                    })}
+                                  </span>
+                                </>
+                              ) : (
+                                <>
+                                  <Check size={11} aria-hidden="true" />
+                                  <span>
+                                    {t('quickChoice.sent', {
+                                      reply: quickChoiceState.reply,
+                                    })}
+                                  </span>
+                                </>
+                              )}
+                            </div>
+                          )}
+                      </div>
+                    )}
                   </article>
 
                   {replyTarget && (
@@ -1232,6 +1722,20 @@ export const StreamView: React.FC<StreamViewProps> = ({
               </div>
             );
           })}
+
+            {pendingOutgoing.map((item) => (
+              <PendingOutgoingBubble
+                key={item.clientId}
+                item={item}
+                serverId={serverId}
+                sessionKey={sessionKey}
+                visibleTurns={visibleTurns}
+                onJumpToTurn={handleJumpToTurn}
+                onPreviewImage={(src, filename, rawPath) =>
+                  setLightbox({ src, filename, rawPath })
+                }
+              />
+            ))}
 
             {showThinking && (
               <div

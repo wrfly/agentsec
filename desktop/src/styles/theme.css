@@ -1714,6 +1714,12 @@ button {
 .chat-scroll-pane {
   --chat-user-bg: #132238;
   --chat-user-border: #264673;
+  --chat-user-pending-bg: rgba(148, 163, 184, 0.08);
+  --chat-user-pending-border: rgba(148, 163, 184, 0.36);
+  --chat-user-pending-text: rgba(230, 235, 245, 0.84);
+  --chat-user-pending-status: #9aa5ba;
+  --chat-user-pending-quote-bg: rgba(148, 163, 184, 0.08);
+  --chat-user-pending-quote-bar: rgba(148, 163, 184, 0.45);
   --chat-assistant-bg: #111f1a;
   --chat-assistant-border: #214033;
   --chat-tool-bg: #221c11;
@@ -1730,6 +1736,12 @@ button {
 [data-theme='light'] .chat-scroll-pane {
   --chat-user-bg: #ebf5ff;
   --chat-user-border: #bfd9fc;
+  --chat-user-pending-bg: #f1f4f8;
+  --chat-user-pending-border: #b8c2d1;
+  --chat-user-pending-text: #384355;
+  --chat-user-pending-status: #526075;
+  --chat-user-pending-quote-bg: rgba(100, 116, 139, 0.08);
+  --chat-user-pending-quote-bar: rgba(100, 116, 139, 0.45);
   --chat-assistant-bg: #f1fbf5;
   --chat-assistant-border: #c6e9d5;
   --chat-tool-bg: #fff8e7;
@@ -1890,6 +1902,79 @@ button {
   background: var(--chat-user-bg);
   border: 1px solid var(--chat-user-border);
   border-radius: 14px 14px 4px 14px;
+  transition: background-color 160ms ease, border-color 160ms ease, opacity 160ms ease;
+}
+
+@keyframes pending-outgoing-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes pending-outgoing-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.turn-row.user.turn-row-pending {
+  animation: pending-outgoing-enter 140ms ease-out;
+}
+
+.turn-card.user.turn-card-pending {
+  background: var(--chat-user-pending-bg);
+  border: 1.5px dashed var(--chat-user-pending-border);
+  color: var(--chat-user-pending-text);
+  filter: saturate(0.75);
+  box-shadow: none;
+}
+
+.turn-card.user.turn-card-pending .batch-review-quote,
+.turn-card.user.turn-card-pending .reply-quote-ref {
+  background: var(--chat-user-pending-quote-bg);
+  border-left-color: var(--chat-user-pending-quote-bar);
+}
+
+.turn-card.user.turn-card-pending .reply-quote-body,
+.turn-card.user.turn-card-pending .batch-review-comment,
+.turn-card.user.turn-card-pending .batch-review-summary-body {
+  color: var(--chat-user-pending-text);
+}
+
+.turn-card.user.turn-card-pending .batch-review-index,
+.turn-card.user.turn-card-pending .batch-review-source-file,
+.turn-card.user.turn-card-pending .batch-review-file-chip {
+  background: var(--chat-user-pending-quote-bg);
+  border-color: var(--chat-user-pending-border);
+}
+
+.pending-outgoing-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  margin-top: 6px;
+  font-size: 11px;
+  line-height: 1.25;
+  color: var(--chat-user-pending-status);
+  user-select: none;
+}
+
+.pending-outgoing-status-icon {
+  flex-shrink: 0;
+  opacity: 0.86;
+}
+
+.pending-outgoing-status-icon.is-spinning {
+  animation: pending-outgoing-spin 1.1s linear infinite;
 }
 
 .turn-card.assistant {
@@ -6094,6 +6179,14 @@ button {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .turn-row.user.turn-row-pending {
+    animation: none;
+  }
+
+  .pending-outgoing-status-icon.is-spinning {
+    animation: none;
+  }
+
   .thinking-bubble-row {
     animation: none;
   }
@@ -6103,4 +6196,225 @@ button {
     opacity: 0.78;
     transform: none;
   }
+}
+
+/* ============================================================================
+   Quick Choice Buttons (Chat Bubble + Decision Queue Card)
+   ============================================================================ */
+
+.quick-choice-bar {
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.quick-choice-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  min-width: 0;
+}
+
+.quick-choice-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 5px 10px 5px 6px;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, box-shadow 120ms ease,
+    transform 90ms ease;
+}
+
+.quick-choice-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--bg-hover);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.08);
+}
+
+.quick-choice-btn:active:not(:disabled) {
+  transform: translateY(0.5px);
+}
+
+.quick-choice-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.quick-choice-btn:disabled {
+  opacity: 0.58;
+  cursor: default;
+}
+
+.quick-choice-btn.submitting {
+  cursor: wait;
+}
+
+.quick-choice-btn.recommended {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.quick-choice-btn.recommended:hover:not(:disabled) {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.quick-choice-btn.submitted {
+  opacity: 1;
+  border-color: var(--green);
+  background: var(--green-soft);
+}
+
+.quick-choice-key {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 21px;
+  height: 21px;
+  padding: 0 5px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 700;
+  flex-shrink: 0;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+}
+
+.quick-choice-btn.recommended .quick-choice-key {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.quick-choice-btn.submitted .quick-choice-key {
+  background: var(--green);
+  border-color: var(--green);
+  color: #ffffff;
+}
+
+.quick-choice-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  font-weight: 500;
+}
+
+.quick-choice-rec-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  flex-shrink: 0;
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.quick-choice-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--green);
+  font-weight: 500;
+}
+
+[data-theme='light'] .quick-choice-btn {
+  background: #ffffff;
+  border-color: var(--border-strong);
+}
+
+[data-theme='light'] .quick-choice-btn.recommended {
+  background: rgba(37, 99, 235, 0.08);
+  border-color: rgba(37, 99, 235, 0.55);
+}
+
+[data-theme='light'] .quick-choice-btn.submitted {
+  background: rgba(22, 163, 74, 0.1);
+  border-color: rgba(22, 163, 74, 0.6);
+}
+
+.decision-quick-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.decision-quick-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 26px;
+  padding: 3px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.decision-quick-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.decision-quick-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.decision-quick-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.decision-quick-btn.recommended {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.decision-quick-btn.recommended:hover:not(:disabled) {
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.decision-quick-key {
+  font-weight: 700;
+}
+
+.decision-quick-rec-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #ffffff;
+}
+
+[data-theme='light'] .decision-quick-btn.recommended {
+  background: rgba(37, 99, 235, 0.09);
+  border-color: rgba(37, 99, 235, 0.55);
+  color: #1d4ed8;
 }
