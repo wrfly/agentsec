@@ -233,6 +233,12 @@
   "stream.batchReviewExpandQuote": "Показать цитату полностью",
   "stream.batchReviewCollapseQuote": "Свернуть цитату",
   "stream.batchReviewMoreItems": "Ещё {count} заметок",
+  "stream.reply": "Ответить",
+  "stream.replyTitle": "Ответить на это сообщение",
+  "stream.replyAria": "Ответить на это сообщение",
+  "stream.replyAuthorSelf": "Вы",
+  "stream.replyJumpTitle": "Перейти к исходному сообщению",
+  "stream.replyJumpAria": "Перейти к цитируемому сообщению: {excerpt}",
 
   "composer.draftConflictMessage": "В целевом терминале есть неотправленный черновик; отправка приостановлена.",
   "composer.draftConflictToast": "В терминале найден черновик; подтвердите принудительную отправку при необходимости",
@@ -273,6 +279,10 @@
   "composer.voiceMicUnavailable": "API записи с микрофона недоступно в этой среде",
   "composer.voiceEmptyResult": "Речь не распознана",
   "composer.voiceFailed": "Ошибка голосового ввода: {error}",
+  "composer.replyBarAria": "Предпросмотр цитаты для ответа",
+  "composer.replyingTo": "Ответ для {author}",
+  "composer.replyCancelAria": "Отменить цитирование",
+  "composer.replyCancelTitle": "Отменить ответ (Esc при пустом поле ввода)",
 
   "terminal.ariaLabel": "Встроенный PTY-терминал",
   "terminal.resizeAria": "Перетащите для изменения высоты терминала",

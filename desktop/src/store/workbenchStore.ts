@@ -7,6 +7,7 @@ import {
 } from '../api/client';
 import { DEMO_SERVER_PROFILES, MockServerAdapter } from '../api/mockAdapter';
 import { t, useI18nStore } from '../i18n';
+import type { ReplyTarget } from '../review/replyQuote';
 import { useReviewStore } from '../review/reviewStore';
 import type {
   AttachmentUploadRequest,
@@ -611,6 +612,8 @@ interface WorkbenchState {
   helpModalTab: HelpModalTab;
   turnsCache: Record<string, SessionTurnsResponse>;
   pendingReplyBySession: Record<string, PendingReplyEntry>;
+  replyTargetBySession: Record<string, ReplyTarget>;
+  composerFocusNonce: number;
   inspectorCache: Record<string, SessionInspector>;
   fileCache: Record<string, FileContentResponse>;
   modelsCatalogCache: Record<string, EngineModelCatalog>;
@@ -674,6 +677,13 @@ interface WorkbenchState {
   refreshAllServers: () => Promise<void>;
   showToast: (message: string, kind?: ToastMessage['kind']) => void;
   clearToast: () => void;
+  setReplyTarget: (
+    serverId: string,
+    sessionName: string,
+    target: ReplyTarget | null,
+  ) => void;
+  clearReplyTarget: (serverId?: string, sessionName?: string) => void;
+  requestComposerFocus: () => void;
 
   // Domain actions
   sendMessage: (
@@ -784,6 +794,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   helpModalTab: 'shortcuts',
   turnsCache: {},
   pendingReplyBySession: {},
+  replyTargetBySession: {},
+  composerFocusNonce: 0,
   inspectorCache: {},
   fileCache: {},
   modelsCatalogCache: {},
@@ -807,6 +819,43 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   clearToast() {
     set({ toast: null });
+  },
+
+  setReplyTarget(serverId, sessionName, target) {
+    if (!serverId || !sessionName) return;
+    const key = sessionCacheKey(serverId, sessionName);
+    set((state) => {
+      if (!target) {
+        if (!(key in state.replyTargetBySession)) return state;
+        const next = { ...state.replyTargetBySession };
+        delete next[key];
+        return { replyTargetBySession: next };
+      }
+      return {
+        replyTargetBySession: {
+          ...state.replyTargetBySession,
+          [key]: target,
+        },
+        composerFocusNonce: state.composerFocusNonce + 1,
+      };
+    });
+  },
+
+  clearReplyTarget(serverId, sessionName) {
+    const sId = serverId ?? get().selectedServerId;
+    const sName = sessionName ?? get().activeSessionName;
+    if (!sId || !sName) return;
+    const key = sessionCacheKey(sId, sName);
+    set((state) => {
+      if (!(key in state.replyTargetBySession)) return state;
+      const next = { ...state.replyTargetBySession };
+      delete next[key];
+      return { replyTargetBySession: next };
+    });
+  },
+
+  requestComposerFocus() {
+    set((state) => ({ composerFocusNonce: state.composerFocusNonce + 1 }));
   },
 
   async bootstrap(opts) {
@@ -1122,6 +1171,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       selectedReportPath: null,
       turnsCache: {},
       pendingReplyBySession: {},
+      replyTargetBySession: {},
       inspectorCache: {},
       fileCache: {},
       modelsCatalogCache: {},
@@ -1283,6 +1333,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       selectedReportPath: null,
       turnsCache: {},
       pendingReplyBySession: {},
+      replyTargetBySession: {},
       inspectorCache: {},
       fileCache: {},
       modelsCatalogCache: {},
@@ -1318,6 +1369,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         serverOrder: [],
         turnsCache: {},
         pendingReplyBySession: {},
+        replyTargetBySession: {},
         inspectorCache: {},
         fileCache: {},
       });
@@ -1520,10 +1572,20 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           nextPending = omitPendingReplyKey(nextPending, k);
         }
       }
+      let nextReplyTargets = state.replyTargetBySession;
+      for (const k of Object.keys(state.replyTargetBySession)) {
+        if (k.startsWith(prefix)) {
+          if (nextReplyTargets === state.replyTargetBySession) {
+            nextReplyTargets = { ...state.replyTargetBySession };
+          }
+          delete nextReplyTargets[k];
+        }
+      }
       return {
         servers: nextServers,
         serverOrder: nextOrder,
         pendingReplyBySession: nextPending,
+        replyTargetBySession: nextReplyTargets,
         activeServerId:
           state.activeServerId === serverId ? 'all' : state.activeServerId,
       };
