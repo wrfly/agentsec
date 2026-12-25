@@ -662,6 +662,188 @@ class DeferredSpawnExposureTests(unittest.TestCase):
         self.assertIn("daemon-clean", sessions)
         self.assertFalse(sessions["daemon-clean"]["pending_dialog"])
 
+    def test_respawn_over_dead_registry_entry_prefers_spawning_and_rolls_back_crash(self):
+        project = self.root / "proj"
+        project.mkdir()
+        old_entry = {
+            "window": "@10", "dir": str(project), "model": "claude-sonnet-5-5",
+            "task": "old finished task", "agent": "claude", "delegated_by": None,
+            "memory": None, "mode": "task", "status": "DONE",
+            "started_at": "2026-01-01T00:00:00+00:00", "last_report_at": "2026-01-01T00:05:00+00:00",
+            "last_summary": "old done", "pending_ask": None, "session": "old-claude-sid",
+            "archived": None,
+        }
+        (self.home / "registry.json").write_text(json.dumps({"focus": "reuse-w", "workers": {"reuse-w": old_entry}}))
+
+        killed = []
+
+        class FakeHost:
+            backend = "tmux"
+
+            def spawn(self, name, cwd, cmd, env=None, *, target=None):
+                return SessionHandle(id="@90", name=name, backend="tmux")
+
+            def kill(self, handle):
+                killed.append(handle)
+
+        self.cs.session_host = lambda cfg=None: FakeHost()
+        self.cs.resolve_worker_pane = lambda t: "%90"
+        self.cs.alive_windows = lambda: set()  # new worker exits immediately
+
+        # Part 1: Immediate exit on re-spawn must NOT see old DONE status and commit a dead window.
+        self.cs.pane_text = lambda t, suggestion="drop": ""
+        with mock.patch.object(self.cs.time, "sleep", lambda _: None), self.assertRaises(SystemExit) as ctx:
+            self.cs.cmd_spawn(self._spawn_args("reuse-w", dir=str(project), agent="agy"))
+        self.assertIn("exited right away", str(ctx.exception))
+        self.assertEqual(killed, ["@90"])
+        self.assertFalse((self.home / "workers" / "reuse-w" / "spawning.json").exists())
+        reg_after_crash = json.loads((self.home / "registry.json").read_text(encoding="utf-8"))
+        self.assertEqual(reg_after_crash["workers"]["reuse-w"]["window"], "@10")
+        self.assertEqual(reg_after_crash["workers"]["reuse-w"]["session"], "old-claude-sid")
+
+        # Part 2: Successful re-spawn over dead claude entry with new agy agent:
+        # SessionStart, watch_owner, and early PROGRESS must all bind to spawning.json, not old entry.
+        self.cs.alive_windows = lambda: {"@90"}
+        watch_seen = []
+        report_seen = []
+        old_reg_untouched = []
+
+        def fake_pane_text(target, suggestion="drop"):
+            with mock.patch.dict(os.environ, {"AGENTSEC_WORKER": "reuse-w"}), \
+                    mock.patch.object(self.cs, "hook_input", lambda: {"conversationId": "new-agy-conv"}):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.cs.hook_agent_start("agy")
+            with mock.patch.dict(os.environ, {"AGENTSEC_WORKER": "reuse-w"}):
+                watch_seen.append(self.cs.watch_owner())
+            saved_stdin = sys.stdin
+            sys.stdin = io.StringIO("TYPE: PROGRESS\nDID: new incarnation working\nNEXT: finish\n")
+            try:
+                rbuf = io.StringIO()
+                with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "new-agy-conv"}), \
+                        contextlib.redirect_stdout(rbuf):
+                    self.cs.cmd_report(SimpleNamespace(name="reuse-w"))
+                report_seen.append(rbuf.getvalue())
+            finally:
+                sys.stdin = saved_stdin
+            # Old registry entry must stay untouched until atomic commit
+            reg_mid = json.loads((self.home / "registry.json").read_text(encoding="utf-8"))
+            old_reg_untouched.append(reg_mid["workers"]["reuse-w"]["session"])
+            return "loading..."
+
+        self.cs.pane_text = fake_pane_text
+        with mock.patch.object(self.cs.time, "sleep", lambda _: None), contextlib.redirect_stdout(io.StringIO()):
+            self.cs.cmd_spawn(self._spawn_args("reuse-w", dir=str(project), agent="agy"))
+
+        self.assertEqual(watch_seen, [("reuse-w", None)])
+        self.assertEqual(len(report_seen), 1)
+        self.assertIn("recorded:", report_seen[0])
+        self.assertEqual(old_reg_untouched, ["old-claude-sid"])
+        reg_final = json.loads((self.home / "registry.json").read_text(encoding="utf-8"))
+        w = reg_final["workers"]["reuse-w"]
+        self.assertEqual(w["window"], "@90")
+        self.assertEqual(w["agent"], "agy")
+        self.assertEqual(w["session"], "new-agy-conv")
+        self.assertEqual(w["status"], "PROGRESS")
+        self.assertEqual(w["last_summary"], "new incarnation working")
+        self.assertFalse((self.home / "workers" / "reuse-w" / "spawning.json").exists())
+
+    def test_commit_clears_spawning_only_after_registry_json_is_replaced(self):
+        entry = {
+            "window": "@91", "dir": str(self.root), "model": "gemini-4-neon-high",
+            "task": "check ordering", "agent": "agy", "delegated_by": None, "memory": None,
+            "mode": "task", "status": "STARTING", "started_at": "2026-01-01T00:00:00+00:00",
+            "last_report_at": None, "last_summary": "", "pending_ask": None,
+            "session": None, "archived": None,
+        }
+        self.cs._stage_spawning_worker("ord-w", entry)
+        seen_in_registry_at_unlink = []
+        orig_clear = self.cs._clear_spawning_worker_locked
+
+        def spy_clear(name):
+            reg = json.loads((self.home / "registry.json").read_text(encoding="utf-8"))
+            seen_in_registry_at_unlink.append(name in reg["workers"])
+            return orig_clear(name)
+
+        self.cs._clear_spawning_worker_locked = spy_clear
+        committed, conflict = self.cs._commit_spawning_worker("ord-w", entry)
+        self.assertIsNone(conflict)
+        self.assertIsNotNone(committed)
+        # registry.json MUST already contain the worker when spawning.json is unlinked (zero gap).
+        self.assertEqual(seen_in_registry_at_unlink, [True])
+        self.assertFalse((self.home / "workers" / "ord-w" / "spawning.json").exists())
+
+    def test_early_hook_agent_stop_error_during_staging_records_without_keyerror(self):
+        project = self.root / "proj"
+        project.mkdir()
+
+        class FakeHost:
+            backend = "tmux"
+
+            def spawn(self, name, cwd, cmd, env=None, *, target=None):
+                return SessionHandle(id="@92", name=name, backend="tmux")
+
+            def kill(self, handle):
+                pass
+
+        self.cs.session_host = lambda cfg=None: FakeHost()
+        self.cs.resolve_worker_pane = lambda t: "%92"
+        self.cs.alive_windows = lambda: {"@92"}
+
+        def fake_pane_text(target, suggestion="drop"):
+            with mock.patch.dict(os.environ, {"AGENTSEC_WORKER": "err-w"}), \
+                    mock.patch.object(self.cs, "hook_input", lambda: {
+                        "conversationId": "conv-err-1",
+                        "terminationReason": "ERROR",
+                        "model": "gemini-4-neon-high",
+                    }):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.cs.hook_agent_stop("agy")
+            return "Antigravity CLI\n> \n? for shortcuts"
+
+        self.cs.pane_text = fake_pane_text
+        with mock.patch.object(self.cs.time, "sleep", lambda _: None), contextlib.redirect_stdout(io.StringIO()):
+            self.cs.cmd_spawn(self._spawn_args("err-w", dir=str(project), agent="agy"))
+
+        reg = json.loads((self.home / "registry.json").read_text(encoding="utf-8"))
+        w = reg["workers"]["err-w"]
+        self.assertEqual(w["status"], "API_ERROR")
+        self.assertEqual(w["status_before"], "STARTING")
+        self.assertIn("turn ended with status error", w["pending_ask"])
+        self.assertFalse((self.home / "workers" / "err-w" / "spawning.json").exists())
+
+    def test_spawn_remote_bridge_start_failure_still_cleans_deployed_files(self):
+        rolled = []
+
+        class RemoteBridgeFailHost(RemoteSessionHost):
+            def remote_home(self):
+                return "/home/ubuntu"
+
+            def remote_dir_exists(self, path):
+                return True
+
+        fake_host = RemoteBridgeFailHost("ubuntu@51.161.160.169", control_dir=self.home / "ssh")
+        self.cs.host_for = lambda w, cfg=None: fake_host if (isinstance(w, dict) and w.get("host")) else self.cs.session_host(cfg)
+        self.cs.deploy_remote_worker_files = lambda h, name, initial, tok, **kw: {
+            "agentsec_bin": "/home/ubuntu/.agentsec-remote/bin/agentsec",
+            "statusline_bin": "/home/ubuntu/.agentsec-remote/bin/agentsec-agy-statusline",
+            "bridge_sock": f"/home/ubuntu/.agentsec-remote/{name}/bridge.sock",
+            "initial_md": f"/home/ubuntu/.agentsec-remote/{name}/initial.md",
+            "agy_settings": f"/home/ubuntu/.agentsec-remote/{name}/agy-settings.json",
+        }
+
+        def fail_bridge(*a, **kw):
+            raise RuntimeError("bridge bind failed")
+
+        self.cs.start_remote_bridge = fail_bridge
+        self.cs.stop_remote_bridge = lambda home, name: rolled.append(("stop_bridge", name))
+        self.cs.cleanup_remote_worker_files = lambda h, name: rolled.append(("cleanup_remote", name))
+
+        with self.assertRaisesRegex(RuntimeError, "bridge bind failed"):
+            self.cs.cmd_spawn(self._spawn_args("rem-bfail", dir="/srv/app", host="ubuntu@51.161.160.169"))
+        self.assertEqual(rolled, [("cleanup_remote", "rem-bfail")])
+        reg = json.loads((self.home / "registry.json").read_text(encoding="utf-8"))
+        self.assertNotIn("rem-bfail", reg["workers"])
+
 
 if __name__ == "__main__":
     unittest.main()

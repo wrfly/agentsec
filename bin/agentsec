@@ -896,7 +896,7 @@ def tr(zh, en):
 
 
 @contextlib.contextmanager
-def registry():
+def registry(after_commit=None):
     """Locked read-modify-write of registry.json; hooks from several workers can race."""
     HOME.mkdir(parents=True, exist_ok=True)
     with open(HOME / "registry.lock", "w") as lock:
@@ -909,6 +909,8 @@ def registry():
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(reg, indent=2, ensure_ascii=False) + "\n")
         tmp.replace(path)
+        if after_commit is not None:
+            after_commit()
 
 
 def read_registry():
@@ -1026,39 +1028,42 @@ def _clear_spawning_worker(name):
 
 
 def _lookup_worker(name, *, include_spawning=False):
-    """Return a worker's metadata from registry.json, optionally falling back to its pre-exposure
-    spawning.json record for internal worker hooks/report/watch during startup."""
+    """Return a worker's metadata from registry.json, optionally checking its active pre-exposure
+    spawning.json record first so internal worker hooks/report/watch see the new incarnation even
+    when re-spawning a name whose previous dead entry still exists in registry.json."""
     if not name:
         return None
-    w = read_registry()[1].get(name)
-    if w is not None:
-        return w
     if include_spawning:
-        return _read_spawning_worker(name)
-    return None
+        staged = _read_spawning_worker(name)
+        if staged is not None:
+            return staged
+    return read_registry()[1].get(name)
 
 
-def _commit_spawning_worker(name, base_entry, *, set_focus=True):
+def _commit_spawning_worker(name, base_entry, *, set_focus=True, use_staged=True):
     """Atomically publish a worker into registry.json under registry.lock, merging any startup
-    hook/report updates (session ID, early report status/summary) captured in spawning.json.
+    hook/report updates (session ID, early report status/summary, model switches, early errors)
+    captured in spawning.json, and removing spawning.json only AFTER registry.json is replaced
+    (still under registry.lock) so lock-free readers never observe a visibility gap.
     Returns (committed_entry, None) on success or (None, existing_conflict) if a live/shelved
     worker with the same name was registered concurrently."""
-    with registry() as reg:
+    with registry(after_commit=lambda: _clear_spawning_worker_locked(name)) as reg:
         existing = reg["workers"].get(name)
         if existing and (existing.get("status") == "SHELVED" or _worker_alive(existing)):
-            _clear_spawning_worker_locked(name)
             return None, existing
-        staged = _read_spawning_worker(name)
+        staged = _read_spawning_worker(name) if use_staged else None
         entry = {k: v for k, v in base_entry.items() if k not in _SPAWNING_INTERNAL_KEYS}
         if isinstance(staged, dict):
-            for k in ("session", "status", "last_report_at", "last_summary", "pending_ask"):
+            for k in (
+                "session", "status", "status_before", "last_report_at", "last_summary",
+                "pending_ask", "alerted_for", "model", "mode",
+            ):
                 sv = staged.get(k)
                 if sv is not None and sv != base_entry.get(k):
                     entry[k] = sv
         reg["workers"][name] = entry
         if set_focus or entry.get("status") in TERMINAL:
             reg["focus"] = name
-        _clear_spawning_worker_locked(name)
         return entry, None
 
 
@@ -6591,7 +6596,8 @@ def _cmd_spawn_locked(args, cfg, name, workers, task):
 
     host = None
     window = None
-    remote_deployed = False
+    remote_files_deployed = False
+    remote_bridge_started = False
     staged = False
     budget_marked = False
     committed = False
@@ -6608,8 +6614,9 @@ def _cmd_spawn_locked(args, cfg, name, workers, task):
             rpaths = deploy_remote_worker_files(
                 remote_host, name, initial, bridge_token, **deploy_kw
             )
+            remote_files_deployed = True
             start_remote_bridge(HOME, SELF, remote_host, name, rpaths["bridge_sock"], bridge_token)
-            remote_deployed = True
+            remote_bridge_started = True
             remote_ctx = {
                 "initial_md": rpaths["initial_md"],
                 "agentsec_bin": rpaths["agentsec_bin"],
@@ -6672,7 +6679,7 @@ def _cmd_spawn_locked(args, cfg, name, workers, task):
             stuck = stuck_on_dialog(name, window, agent, wait=agent.start_wait, host=remote_host)
 
         committed_entry, conflict = _commit_spawning_worker(
-            name, worker_entry, set_focus=not args.for_worker
+            name, worker_entry, set_focus=not args.for_worker, use_staged=staged,
         )
         if conflict is not None:
             sys.exit(f"worker {name} was registered concurrently while starting")
@@ -6685,9 +6692,10 @@ def _cmd_spawn_locked(args, cfg, name, workers, task):
                 if callable(kill_fn):
                     with contextlib.suppress(Exception):
                         kill_fn(window)
-            if remote_deployed:
+            if remote_bridge_started:
                 with contextlib.suppress(Exception):
                     stop_remote_bridge(HOME, name)
+            if remote_files_deployed:
                 with contextlib.suppress(Exception):
                     cleanup_remote_worker_files(remote_host, name)
             if staged:
@@ -11336,7 +11344,7 @@ def worker_budget_state(name, w):
 def hook_worker_budget(name):
     """PreToolUse for a Claude Code worker while a budget is set: tell it to wrap up, or refuse."""
     data = hook_input()
-    w = read_registry()[1].get(name)
+    w = _lookup_worker(name, include_spawning=True)
     if w is None:
         return
     b = read_budget()
@@ -12582,10 +12590,12 @@ def cmd_review(args):
 def hook_worker_session_start(name):
     data = hook_input()
     with registry() as reg:
-        if name in reg["workers"]:
+        staged = _read_spawning_worker(name)
+        if staged is not None:
+            staged["session"] = data.get("session_id")
+            _write_spawning_worker_locked(name, staged)
+        elif name in reg["workers"]:
             reg["workers"][name]["session"] = data.get("session_id")
-        else:
-            _update_spawning_worker_locked(name, session=data.get("session_id"))
     if data.get("source") == "compact" and name in read_registry()[1]:
         print(after_compact(name))
         w = read_registry()[1][name]
@@ -12691,10 +12701,9 @@ def record_report(name, text):
     r = parse_report(text)
     typ = report_type(r)
     with registry() as reg:
-        w = reg["workers"].get(name)
-        in_registry = w is not None
-        if w is None:
-            w = _read_spawning_worker(name)
+        staged = _read_spawning_worker(name)
+        in_registry = staged is None
+        w = staged if staged is not None else reg["workers"].get(name)
         if w is not None:
             w["status"] = typ
             w["last_report_at"] = now()
@@ -13267,6 +13276,8 @@ def hook_agent_exit(name):
     why = next((l for l in lines if "Cannot use this model" in l), None)
     why = (why.split(". Available models")[0] if why else (lines[-1] if lines else f"exit {rc}"))[:200]
     with registry() as reg:
+        if _read_spawning_worker(name) is not None:
+            return
         w = reg["workers"].get(name)
         if w is None:
             return
@@ -13348,17 +13359,20 @@ def hook_agent_start(protocol):
         return reply({})
     sid = proto.session_id(data)
     with registry() as reg:
-        rw = reg["workers"].get(name)
-        if rw is not None:
-            rw["session"] = sid
-            if rw.get("status") == "WAITING_PERMISSION" and rw.get("permission_source") == "screen":
-                rw["status"] = settled(rw.pop("status_before", None))
-                rw["pending_ask"] = None
-                rw.pop("permission_source", None)
-                if str(rw.get("alerted_for") or "").startswith("screen|"):
-                    rw.pop("alerted_for", None)
+        staged = _read_spawning_worker(name)
+        if staged is not None:
+            staged["session"] = sid
+            _write_spawning_worker_locked(name, staged)
         else:
-            _update_spawning_worker_locked(name, session=sid)
+            rw = reg["workers"].get(name)
+            if rw is not None:
+                rw["session"] = sid
+                if rw.get("status") == "WAITING_PERMISSION" and rw.get("permission_source") == "screen":
+                    rw["status"] = settled(rw.pop("status_before", None))
+                    rw["pending_ask"] = None
+                    rw.pop("permission_source", None)
+                    if str(rw.get("alerted_for") or "").startswith("screen|"):
+                        rw.pop("alerted_for", None)
     if proto.protocol == "agy":
         cp = agy_latest_checkpoint(sid)
         with contextlib.suppress(OSError):
@@ -13524,10 +13538,15 @@ def hook_agent_stop(protocol):
         with contextlib.suppress(Exception):
             router_breaker().record_failure(agent.name, data.get("model") or w.get("model"), reason=why)
         with registry() as reg:
-            w = reg["workers"][name]
-            if w["status"] not in ("API_ERROR", "WAITING_PERMISSION"):
-                w["status_before"] = w["status"]
-            w.update(status="API_ERROR", pending_ask=why, last_report_at=now())
+            staged = _read_spawning_worker(name)
+            rw = staged if staged is not None else reg["workers"].get(name)
+            if rw is not None:
+                if rw["status"] not in ("API_ERROR", "WAITING_PERMISSION"):
+                    rw["status_before"] = rw["status"]
+                rw.update(status="API_ERROR", pending_ask=why, last_report_at=now())
+                if staged is not None:
+                    _write_spawning_worker_locked(name, rw)
+                w = dict(rw)
         append_log(name, "api-error", why)
         blocked = re.search(r"(?i)model.{0,20}(blocked|not available|cannot use)|(blocked|cannot use).{0,20}model", said or "")
         if not w.get("delegated_by") and w.get("mode") != "discuss":  # a delegator's wait reports it
@@ -13542,10 +13561,14 @@ def hook_agent_stop(protocol):
         return reply(proto.stop_reply())
     if w["status"] == "API_ERROR":
         with registry() as reg:
-            w = reg["workers"][name]
-            w["status"] = settled(w.pop("status_before", None))
-            w["pending_ask"] = None
-            w = dict(w)
+            staged = _read_spawning_worker(name)
+            rw = staged if staged is not None else reg["workers"].get(name)
+            if rw is not None:
+                rw["status"] = settled(rw.pop("status_before", None))
+                rw["pending_ask"] = None
+                if staged is not None:
+                    _write_spawning_worker_locked(name, rw)
+                w = dict(rw)
     marker = d / "reported"
     nobody = not w.get("delegated_by") and not secretary_alive()
     bg_tasks = []
@@ -13558,13 +13581,16 @@ def hook_agent_stop(protocol):
         # Active non-watch background task (e.g. `gh run watch` for CI): let the turn end without
         # forcing a fake BLOCKED report, and reflect WAITING in registry/status/dashboard.
         with registry() as reg:
-            rw = reg["workers"].get(name)
+            staged = _read_spawning_worker(name)
+            rw = staged if staged is not None else reg["workers"].get(name)
             if rw is not None and rw["status"] in ("STARTING", "PROGRESS"):
                 rw["status"] = "WAITING"
                 rw["last_report_at"] = now()
                 if not rw.get("last_summary"):
                     rw["last_summary"] = tr(f"等待后台任务：{bg_tasks[0][:120]}",
                                             f"waiting on background task: {bg_tasks[0][:120]}")
+                if staged is not None:
+                    _write_spawning_worker_locked(name, rw)
                 w = dict(rw)
         (d / AFTER_REPORT).write_text("idle")
     if status == "completed" and w.get("mode") != "discuss" and not nobody and not marker.exists() \
@@ -13618,10 +13644,13 @@ def hook_worker_stop(name):
         after.write_text("idle")  # the reporting turn is over; its next tool call means something new came
     permission_answered(name)
     with registry() as reg:  # a turn that ends normally is past any API error
-        w = reg["workers"].get(name)
+        staged = _read_spawning_worker(name)
+        w = staged if staged is not None else reg["workers"].get(name)
         if w is not None and w["status"] == "API_ERROR":
             w["status"] = settled(w.pop("status_before", None))
             w["pending_ask"] = None
+            if staged is not None:
+                _write_spawning_worker_locked(name, w)
     if data.get("background_tasks"):
         return  # waiting on its own background subagents; it will be woken and report then
     w = _lookup_worker(name, include_spawning=True) or {}
@@ -14699,7 +14728,7 @@ def answer_credit_dialog(name, target, screen=None):
     same model. Returns a note for the secretary, or None when no such dialog is up, or when the
     worker's model was asked for by name (model_pinned): paying for it is the user's call, so the
     dialog stays up and is reported as stuck."""
-    if (read_registry()[1].get(name) or {}).get("model_pinned"):
+    if (_lookup_worker(name, include_spawning=True) or {}).get("model_pinned"):
         return None
     for _ in range(6):
         screen = screen if screen is not None else pane_text(target, suggestion="drop")
@@ -14721,10 +14750,13 @@ def answer_credit_dialog(name, target, screen=None):
     new = model_id(SWITCH.search(lines[to])[1])
     tmux("send-keys", "-t", target, "Enter")
     with registry() as reg:
-        w = reg["workers"].get(name) or {}
+        staged = _read_spawning_worker(name)
+        w = staged if staged is not None else (reg["workers"].get(name) or {})
         old = w.get("model")
         if w:
             w["model"] = new
+            if staged is not None:
+                _write_spawning_worker_locked(name, w)
         if old and old != new:
             reg.setdefault("credit_models", {})[old] = new
             for other in reg["workers"].values():
@@ -15961,7 +15993,8 @@ def hook_worker_stop_failure(name):
     data = hook_input()
     err = api_error_text(data)
     with registry() as reg:
-        w = reg["workers"].get(name)
+        staged = _read_spawning_worker(name)
+        w = staged if staged is not None else reg["workers"].get(name)
         if w is None:
             return
         if w["status"] not in ("API_ERROR", "WAITING_PERMISSION"):
@@ -15972,6 +16005,8 @@ def hook_worker_stop_failure(name):
         watching = user_watching(w.get("window"))  # then they see it; check_stuck speaks up if it stays
         if not watching:
             w["alerted_for"] = f"API_ERROR|{w['last_report_at']}"
+        if staged is not None:
+            _write_spawning_worker_locked(name, w)
     (worker_dir(name) / "ended-error").write_text(now())
     append_log(name, "api-error", err)
     with contextlib.suppress(Exception):
@@ -15996,11 +16031,14 @@ def permission_answered(name):
         return
     marker.unlink(missing_ok=True)
     with registry() as reg:
-        w = reg["workers"].get(name)
+        staged = _read_spawning_worker(name)
+        w = staged if staged is not None else reg["workers"].get(name)
         if w is not None and w["status"] == "WAITING_PERMISSION":
             w["status"] = settled(w.pop("status_before", None))
             w["pending_ask"] = None
             w.pop("permission_source", None)
+            if staged is not None:
+                _write_spawning_worker_locked(name, w)
             append_log(name, "permission", "answered")
 
 
@@ -16031,7 +16069,8 @@ def back_at_work(name, new_turn=False):
         return  # still in the turn that reported: it may wrap up, but nothing new came in
     marker.unlink(missing_ok=True)
     with registry() as reg:
-        w = reg["workers"].get(name)
+        staged = _read_spawning_worker(name)
+        w = staged if staged is not None else reg["workers"].get(name)
         if w is None or w["status"] not in TURN_ENDED:
             return
         was, old = w["status"], " ".join((w.get("last_summary") or "").split())
@@ -16044,6 +16083,8 @@ def back_at_work(name, new_turn=False):
         else:
             summary = tr(f"在做新的一轮（上次 {was}：{old}）", f"on a new turn (last {was}: {old})")
         w.update(status="PROGRESS", pending_ask=None, last_summary=summary[:200])
+        if staged is not None:
+            _write_spawning_worker_locked(name, w)
     append_log(name, "resumed", f"working again after its {was} report")
 
 
