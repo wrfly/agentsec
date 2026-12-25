@@ -94,6 +94,8 @@ export interface SessionSummary {
   prompt_dialog?: TuiPromptDialog | null;
   raw_state?: string;
   needs_user?: boolean;
+  simulated?: boolean;
+  sim_scenario?: string;
   unread_count?: number;
   last_activity_at?: string;
   summary?: string;
@@ -244,6 +246,9 @@ export interface TuiPromptDialog {
   title: string;
   command_or_detail: string;
   options: TuiDialogOption[];
+  auto_handled?: boolean;
+  workspace_trust?: boolean;
+  trust_path?: string;
   question_index?: number;
   question_total?: number;
   selected_index?: number;

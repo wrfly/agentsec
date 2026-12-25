@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   ArrowUp,
   ChevronDown,
+  CornerUpLeft,
   Loader2,
   Mic,
   Paperclip,
@@ -16,6 +17,12 @@ import { getDesktopBridge } from '../api/bridge';
 import { DaemonHttpError } from '../api/client';
 import { useI18n } from '../i18n';
 import {
+  formatReplyQuoteMessage,
+  rememberReplySourceHint,
+  summarizeReplyText,
+} from '../review/replyQuote';
+import {
+  getSessionPromptDialog,
   modelCatalogCacheKey,
   normalizeCatalogEngine,
   sessionCacheKey,
@@ -202,10 +209,15 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
     commandPaletteOpen,
     addServerModalOpen,
     simModalOpen,
+    helpModalOpen,
+    spawnModalOpen,
+    replyTargetBySession,
+    composerFocusNonce,
     sendShortcut,
     voiceSettings,
     voiceActiveBySession,
     setModelPickerOpen,
+    clearReplyTarget,
     fetchEngineModels,
     fetchSessionCommands,
     switchSessionModel,
@@ -249,9 +261,13 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
     useState<ModelPickerPopoverPosition | null>(null);
 
   const cacheKey = sessionCacheKey(selectedServerId, sessionName);
+  const replyTarget = replyTargetBySession[cacheKey] ?? null;
   const serverEntry = servers[selectedServerId];
   const sessionMeta = serverEntry?.state?.sessions.find((s) => s.name === sessionName);
   const turnsResp = turnsCache[cacheKey];
+  const activeDialog = sessionMeta
+    ? getSessionPromptDialog(sessionMeta, turnsResp)
+    : (turnsResp?.tui_state?.prompt_dialog ?? null);
   const tuiStatus = turnsResp?.tui_state?.status || 'idle';
   const isActivelyGenerating =
     tuiStatus === 'thinking' || tuiStatus === 'tool' || tuiStatus === 'streaming';
@@ -339,7 +355,87 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
     settingsModalOpen ||
     commandPaletteOpen ||
     addServerModalOpen ||
-    simModalOpen;
+    simModalOpen ||
+    helpModalOpen ||
+    spawnModalOpen;
+
+  const hasBlockingUpperOverlay = useCallback(() => {
+    if (
+      anyModalOverlayOpen ||
+      modelPickerOpen ||
+      slashMenuOpen ||
+      voiceRecording ||
+      cliVoiceActive ||
+      Boolean(activeDialog)
+    ) {
+      return true;
+    }
+    if (
+      typeof document !== 'undefined' &&
+      document.querySelector(
+        '[aria-modal="true"], [role="dialog"], [role="alertdialog"], [role="menu"], .selection-popover, .selection-annotation-popover, [data-testid="selection-annotation-popover"], .statusbar-server-popover, .chrome-more-popover, .ask-question-dialog, .permission-banner',
+      )
+    ) {
+      return true;
+    }
+    return false;
+  }, [
+    anyModalOverlayOpen,
+    modelPickerOpen,
+    slashMenuOpen,
+    voiceRecording,
+    cliVoiceActive,
+    activeDialog,
+  ]);
+
+  const lastFocusNonceRef = useRef(composerFocusNonce);
+  useEffect(() => {
+    if (composerFocusNonce === lastFocusNonceRef.current) return;
+    lastFocusNonceRef.current = composerFocusNonce;
+    const el = textareaRef.current;
+    if (!el) return;
+    el.focus();
+    const len = el.value.length;
+    if (typeof el.setSelectionRange === 'function') {
+      try {
+        el.setSelectionRange(len, len);
+      } catch {
+        // ignore selection range errors
+      }
+    }
+  }, [composerFocusNonce]);
+
+  useEffect(() => {
+    if (!replyTarget || text) return;
+    const onWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (isComposingRef.current || e.isComposing || e.keyCode === 229) return;
+      if (hasBlockingUpperOverlay()) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        target !== textareaRef.current &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      clearReplyTarget(selectedServerId, sessionName);
+    };
+    window.addEventListener('keydown', onWindowKeyDown, true);
+    return () => window.removeEventListener('keydown', onWindowKeyDown, true);
+  }, [
+    replyTarget,
+    text,
+    hasBlockingUpperOverlay,
+    clearReplyTarget,
+    selectedServerId,
+    sessionName,
+  ]);
 
   useEffect(() => {
     if (anyModalOverlayOpen && modelPickerOpen) {
@@ -535,13 +631,28 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
   };
 
   const handleSend = async (force = false, overrideText?: string) => {
-    const payloadText = overrideText !== undefined ? overrideText : text;
-    if (sending || (!payloadText.trim() && attachments.length === 0)) return;
+    const rawPayload = overrideText !== undefined ? overrideText : text;
+    if (sending || (!rawPayload.trim() && attachments.length === 0)) return;
+    const isSlash = rawPayload.trim().startsWith('/');
+    const activeReply = !isSlash && overrideText === undefined ? replyTarget : null;
+    const payloadText = activeReply
+      ? formatReplyQuoteMessage(activeReply, rawPayload)
+      : rawPayload;
     setSending(true);
     try {
+      if (activeReply) {
+        rememberReplySourceHint(
+          cacheKey,
+          summarizeReplyText(activeReply.excerpt),
+          activeReply.turnId,
+        );
+      }
       await sendMessage(payloadText, attachments, force ? { force: true } : undefined);
       setText('');
       setAttachments([]);
+      if (activeReply) {
+        clearReplyTarget(selectedServerId, sessionName);
+      }
       setDraftConflict(false);
       setSlashDismissedFor(null);
     } catch (err) {
@@ -1023,9 +1134,52 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
         )}
 
         <div
-          className={`composer-capsule ${isVoiceActive ? 'is-recording' : ''}`}
+          className={`composer-capsule ${isVoiceActive ? 'is-recording' : ''} ${
+            replyTarget ? 'has-reply-target' : ''
+          }`}
           data-testid="composer-capsule"
         >
+          {replyTarget && (
+            <div
+              className="composer-reply-bar"
+              data-testid="composer-reply-bar"
+              role="region"
+              aria-label={t('composer.replyBarAria')}
+            >
+              <div className="composer-reply-bar-accent" aria-hidden="true" />
+              <div className="composer-reply-bar-body">
+                <div className="composer-reply-bar-header">
+                  <CornerUpLeft size={11} aria-hidden="true" />
+                  <span>
+                    {t('composer.replyingTo', {
+                      author:
+                        replyTarget.role === 'user'
+                          ? t('stream.replyAuthorSelf')
+                          : sessionName,
+                    })}
+                  </span>
+                </div>
+                <div
+                  className="composer-reply-bar-excerpt"
+                  data-testid="composer-reply-excerpt"
+                  title={replyTarget.excerpt}
+                >
+                  {replyTarget.excerpt}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="composer-reply-bar-close"
+                data-testid="composer-reply-cancel"
+                aria-label={t('composer.replyCancelAria')}
+                title={t('composer.replyCancelTitle')}
+                onClick={() => clearReplyTarget(selectedServerId, sessionName)}
+              >
+                <X size={13} />
+              </button>
+            </div>
+          )}
+
           {attachments.length > 0 && (
             <div className="attachment-chips">
               {attachments.map((att) => (
@@ -1137,6 +1291,19 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
                       return;
                     }
                   }
+                }
+
+                if (
+                  e.key === 'Escape' &&
+                  replyTarget &&
+                  !text &&
+                  !e.defaultPrevented &&
+                  !hasBlockingUpperOverlay()
+                ) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  clearReplyTarget(selectedServerId, sessionName);
+                  return;
                 }
 
                 if (e.key !== 'Enter') return;

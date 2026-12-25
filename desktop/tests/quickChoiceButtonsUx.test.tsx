@@ -169,14 +169,34 @@ describe('choiceExtractor deterministic parser & anti-false-positive guardrails'
     expect(parsed!.choices[0].label).toBe('14 天自动归档');
   });
 
-  it('ignores PR #N numbers and avoids false positives on negated recommended markers', () => {
+  it('ignores PR #N numbers, URL #N fragments, and preserves negated recommended markers without corrupting labels', () => {
     const parsed = extractChatChoices(
-      `PR #71 已合入，接下来有两个方向，你选哪个？\n- A（不推荐）：直接重写\n- B（推荐）：渐进式重构`,
+      `PR #71 已合入（见 https://example.com/#999 ），接下来有两个方向，你选哪个？\n- A：直接重写（不推荐，风险高）\n- B（不太推荐）：暂停迭代\n- C（推荐）：渐进式重构`,
     );
     expect(parsed).not.toBeNull();
     expect(parsed!.decisionNumber).toBeUndefined();
     expect(parsed!.choices[0].recommended).toBe(false);
-    expect(parsed!.choices[1].recommended).toBe(true);
+    expect(parsed!.choices[0].label).toContain('不推荐');
+    expect(parsed!.choices[1].recommended).toBe(false);
+    expect(parsed!.choices[2].recommended).toBe(true);
+
+    // CRLF fenced code block should not swallow subsequent choices or trigger false positives
+    expect(
+      extractChatChoices(
+        `为什么这段报错？\r\n\`\`\`ts\r\nA: 'foo',\r\nB: 'bar',\r\n\`\`\`\r\n请帮看下`,
+      ),
+    ).toBeNull();
+  });
+
+  it('prefers inline A/B/C decision choices over numbered background details on decision cards', () => {
+    const parsed = extractDecisionCardChoices(REAL_DECISION_121_QUESTION, [
+      '1. 当前无内置终端面板',
+      '2. 需要兼容深浅双主题',
+    ]);
+    expect(parsed).not.toBeNull();
+    expect(parsed!.keyKind).toBe('letter');
+    expect(parsed!.choices.map((c) => c.key)).toEqual(['A', 'B', 'C']);
+    expect(parsed!.choices[0].recommended).toBe(true);
   });
 
   it('strictly rejects non-question enumerations, code blocks, non-consecutive letters, URL ?, and English article "A "', () => {
@@ -512,6 +532,76 @@ describe('Chat Bubble & RightInspector Quick Choice Buttons UX', () => {
     await waitFor(() => {
       expect(decideSpy).toHaveBeenCalledTimes(1);
       expect(decideSpy).toHaveBeenCalledWith(121, 'A');
+    });
+  });
+
+  it('preserves existing structured item.options without rendering duplicate quick choices, and keeps custom input functional', async () => {
+    const serverId = 'srv-struct';
+    const decideSpy = vi.fn().mockResolvedValue(undefined);
+    useWorkbenchStore.setState({
+      activeServerId: serverId,
+      selectedServerId: serverId,
+      serverOrder: [serverId],
+      activeSessionName: 'secretary',
+      rightInspectorOpen: true,
+      decideQueueItem: decideSpy as never,
+      servers: {
+        [serverId]: {
+          profile: {
+            id: serverId,
+            name: 'local',
+            kind: 'local',
+            url: 'http://127.0.0.1:17830',
+            token: 't',
+          },
+          connectionStatus: 'connected',
+          state: {
+            server: {
+              server_id: serverId,
+              hostname: 'localhost',
+              platform: 'linux',
+              version: '1.0.0',
+              home: '/tmp',
+            },
+            sessions: [
+              {
+                name: 'secretary',
+                role: 'secretary',
+                engine: 'claude',
+                status: 'idle',
+                dir: '/tmp',
+              },
+            ],
+            decisions: [
+              {
+                id: 'q-125',
+                number: 125,
+                status: 'pending',
+                question: '选哪个方案？A（推荐）方案一 / B 方案二',
+                details: [],
+                options: [
+                  { label: 'A', description: '结构化方案一', recommended: true },
+                  { label: 'B', description: '结构化方案二', recommended: false },
+                ],
+              },
+            ],
+            todos: [],
+            reminders: [],
+            updated_at: new Date().toISOString(),
+          },
+        },
+      },
+    });
+
+    render(<RightInspector />);
+    expect(screen.queryByTestId('decision-quick-choices-125')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /结构化方案一/ })).toBeInTheDocument();
+
+    const customInput = screen.getByPlaceholderText('自定义决策意见...');
+    fireEvent.change(customInput, { target: { value: '自定义折中方案' } });
+    fireEvent.keyDown(customInput, { key: 'Enter' });
+    await waitFor(() => {
+      expect(decideSpy).toHaveBeenCalledWith(serverId, 125, '自定义折中方案');
     });
   });
 

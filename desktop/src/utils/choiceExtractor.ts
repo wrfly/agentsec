@@ -34,7 +34,7 @@ const NUMBER_KEYS = ['1', '2', '3', '4', '5', '6'] as const;
 const MAX_CHOICES = 6;
 const MAX_LABEL_VISUAL_UNITS = 24;
 
-const FENCED_CODE_RE = /(?:^|\n)[ \t]*(?:```|~~~)[^\n]*\n[\s\S]*?(?:\n[ \t]*(?:```|~~~)[ \t]*(?=\n|$)|$)/g;
+const FENCED_CODE_RE = /(?:^|\n)[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n[ \t]*\1[ \t]*(?=\n|$)|$)/g;
 const INLINE_CODE_RE = /`[^`\n]+`/g;
 const URL_RE = /https?:\/\/[^\s)）>]+/gi;
 
@@ -54,7 +54,7 @@ const ZH_CHOICE_INTENT_RE =
 const EN_CHOICE_INTENT_RE =
   /\b(?:which\s+(?:one|option|approach|way|direction|plan|path)|choose\s+(?:one|between|an?\s+option|from)|pick\s+(?:one|an?\s+option)|do\s+you\s+prefer|would\s+you\s+(?:like|prefer)|prefer\s+a\s+or\s+b|let\s+me\s+know\s+(?:which|your\s+(?:choice|preference)))\b/i;
 
-const NEGATED_RECOMMENDED_RE = /(?:不推荐|非推荐|\bnot\s+recommended\b)/i;
+const NEGATED_RECOMMENDED_RE = /(?:不[太很甚]?推荐|非推荐|\bnot\s+recommended\b)/i;
 const PAREN_RECOMMENDED_RE =
   /[（(【\[]([^()（）【】\[\]]*?(?:推荐|recommended)[^()（）【】\[\]]*?)[）)\]】]/i;
 const LEADING_RECOMMENDED_RE =
@@ -71,7 +71,9 @@ export function formatQuickChoiceReply(
 }
 
 function stripFencedCodeBlocks(raw: string): string {
-  return String(raw || '').replace(FENCED_CODE_RE, '\n');
+  return String(raw || '')
+    .replace(/\r\n?/g, '\n')
+    .replace(FENCED_CODE_RE, '\n');
 }
 
 function stripMarkdownFormatting(text: string): string {
@@ -190,16 +192,20 @@ function buildChoice(key: string, rawBody: string): ExtractedChoice | null {
     }
   }
 
-  // Strip standalone recommended parens anywhere in candidate
+  // Strip standalone or comma-joined recommended markers inside parens,
+  // while preserving negated forms like "（不推荐，风险高）" or "(not recommended, high risk)".
   candidate = candidate
     .replace(STANDALONE_REC_PAREN_RE, '')
-    .replace(
-      /[（(]([^()（）]*?)(?:[,，、·]\s*(?:推荐|recommended)|(?:推荐|recommended)\s*[,，、·])([^()（）]*?)[）)]/gi,
-      (_m, left: string, right: string) => {
-        const joined = `${left.trim()} ${right.trim()}`.trim();
-        return joined ? `（${joined}）` : '';
-      },
-    )
+    .replace(/[（(]([^()（）]*?)[）)]/g, (full, inner: string) => {
+      if (NEGATED_RECOMMENDED_RE.test(inner)) {
+        return full;
+      }
+      if (!/(?:推荐|recommended)/i.test(inner)) {
+        return full;
+      }
+      const cleaned = removeRecommendedTokenFromInsideParen(inner);
+      return cleaned ? `（${cleaned}）` : '';
+    })
     .replace(/\s+/g, ' ')
     .trim();
 
@@ -258,15 +264,16 @@ function extractDecisionNumber(
   }
 
   const collectHashNumbers = (src: string): number[] => {
+    const cleanSrc = src.replace(URL_RE, ' ');
     const found = new Set<number>();
     const re = /#(\d{1,5})(?!\w)/g;
     let m: RegExpExecArray | null;
-    while ((m = re.exec(src)) !== null) {
+    while ((m = re.exec(cleanSrc)) !== null) {
       const idx = m.index;
       // Reject word char immediately before `#` (e.g. `foo#12`)
-      if (idx > 0 && /[A-Za-z0-9_]/.test(src[idx - 1])) continue;
+      if (idx > 0 && /[A-Za-z0-9_]/.test(cleanSrc[idx - 1])) continue;
       // Reject PR / issue / MR / commit references
-      const before = src.slice(Math.max(0, idx - 24), idx);
+      const before = cleanSrc.slice(Math.max(0, idx - 24), idx);
       if (PR_OR_ISSUE_PREFIX_RE.test(before)) continue;
       const n = Number.parseInt(m[1], 10);
       if (Number.isFinite(n) && n > 0) found.add(n);
@@ -364,107 +371,107 @@ interface LineRunResult {
   startLineIdx: number;
 }
 
+function extractLineChoicesByKind(
+  noCodeText: string,
+  targetKind: 'letter' | 'number',
+): LineRunResult | null {
+  const lines = noCodeText.split('\n');
+  const seq = targetKind === 'letter' ? LETTER_KEYS : NUMBER_KEYS;
+  let bestRun: LineRunResult | null = null;
+
+  let current: Array<{ key: string; body: string }> = [];
+  let currentStart = -1;
+  let nonOptionGap = 0;
+  let poisoned = false;
+
+  const flushCurrent = () => {
+    if (!poisoned && current.length >= 2 && current.length <= MAX_CHOICES) {
+      const built = current
+        .map((item) => buildChoice(item.key, item.body))
+        .filter((c): c is ExtractedChoice => c !== null);
+      if (built.length === current.length) {
+        bestRun = {
+          choices: built,
+          keyKind: targetKind,
+          startLineIdx: currentStart,
+        };
+      }
+    }
+    current = [];
+    currentStart = -1;
+    nonOptionGap = 0;
+    poisoned = false;
+  };
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    const parsed = parseOptionLine(line, targetKind === 'number');
+
+    if (parsed && parsed.keyKind === targetKind) {
+      const expectedKey = seq[current.length];
+      if (!poisoned && parsed.key === expectedKey) {
+        if (current.length === 0) currentStart = i;
+        current.push({ key: parsed.key, body: parsed.body });
+        nonOptionGap = 0;
+      } else if (parsed.key === seq[0]) {
+        // If immediately following a run with no blank line separation, duplicate A breaks sequence;
+        // if separated by blank lines / prose, flush previous and start a new run.
+        if (current.length > 0 && nonOptionGap === 0) {
+          poisoned = true;
+          current = [];
+          currentStart = -1;
+        } else {
+          flushCurrent();
+          current = [{ key: parsed.key, body: parsed.body }];
+          currentStart = i;
+          nonOptionGap = 0;
+          poisoned = false;
+        }
+      } else {
+        // Non-consecutive option key (e.g., A -> C or A -> B -> D) invalidates current run!
+        poisoned = true;
+        current = [];
+        currentStart = -1;
+        nonOptionGap = 0;
+      }
+    } else if (!trimmed) {
+      // Blank line: allow single blank line between options, otherwise flush
+      if (current.length > 0) {
+        nonOptionGap += 1;
+        if (nonOptionGap > 2) {
+          flushCurrent();
+        }
+      } else if (poisoned) {
+        poisoned = false;
+      }
+    } else {
+      // Regular non-option line
+      if (/^#{1,6}\s+/.test(trimmed)) {
+        flushCurrent();
+      } else if (current.length > 0) {
+        nonOptionGap += 1;
+        if (nonOptionGap > 2) {
+          flushCurrent();
+        }
+      } else if (poisoned) {
+        poisoned = false;
+      }
+    }
+  }
+
+  flushCurrent();
+  return bestRun;
+}
+
 function extractLineChoices(
   noCodeText: string,
   allowNumbers: boolean,
 ): LineRunResult | null {
-  const lines = noCodeText.split('\n');
-
-  const scanKind = (
-    targetKind: 'letter' | 'number',
-  ): LineRunResult | null => {
-    const seq = targetKind === 'letter' ? LETTER_KEYS : NUMBER_KEYS;
-    let bestRun: LineRunResult | null = null;
-
-    let current: Array<{ key: string; body: string }> = [];
-    let currentStart = -1;
-    let nonOptionGap = 0;
-    let poisoned = false;
-
-    const flushCurrent = () => {
-      if (!poisoned && current.length >= 2 && current.length <= MAX_CHOICES) {
-        const built = current
-          .map((item) => buildChoice(item.key, item.body))
-          .filter((c): c is ExtractedChoice => c !== null);
-        if (built.length === current.length) {
-          bestRun = {
-            choices: built,
-            keyKind: targetKind,
-            startLineIdx: currentStart,
-          };
-        }
-      }
-      current = [];
-      currentStart = -1;
-      nonOptionGap = 0;
-      poisoned = false;
-    };
-
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i];
-      const trimmed = line.trim();
-      const parsed = parseOptionLine(line, allowNumbers && targetKind === 'number');
-
-      if (parsed && parsed.keyKind === targetKind) {
-        const expectedKey = seq[current.length];
-        if (!poisoned && parsed.key === expectedKey) {
-          if (current.length === 0) currentStart = i;
-          current.push({ key: parsed.key, body: parsed.body });
-          nonOptionGap = 0;
-        } else if (parsed.key === seq[0]) {
-          // If immediately following a run with no blank line separation, duplicate A breaks sequence;
-          // if separated by blank lines / prose, flush previous and start a new run.
-          if (current.length > 0 && nonOptionGap === 0) {
-            poisoned = true;
-            current = [];
-            currentStart = -1;
-          } else {
-            flushCurrent();
-            current = [{ key: parsed.key, body: parsed.body }];
-            currentStart = i;
-            nonOptionGap = 0;
-            poisoned = false;
-          }
-        } else {
-          // Non-consecutive option key (e.g., A -> C or A -> B -> D) invalidates current run!
-          poisoned = true;
-          current = [];
-          currentStart = -1;
-          nonOptionGap = 0;
-        }
-      } else if (!trimmed) {
-        // Blank line: allow single blank line between options, otherwise flush
-        if (current.length > 0) {
-          nonOptionGap += 1;
-          if (nonOptionGap > 2) {
-            flushCurrent();
-          }
-        } else if (poisoned) {
-          poisoned = false;
-        }
-      } else {
-        // Regular non-option line
-        if (/^#{1,6}\s+/.test(trimmed)) {
-          flushCurrent();
-        } else if (current.length > 0) {
-          nonOptionGap += 1;
-          if (nonOptionGap > 2) {
-            flushCurrent();
-          }
-        } else if (poisoned) {
-          poisoned = false;
-        }
-      }
-    }
-
-    flushCurrent();
-    return bestRun;
-  };
-
-  const letterRun = scanKind('letter');
+  const letterRun = extractLineChoicesByKind(noCodeText, 'letter');
   if (letterRun) return letterRun;
   if (allowNumbers) {
-    return scanKind('number');
+    return extractLineChoicesByKind(noCodeText, 'number');
   }
   return null;
 }
@@ -557,34 +564,37 @@ function extractInlineSlashChoicesFromSegment(
   return null;
 }
 
-function extractInlineSlashChoices(
+function extractInlineSlashChoicesByKind(
   noCodeText: string,
-  allowNumbers: boolean,
+  targetKind: 'letter' | 'number',
 ): { choices: ExtractedChoice[]; keyKind: 'letter' | 'number' } | null {
   const lines = noCodeText
     .split('\n')
     .map((l) => l.trim())
     .filter(Boolean);
 
-  const tryTarget = (targetKind: 'letter' | 'number') => {
-    // Prefer single-line matches first (most accurate for chat & decision cards)
-    for (let i = lines.length - 1; i >= 0; i -= 1) {
-      const res = extractInlineSlashChoicesFromSegment(lines[i], targetKind);
-      if (res) return { choices: res, keyKind: targetKind };
-    }
-    // Fallback: collapsed text if options were wrapped across lines
-    const collapsed = lines.join(' ');
-    if (lines.length > 1) {
-      const res = extractInlineSlashChoicesFromSegment(collapsed, targetKind);
-      if (res) return { choices: res, keyKind: targetKind };
-    }
-    return null;
-  };
+  // Prefer single-line matches first (most accurate for chat & decision cards)
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const res = extractInlineSlashChoicesFromSegment(lines[i], targetKind);
+    if (res) return { choices: res, keyKind: targetKind };
+  }
+  // Fallback: collapsed text if options were wrapped across lines
+  const collapsed = lines.join(' ');
+  if (lines.length > 1) {
+    const res = extractInlineSlashChoicesFromSegment(collapsed, targetKind);
+    if (res) return { choices: res, keyKind: targetKind };
+  }
+  return null;
+}
 
-  const letterRes = tryTarget('letter');
+function extractInlineSlashChoices(
+  noCodeText: string,
+  allowNumbers: boolean,
+): { choices: ExtractedChoice[]; keyKind: 'letter' | 'number' } | null {
+  const letterRes = extractInlineSlashChoicesByKind(noCodeText, 'letter');
   if (letterRes) return letterRes;
   if (allowNumbers) {
-    return tryTarget('number');
+    return extractInlineSlashChoicesByKind(noCodeText, 'number');
   }
   return null;
 }
@@ -646,21 +656,36 @@ export function extractDecisionCardChoices(
 
   const combined = stripFencedCodeBlocks(parts.join('\n'));
 
-  // 1. Line-based options first (covers multi-line `details` or newline-separated questions)
-  const lineRun = extractLineChoices(combined, true);
-  if (lineRun) {
+  // 1. Prefer explicit letter choices (line-based, then inline slash) so numbered background details
+  //    never shadow inline A/B/C options in the question.
+  const letterLineRun = extractLineChoicesByKind(combined, 'letter');
+  if (letterLineRun) {
     return {
-      choices: lineRun.choices,
-      keyKind: lineRun.keyKind,
+      choices: letterLineRun.choices,
+      keyKind: letterLineRun.keyKind,
+    };
+  }
+  const letterInlineRun = extractInlineSlashChoicesByKind(combined, 'letter');
+  if (letterInlineRun) {
+    return {
+      choices: letterInlineRun.choices,
+      keyKind: letterInlineRun.keyKind,
     };
   }
 
-  // 2. Inline slash-separated options (`A（推荐）... / B ... / C ...` or `1. ... / 2. ...`)
-  const inlineRun = extractInlineSlashChoices(combined, true);
-  if (inlineRun) {
+  // 2. Fall back to numbered options (line-based, then inline slash)
+  const numberLineRun = extractLineChoicesByKind(combined, 'number');
+  if (numberLineRun) {
     return {
-      choices: inlineRun.choices,
-      keyKind: inlineRun.keyKind,
+      choices: numberLineRun.choices,
+      keyKind: numberLineRun.keyKind,
+    };
+  }
+  const numberInlineRun = extractInlineSlashChoicesByKind(combined, 'number');
+  if (numberInlineRun) {
+    return {
+      choices: numberInlineRun.choices,
+      keyKind: numberInlineRun.keyKind,
     };
   }
 
