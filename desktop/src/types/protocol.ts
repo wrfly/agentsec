@@ -746,3 +746,48 @@ export interface SessionVoiceResponse {
   reason?: string;
   error?: string;
 }
+
+// ---------- Standalone Interactive OS Shell PTY Types ----------
+
+export interface InteractiveShellSession {
+  id: string;
+  title: string;
+  shell_name: string;
+  cwd: string;
+  host?: string;
+  host_alias?: string;
+  remote?: boolean;
+  pid?: number;
+  pgid?: number | null;
+  cols: number;
+  rows: number;
+  alive: boolean;
+  exit_code?: number | null;
+  created_at?: number;
+  exited_at?: number | null;
+  last_output_at?: number;
+}
+
+export interface CreateShellRequest {
+  cwd?: string;
+  host?: string;
+  host_alias?: string;
+  title?: string;
+  cols?: number;
+  rows?: number;
+}
+
+export interface ShellListResponse {
+  ok: boolean;
+  shells: InteractiveShellSession[];
+}
+
+export interface ShellCreateResponse {
+  ok: boolean;
+  shell: InteractiveShellSession;
+}
+
+export interface ShellDeleteResponse {
+  ok: boolean;
+  id: string;
+}

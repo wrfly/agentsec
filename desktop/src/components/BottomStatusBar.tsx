@@ -14,6 +14,7 @@ import {
   Server,
   Settings,
   Sun,
+  TerminalSquare,
   X,
 } from 'lucide-react';
 import { useI18n } from '../i18n';
@@ -68,6 +69,8 @@ export const BottomStatusBar: React.FC = () => {
     addServerModalOpen,
     simModalOpen,
     modelPickerOpen,
+    shellDrawerOpen,
+    shellTabs,
     selectServer,
     renameServer,
     refreshAllServers,
@@ -76,6 +79,7 @@ export const BottomStatusBar: React.FC = () => {
     setMemoryInsightsOpen,
     openSettingsModal,
     setSettingsModalOpen,
+    toggleShellDrawer,
     closeAllOverlays,
     toggleTheme,
   } = useWorkbenchStore();
@@ -795,8 +799,31 @@ export const BottomStatusBar: React.FC = () => {
         )}
       </div>
 
-      {/* Right: Memory, Theme, Settings Action Buttons */}
+      {/* Right: Integrated Shell, Memory, Theme, Settings Action Buttons */}
       <div className="statusbar-right">
+        <button
+          type="button"
+          className={`statusbar-btn ${shellDrawerOpen ? 'active' : ''}`}
+          data-testid="statusbar-shell-btn"
+          title={
+            shellDrawerOpen
+              ? t('statusbar.shellHideTitle')
+              : t('statusbar.shellOpenTitle')
+          }
+          aria-label={t('statusbar.shellAria')}
+          aria-pressed={shellDrawerOpen}
+          onClick={() => {
+            setServerMenuOpen(false);
+            void toggleShellDrawer();
+          }}
+        >
+          <TerminalSquare size={13} aria-hidden="true" />
+          <span className="statusbar-btn-label">{t('statusbar.shellLabel')}</span>
+          {shellTabs.length > 0 && (
+            <span className="statusbar-shell-count mono">{shellTabs.length}</span>
+          )}
+        </button>
+
         <button
           type="button"
           className={`statusbar-btn ${memoryInsightsOpen ? 'active' : ''}`}

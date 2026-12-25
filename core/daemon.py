@@ -59,7 +59,7 @@ from core.attachments import AttachmentService, validate_ssh_host
 from core.cron_expr import next_cron_time, normalize_cron
 from core.direct_secretary import DirectApiSecretaryRuntime
 from core.reminder_parser import parse_reminder_with_llm
-from core.host import RemoteSessionHost
+from core.host import RemoteSessionHost, _validate_ssh_target
 from core.memory_engine import (
     MemoryEngine,
     _first_heading,
@@ -69,7 +69,7 @@ from core.memory_engine import (
     _safe_read_text_and_mtime,
     parse_frontmatter,
 )
-from core.pty_host import PtyDaemonHost
+from core.pty_host import InteractiveShellManager, PtyDaemonHost
 from core.queue_store import QueueStore
 from core.review_bundles import ReviewBundleService
 from core.sim_agents import (
@@ -145,6 +145,7 @@ _LOCALE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _FORBIDDEN_LOCALE_KEYS: frozenset[str] = frozenset({"__proto__", "constructor", "prototype"})
 _PANE_ID_RE = re.compile(r"^%\d+$")
 _REMINDER_ID_RE = re.compile(r"^r\d+$")
+_SHELL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _REMINDER_EVERY_RE = re.compile(r"^[1-9]\d*[mhd]$")
 _URL_RE = re.compile(r"https?://[^\s<>()\"']+")
 _STREAM_TOK_RE = re.compile(r"^\s*(\d[\d,]*(?:\.\d+)?)\s*([kKmMbB])?\s*$")
@@ -1240,6 +1241,9 @@ class WebSocketConnection:
     def send_text(self, text: str) -> None:
         self.send_frame(text.encode("utf-8"), opcode=0x1)
 
+    def send_bytes(self, data: bytes) -> None:
+        self.send_frame(bytes(data), opcode=0x2)
+
     def send_json(self, obj: Any) -> None:
         self.send_text(json.dumps(obj, ensure_ascii=False))
 
@@ -1271,9 +1275,10 @@ class WebSocketConnection:
             payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
         return fin, opcode, payload
 
-    def recv_message(self, timeout: Optional[float] = None) -> Optional[str]:
-        """Receive one (possibly fragmented) text/binary message with OOM protection."""
+    def recv_frame_message(self, timeout: Optional[float] = None) -> Optional[tuple[int, bytes]]:
+        """Receive one (possibly fragmented) text/binary message returning `(opcode, raw_bytes)`."""
         fragments: Optional[bytearray] = None
+        msg_opcode: Optional[int] = None
         first = True
         while True:
             frame = self._read_single_frame(timeout if first else max(timeout or 5.0, 5.0))
@@ -1303,12 +1308,13 @@ class WebSocketConnection:
                     self.close(code=1002)
                     raise WebSocketClosed("unexpected data frame during fragmentation")
                 if fin:
-                    return payload.decode("utf-8", errors="replace")
+                    return opcode, payload
+                msg_opcode = opcode
                 fragments = bytearray(payload)
                 continue
 
             if opcode == 0x0:  # continuation
-                if fragments is None:
+                if fragments is None or msg_opcode is None:
                     self.close(code=1002)
                     raise WebSocketClosed("unexpected continuation frame")
                 if len(fragments) + len(payload) > self.max_message_bytes:
@@ -1316,10 +1322,18 @@ class WebSocketConnection:
                     raise WebSocketClosed("reassembled message too large")
                 fragments.extend(payload)
                 if fin:
-                    return bytes(fragments).decode("utf-8", errors="replace")
+                    return msg_opcode, bytes(fragments)
                 continue
 
             return None
+
+    def recv_message(self, timeout: Optional[float] = None) -> Optional[str]:
+        """Receive one (possibly fragmented) text/binary message decoded as UTF-8."""
+        res = self.recv_frame_message(timeout=timeout)
+        if res is None:
+            return None
+        _, payload = res
+        return payload.decode("utf-8", errors="replace")
 
     def close(self, code: Optional[int] = None) -> None:
         if self.closed:
@@ -2541,6 +2555,7 @@ class AgentSecDaemon:
         self._ws_lock = threading.RLock()
         self._event_clients: list[_EventSubscriber] = []
         self._pty_clients: list[WebSocketConnection] = []
+        self._shell_clients: list[WebSocketConnection] = []
         self._event_seq = 0
         self._event_history: deque[dict[str, Any]] = deque(maxlen=500)
 
@@ -2553,6 +2568,7 @@ class AgentSecDaemon:
         self.pty_host = pty_host or PtyDaemonHost(on_change=self._on_pty_change)
         if pty_host is not None and pty_host._on_change is None:
             pty_host._on_change = self._on_pty_change
+        self.shell_manager = InteractiveShellManager(pty_backend=self.pty_host._backend)
 
         self.secretary: Optional[DirectApiSecretaryRuntime] = secretary
         self._umb_unsub = self.umb.subscribe(self._on_umb_event)
@@ -3915,6 +3931,177 @@ class AgentSecDaemon:
             return rhost, rwin
         except ValueError:
             return None
+
+    # ---------- Standalone Interactive OS Shell PTY (`/api/shells`, `/ws/shell/<id>`) ----------
+
+    def _resolve_registered_remote_host(
+        self,
+        requested_host: str,
+        *,
+        host_alias: str = "",
+    ) -> tuple[RemoteSessionHost, str]:
+        """Strictly resolve a requested remote host against registered `config.json['hosts']`
+        and `registry.json['workers']` whitelists.
+
+        Rejects option-injection strings (leading '-') or whitespace/control chars with ValueError
+        (HTTP 400), and rejects unregistered hosts with PathAccessError (HTTP 403).
+        """
+        raw_req = str(requested_host or "").strip()
+        validated_req = validate_ssh_host(_validate_ssh_target(raw_req))
+        _ = host_alias  # Never trust caller-supplied alias for config lookup or privilege mapping
+
+        cfg = self._read_config()
+        hosts_cfg = cfg.get("hosts") if isinstance(cfg.get("hosts"), Mapping) else {}
+        reg = self._read_registry()
+        workers = reg.get("workers") if isinstance(reg.get("workers"), Mapping) else {}
+
+        # Build canonical map of configured hosts from config.json
+        configured_by_alias: dict[str, dict[str, Any]] = {}
+        configured_by_target: dict[str, tuple[str, dict[str, Any]]] = {}
+        for alias_k, entry in hosts_cfg.items():
+            alias_s = str(alias_k or "").strip()
+            if not alias_s:
+                continue
+            if isinstance(entry, str):
+                target_s = entry.strip()
+                norm = {"target": target_s}
+            elif isinstance(entry, Mapping):
+                target_s = str(entry.get("target") or alias_s).strip()
+                norm = dict(entry)
+                norm["target"] = target_s
+            else:
+                continue
+            if not target_s:
+                continue
+            configured_by_alias[alias_s] = norm
+            configured_by_target[target_s] = (alias_s, norm)
+
+        matched_alias = ""
+        matched_target = ""
+        matched_entry: Mapping[str, Any] = {}
+
+        if validated_req in configured_by_alias:
+            matched_alias = validated_req
+            matched_entry = configured_by_alias[validated_req]
+            matched_target = str(matched_entry.get("target") or "").strip()
+        elif validated_req in configured_by_target:
+            matched_alias, matched_entry = configured_by_target[validated_req]
+            matched_target = validated_req
+        else:
+            # Also permit hosts already registered on active/known workers in registry.json
+            for meta in workers.values():
+                if not isinstance(meta, Mapping):
+                    continue
+                w_host = str(meta.get("host") or "").strip()
+                w_alias = str(meta.get("host_alias") or "").strip()
+                if not w_host:
+                    continue
+                if validated_req == w_host or (w_alias and validated_req == w_alias):
+                    matched_target = w_host
+                    matched_alias = w_alias
+                    if w_alias and w_alias in configured_by_alias:
+                        matched_entry = configured_by_alias[w_alias]
+                    elif matched_target in configured_by_target:
+                        cfg_alias, matched_entry = configured_by_target[matched_target]
+                        matched_alias = matched_alias or cfg_alias
+                    break
+
+        if not matched_target:
+            raise PathAccessError(f"remote host {validated_req!r} is not registered")
+
+        # Re-validate resolved target & SSH options via RemoteSessionHost (blocks leading '-' / bad chars)
+        safe_target = validate_ssh_host(_validate_ssh_target(matched_target))
+        raw_opts = matched_entry.get("ssh_options")
+        ssh_opts = [str(o) for o in raw_opts] if isinstance(raw_opts, (list, tuple)) else ()
+        port_val = matched_entry.get("port")
+        remote_sess = str(matched_entry.get("remote_session") or "agentsec-remote").strip()
+        rhost = RemoteSessionHost(
+            safe_target,
+            remote_session=remote_sess,
+            control_dir=self.home / "ssh",
+            identity_file=matched_entry.get("identity_file"),
+            port=int(port_val) if port_val is not None else None,
+            ssh_options=ssh_opts,
+        )
+        return rhost, matched_alias
+
+    @staticmethod
+    def _build_remote_shell_argv(rhost: RemoteSessionHost, remote_cwd: str = "") -> list[str]:
+        """Build a hardened `ssh -tt` argv to launch a remote interactive login shell and safely `cd`."""
+        cwd_str = str(remote_cwd or "").strip()
+        if "\x00" in cwd_str or "\r" in cwd_str or "\n" in cwd_str:
+            raise ValueError("invalid remote cwd: must not contain NUL or newline characters")
+
+        remote_cmd = ""
+        if cwd_str:
+            if cwd_str == "~":
+                cd_part = 'cd "$HOME"'
+            elif cwd_str.startswith("~/"):
+                cd_part = f'cd -- "$HOME"/{shlex.quote(cwd_str[2:])} 2>/dev/null || cd "$HOME"'
+            else:
+                cd_part = f'cd -- {shlex.quote(cwd_str)} 2>/dev/null || cd "$HOME"'
+            remote_cmd = f'{cd_part}; exec "${{SHELL:-/bin/bash}}" -l'
+
+        argv = [
+            rhost.ssh_bin,
+            "-tt",
+            "-o", "ControlMaster=no",
+            "-o", "ControlPath=none",
+            "-o", f"ConnectTimeout={rhost.connect_timeout}",
+            "-o", f"ServerAliveInterval={rhost.server_alive_interval}",
+            "-o", f"ServerAliveCountMax={rhost.server_alive_count_max}",
+            *rhost._ssh_conn_opts(),
+            "--",
+            rhost.ssh_target,
+        ]
+        if remote_cmd:
+            argv.append(remote_cmd)
+        return argv
+
+    def list_shells(self) -> list[dict[str, Any]]:
+        return self.shell_manager.list_shells()
+
+    def create_shell(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        if not isinstance(body, Mapping):
+            raise ValueError("shell request body must be a JSON object")
+        cwd = str(body.get("cwd") or "").strip()
+        host = str(body.get("host") or "").strip()
+        host_alias = str(body.get("host_alias") or "").strip()
+        title = str(body.get("title") or body.get("name") or "").strip()
+        cols = int(body.get("cols") or 120)
+        rows = int(body.get("rows") or 36)
+
+        if host:
+            rhost, resolved_alias = self._resolve_registered_remote_host(host, host_alias=host_alias)
+            if rhost.ssh_bin == "ssh" and not shutil.which("ssh"):
+                raise ValueError("ssh binary is not available on this host")
+            argv = self._build_remote_shell_argv(rhost, remote_cwd=cwd)
+            sh = self.shell_manager.create_remote_shell(
+                host=rhost.ssh_target,
+                argv=argv,
+                cwd=cwd,
+                host_alias=resolved_alias,
+                cols=cols,
+                rows=rows,
+                title=title or None,
+            )
+            return sh.to_dict()
+
+        sh = self.shell_manager.create_local_shell(
+            cwd=cwd or None,
+            cols=cols,
+            rows=rows,
+            title=title or None,
+        )
+        return sh.to_dict()
+
+    def delete_shell(self, shell_id: str) -> dict[str, Any]:
+        sid = str(shell_id or "").strip()
+        if not _SHELL_ID_RE.fullmatch(sid):
+            raise ValueError(f"invalid shell id: {shell_id!r}")
+        if not self.shell_manager.delete_shell(sid):
+            raise KeyError(f"unknown interactive shell: {sid!r}")
+        return {"ok": True, "id": sid}
 
     def _resolve_tmux_target(self, name: str) -> tuple[Optional[str], str]:
         """Resolve `(pane_id, window_id)` for session `<name>` when `tmux_bridge` is connected."""
@@ -8328,6 +8515,133 @@ class AgentSecDaemon:
                         with contextlib.suppress(ValueError):
                             daemon._pty_clients.remove(ws)
 
+            def _handle_ws_shell(self, shell_id: str, query: dict[str, list[str]]) -> None:
+                sid = str(shell_id or "").strip()
+                if not _SHELL_ID_RE.fullmatch(sid):
+                    self._send_json({"error": f"invalid shell id: {shell_id!r}"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                sh = daemon.shell_manager.get_shell(sid)
+                if sh is None:
+                    self._send_json({"error": f"unknown interactive shell: {sid}"}, status=HTTPStatus.NOT_FOUND)
+                    return
+
+                ws = self._upgrade_websocket()
+                if ws is None:
+                    return
+                with daemon._ws_lock:
+                    daemon._shell_clients.append(ws)
+
+                cols_q = (query.get("cols") or [None])[0]
+                rows_q = (query.get("rows") or [None])[0]
+                if cols_q and rows_q:
+                    with contextlib.suppress(Exception):
+                        daemon.shell_manager.resize_shell(sh.id, int(cols_q), int(rows_q))
+
+                replay_q = (query.get("replay") or ["1"])[0].strip().lower()
+                want_replay = replay_q not in ("0", "false", "no")
+
+                stream_lock = threading.Lock()
+                live_ready = False
+                pending_live: list[bytes] = []
+
+                def _on_chunk(_sid: str, chunk: bytes) -> None:
+                    if not chunk:
+                        return
+                    with stream_lock:
+                        if not live_ready:
+                            pending_live.append(chunk)
+                            return
+                    with contextlib.suppress(WebSocketClosed, OSError):
+                        ws.send_bytes(chunk)
+
+                def _on_exit(pty_sess: Any) -> None:
+                    with contextlib.suppress(WebSocketClosed, OSError):
+                        ws.send_json({
+                            "type": "exit",
+                            "shell_id": sh.id,
+                            "exit_code": pty_sess.exit_code,
+                        })
+
+                snap_bytes, detach_out = sh.pty.snapshot_and_attach(_on_chunk)
+                detach_exit = sh.pty.on_exit(_on_exit)
+                try:
+                    send_snap = snap_bytes if want_replay else b""
+                    ws.send_json({
+                        "type": "ready",
+                        "shell": sh.to_dict(),
+                        "snapshot_bytes": len(send_snap),
+                    })
+                    if send_snap:
+                        ws.send_bytes(send_snap)
+                    while True:
+                        with stream_lock:
+                            if not pending_live:
+                                live_ready = True
+                                break
+                            batch = b"".join(pending_live)
+                            pending_live.clear()
+                        ws.send_bytes(batch)
+
+                    if not sh.pty.is_alive():
+                        ws.send_json({
+                            "type": "exit",
+                            "shell_id": sh.id,
+                            "exit_code": sh.pty.exit_code,
+                        })
+
+                    while not ws.closed and not daemon._stop_event.is_set():
+                        try:
+                            frame_msg = ws.recv_frame_message(timeout=0.5)
+                        except WebSocketClosed:
+                            break
+                        if frame_msg is None:
+                            continue
+                        opcode, payload = frame_msg
+                        if opcode == 0x2:
+                            if payload and sh.pty.is_alive():
+                                with contextlib.suppress(Exception):
+                                    sh.pty.write(payload)
+                            continue
+                        text = payload.decode("utf-8", errors="replace")
+                        parsed_cmd: Optional[dict[str, Any]] = None
+                        if text.startswith("{"):
+                            try:
+                                obj = json.loads(text)
+                                if isinstance(obj, dict) and "type" in obj:
+                                    parsed_cmd = obj
+                            except ValueError:
+                                parsed_cmd = None
+                        if parsed_cmd is not None:
+                            ctype = parsed_cmd.get("type")
+                            if ctype == "input" and sh.pty.is_alive():
+                                with contextlib.suppress(Exception):
+                                    sh.pty.write(str(parsed_cmd.get("data") or ""))
+                            elif ctype == "input_b64" and sh.pty.is_alive():
+                                with contextlib.suppress(Exception):
+                                    sh.pty.write(base64.b64decode(str(parsed_cmd.get("data") or "")))
+                            elif ctype == "resize":
+                                with contextlib.suppress(Exception):
+                                    c_i = int(parsed_cmd.get("cols") or 120)
+                                    r_i = int(parsed_cmd.get("rows") or 36)
+                                    daemon.shell_manager.resize_shell(sh.id, c_i, r_i)
+                            elif ctype == "ping":
+                                with contextlib.suppress(WebSocketClosed, OSError):
+                                    ws.send_json({"type": "pong", "at": _utc_now_iso()})
+                        elif payload and sh.pty.is_alive():
+                            with contextlib.suppress(Exception):
+                                sh.pty.write(payload)
+                except (WebSocketClosed, OSError):
+                    pass
+                finally:
+                    # Keep the interactive shell PTY alive across WebSocket disconnects!
+                    # Termination only happens on DELETE /api/shells/<id> or daemon shutdown.
+                    detach_out()
+                    detach_exit()
+                    ws.close()
+                    with daemon._ws_lock:
+                        with contextlib.suppress(ValueError):
+                            daemon._shell_clients.remove(ws)
+
             # ---------- OPTIONS (Loopback CORS Preflight) ----------
 
             def do_OPTIONS(self) -> None:
@@ -8367,9 +8681,18 @@ class AgentSecDaemon:
                     ref = urllib.parse.unquote(path[len("/ws/pty/"):])
                     self._handle_ws_pty(ref, query)
                     return
+                if path.startswith("/ws/shell/"):
+                    ref = urllib.parse.unquote(path[len("/ws/shell/"):])
+                    self._handle_ws_shell(ref, query)
+                    return
 
                 try:
                     # Unified Daemon v1 GET routes
+                    if path == "/api/shells":
+                        if not self._require_auth(query, allow_query=False):
+                            return
+                        self._send_json({"ok": True, "shells": daemon.list_shells()})
+                        return
                     if path == "/api/server/info":
                         self._send_json(daemon.server_info())
                         return
@@ -8538,6 +8861,11 @@ class AgentSecDaemon:
                         rid = urllib.parse.unquote(m_rem.group(1))
                         res = daemon.cancel_reminder(rid, allow_legacy=False)
                         self._send_json(res)
+                        return
+                    m_shell = re.match(r"^/api/shells/([^/]+)$", path)
+                    if m_shell:
+                        sid = urllib.parse.unquote(m_shell.group(1))
+                        self._send_json(daemon.delete_shell(sid))
                         return
                     self._send_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
                 except PathAccessError as exc:
@@ -8722,6 +9050,11 @@ class AgentSecDaemon:
                         self._send_json(res, status=HTTPStatus.CREATED)
                         return
 
+                    if path == "/api/shells":
+                        res = daemon.create_shell(body)
+                        self._send_json({"ok": True, "shell": res}, status=HTTPStatus.CREATED)
+                        return
+
                     # ----- Phase-1 compatible POST routes -----
 
                     if path == "/api/workers":
@@ -8898,6 +9231,8 @@ class AgentSecDaemon:
                             return
 
                     self._send_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
+                except PathAccessError as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
                 except SessionConflictError as exc:
                     self._send_json({"error": str(exc)}, status=HTTPStatus.CONFLICT)
                 except OverflowError as exc:
@@ -8991,7 +9326,11 @@ class AgentSecDaemon:
                 for ws in list(self._pty_clients):
                     ws.close()
                 self._pty_clients.clear()
+                for ws in list(self._shell_clients):
+                    ws.close()
+                self._shell_clients.clear()
             self.pty_host.shutdown_all()
+            self.shell_manager.shutdown_all()
             if self._httpd is not None:
                 with contextlib.suppress(Exception):
                     self._httpd.shutdown()

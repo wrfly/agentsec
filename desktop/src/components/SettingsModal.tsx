@@ -154,6 +154,7 @@ export const SettingsModal: React.FC = () => {
         items: [
           { keys: 'Ctrl / ⌘ + ,', desc: t('shortcuts.globalSettings') },
           { keys: 'Ctrl / ⌘ + K', desc: t('shortcuts.globalPalette') },
+          { keys: 'Ctrl + `', desc: t('shortcuts.globalShell') },
           { keys: 'Ctrl / ⌘ + J', desc: t('shortcuts.globalTerminal') },
           { keys: 'Ctrl / ⌘ + B', desc: t('shortcuts.globalLeftSidebar') },
           { keys: 'Ctrl / ⌘ + Shift + B', desc: t('shortcuts.globalRightInspector') },

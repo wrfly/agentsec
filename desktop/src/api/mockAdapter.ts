@@ -1,9 +1,11 @@
 import type {
   AttachmentUploadRequest,
   CreateReminderRequest,
+  CreateShellRequest,
   DaemonState,
   FileContentResponse,
   InsightsResponse,
+  InteractiveShellSession,
   MemoryBriefRequest,
   MemoryBriefResponse,
   MemoryItem,
@@ -25,6 +27,9 @@ import type {
   SessionInspector,
   SessionTurnsResponse,
   SessionVoiceResponse,
+  ShellCreateResponse,
+  ShellDeleteResponse,
+  ShellListResponse,
   SimRunRequest,
   SimRunResponse,
   SpawnSessionRequest,
@@ -35,7 +40,12 @@ import type {
   WorkerControlAction,
   WsEventMessage,
 } from '../types/protocol';
-import { DaemonHttpError, type DaemonClient, type PtyStreamHandle } from './client';
+import {
+  DaemonHttpError,
+  type DaemonClient,
+  type PtyStreamHandle,
+  type ShellStreamHandle,
+} from './client';
 
 export const DEMO_SERVER_PROFILES: ServerProfile[] = [
   {
@@ -1158,6 +1168,8 @@ export class MockServerAdapter implements DaemonClient {
   private listeners = new Set<(event: WsEventMessage) => void>();
   private eventSeq = 100;
   private nextReminderNum = 149;
+  private shells = new Map<string, InteractiveShellSession>();
+  private shellCounter = 0;
 
   constructor(serverId: string) {
     this.serverId = serverId;
@@ -2406,6 +2418,129 @@ export class MockServerAdapter implements DaemonClient {
           }, 0);
         }
         return () => {};
+      },
+    };
+  }
+
+  async listShells(): Promise<ShellListResponse> {
+    return {
+      ok: true,
+      shells: Array.from(this.shells.values()).map((s) => ({ ...s })),
+    };
+  }
+
+  async createShell(req: CreateShellRequest = {}): Promise<ShellCreateResponse> {
+    this.shellCounter += 1;
+    const id = `sh-demo-${this.shellCounter}`;
+    const host = String(req.host || '').trim();
+    const hostAlias = String(req.host_alias || '').trim();
+    const cwd = String(req.cwd || this.data.state.server.home || '~').trim();
+    const shellName = host ? 'ssh' : 'zsh';
+    const leaf = cwd.replace(/\/+$/, '').split('/').pop() || '~';
+    const computedTitle = req.title?.trim()
+      ? req.title.trim()
+      : host
+        ? `${shellName} · ${hostAlias || host}:${leaf}`
+        : `${shellName} · ${leaf}`;
+
+    const shell: InteractiveShellSession = {
+      id,
+      title: computedTitle,
+      shell_name: shellName,
+      cwd,
+      host,
+      host_alias: hostAlias,
+      remote: Boolean(host),
+      pid: 40000 + this.shellCounter,
+      cols: req.cols || 120,
+      rows: req.rows || 36,
+      alive: true,
+      exit_code: null,
+      created_at: Date.now() / 1000,
+    };
+    this.shells.set(id, shell);
+    return { ok: true, shell: { ...shell } };
+  }
+
+  async deleteShell(shellId: string): Promise<ShellDeleteResponse> {
+    if (!this.shells.has(shellId)) {
+      throw new DaemonHttpError(404, `/api/shells/${shellId}`, 'unknown interactive shell');
+    }
+    this.shells.delete(shellId);
+    return { ok: true, id: shellId };
+  }
+
+  openShellStream(
+    shellId: string,
+    _cols: number,
+    _rows: number,
+  ): ShellStreamHandle {
+    const outListeners = new Set<(chunk: string | Uint8Array) => void>();
+    const closeListeners = new Set<() => void>();
+    const openListeners = new Set<() => void>();
+    const exitListeners = new Set<(code: number | null) => void>();
+    const readyListeners = new Set<(shell: InteractiveShellSession) => void>();
+    const decoder = new TextDecoder();
+    let closed = false;
+    const shell = this.shells.get(shellId);
+    const promptHost = shell?.host_alias || shell?.host || this.data.state.server.hostname;
+    const promptCwd = shell?.cwd || '~';
+
+    const emit = (s: string) => {
+      if (closed) return;
+      for (const l of outListeners) l(s);
+    };
+
+    setTimeout(() => {
+      if (closed) return;
+      for (const l of openListeners) l();
+      if (shell) {
+        for (const l of readyListeners) l({ ...shell });
+      }
+      emit(
+        `\x1b[1;32m[Integrated Shell · ${shell?.title || shellId}]\x1b[0m\r\n` +
+          `\x1b[2m${promptCwd}\x1b[0m\r\n` +
+          `dev@${promptHost}:${promptCwd}$ `,
+      );
+    }, 10);
+
+    return {
+      sendInput(data: string | Uint8Array) {
+        if (closed) return;
+        const text = data instanceof Uint8Array ? decoder.decode(data) : data;
+        if (text === '\r' || text === '\n') {
+          emit(`\r\ndev@${promptHost}:${promptCwd}$ `);
+        } else {
+          emit(text);
+        }
+      },
+      sendResize() {
+        // no-op in mock
+      },
+      close() {
+        if (closed) return;
+        closed = true;
+        for (const l of closeListeners) l();
+      },
+      onOutput(listener) {
+        outListeners.add(listener);
+        return () => outListeners.delete(listener);
+      },
+      onClose(listener) {
+        closeListeners.add(listener);
+        return () => closeListeners.delete(listener);
+      },
+      onOpen(listener) {
+        openListeners.add(listener);
+        return () => openListeners.delete(listener);
+      },
+      onExit(listener) {
+        exitListeners.add(listener);
+        return () => exitListeners.delete(listener);
+      },
+      onReady(listener) {
+        readyListeners.add(listener);
+        return () => readyListeners.delete(listener);
       },
     };
   }
