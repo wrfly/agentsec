@@ -527,9 +527,12 @@ class UsageMetricsCollector:
         self._history_cache: dict[str, tuple[tuple[int, int, int], Optional[tuple[str, str]]]] = {}
         self._claude_proj_dir_cache: dict[str, tuple[int, dict[str, Path]]] = {}
         self._claude_dir_map_cache: dict[str, tuple[tuple[tuple[str, int], ...], dict[str, Path]]] = {}
-        self._claude_subagents_cache: dict[str, tuple[int, list[Path]]] = {}
+        self._claude_subagents_cache: dict[tuple[str, tuple[str, ...]], tuple[tuple[int, int, int], list[Path]]] = {}
         self._codex_index_cache: dict[str, tuple[tuple[tuple[str, int], ...], list[tuple[str, Path]]]] = {}
-        self._safe_path_cache: dict[tuple[str, tuple[str, ...]], tuple[Path, int]] = {}
+        self._safe_path_cache: dict[
+            tuple[str, tuple[str, ...]],
+            tuple[Path, str, bool, tuple[int, int], tuple[tuple[str, int, int], ...], tuple[int, int]],
+        ] = {}
         self._today_summary_cache: dict[Any, tuple[float, dict[str, Any]]] = {}
 
     def clear_today_summary_cache(self) -> None:
@@ -566,7 +569,8 @@ class UsageMetricsCollector:
         allowed_roots: Sequence[Path],
     ) -> tuple[Optional[Path], Optional[os.stat_result]]:
         """Symlink-safe file check that avoids redundant `realpath` calls for already-validated
-        non-symlink regular files whose inode has not changed."""
+        non-symlink regular files whose root, intermediate directory chain, and file `(dev, ino)`
+        have not changed (blocks both leaf and parent-directory symlink swaps)."""
         if path is None:
             return None, None
         raw = str(path)
@@ -574,14 +578,24 @@ class UsageMetricsCollector:
             return None, None
         roots_key = tuple(str(r) for r in allowed_roots if r is not None)
         cache_key = (raw, roots_key)
+        expanded_raw = os.path.normpath(os.path.expanduser(raw))
         with self._lock:
             cached = self._safe_path_cache.get(cache_key)
         if cached is not None:
-            cached_real, cached_ino = cached
+            cached_real, r_norm_str, r_lstat_is_dir, r_dev_ino, inter_checks, file_dev_ino = cached
             try:
-                lst = os.lstat(os.path.expanduser(raw))
-                if stat.S_ISREG(lst.st_mode) and lst.st_ino == cached_ino:
-                    return cached_real, lst
+                r_st = os.lstat(r_norm_str) if r_lstat_is_dir else os.stat(r_norm_str)
+                if stat.S_ISDIR(r_st.st_mode) and (r_st.st_dev, r_st.st_ino) == r_dev_ino:
+                    chain_ok = True
+                    for d_path, d_dev, d_ino in inter_checks:
+                        d_st = os.lstat(d_path)
+                        if not stat.S_ISDIR(d_st.st_mode) or (d_st.st_dev, d_st.st_ino) != (d_dev, d_ino):
+                            chain_ok = False
+                            break
+                    if chain_ok:
+                        lst = os.lstat(expanded_raw)
+                        if stat.S_ISREG(lst.st_mode) and (lst.st_dev, lst.st_ino) == file_dev_ino:
+                            return cached_real, lst
             except OSError:
                 pass
             with self._lock:
@@ -591,13 +605,57 @@ class UsageMetricsCollector:
         if safe_p is None:
             return None, None
         try:
-            lst = os.lstat(os.path.expanduser(raw))
-            if stat.S_ISREG(lst.st_mode):
-                with self._lock:
-                    self._safe_path_cache[cache_key] = (safe_p, lst.st_ino)
-                    self._trim_cache(self._safe_path_cache, self._max_cache * 2)
-                return safe_p, lst
-            return safe_p, safe_p.stat()
+            raw_parts = Path(os.path.expanduser(raw)).parts
+            lst = os.lstat(expanded_raw)
+            safe_st = safe_p.stat()
+            if (
+                ".." not in raw_parts
+                and stat.S_ISREG(lst.st_mode)
+                and (lst.st_dev, lst.st_ino) == (safe_st.st_dev, safe_st.st_ino)
+            ):
+                exp_path = Path(expanded_raw)
+                for r in allowed_roots:
+                    if r is None:
+                        continue
+                    r_norm = Path(os.path.normpath(os.path.expanduser(str(r))))
+                    try:
+                        rel = exp_path.relative_to(r_norm)
+                    except ValueError:
+                        continue
+                    if not rel.parts:
+                        continue
+                    try:
+                        r_lst = os.lstat(str(r_norm))
+                        r_lstat_is_dir = stat.S_ISDIR(r_lst.st_mode)
+                        r_st = r_lst if r_lstat_is_dir else os.stat(str(r_norm))
+                        if not stat.S_ISDIR(r_st.st_mode):
+                            continue
+                        inter: list[tuple[str, int, int]] = []
+                        cur = r_norm
+                        inter_ok = True
+                        for comp in rel.parts[:-1]:
+                            cur = cur / comp
+                            cst = os.lstat(str(cur))
+                            if not stat.S_ISDIR(cst.st_mode):
+                                inter_ok = False
+                                break
+                            inter.append((str(cur), cst.st_dev, cst.st_ino))
+                        if not inter_ok:
+                            continue
+                        with self._lock:
+                            self._safe_path_cache[cache_key] = (
+                                safe_p,
+                                str(r_norm),
+                                r_lstat_is_dir,
+                                (r_st.st_dev, r_st.st_ino),
+                                tuple(inter),
+                                (lst.st_dev, lst.st_ino),
+                            )
+                            self._trim_cache(self._safe_path_cache, self._max_cache * 2)
+                        return safe_p, lst
+                    except OSError:
+                        continue
+            return safe_p, safe_st
         except OSError:
             return None, None
 
@@ -1185,21 +1243,27 @@ class UsageMetricsCollector:
                 return []
         except OSError:
             return []
-        skey = str(sub_dir)
-        mtime_ns = sub_st.st_mtime_ns
+        roots_key = tuple(str(r) for r in sub_roots if r is not None)
+        skey = (str(sub_dir), roots_key)
+        sub_sig = (sub_st.st_dev, sub_st.st_ino, sub_st.st_mtime_ns)
+        is_racy = abs(time.time_ns() - sub_st.st_mtime_ns) < 50_000_000
         with self._lock:
             cached = self._claude_subagents_cache.get(skey)
-        if cached and cached[0] == mtime_ns:
-            return cached[1]
+        if not is_racy and cached and cached[0] == sub_sig:
+            return list(cached[1])
         found: list[Path] = []
         with contextlib.suppress(OSError):
             for sf in sorted(sub_dir.glob("*.jsonl")):
                 safe_sf = _safe_file_in_roots(sf, sub_roots)
                 if safe_sf is not None:
                     found.append(safe_sf)
+        post_racy = abs(time.time_ns() - sub_st.st_mtime_ns) < 50_000_000
         with self._lock:
-            self._claude_subagents_cache[skey] = (mtime_ns, found)
-            self._trim_cache(self._claude_subagents_cache)
+            if post_racy:
+                self._claude_subagents_cache.pop(skey, None)
+            else:
+                self._claude_subagents_cache[skey] = (sub_sig, list(found))
+                self._trim_cache(self._claude_subagents_cache)
         return found
 
     # ----- Session-level collection -----
@@ -1279,9 +1343,13 @@ class UsageMetricsCollector:
             eff_sid = sid if _is_safe_session_id(sid) else (main.stem if _is_safe_session_id(main.stem) else "")
             if eff_sid:
                 sub_dir = main.parent / eff_sid / "subagents"
-                sub_files = self._list_claude_subagents(sub_dir, [main.parent, *allowed_claude])
-                for safe_sf in sub_files:
-                    srec = self._read_claude_jsonl(safe_sf)
+                sub_roots = [main.parent, *allowed_claude]
+                sub_files = self._list_claude_subagents(sub_dir, sub_roots)
+                for sf in sub_files:
+                    safe_sf, sf_st = self._resolve_safe_file_cached(sf, sub_roots)
+                    if safe_sf is None:
+                        continue
+                    srec = self._read_claude_jsonl(safe_sf, st=sf_st)
                     if not srec:
                         continue
                     for k, v in srec["buckets"].items():
@@ -1444,6 +1512,8 @@ class UsageMetricsCollector:
             real_hist = Path(os.path.realpath(str(hist_root)))
         except OSError:
             return []
+        if any(part.lower() in _BLOCKED_SECRET_DIR_NAMES for part in real_hist.parts):
+            return []
         cutoff = since_date if since_date is not None else (dt.datetime.now().astimezone().date() - dt.timedelta(days=1))
         found: list[tuple[str, str]] = []
         active_keys: set[str] = set()
@@ -1482,7 +1552,7 @@ class UsageMetricsCollector:
                                     except OSError:
                                         continue
                                     safe_f = real_hist / day_entry.name / f.name
-                                sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+                                sig = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
                                 fkey = str(safe_f)
                                 active_keys.add(fkey)
                                 with self._lock:

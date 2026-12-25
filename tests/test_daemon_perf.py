@@ -275,6 +275,84 @@ class UsageMetricsPerfTest(unittest.TestCase):
         )
         self.assertIsNone(m3["cache_hit_rate"])
 
+    def test_cached_safe_path_blocks_parent_directory_symlink_escape(self) -> None:
+        iso_now = dt.datetime.now().astimezone().isoformat()
+        tp = self._write_claude_usage("parent-swap-sid", iso_now, 10_000, 90_000, 1_000)
+        collector = UsageMetricsCollector()
+
+        # Populate safe-path cache
+        m1 = collector.collect_session_metrics(
+            engine="claude",
+            session_id="parent-swap-sid",
+            transcript_path=tp,
+            agy_dir=self.agy_dir,
+            claude_dirs=[self.claude_dir],
+            codex_dirs=[self.codex_dir],
+        )
+        self.assertEqual(m1["cache_hit_rate"], 90.0)
+
+        # Move parent dir outside allowed root (preserving file inode!) and replace with symlink
+        proj_demo = tp.parent
+        escaped_demo = self.root / "escaped-demo"
+        proj_demo.rename(escaped_demo)
+        proj_demo.symlink_to(escaped_demo)
+
+        # Must reject immediately even though leaf file kept the exact same inode
+        m2 = collector.collect_session_metrics(
+            engine="claude",
+            session_id="parent-swap-sid",
+            transcript_path=tp,
+            agy_dir=self.agy_dir,
+            claude_dirs=[self.claude_dir],
+            codex_dirs=[self.codex_dir],
+        )
+        self.assertIsNone(m2["cache_hit_rate"])
+
+    def test_archived_history_cross_year_and_leap_year_boundaries(self) -> None:
+        hist = self.home / "history"
+        # Cross-year boundary: 2026-12-31 -> 2027-01-01
+        for rel, sid in (
+            ("2026-11/2026-11-30-nov.md", "nov-30"),
+            ("2026-12/2026-12-30-dec30.md", "dec-30"),
+            ("2026-12/2026-12-31-dec31.md", "dec-31"),
+            ("2027-01/2027-01-01-jan01.md", "jan-01"),
+            ("2027-01/undated-notes.md", "undated-jan"),
+            # Leap-year boundary: 2024-02-29 -> 2024-03-01
+            ("2024-02/2024-02-28-feb28.md", "feb-28"),
+            ("2024-02/2024-02-29-feb29.md", "feb-29"),
+            ("2024-03/2024-03-01-mar01.md", "mar-01"),
+        ):
+            p = hist / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(
+                f'---\nsession: "{sid}"\nworker: "w-{sid}"\nagent: "claude"\n---\n',
+                encoding="utf-8",
+            )
+
+        collector = UsageMetricsCollector()
+
+        # On 2027-01-01, cutoff is 2026-12-31 -> keeps dec-31, jan-01, undated-jan (and prunes dec-30, nov-30, 2024)
+        ny_sids = {
+            sid
+            for sid, _ in collector._archived_history_sessions(
+                self.home,
+                since_date=dt.date(2027, 1, 1) - dt.timedelta(days=1),
+            )
+        }
+        self.assertEqual(ny_sids, {"dec-31", "jan-01", "undated-jan"})
+
+        # On leap-year 2024-03-01, cutoff is 2024-02-29 -> keeps feb-29, mar-01 (plus later dates), prunes feb-28
+        leap_sids = {
+            sid
+            for sid, _ in collector._archived_history_sessions(
+                self.home,
+                since_date=dt.date(2024, 3, 1) - dt.timedelta(days=1),
+            )
+        }
+        self.assertIn("feb-29", leap_sids)
+        self.assertIn("mar-01", leap_sids)
+        self.assertNotIn("feb-28", leap_sids)
+
 
 class UmbLegacySyncIncrementalTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -314,13 +392,14 @@ class UmbLegacySyncIncrementalTest(unittest.TestCase):
             encoding="utf-8",
         )
 
-        # Initial import
+        # Initial import (immediately after write -> within 50ms racy window)
         self.assertEqual(self.store.sync_from_legacy_events(self.home, target="secretary"), 21)
 
-        # Wait past 50ms racy-mtime guard
+        # Wait past 50ms racy-mtime guard, then run one settling call so dir_sig locks in
         time.sleep(0.06)
+        self.assertEqual(self.store.sync_from_legacy_events(self.home, target="secretary"), 0)
 
-        # Unchanged directory & unchanged pending file -> O(1) 0 SQLite connections, 0 scandir
+        # Steady state: unchanged directory & unchanged pending file -> O(1) 0 SQLite connections, 0 scandir
         with (
             mock.patch.object(self.store, "_connect", wraps=self.store._connect) as spy_conn,
             mock.patch("core.umb_store.os.scandir", wraps=os.scandir) as spy_scandir,
@@ -347,6 +426,10 @@ class UmbLegacySyncIncrementalTest(unittest.TestCase):
         ev21 = next(e for e in evs if e["legacy_file_id"] == 21)
         self.assertEqual(ev21["status"], "acked")
         self.assertEqual(ev21["acked_at"], "2026-12-25T10:03:00+08:00")
+
+        # Wait past 50ms racy window & settle file 21 into acked_sigs -> now 0 pending files remain
+        time.sleep(0.06)
+        self.assertEqual(self.store.sync_from_legacy_events(self.home, target="secretary"), 0)
 
         # Now zero pending files remain -> O(1) 0 SQLite & 0 scandir
         with (
@@ -375,6 +458,74 @@ class UmbLegacySyncIncrementalTest(unittest.TestCase):
             self.assertEqual(self.store.sync_from_legacy_events(self.home, target="secretary"), 1)
             self.assertEqual(spy_one.call_count, 1)
         self.assertEqual(len(self.store.list_events(target="secretary", limit=50)), 22)
+
+    def test_umb_racy_same_tick_new_file_and_partial_json_not_lost(self) -> None:
+        ev_dir = self.home / "events"
+        ev_dir.mkdir(parents=True, exist_ok=True)
+        p1 = ev_dir / "000001.json"
+        p1.write_text(
+            json.dumps({"id": 1, "kind": "report", "status": "acked", "text": "first"}),
+            encoding="utf-8",
+        )
+        # Scan immediately inside 50ms racy window
+        self.assertEqual(self.store.sync_from_legacy_events(self.home, target="secretary"), 1)
+        orig_dir_st = os.stat(ev_dir)
+
+        # Simulate a second file created within the exact same filesystem mtime tick
+        p2 = ev_dir / "000002.json"
+        p2.write_text(
+            json.dumps({"id": 2, "kind": "report", "status": "new", "text": "same-tick second"}),
+            encoding="utf-8",
+        )
+        os.utime(ev_dir, ns=(orig_dir_st.st_atime_ns, orig_dir_st.st_mtime_ns))
+
+        # Even after 50ms passes, the unsettled racy scan must NOT have poisoned dir_sig!
+        time.sleep(0.06)
+        self.assertEqual(self.store.sync_from_legacy_events(self.home, target="secretary"), 1)
+        ids = {e["legacy_file_id"] for e in self.store.list_events(target="secretary", limit=20)}
+        self.assertEqual(ids, {1, 2})
+
+        # Partial non-atomic write (invalid JSON) that finishes in-place later must still be imported
+        p3 = ev_dir / "000003.json"
+        p3.write_text('{"id": 3, "text": "half', encoding="utf-8")
+        self.assertEqual(self.store.sync_from_legacy_events(self.home, target="secretary"), 0)
+        time.sleep(0.06)
+        # Finish writing in-place (directory mtime unchanged!)
+        p3.write_text(
+            json.dumps({"id": 3, "kind": "report", "status": "new", "text": "completed third"}),
+            encoding="utf-8",
+        )
+        self.assertEqual(self.store.sync_from_legacy_events(self.home, target="secretary"), 1)
+        ids = {e["legacy_file_id"] for e in self.store.list_events(target="secretary", limit=20)}
+        self.assertEqual(ids, {1, 2, 3})
+
+    def test_queue_store_racy_mtime_same_size_overwrite_not_stale(self) -> None:
+        qs = QueueStore(self.home)
+        qpath = self.home / "queue.md"
+        npath = self.home / "notices.md"
+        qpath.write_text("## 待答\n\n- #1 [w-1] alpha\n", encoding="utf-8")
+        npath.write_text("## 待办\n\n- #2 [w-1] alpha\n", encoding="utf-8")
+
+        # Read immediately inside 50ms racy window
+        q1 = qs.load_queue()
+        n1 = qs.load_notices()
+        self.assertIn("alpha", q1["doing"][0]["text"])
+        self.assertIn("alpha", n1["open"][0]["text"])
+
+        # Simulate same-tick, same-byte-length in-place overwrite (identical ino, mtime_ns, size!)
+        q_st = qpath.stat()
+        n_st = npath.stat()
+        qpath.write_text("## 待答\n\n- #1 [w-1] bravo\n", encoding="utf-8")
+        npath.write_text("## 待办\n\n- #2 [w-1] bravo\n", encoding="utf-8")
+        os.utime(qpath, ns=(q_st.st_atime_ns, q_st.st_mtime_ns))
+        os.utime(npath, ns=(n_st.st_atime_ns, n_st.st_mtime_ns))
+
+        # Wait past 50ms -> cache must NOT serve stale "alpha"
+        time.sleep(0.06)
+        q2 = qs.load_queue()
+        n2 = qs.load_notices()
+        self.assertIn("bravo", q2["doing"][0]["text"])
+        self.assertIn("bravo", n2["open"][0]["text"])
 
 
 class DaemonStateSlimAndPollingPerfTest(unittest.TestCase):
@@ -630,6 +781,64 @@ class DaemonStateSlimAndPollingPerfTest(unittest.TestCase):
         self.assertIn("secretary", self.daemon._last_tui_states)
         for i in range(5):
             self.assertIn(f"w-{i}", self.daemon._last_tui_states)
+
+    def test_poll_once_urgent_queue_notices_reminders_and_tmux_cc_bridge_preserved(self) -> None:
+        emitted: list[str] = []
+        orig_bc = self.daemon.broadcast_event
+
+        def _cap_bc(ev_type: str, payload: dict, *, session=None):
+            emitted.append(ev_type)
+            return orig_bc(ev_type, payload, session=session)
+
+        fake_bridge = mock.MagicMock()
+        fake_bridge.is_alive.return_value = True
+        fake_bridge.capture_pane.return_value = "────────\n> \n────────\n"
+
+        mono = [200.0]
+        self.daemon._event_clients.append(mock.MagicMock())
+        sigs = {
+            k: self.daemon._file_sig(self.home / fn)
+            for k, fn in (("registry", "registry.json"), ("queue", "queue.md"), ("notices", "notices.md"), ("reminders", "reminders.json"))
+        }
+        try:
+            with (
+                mock.patch.object(self.daemon, "tmux_bridge", fake_bridge),
+                mock.patch.object(self.daemon, "_bridge_matches_meta", return_value=True),
+                mock.patch.object(self.daemon, "_resolve_tmux_target", return_value=("%9", "@9")),
+                mock.patch.object(self.daemon, "broadcast_event", side_effect=_cap_bc),
+                mock.patch("core.daemon._tmux_cli_run") as spy_cli,
+                mock.patch("core.daemon.time.monotonic", side_effect=lambda: mono[0]),
+            ):
+                # Trigger an initial low-priority state.updated to start the 2s throttle window
+                self.assertTrue(self.daemon._broadcast_state_updated(urgent=False))
+                emitted.clear()
+
+                # Queue change 0.1s later MUST bypass 2s throttle (0ms) and use tmux -CC bridge
+                mono[0] = 200.1
+                (self.home / "queue.md").write_text("## 待答\n\n- #1 [w-1] q1\n", encoding="utf-8")
+                self.daemon._poll_once(sigs)
+                self.assertIn("queue.updated", emitted)
+                self.assertEqual(emitted.count("state.updated"), 1)
+                self.assertEqual(spy_cli.call_count, 0)
+                self.assertGreaterEqual(fake_bridge.capture_pane.call_count, 1)
+
+                # Notices change 0.1s later MUST also bypass 2s throttle immediately
+                emitted.clear()
+                mono[0] = 200.2
+                (self.home / "notices.md").write_text("## 待办\n\n- #2 [w-1] n1\n", encoding="utf-8")
+                self.daemon._poll_once(sigs)
+                self.assertIn("queue.updated", emitted)
+                self.assertEqual(emitted.count("state.updated"), 1)
+
+                # Reminders change 0.1s later MUST also bypass 2s throttle immediately
+                emitted.clear()
+                mono[0] = 200.3
+                (self.home / "reminders.json").write_text(json.dumps([{"id": "r1", "text": "ping"}]), encoding="utf-8")
+                self.daemon._poll_once(sigs)
+                self.assertEqual(emitted.count("state.updated"), 1)
+                self.assertEqual(spy_cli.call_count, 0)
+        finally:
+            self.daemon._event_clients.clear()
 
 
 if __name__ == "__main__":

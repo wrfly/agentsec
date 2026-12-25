@@ -2561,7 +2561,7 @@ class AgentSecDaemon:
         self._enable_event_poller = bool(enable_event_poller)
         self._poll_interval = max(0.05, float(poll_interval))
         self._state_broadcast_throttle_sec = max(0.0, float(state_broadcast_throttle_sec))
-        self._last_state_broadcast_monotonic: float = 0.0
+        self._last_state_broadcast_monotonic: float = float("-inf")
         self._state_broadcast_pending: bool = False
         self._last_registry_status_sig: Optional[str] = None
         self._poll_tmux_panes_local = threading.local()
@@ -3691,10 +3691,21 @@ class AgentSecDaemon:
                 )
                 role_ok = name.startswith("%") or pane_role not in _AUXILIARY_PANE_ROLES
                 if sess_ok and role_ok:
+                    eff_sess = sess_name or tmux_sess
+                    eff_sec_lines = (
+                        sec_lines
+                        if eff_sess == tmux_sess
+                        else [
+                            _fmt_line(sp)
+                            for sp in panes
+                            if sp["session_name"] == eff_sess
+                            and (sp["window_name"] == "secretary" or sp["role"].lower() == "secretary")
+                        ]
+                    )
                     if sock is not None or self._default_tmux_matches_home(
-                        sess_name or tmux_sess,
+                        eff_sess,
                         [_fmt_line(p)],
-                        secretary_pane_lines=sec_lines,
+                        secretary_pane_lines=eff_sec_lines,
                     ):
                         return direct_pane, p["window_id"] or win_id, sock
                 break

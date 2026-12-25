@@ -561,62 +561,68 @@ class UmbSqliteStore:
         except OSError:
             return 0
 
-        dir_sig = (dir_st.st_ino, dir_st.st_mtime_ns, dir_st.st_ctime_ns, dir_st.st_size)
+        dir_sig = (dir_st.st_dev, dir_st.st_ino, dir_st.st_mtime_ns, dir_st.st_ctime_ns, dir_st.st_size)
         try:
             real_ev_dir = os.path.realpath(str(ev_dir))
         except OSError:
             real_ev_dir = str(ev_dir)
         dir_key = (real_ev_dir, target)
-        # Racy-timestamp guard (50ms) so rapid back-to-back writes within a coarse filesystem mtime tick are never missed.
-        is_racy = abs(time.time_ns() - dir_st.st_mtime_ns) < 50_000_000
+        # Racy-timestamp guard (50ms) so rapid back-to-back writes within a coarse filesystem mtime tick
+        # are never missed AND never poison the cached dir/file signatures after the 50ms window settles.
+        racy_ns = 50_000_000
+        is_racy = abs(time.time_ns() - dir_st.st_mtime_ns) < racy_ns
 
         imported = 0
         updated = 0
         with self._lock:
             state = self._legacy_sync_state.get(dir_key)
 
-            # Fast O(1) path: directory signature unchanged and outside coarse-mtime race window.
-            # Only stat tracked non-acked files (usually 0-5) to detect in-place `write_text` status transitions.
-            if state is not None and state["dir_sig"] == dir_sig and not is_racy:
-                pending_files: dict[int, tuple[Path, tuple[int, int, int]]] = state["pending_files"]
+            # Fast O(1) path: directory signature settled & unchanged, and outside coarse-mtime race window.
+            # Only stat tracked non-acked / unsettled files (usually 0-5) to detect in-place status transitions.
+            if state is not None and state["dir_sig"] is not None and state["dir_sig"] == dir_sig and not is_racy:
+                pending_files: dict[int, tuple[Path, Optional[tuple[int, int, int, int]]]] = state["pending_files"]
                 if not pending_files:
                     return 0
-                dirty_pending: list[tuple[int, Path, tuple[int, int, int]]] = []
+                dirty_pending: list[tuple[int, Path, tuple[int, int, int, int], int]] = []
                 gone_ids: list[int] = []
+                now_ns = time.time_ns()
                 for lid, (fpath, prev_fsig) in pending_files.items():
                     try:
                         fst = fpath.stat()
-                        fsig = (fst.st_ino, fst.st_mtime_ns, fst.st_size)
+                        fsig = (fst.st_dev, fst.st_ino, fst.st_mtime_ns, fst.st_size)
                     except OSError:
                         gone_ids.append(lid)
                         continue
-                    if fsig != prev_fsig:
-                        dirty_pending.append((lid, fpath, fsig))
+                    file_racy = abs(now_ns - fst.st_mtime_ns) < racy_ns
+                    if prev_fsig is None or fsig != prev_fsig or file_racy:
+                        dirty_pending.append((lid, fpath, fsig, fst.st_mtime_ns))
                 for lid in gone_ids:
                     pending_files.pop(lid, None)
                 if not dirty_pending:
                     return 0
                 conn = self._connect()
                 try:
-                    for lid, fpath, fsig in sorted(dirty_pending, key=lambda x: x[0]):
+                    for lid, fpath, fsig, fmtime_ns in sorted(dirty_pending, key=lambda x: x[0]):
                         imp, upd, synced_st = self._sync_one_legacy_file(conn, fpath, lid, target)
                         if imp:
                             imported += 1
                         if upd:
                             updated += 1
-                        if synced_st == "acked":
+                        settled_fsig = None if abs(time.time_ns() - fmtime_ns) < racy_ns else fsig
+                        if synced_st == "acked" and settled_fsig is not None:
                             pending_files.pop(lid, None)
-                            state["acked_sigs"][lid] = fsig
-                        elif synced_st is not None:
-                            pending_files[lid] = (fpath, fsig)
+                            state["acked_sigs"][lid] = settled_fsig
+                        else:
+                            state["acked_sigs"].pop(lid, None)
+                            pending_files[lid] = (fpath, settled_fsig)
                     if imported or updated:
                         conn.commit()
                 finally:
                     conn.close()
                 return imported
 
-            # Incremental directory scan (cold start, dir_sig changed, or within 50ms racy window)
-            scanned: list[tuple[int, Path, tuple[int, int, int]]] = []
+            # Incremental directory scan (cold start, dir_sig changed/unsettled, or within 50ms racy window)
+            scanned: list[tuple[int, Path, tuple[int, int, int, int], int]] = []
             with contextlib.suppress(OSError):
                 with os.scandir(ev_dir) as it:
                     for entry in it:
@@ -632,11 +638,15 @@ class UmbSqliteStore:
                             continue
                         if not stat.S_ISREG(fst.st_mode):
                             continue
-                        scanned.append((int(stem), Path(entry.path), (fst.st_ino, fst.st_mtime_ns, fst.st_size)))
+                        scanned.append(
+                            (int(stem), Path(entry.path), (fst.st_dev, fst.st_ino, fst.st_mtime_ns, fst.st_size), fst.st_mtime_ns)
+                        )
+
+            settled_dir_sig = None if abs(time.time_ns() - dir_st.st_mtime_ns) < racy_ns else dir_sig
 
             if not scanned:
                 self._legacy_sync_state[dir_key] = {
-                    "dir_sig": dir_sig,
+                    "dir_sig": settled_dir_sig,
                     "max_seen_id": 0,
                     "acked_sigs": {},
                     "pending_files": {},
@@ -647,45 +657,48 @@ class UmbSqliteStore:
             max_disk_id = scanned[-1][0]
 
             if state is not None:
-                acked_sigs: dict[int, tuple[int, int, int]] = state["acked_sigs"]
+                acked_sigs: dict[int, tuple[int, int, int, int]] = state["acked_sigs"]
                 pending_files = state["pending_files"]
                 max_seen_id = int(state["max_seen_id"])
-                to_process: list[tuple[int, Path, tuple[int, int, int]]] = []
+                to_process: list[tuple[int, Path, tuple[int, int, int, int], int]] = []
                 present_ids: set[int] = set()
-                for lid, fpath, fsig in scanned:
+                now_ns = time.time_ns()
+                for lid, fpath, fsig, fmtime_ns in scanned:
                     present_ids.add(lid)
-                    if lid <= max_seen_id:
+                    file_racy = abs(now_ns - fmtime_ns) < racy_ns
+                    if lid <= max_seen_id and not file_racy:
                         if acked_sigs.get(lid) == fsig:
                             continue
                         prev_pend = pending_files.get(lid)
-                        if prev_pend is not None and prev_pend[1] == fsig:
+                        if prev_pend is not None and prev_pend[1] is not None and prev_pend[1] == fsig:
                             continue
-                    to_process.append((lid, fpath, fsig))
+                    to_process.append((lid, fpath, fsig, fmtime_ns))
                 for old_lid in [k for k in pending_files if k not in present_ids]:
                     pending_files.pop(old_lid, None)
                 if not to_process:
-                    state["dir_sig"] = dir_sig
+                    state["dir_sig"] = settled_dir_sig
                     state["max_seen_id"] = max(max_seen_id, max_disk_id)
                     return 0
                 conn = self._connect()
                 try:
-                    for lid, fpath, fsig in to_process:
+                    for lid, fpath, fsig, fmtime_ns in to_process:
                         imp, upd, synced_st = self._sync_one_legacy_file(conn, fpath, lid, target)
                         if imp:
                             imported += 1
                         if upd:
                             updated += 1
-                        if synced_st == "acked":
+                        settled_fsig = None if abs(time.time_ns() - fmtime_ns) < racy_ns else fsig
+                        if synced_st == "acked" and settled_fsig is not None:
                             pending_files.pop(lid, None)
-                            acked_sigs[lid] = fsig
-                        elif synced_st is not None:
+                            acked_sigs[lid] = settled_fsig
+                        else:
                             acked_sigs.pop(lid, None)
-                            pending_files[lid] = (fpath, fsig)
+                            pending_files[lid] = (fpath, settled_fsig)
                     if imported or updated:
                         conn.commit()
                 finally:
                     conn.close()
-                state["dir_sig"] = dir_sig
+                state["dir_sig"] = None if abs(time.time_ns() - dir_st.st_mtime_ns) < racy_ns else dir_sig
                 state["max_seen_id"] = max(max_seen_id, max_disk_id)
                 return imported
 
@@ -705,10 +718,17 @@ class UmbSqliteStore:
                     existing_by_key[(str(r["target"]), rlid)] = r
                     existing_by_lid.setdefault(rlid, []).append(r)
 
-                for lid, fpath, fsig in scanned:
+                for lid, fpath, fsig, fmtime_ns in scanned:
+                    target_row = existing_by_key.get((target, lid))
                     lid_rows = existing_by_lid.get(lid)
-                    if lid_rows and all(r["status"] == "acked" for r in lid_rows):
-                        acked_sigs[lid] = fsig
+                    settled_fsig = None if abs(time.time_ns() - fmtime_ns) < racy_ns else fsig
+                    if (
+                        target_row is not None
+                        and lid_rows
+                        and all(r["status"] == "acked" for r in lid_rows)
+                        and settled_fsig is not None
+                    ):
+                        acked_sigs[lid] = settled_fsig
                         continue
                     imp, upd, synced_st = self._sync_one_legacy_file(
                         conn, fpath, lid, target, existing_cache=existing_by_key
@@ -717,17 +737,18 @@ class UmbSqliteStore:
                         imported += 1
                     if upd:
                         updated += 1
-                    if synced_st == "acked":
-                        acked_sigs[lid] = fsig
-                    elif synced_st is not None:
-                        pending_files[lid] = (fpath, fsig)
+                    settled_fsig = None if abs(time.time_ns() - fmtime_ns) < racy_ns else fsig
+                    if synced_st == "acked" and settled_fsig is not None:
+                        acked_sigs[lid] = settled_fsig
+                    else:
+                        pending_files[lid] = (fpath, settled_fsig)
                 if imported or updated:
                     conn.commit()
             finally:
                 conn.close()
 
             self._legacy_sync_state[dir_key] = {
-                "dir_sig": dir_sig,
+                "dir_sig": None if abs(time.time_ns() - dir_st.st_mtime_ns) < racy_ns else dir_sig,
                 "max_seen_id": max_disk_id,
                 "acked_sigs": acked_sigs,
                 "pending_files": pending_files,
