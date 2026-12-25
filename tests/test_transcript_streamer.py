@@ -2156,6 +2156,35 @@ class TestMultiEngineStepsAndSubtasks(unittest.TestCase):
         self.assertEqual(res2["live_subtasks"][0]["title"], "Build desktop bundle")
         self.assertEqual(res2["live_subtasks"][0]["status"], "running")
 
+    def test_multiline_reports_and_blocks_preserve_newlines_through_normalization(self):
+        from core.daemon import _normalize_turn
+
+        rep = self.root / "state" / "reports" / "worker-nl.log"
+        rep.parent.mkdir(parents=True, exist_ok=True)
+        body = (
+            "TYPE: PROGRESS\n"
+            "DID: 已阅读任务书并挂起监听。\n"
+            "NEXT: 1) fetch origin; 2) 调研全仓; 3) 跑全量测试。\n"
+        )
+        rep.write_text(
+            f"=== 2026-12-26T02:20:58+08:00 worker→secretary\n{body}",
+            encoding="utf-8",
+        )
+        res = self.streamer.read_turns("agentsec", "worker-nl")
+        self.assertEqual(len(res["turns"]), 1)
+        norm = _normalize_turn(res["turns"][0])
+        blk = norm["blocks"][0]
+        self.assertEqual(blk["type"], "report")
+        self.assertEqual(blk["report_type"], "PROGRESS")
+        self.assertEqual(blk["raw_markdown"], body.rstrip("\n"))
+        self.assertIn("TYPE: PROGRESS\nDID: ", blk["raw_markdown"])
+        self.assertIn("\nNEXT: 1) fetch origin", blk["raw_markdown"])
+
+        # split_markdown_blocks also preserves single newlines within a paragraph
+        blocks, _ = split_markdown_blocks("第一行\n第二行\n第三行")
+        self.assertEqual(len(blocks), 1)
+        self.assertEqual(blocks[0]["raw_markdown"], "第一行\n第二行\n第三行")
+
 
 if __name__ == "__main__":
     unittest.main()

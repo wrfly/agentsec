@@ -247,7 +247,7 @@
   "stream.lightboxCloseAria": "Close image preview",
   "stream.lightboxClose": "Close (Esc)",
   "stream.askImmediatelyPrompt": "Regarding \"{quote}\", please elaborate:",
-  "stream.thinkingBubble": "Thinking...",
+  "stream.thinkingBubble": "Thinking",
   "stream.outgoingSending": "Sending…",
   "stream.outgoingQueued": "Queued, waiting for agent…",
   "stream.batchReviewFrom": "From {session}",

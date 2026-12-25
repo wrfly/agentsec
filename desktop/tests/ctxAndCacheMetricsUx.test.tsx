@@ -218,7 +218,7 @@ describe('Desktop Context & Cache Hit Rate UI', () => {
     expect(topCtx.getAttribute('title')).toContain('284K / 1M (28.4%)');
 
     const topCache = screen.getByTestId('topbar-cache-badge');
-    expect(topCache).toHaveTextContent('命中 92%');
+    expect(topCache).toHaveTextContent('命中率 92%');
     expect(topCache).toHaveAttribute('data-severity', 'good');
     expect(topCache.getAttribute('title')).toContain('91.5%');
     expect(topCache.getAttribute('title')).toContain('1.05M');
@@ -234,7 +234,7 @@ describe('Desktop Context & Cache Hit Rate UI', () => {
     expect(spendEl).toHaveTextContent('6.42/20');
     expect(spendEl.getAttribute('title')).toContain('$6.42 / $20');
     expect(spendEl.getAttribute('title')).toContain('2.6M tok');
-    expect(spendEl.getAttribute('title')).toContain('今日缓存命中 89.4%');
+    expect(spendEl.getAttribute('title')).toContain('今日缓存命中率 89.4%');
     expect(spendEl.getAttribute('title')).toContain('2.25M');
 
     // 5h & 7d quotas display remaining % (100 - used) with mini battery progress bars
@@ -255,7 +255,7 @@ describe('Desktop Context & Cache Hit Rate UI', () => {
     expect(q7d.getAttribute('title')).toBe('7d 额度剩余 98.6%（已用 1.4%，重置倒计时 6d 12h）');
 
     const inspectorTodayCache = screen.getByTestId('inspector-today-cache');
-    expect(inspectorTodayCache).toHaveTextContent('今日缓存命中');
+    expect(inspectorTodayCache).toHaveTextContent('今日缓存命中率');
     expect(inspectorTodayCache).toHaveTextContent('89%');
     expect(inspectorTodayCache).toHaveTextContent('2.6M tok');
 

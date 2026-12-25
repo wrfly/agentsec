@@ -328,9 +328,18 @@ describe('Dynamic Thinking Chat Bubble', () => {
       expect(bubble).toBeInTheDocument();
       expect(bubble).toHaveAttribute('role', 'status');
       expect(bubble).toHaveClass('turn-row', 'assistant', 'thinking-bubble-row');
-      expect(bubble.querySelector('.turn-card.assistant.thinking-bubble-card')).not.toBeNull();
+      const card = bubble.querySelector('.turn-card.assistant.thinking-bubble-card');
+      expect(card).not.toBeNull();
+      const labelEl = card!.querySelector('.thinking-bubble-label');
+      const dotsEl = card!.querySelector('.thinking-dots');
+      expect(labelEl).not.toBeNull();
+      expect(dotsEl).not.toBeNull();
+      expect(
+        labelEl!.compareDocumentPosition(dotsEl!) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
       expect(bubble.querySelectorAll('.thinking-dot')).toHaveLength(3);
-      expect(bubble).toHaveTextContent('正在思考...');
+      expect(bubble).toHaveTextContent('正在思考');
+      expect(bubble.textContent).not.toContain('...');
 
       // Verify bubble is positioned at the very bottom after all turn rows
       const pane = screen.getByTestId('stream-scroll-pane');
@@ -606,10 +615,10 @@ describe('Dynamic Thinking Chat Bubble', () => {
 
     it('renders localized thinking copy across all 4 built-in languages (zh-CN, en, fr, ru)', () => {
       const expectedByLocale: Record<BuiltinLocaleId, string> = {
-        'zh-CN': '正在思考...',
-        en: 'Thinking...',
-        fr: 'Réflexion en cours...',
-        ru: 'Думаю...',
+        'zh-CN': '正在思考',
+        en: 'Thinking',
+        fr: 'Réflexion en cours',
+        ru: 'Думаю',
       };
 
       const { serverId, turns } = seedSessionStore({
@@ -625,7 +634,9 @@ describe('Dynamic Thinking Chat Bubble', () => {
         act(() => {
           useI18nStore.getState().setLocale(locale);
         });
-        expect(screen.getByTestId('thinking-bubble')).toHaveTextContent(expectedText);
+        const bubble = screen.getByTestId('thinking-bubble');
+        expect(bubble.textContent).toBe(expectedText);
+        expect(bubble.textContent).not.toContain('...');
       }
     });
 

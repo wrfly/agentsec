@@ -1218,13 +1218,13 @@ const ThinkingBubble: React.FC<{
       aria-atomic="true"
     >
       <div className="turn-card assistant thinking-bubble-card">
+        <span className="thinking-bubble-label">
+          {t('stream.thinkingBubble')}
+        </span>
         <span className="thinking-dots" aria-hidden="true">
           <span className="thinking-dot" />
           <span className="thinking-dot" />
           <span className="thinking-dot" />
-        </span>
-        <span className="thinking-bubble-label">
-          {t('stream.thinkingBubble')}
         </span>
       </div>
     </div>
