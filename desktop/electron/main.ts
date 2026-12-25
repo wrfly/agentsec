@@ -148,10 +148,26 @@ function createWindow(): BrowserWindow {
     win.webContents.send('window:maximized-changed', win.isMaximized());
   };
 
+  const emitActivityState = () => {
+    if (win.isDestroyed()) return;
+    win.webContents.send('window:activity-changed', {
+      focused: win.isFocused(),
+      minimized: win.isMinimized(),
+      visible: win.isVisible(),
+    });
+  };
+
   win.on('maximize', emitMaximizedState);
   win.on('unmaximize', emitMaximizedState);
   win.on('enter-full-screen', emitMaximizedState);
   win.on('leave-full-screen', emitMaximizedState);
+
+  win.on('focus', emitActivityState);
+  win.on('blur', emitActivityState);
+  win.on('minimize', emitActivityState);
+  win.on('restore', emitActivityState);
+  win.on('hide', emitActivityState);
+  win.on('show', emitActivityState);
 
   win.on('closed', () => {
     if (mainWindow === win) {

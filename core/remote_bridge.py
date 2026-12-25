@@ -240,7 +240,10 @@ def _run_watch_interruptible(
             # Detect client disconnect (EOF on socket); consume any unexpected trailing bytes
             # so a noisy client cannot trigger a 100% CPU MSG_PEEK spin loop.
             try:
-                rlist, _, _ = select.select([conn], [], [], 0.25)
+                wait_s = 1.0
+                if deadline is not None:
+                    wait_s = max(0.05, min(wait_s, deadline - time.monotonic()))
+                rlist, _, _ = select.select([conn], [], [], wait_s)
                 if rlist:
                     chunk = conn.recv(64)
                     if chunk == b"":
@@ -393,11 +396,15 @@ class RemoteBridgeServer:
         with contextlib.suppress(OSError):
             os.chmod(self.socket_path, 0o600)
         if background:
-            self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+            self._thread = threading.Thread(
+                target=self._server.serve_forever,
+                kwargs={"poll_interval": 1.0},
+                daemon=True,
+            )
             self._thread.start()
         else:
             try:
-                self._server.serve_forever()
+                self._server.serve_forever(poll_interval=1.0)
             finally:
                 self.stop()
 

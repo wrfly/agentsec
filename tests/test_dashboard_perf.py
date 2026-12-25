@@ -338,6 +338,92 @@ class DashboardPerf(unittest.TestCase):
         p3 = self.cs.agy_live_plan(sid)
         self.assertEqual(len(p3["steps"]), 2)
 
+    def test_dash_status_sig_and_status_blocks_reuse_alive_windows(self):
+        (self.state / "registry.json").write_text(json.dumps({"workers": {}}))
+        s1 = self.cs._dash_status_sig({"@1", "@2"})
+        s2 = self.cs._dash_status_sig({"@2", "@1"})
+        self.assertEqual(s1, s2)
+
+        # Window set change invalidates signature immediately
+        s3 = self.cs._dash_status_sig({"@1"})
+        self.assertNotEqual(s1, s3)
+
+        # Registry file change invalidates signature immediately
+        (self.state / "registry.json").write_text(json.dumps({"workers": {"w1": {"status": "PROGRESS"}}}))
+        s4 = self.cs._dash_status_sig({"@1"})
+        self.assertNotEqual(s3, s4)
+
+        # Passing pre-fetched `alive` into status_blocks avoids calling alive_windows()
+        alive_calls = 0
+
+        def fail_alive():
+            nonlocal alive_calls
+            alive_calls += 1
+            return {"@1"}
+
+        self.cs.alive_windows = fail_alive
+        self.cs.spend_today_line = lambda **kw: ""
+        self.cs.status_blocks(80, alive={"@1"})
+        self.assertEqual(alive_calls, 0)
+
+    def test_worker_sidebar_sig_detects_log_busy_and_registry_changes(self):
+        (self.state / "registry.json").write_text(json.dumps({"workers": {"w1": {"status": "PROGRESS"}}}))
+        w = {"status": "PROGRESS", "dir": str(self.root)}
+        git_cache = {str(self.root): (self.cs.time.monotonic(), ("main", 0))}
+        sig1 = self.cs._worker_sidebar_sig("w1", w, git_cache=git_cache)
+        sig2 = self.cs._worker_sidebar_sig("w1", w, git_cache=git_cache)
+        self.assertEqual(sig1, sig2)
+
+        # Report log update invalidates sidebar signature
+        rep = self.state / "reports" / "w1.log"
+        rep.parent.mkdir(parents=True, exist_ok=True)
+        rep.write_text("2026-12-25T00:00:00 worker→secretary\nTYPE: PROGRESS\n")
+        sig3 = self.cs._worker_sidebar_sig("w1", w, git_cache=git_cache)
+        self.assertNotEqual(sig2, sig3)
+
+        # Busy file creation invalidates sidebar signature
+        bfile = self.state / "workers" / "w1" / "busy"
+        bfile.parent.mkdir(parents=True, exist_ok=True)
+        bfile.write_text("1")
+        sig4 = self.cs._worker_sidebar_sig("w1", w, git_cache=git_cache)
+        self.assertNotEqual(sig3, sig4)
+
+    def test_lifecycle_tmux_tick_cache_dedups_tmux_forks(self):
+        tmux_calls = []
+
+        def fake_tmux(*args, **kwargs):
+            tmux_calls.append(args)
+            if args and args[0] == "list-windows":
+                return "@1\n@2\n"
+            if args and args[0] == "list-panes":
+                return "%1|worker|0|claude\n"
+            if args and args[0] == "capture-pane":
+                return "hello screen\n"
+            return ""
+
+        self.cs.tmux = fake_tmux
+        with self.cs._lifecycle_tmux_tick_cache():
+            self.assertEqual(self.cs.alive_windows(), {"@1", "@2"})
+            self.assertEqual(self.cs.alive_windows(), {"@1", "@2"})
+            self.assertEqual(self.cs.alive_windows(), {"@1", "@2"})
+
+            p1 = self.cs.window_panes("@1")
+            p2 = self.cs.window_panes("@1")
+            self.assertEqual(p1, p2)
+
+            t1 = self.cs.pane_text("%1", suggestion="drop")
+            t2 = self.cs.pane_text("%1", suggestion="drop")
+            self.assertEqual(t1, t2)
+
+            # Invalidating pane cache forces a fresh capture-pane
+            self.cs._invalidate_tick_pane_cache("%1")
+            t3 = self.cs.pane_text("%1", suggestion="drop")
+            self.assertEqual(t3, "hello screen")
+
+        self.assertEqual([c[0] for c in tmux_calls].count("list-windows"), 1)
+        self.assertEqual([c[0] for c in tmux_calls].count("list-panes"), 1)
+        self.assertEqual([c[0] for c in tmux_calls].count("capture-pane"), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -52,7 +52,7 @@ const EMPTY_TURNS: Turn[] = [];
 const EMPTY_REPORTS: ReportFileMeta[] = [];
 const EMPTY_SESSIONS: SessionSummary[] = [];
 
-export const MainWorkspace: React.FC = () => {
+export const MainWorkspace: React.FC = React.memo(() => {
   const { t } = useI18n();
   const isElectron = getDesktopBridge().isElectron;
   const {
@@ -456,4 +456,5 @@ export const MainWorkspace: React.FC = () => {
       </div>
     </main>
   );
-};
+});
+MainWorkspace.displayName = 'MainWorkspace';

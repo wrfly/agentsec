@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
+import { getDesktopBridge } from './api/bridge';
 import { AddServerModal } from './components/AddServerModal';
 import { BottomStatusBar } from './components/BottomStatusBar';
 import { CommandPalette } from './components/CommandPalette';
@@ -33,6 +34,9 @@ function isDocumentHidden(): boolean {
 export const App: React.FC = () => {
   const [windowMaximized, setWindowMaximized] = useState(false);
   const [windowHidden, setWindowHidden] = useState<boolean>(isDocumentHidden);
+  const [windowFocused, setWindowFocused] = useState<boolean>(true);
+  const [windowMinimized, setWindowMinimized] = useState<boolean>(false);
+  const animationsPaused = windowHidden || windowMinimized || !windowFocused;
 
   const {
     theme,
@@ -109,21 +113,55 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (typeof document === 'undefined') return undefined;
     const syncVisibility = () => {
-      const hidden = isDocumentHidden();
-      setWindowHidden(hidden);
-      if (hidden) {
-        document.documentElement.setAttribute('data-window-hidden', 'true');
-      } else {
-        document.documentElement.removeAttribute('data-window-hidden');
-      }
+      setWindowHidden(isDocumentHidden());
+    };
+    const onBlur = () => {
+      setWindowFocused(false);
+    };
+    const onFocus = () => {
+      setWindowFocused(true);
+      setWindowMinimized(false);
+      setWindowHidden(isDocumentHidden());
     };
     syncVisibility();
     document.addEventListener('visibilitychange', syncVisibility);
+    if (typeof window !== 'undefined') {
+      window.addEventListener('blur', onBlur);
+      window.addEventListener('focus', onFocus);
+    }
+    const bridge = getDesktopBridge();
+    const offActivity =
+      typeof bridge.onWindowActivityChange === 'function'
+        ? bridge.onWindowActivityChange((act) => {
+            setWindowFocused(Boolean(act.focused));
+            setWindowMinimized(Boolean(act.minimized));
+            setWindowHidden(Boolean(act.minimized) || !act.visible || isDocumentHidden());
+          })
+        : () => {};
     return () => {
       document.removeEventListener('visibilitychange', syncVisibility);
-      document.documentElement.removeAttribute('data-window-hidden');
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('blur', onBlur);
+        window.removeEventListener('focus', onFocus);
+      }
+      offActivity();
     };
   }, []);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return undefined;
+    const root = document.documentElement;
+    if (windowHidden) {
+      root.setAttribute('data-window-hidden', 'true');
+    } else {
+      root.removeAttribute('data-window-hidden');
+    }
+    root.classList.toggle('animations-paused', animationsPaused);
+    return () => {
+      root.removeAttribute('data-window-hidden');
+      root.classList.remove('animations-paused');
+    };
+  }, [windowHidden, animationsPaused]);
 
   useEffect(() => {
     if (
@@ -246,7 +284,7 @@ export const App: React.FC = () => {
 
   return (
     <div
-      className={`app-frame ${windowMaximized ? 'maximized' : ''}`}
+      className={`app-frame ${windowMaximized ? 'maximized' : ''} ${animationsPaused ? 'animations-paused' : ''}`.trim()}
       data-theme={theme}
       data-window-hidden={windowHidden ? 'true' : undefined}
     >

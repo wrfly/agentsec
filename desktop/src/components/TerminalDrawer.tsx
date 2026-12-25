@@ -249,17 +249,26 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
       const onWindowResize = () => safeFit();
       window.addEventListener('resize', onWindowResize);
 
-      const onVisibilityChange = () => {
-        if (cancelled) return;
+      let windowFocused = true;
+      const syncCursorBlink = () => {
+        if (cancelled || !term.options) return;
         const hidden =
           document.visibilityState === 'hidden' || Boolean(document.hidden);
-        if (term.options) {
-          term.options.cursorBlink = !hidden;
-        }
+        term.options.cursorBlink = !hidden && windowFocused;
+      };
+      const onWindowBlur = () => {
+        windowFocused = false;
+        syncCursorBlink();
+      };
+      const onWindowFocus = () => {
+        windowFocused = true;
+        syncCursorBlink();
       };
       if (typeof document !== 'undefined') {
-        document.addEventListener('visibilitychange', onVisibilityChange);
+        document.addEventListener('visibilitychange', syncCursorBlink);
       }
+      window.addEventListener('blur', onWindowBlur);
+      window.addEventListener('focus', onWindowFocus);
 
       cleanupFn = () => {
         fitRef.current = null;
@@ -268,8 +277,10 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         }
         clearTimeout(settleTimer);
         window.removeEventListener('resize', onWindowResize);
+        window.removeEventListener('blur', onWindowBlur);
+        window.removeEventListener('focus', onWindowFocus);
         if (typeof document !== 'undefined') {
-          document.removeEventListener('visibilitychange', onVisibilityChange);
+          document.removeEventListener('visibilitychange', syncCursorBlink);
         }
         resizeObserver?.disconnect();
         offOpen();

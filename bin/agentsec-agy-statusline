@@ -1,10 +1,132 @@
-#!/usr/bin/env python3
+#!/bin/sh
+"true" '''\'
+# Ultra-light POSIX sh fast-path cache for agy statusLine (~2ms hit vs ~35-85ms Python3 cold start).
+# Falls through to `python3 -S "$0"` (no site-packages overhead) on cache miss or TTL expiry.
+_raw=""
+_nl="
+"
+while IFS= read -r _line; do
+  _raw="${_raw}${_line}${_nl}"
+done
+_raw="${_raw}${_line}"
+case "$_raw" in
+  *[![:space:]]*) ;;
+  *) exit 0 ;;
+esac
+
+_ttl="${AGENTSEC_STATUSLINE_TTL:-3}"
+case "$_ttl" in
+  ""|*[!0-9]*) _ttl=3 ;;
+esac
+
+_cache_file=""
+_cache_dir=""
+if [ "$_ttl" -gt 0 ]; then
+  _lock_path=""
+  if [ -n "${AGENTSEC_BRIDGE_SOCK:-}" ]; then
+    _lock_path="${AGENTSEC_BRIDGE_SOCK%/*}/events-watch.lock"
+  elif [ -n "${AGENTSEC_HOME:-}" ]; then
+    if [ -n "${AGENTSEC_WORKER:-}" ]; then
+      _lock_path="$AGENTSEC_HOME/workers/$AGENTSEC_WORKER/events-watch.lock"
+    else
+      _lock_path="$AGENTSEC_HOME/events-watch.lock"
+    fi
+  elif [ -n "${AGENTSEC_WORKER:-}" ]; then
+    _lock_path="$HOME/.agentsec-remote/$AGENTSEC_WORKER/events-watch.lock"
+  fi
+
+  _lock_state="0"
+  if [ -n "$_lock_path" ] && [ -e "$_lock_path" ]; then
+    if command -v flock >/dev/null 2>&1; then
+      if flock -n -x "$_lock_path" true 2>/dev/null; then
+        _lock_state="0"
+      else
+        _lock_state="1"
+      fi
+    else
+      _lock_state="u"
+    fi
+  fi
+
+  if [ "$_lock_state" != "u" ]; then
+    _no_color=0
+    [ "${NO_COLOR+x}" = "x" ] && _no_color=1
+    case "${UID:-${USER:-}}" in
+      ""|*[!A-Za-z0-9._-]*) _uid=$(id -u) ;;
+      *) _uid="${UID:-$USER}" ;;
+    esac
+    _cache_dir="${TMPDIR:-/tmp}/agentsec-agy-sl-${_uid}"
+    _hash_raw="$_raw"
+    case "$_hash_raw" in
+      *duration_ms*)
+        if command -v sed >/dev/null 2>&1; then
+          _hash_raw=$(printf '%s' "$_hash_raw" | sed 's/"[a-z_]*duration_ms"[[:space:]]*:[[:space:]]*[0-9.eE+-]*//g')
+        fi
+        ;;
+    esac
+    _hash=""
+    if command -v sha256sum >/dev/null 2>&1; then
+      _hash=$(printf '%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s' \
+        "$_no_color" "${AGENTSEC_HOME:-}" "${AGENTSEC_WORKER:-}" \
+        "${AGENTSEC_BRIDGE_SOCK:-}" "${AGY_DATA_DIR:-}" \
+        "${AGENTSEC_CTX_WARN_TOKENS:-}" "$_lock_state" "$_hash_raw" | sha256sum)
+      _hash="${_hash%% *}"
+    elif command -v shasum >/dev/null 2>&1; then
+      _hash=$(printf '%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s' \
+        "$_no_color" "${AGENTSEC_HOME:-}" "${AGENTSEC_WORKER:-}" \
+        "${AGENTSEC_BRIDGE_SOCK:-}" "${AGY_DATA_DIR:-}" \
+        "${AGENTSEC_CTX_WARN_TOKENS:-}" "$_lock_state" "$_hash_raw" | shasum -a 256)
+      _hash="${_hash%% *}"
+    fi
+    if [ -n "$_hash" ]; then
+      _cache_file="$_cache_dir/out-${_hash}.cache"
+      if [ -r "$_cache_file" ]; then
+        _stale=0
+        if [ -n "${AGENTSEC_HOME:-}" ]; then
+          [ -f "$AGENTSEC_HOME/config.json" ] && [ "$AGENTSEC_HOME/config.json" -nt "$_cache_file" ] && _stale=1
+          [ -f "$AGENTSEC_HOME/agy-quota.json" ] && [ "$AGENTSEC_HOME/agy-quota.json" -nt "$_cache_file" ] && _stale=1
+        fi
+        if [ "$_stale" = 0 ]; then
+          _now=$(date +%s)
+          {
+            IFS= read -r _ts || _ts=""
+            case "$_ts" in
+              ""|*[!0-9]*) ;;
+              *)
+                if [ "$_now" -ge "$_ts" ] && [ "$((_now - _ts))" -lt "$_ttl" ]; then
+                  _first=1
+                  while IFS= read -r _ol || [ -n "$_ol" ]; do
+                    if [ "$_first" = 1 ]; then
+                      printf '%s' "$_ol"
+                      _first=0
+                    else
+                      printf '\n%s' "$_ol"
+                    fi
+                  done
+                  exit 0
+                fi
+                ;;
+            esac
+          } < "$_cache_file"
+        fi
+      fi
+    fi
+  fi
+fi
+
+_AGENTSEC_SL_RAW="$_raw" _AGENTSEC_SL_CACHE="$_cache_file" _AGENTSEC_SL_CACHE_DIR="$_cache_dir" \
+  exec python3 -S "$0" "$@"
+exit $?
+'''
 """Custom Antigravity CLI (`agy`) statusLine renderer for agentsec (secretary and workers).
 
 Reads agy's statusLine JSON payload from stdin and prints a compact two-line ANSI-styled status bar:
   Line 1: auto · Gemini 4 Neon (High) │ ctx 18% │ ⛁ 89%
   Line 2: 5h ▰▰▰▰▰▰▱▱ 73% ⟳4h07m │ 7d ▰▰▰▰▱▱▱▱ 54% ⟳6d13h │ ↑882k ↓42.7k ⛁7.27M │ $4.72
 
+- Fast-path POSIX sh cache above serves repeated TUI redraws within TTL (default 3s, configurable via
+  `AGENTSEC_STATUSLINE_TTL`, 0 disables) without cold-starting Python3, using atomic temp-file
+  replacement for multi-process safety.
 - Cumulative session tokens & cache hit rate come from agy's per-conversation SQLite DB
   (WAL-aware and cached by (mtime, size) so redraws take only a few milliseconds), falling back
   to `context_window.current_usage` before the DB is populated.
@@ -19,14 +141,12 @@ Reads agy's statusLine JSON payload from stdin and prints a compact two-line ANS
   surfacing any other real background tasks.
 """
 import contextlib
-import datetime as dt
 import fcntl
 import json
 import os
-import sqlite3
 import sys
 import tempfile
-import unicodedata
+import time
 from pathlib import Path
 
 # Matches bin/agentsec PRICES (USD per 1M tokens: input, cache_read, output) for fallback when
@@ -129,6 +249,7 @@ def _pb_str(b):
 
 
 def _model_map(conn):
+    import sqlite3
     models = {}
     with contextlib.suppress(sqlite3.Error):
         for (blob,) in conn.execute("SELECT data FROM gen_metadata WHERE data IS NOT NULL"):
@@ -184,6 +305,7 @@ def _read_session_db(cid):
         if cached.get("sig") == sig and cached.get("v") == 2:
             return cached
 
+    import sqlite3
     inp_total = out_total = cache_total = last_ctx = 0
     est_cost = 0.0
     seen_resp = set()
@@ -316,6 +438,9 @@ def _fmt_dur(secs):
 
 
 def _disp_width(s):
+    if s.isascii():
+        return len(s)
+    import unicodedata
     w = 0
     for ch in s:
         if unicodedata.combining(ch):
@@ -430,6 +555,7 @@ def _pick_quota_buckets(quota, model_id):
         rem_pct = max(0.0, min(100.0, float(v["remaining_fraction"]) * 100.0))
         secs = v.get("reset_in_seconds")
         if secs is None and v.get("reset_time"):
+            import datetime as dt
             with contextlib.suppress(ValueError):
                 target = dt.datetime.fromisoformat(str(v["reset_time"]).replace("Z", "+00:00"))
                 secs = max(0, int((target - dt.datetime.now(dt.timezone.utc)).total_seconds()))
@@ -619,8 +745,35 @@ def render(data, use_color=True):
     return "\n".join(lines)
 
 
+def _write_output_cache(cache_file_str, cache_dir_str, out):
+    if not cache_file_str:
+        return
+    cache_file = Path(cache_file_str)
+    cache_dir = Path(cache_dir_str) if cache_dir_str else cache_file.parent
+    tmp = cache_file.with_name(f".{cache_file.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        ts = int(time.time())
+        tmp.write_text(f"{ts}\n{out}", encoding="utf-8")
+        os.replace(tmp, cache_file)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        return
+    # Opportunistic bounded cache cleanup so /tmp never accumulates unbounded entries.
+    with contextlib.suppress(OSError):
+        entries = [p for p in cache_dir.iterdir() if p.name.startswith("out-") and p.name.endswith(".cache")]
+        if len(entries) > 128:
+            cutoff = time.time() - 300.0
+            for p in entries:
+                with contextlib.suppress(OSError):
+                    if p != cache_file and p.stat().st_mtime < cutoff:
+                        p.unlink(missing_ok=True)
+
+
 def main():
-    raw = sys.stdin.read().strip()
+    raw_env = os.environ.get("_AGENTSEC_SL_RAW")
+    raw = raw_env.strip() if raw_env is not None else sys.stdin.read().strip()
     if not raw:
         return
     try:
@@ -630,6 +783,11 @@ def main():
     use_color = os.environ.get("NO_COLOR") is None
     out = render(data, use_color=use_color)
     if out:
+        _write_output_cache(
+            os.environ.get("_AGENTSEC_SL_CACHE", ""),
+            os.environ.get("_AGENTSEC_SL_CACHE_DIR", ""),
+            out,
+        )
         sys.stdout.write(out)
 
 

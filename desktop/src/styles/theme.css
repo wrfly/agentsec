@@ -1854,7 +1854,8 @@ button {
 }
 
 .pending-outgoing-status-icon.is-spinning {
-  animation: pending-outgoing-spin 1.1s linear infinite;
+  contain: layout style paint;
+  animation: pending-outgoing-spin 1.2s steps(12, end) infinite;
 }
 
 .turn-card.assistant {
@@ -3578,7 +3579,8 @@ button {
   height: 7px;
   border-radius: 50%;
   background: var(--red);
-  animation: composer-voice-pulse 1.2s ease-in-out infinite;
+  contain: layout style paint;
+  animation: composer-voice-pulse 1.4s steps(4, end) infinite;
 }
 
 .composer-voice-cancel-btn {
@@ -4570,7 +4572,8 @@ button {
 }
 
 .reminder-parse-preview.loading .spin {
-  animation: bootstrap-spin 1s linear infinite;
+  contain: layout style paint;
+  animation: bootstrap-spin 1s steps(12, end) infinite;
 }
 
 .reminder-parse-meta-row {
@@ -6154,7 +6157,8 @@ button {
 }
 
 .bootstrap-overlay .spin {
-  animation: bootstrap-spin 1s linear infinite;
+  contain: layout style paint;
+  animation: bootstrap-spin 1s steps(12, end) infinite;
 }
 
 .bootstrap-overlay {
@@ -6356,6 +6360,7 @@ button {
   gap: 4px;
   height: 14px;
   flex-shrink: 0;
+  contain: layout style paint;
 }
 
 .thinking-dot {
@@ -6364,7 +6369,7 @@ button {
   border-radius: 50%;
   background: var(--green);
   opacity: 0.48;
-  animation: thinking-dot-bounce 1.25s ease-in-out infinite;
+  animation: thinking-dot-bounce 1.4s steps(6, end) infinite;
 }
 
 .thinking-dot:nth-child(2) {
@@ -6440,9 +6445,10 @@ button {
   color: var(--text-muted);
 }
 
-/* ---------- Pause Infinite GPU Animations When Hidden / Out of Viewport ---------- */
+/* ---------- Pause Infinite GPU Animations When Hidden / Unfocused / Minimized / Out of Viewport ---------- */
 
-.thinking-bubble-row[data-in-view='false'] .thinking-dot {
+.thinking-bubble-row[data-in-view='false'] .thinking-dot,
+.turn-row-pending[data-in-view='false'] .pending-outgoing-status-icon.is-spinning {
   animation-play-state: paused;
 }
 
@@ -6450,9 +6456,18 @@ button {
 [data-window-hidden='true'] *::before,
 [data-window-hidden='true'] *::after,
 [data-window-hidden='true'] .thinking-dot,
+[data-window-hidden='true'] .pending-outgoing-status-icon.is-spinning,
 [data-window-hidden='true'] .composer-voice-pulse-dot,
 [data-window-hidden='true'] .bootstrap-overlay .spin,
-[data-window-hidden='true'] .reminder-parse-preview.loading .spin {
+[data-window-hidden='true'] .reminder-parse-preview.loading .spin,
+.animations-paused *,
+.animations-paused *::before,
+.animations-paused *::after,
+.animations-paused .thinking-dot,
+.animations-paused .pending-outgoing-status-icon.is-spinning,
+.animations-paused .composer-voice-pulse-dot,
+.animations-paused .bootstrap-overlay .spin,
+.animations-paused .reminder-parse-preview.loading .spin {
   animation-play-state: paused !important;
 }
 

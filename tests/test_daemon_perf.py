@@ -840,6 +840,111 @@ class DaemonStateSlimAndPollingPerfTest(unittest.TestCase):
         finally:
             self.daemon._event_clients.clear()
 
+    def test_poll_once_throttles_idle_tmux_captures_and_reuses_pane_index(self) -> None:
+        workers = {
+            f"w-{i}": {"agent": "claude", "status": "WORKING", "dir": str(self.root), "window": f"w-{i}"}
+            for i in range(5)
+        }
+        (self.home / "config.json").write_text(json.dumps({"tmux_session": "agentsec"}), encoding="utf-8")
+        (self.home / "registry.json").write_text(json.dumps({"workers": workers}), encoding="utf-8")
+
+        tmux_calls: list[tuple[str, ...]] = []
+        mono = [100.0]
+
+        def _fake_tmux(sock, *args, **kwargs):
+            tmux_calls.append(args)
+            cmd = args[0] if args else ""
+            if cmd == "list-panes" and "-a" in args:
+                lines = [f"agentsec\t@0\tsecretary\t%0\tsecretary\t{self.home}\tAGENTSEC_HOME={self.home} agentsec"]
+                for i in range(5):
+                    lines.append(f"agentsec\t@{i+1}\tw-{i}\t%{i+1}\tworker\t{self.root}\tclaude")
+                return subprocess.CompletedProcess(["tmux", *args], 0, "\n".join(lines) + "\n", "")
+            if cmd == "capture-pane":
+                return subprocess.CompletedProcess(["tmux", *args], 0, "────────\n> \n────────\n", "")
+            return subprocess.CompletedProcess(["tmux", *args], 1, "", "unexpected call")
+
+        self.daemon._event_clients.append(mock.MagicMock())
+        sigs = {
+            k: self.daemon._file_sig(self.home / fn)
+            for k, fn in (("registry", "registry.json"), ("queue", "queue.md"), ("notices", "notices.md"), ("reminders", "reminders.json"))
+        }
+        try:
+            with (
+                mock.patch("core.daemon.shutil.which", return_value="/usr/bin/tmux"),
+                mock.patch("core.daemon._tmux_cli_run", side_effect=_fake_tmux),
+                mock.patch("core.daemon.time.monotonic", side_effect=lambda: mono[0]),
+            ):
+                # Tick 1 (t=100): initial capture discovers all 6 sessions (1 list-panes + 6 captures)
+                self.daemon._poll_once(sigs)
+                self.assertEqual(len([a for a in tmux_calls if a[0] == "list-panes"]), 1)
+                self.assertEqual(len([a for a in tmux_calls if a[0] == "capture-pane"]), 6)
+
+                # Ticks 2..4 (t=101, 102, 103): all sessions are calm idle ->
+                # pane index reused (0 new list-panes), idle workers skipped, secretary captured once at t=102
+                tmux_calls.clear()
+                for t in (101.0, 102.0, 103.0):
+                    mono[0] = t
+                    self.daemon._poll_once(sigs)
+                self.assertEqual(len([a for a in tmux_calls if a[0] == "list-panes"]), 0)
+                self.assertEqual(len([a for a in tmux_calls if a[0] == "capture-pane"]), 1)
+
+                # Explicit wake on a worker (e.g., user sent a message) captures that worker immediately
+                tmux_calls.clear()
+                mono[0] = 103.5
+                self.daemon._wake_poller("w-2")
+                self.daemon._poll_once(sigs)
+                self.assertEqual(len([a for a in tmux_calls if a[0] == "capture-pane"]), 1)
+                self.assertIn("%3", tmux_calls[0])
+        finally:
+            self.daemon._event_clients.clear()
+
+    def test_adaptive_poll_interval_backoff_and_state_dedup(self) -> None:
+        self.daemon._poll_interval = 1.0
+        self.daemon._poll_idle_max_interval = 4.0
+        self.daemon._poll_idle_grace_sec = 10.0
+
+        # No WS clients -> 5s idle sleep
+        self.assertGreaterEqual(self.daemon._compute_next_poll_interval(now_m=100.0), 5.0)
+
+        self.daemon._event_clients.append(mock.MagicMock())
+        try:
+            self.daemon._last_poll_activity_monotonic = 100.0
+            # Within grace period -> fast base interval
+            self.assertEqual(self.daemon._compute_next_poll_interval(now_m=105.0), 1.0)
+            # Beyond grace period with all sessions idle -> backs off exponentially up to 4.0s
+            iv1 = self.daemon._compute_next_poll_interval(now_m=115.0)
+            iv2 = self.daemon._compute_next_poll_interval(now_m=120.0)
+            iv3 = self.daemon._compute_next_poll_interval(now_m=125.0)
+            iv4 = self.daemon._compute_next_poll_interval(now_m=130.0)
+            self.assertGreater(iv1, 1.0)
+            self.assertGreater(iv2, iv1)
+            self.assertEqual(iv4, 4.0)
+            self.assertGreaterEqual(iv3, iv2)
+
+            # Active thinking session snaps back immediately to 1.0s
+            self.daemon._last_tui_states["secretary"] = {"status": "thinking"}
+            self.assertEqual(self.daemon._compute_next_poll_interval(now_m=135.0), 1.0)
+            self.daemon._last_tui_states["secretary"] = {"status": "idle"}
+
+            # Semantic dedup suppresses duplicate unchanged state.updated snapshots
+            emitted: list[str] = []
+            orig_bc = self.daemon.broadcast_event
+            with mock.patch.object(
+                self.daemon,
+                "broadcast_event",
+                side_effect=lambda ev, payload, **kw: (emitted.append(ev), orig_bc(ev, payload, **kw))[1],
+            ):
+                self.daemon._state_broadcast_throttle_sec = 0.0
+                self.assertTrue(self.daemon._broadcast_state_updated(urgent=False, dedup=True))
+                self.assertFalse(self.daemon._broadcast_state_updated(urgent=False, dedup=True))
+                self.assertEqual(emitted.count("state.updated"), 1)
+                # Once state changes (e.g. a new reminder), dedup allows broadcast immediately
+                (self.home / "reminders.json").write_text(json.dumps([{"id": "r-new", "text": "hi"}]), encoding="utf-8")
+                self.assertTrue(self.daemon._broadcast_state_updated(urgent=False, dedup=True))
+                self.assertEqual(emitted.count("state.updated"), 2)
+        finally:
+            self.daemon._event_clients.clear()
+
 
 if __name__ == "__main__":
     unittest.main()

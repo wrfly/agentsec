@@ -191,7 +191,7 @@ function isSecretarySession(session: SessionSummary): boolean {
   return session.role === 'secretary' || session.name === 'secretary';
 }
 
-export const SessionSidebar: React.FC = () => {
+export const SessionSidebar: React.FC = React.memo(() => {
   const { t } = useI18n();
   const {
     mode,
@@ -788,4 +788,5 @@ export const SessionSidebar: React.FC = () => {
       </div>
     </aside>
   );
-};
+});
+SessionSidebar.displayName = 'SessionSidebar';

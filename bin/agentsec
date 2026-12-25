@@ -1177,12 +1177,43 @@ def dim_runs(line):
     return [(t, d) for t, d in runs if t]
 
 
+_TICK_TMUX_CACHE = threading.local()
+
+
+@contextlib.contextmanager
+def _lifecycle_tmux_tick_cache():
+    """Per-tick cache for `alive_windows`, `window_panes`, and `pane_text` inside a single
+    `check_reminders` cycle so `check_agy_worker_watches`, `check_stuck`, and `check_stalls`
+    share one tmux snapshot instead of forking duplicate list-windows/list-panes/capture-pane calls."""
+    prev = getattr(_TICK_TMUX_CACHE, "data", None)
+    _TICK_TMUX_CACHE.data = {"alive": None, "panes": {}, "text": {}}
+    try:
+        yield _TICK_TMUX_CACHE.data
+    finally:
+        _TICK_TMUX_CACHE.data = prev
+
+
+def _invalidate_tick_pane_cache(target=None):
+    cache = getattr(_TICK_TMUX_CACHE, "data", None)
+    if not isinstance(cache, dict):
+        return
+    if target is None:
+        cache["text"].clear()
+    else:
+        for k in [k for k in cache["text"] if k[0] == target]:
+            cache["text"].pop(k, None)
+
+
 def pane_text(target, suggestion="mark", timeout=None):
     """A pane's text. In the input box after ❯, Claude Code shows the prompt it suggests next (or
     a placeholder) dimmed, which plain text can't tell from a draft the user typed and didn't
     send. Dimmed text there is dropped; with suggestion="mark", a box holding only that shows it
     as 「CC 建议」."""
     target = resolve_worker_pane(target)
+    tick_cache = getattr(_TICK_TMUX_CACHE, "data", None)
+    cache_key = (target, suggestion)
+    if isinstance(tick_cache, dict) and cache_key in tick_cache["text"]:
+        return tick_cache["text"][cache_key]
     out = []
     for line in tmux("capture-pane", "-p", "-e", "-t", target, check=False, timeout=timeout).splitlines():
         runs = dim_runs(line)
@@ -1198,12 +1229,21 @@ def pane_text(target, suggestion="mark", timeout=None):
             else:
                 plain = "❯" + typed
         out.append(plain)
-    return "\n".join(out)
+    rendered = "\n".join(out)
+    if isinstance(tick_cache, dict):
+        tick_cache["text"][cache_key] = rendered
+    return rendered
 
 
 def alive_windows():
+    tick_cache = getattr(_TICK_TMUX_CACHE, "data", None)
+    if isinstance(tick_cache, dict) and tick_cache["alive"] is not None:
+        return set(tick_cache["alive"])
     out = tmux("list-windows", "-a", "-F", "#{window_id}", check=False)
-    return set(out.split())
+    res = set(out.split())
+    if isinstance(tick_cache, dict):
+        tick_cache["alive"] = frozenset(res)
+    return res
 
 
 def hook_cmd():
@@ -1562,12 +1602,16 @@ DASH_MIN = 110    # window columns below which the secretary keeps the whole win
 DASH_SHARE = 36   # percent of the window the dashboard column takes
 DASH_REFRESH = 3
 DASH_SPEND_REFRESH = 30  # seconds between full spend_today_line() recomputations in dashboard status
+DASH_ALIVE_REFRESH = 9   # seconds between `alive_windows()` tmux forks in dashboard status when registry unchanged
+DASH_PANE_CHECK_REFRESH = 12  # seconds between `window_panes(me)` liveness checks once secretary pane is known
 DASH_PANES = ("notices", "queue", "status", "reminders")  # top to bottom (the user, 2026-10-27)
 DASH_SIDE = "right"  # of the secretary; config.json "dashboard_side": "left" puts the column there
 
 WORKER_SIDEBAR_MIN = 110     # window columns below which a worker keeps the whole window
 WORKER_SIDEBAR_SHARE = 32    # percent of the worker window the sidebar takes
 WORKER_SIDEBAR_REFRESH = 3   # seconds between redraws
+WORKER_SIDEBAR_PANE_CHECK_REFRESH = 12  # seconds between `window_panes(me)` checks once main pane is known
+WORKER_SIDEBAR_GIT_TTL = 15.0  # seconds between `git status` forks in worker sidebar
 WORKER_SIDEBAR_ROLE = "worker-sidebar"
 WORKER_MAIN_ROLE = "worker"
 
@@ -1576,6 +1620,9 @@ def window_panes(target):
     """(pane id, role, index) of each pane in target's window; role is "" when unmarked. A pane
     running `agentsec dashboard show X` that lost its mark, or an older agentsec never set the
     one asked for, is a dashboard pane all the same: role X."""
+    tick_cache = getattr(_TICK_TMUX_CACHE, "data", None)
+    if isinstance(tick_cache, dict) and target in tick_cache["panes"]:
+        return list(tick_cache["panes"][target])
     out = tmux("list-panes", "-t", target, "-F",
                "#{pane_id}|#{@agentsec-role}|#{pane_index}|#{pane_start_command}", check=False)
     panes = []
@@ -1592,6 +1639,8 @@ def window_panes(target):
             elif re.search(r"\bsidebar show\b", cmd):
                 role = WORKER_SIDEBAR_ROLE
         panes.append((pane, role, index))
+    if isinstance(tick_cache, dict):
+        tick_cache["panes"][target] = tuple(panes)
     return panes
 
 
@@ -2470,12 +2519,12 @@ def _call_with_buckets(fn, workers, buckets):
         return fn(workers)
 
 
-def status_blocks(cols, now=None, *, spend_cache=None):
+def status_blocks(cols, now=None, *, spend_cache=None, alive=None):
     """The progress pane: (title bar, blocks, footer). A worker folds to its status line; unfolded
     it adds its last report (the question, for those waiting on the user). Today's spend is the
     footer, on the pane's last row (the user, 2026-10-27)."""
     focus, workers = read_registry()
-    alive = alive_windows()
+    alive = alive_windows() if alive is None else set(alive)
     active = {n: w for n, w in workers.items() if w["status"] != "SHELVED"}
     shelved = [n for n, w in workers.items() if w["status"] == "SHELVED"]
     active_sids = {w.get("session") for w in active.values() if w.get("session") and session_countable(w)}
@@ -2709,6 +2758,20 @@ def _dash_pane_sig(what):
     return None
 
 
+def _dash_status_sig(alive):
+    """Lightweight state signature for `dashboard show status` so unchanged ticks skip
+    `status_blocks()` recomputation and redraws while still refreshing on registry/config/usage/
+    window changes and every `DASH_SPEND_REFRESH` seconds for `ago()` ages and daily spend."""
+    return (
+        _file_sig(HOME / "registry.json"),
+        _file_sig(HOME / "config.json"),
+        _file_sig(HOME / "usage.json"),
+        _file_sig(HOME / "queue.md"),
+        frozenset(alive),
+        int(time.time() // max(1, DASH_SPEND_REFRESH)),
+    )
+
+
 def show_dashboard(what):
     """The loop in a dashboard pane: redraw when the content or the pane size changes, scroll
     on the wheel and keys, fold and unfold on clicks, go to a worker's window when its unfolded
@@ -2728,25 +2791,37 @@ def show_dashboard(what):
     sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h")
     top, opened, shown, content, due, sec = 0, set(), None, None, 0, None
     spend_cache, last_sig, dirty = {}, None, True
+    pane_check_due, alive_cache, alive_due, last_reg_sig = 0.0, None, 0.0, None
     body, keys, lines, rowmap = [], [], [], []
     code, reload, relaid = code_stamp(), False, False
     try:
         while True:
             size = shutil.get_terminal_size()
-            if time.monotonic() >= due and code_changed(code):
+            now_m = time.monotonic()
+            if now_m >= due and code_changed(code):
                 reload = True  # agentsec was updated: run the new code, not this process's copy
                 break
-            if time.monotonic() >= due or content is None or content[0] != size:
-                panes = window_panes(me) if me else [("", "secretary", "0")]
-                sec = next((p for p, role, _ in panes if role == "secretary"), None)
-                if sec is None:
-                    return
+            if now_m >= due or content is None or content[0] != size:
+                if sec is None or now_m >= pane_check_due:
+                    panes = window_panes(me) if me else [("", "secretary", "0")]
+                    sec = next((p for p, role, _ in panes if role == "secretary"), None)
+                    if sec is None:
+                        return
+                    pane_check_due = now_m + DASH_PANE_CHECK_REFRESH
                 if me and not relaid:  # reloaded on code with other panes: lay the column out anew
                     relaid = True
                     stamp = tmux("show-options", "-pqv", "-t", me, "@agentsec-layout", check=False).strip()
                     if stamp and stamp != dash_layout(config()):
                         tmux("run-shell", "-b", f"{hook_cmd()} dashboard layout", check=False)
-                sig = _dash_pane_sig(what)
+                if what in ("queue", "notices", "reminders"):
+                    sig = _dash_pane_sig(what)
+                else:
+                    reg_sig = _file_sig(HOME / "registry.json")
+                    if alive_cache is None or reg_sig != last_reg_sig or now_m >= alive_due:
+                        alive_cache = alive_windows()
+                        alive_due = now_m + DASH_ALIVE_REFRESH
+                        last_reg_sig = reg_sig
+                    sig = _dash_status_sig(alive_cache)
                 if content is None or content[0] != size or sig is None or sig != last_sig:
                     try:
                         if what in ("queue", "notices", "reminders"):
@@ -2754,7 +2829,10 @@ def show_dashboard(what):
                                        "reminders": reminders_blocks}[what]
                             content = (size, *builder(size.columns - 1))
                         else:
-                            content = (size, *status_blocks(size.columns - 1, spend_cache=spend_cache))
+                            try:
+                                content = (size, *status_blocks(size.columns - 1, spend_cache=spend_cache, alive=alive_cache))
+                            except TypeError:
+                                content = (size, *status_blocks(size.columns - 1, spend_cache=spend_cache))
                         last_sig = sig
                     except Exception as e:  # a half-written file, a bad entry: show it, try again
                         content = (size, [(REV, tr(f" 读状态出错，{DASH_REFRESH} 秒后重试 ",
@@ -3112,7 +3190,7 @@ def log_and_task_plan(name):
     return {"steps": steps, "source": source, "thinking": "", "actions": []}
 
 
-REMOTE_SIDEBAR_TTL = 5.0
+REMOTE_SIDEBAR_TTL = 12.0
 _REMOTE_SIDEBAR_CACHE = {}
 _REMOTE_SIDEBAR_INFLIGHT = set()
 _REMOTE_SIDEBAR_LOCK = threading.Lock()
@@ -3188,7 +3266,7 @@ def worker_live_plan(name, w, remote_snap=None):
     return plan
 
 
-def worker_git_summary(directory, cache=None, ttl=8.0):
+def worker_git_summary(directory, cache=None, ttl=WORKER_SIDEBAR_GIT_TTL):
     """Lightweight git branch + dirty file count for a worker's directory (cached)."""
     if not directory:
         return None
@@ -3373,6 +3451,46 @@ def worker_sidebar_blocks(name, cols, git_cache=None, on_remote_update=None):
     return hdr, blocks, footer
 
 
+def _worker_sidebar_sig(name, w, *, git_cache=None, git_ttl=WORKER_SIDEBAR_GIT_TTL):
+    """Stat-only signature for `show_worker_sidebar` so unchanged ticks skip rebuilding
+    plan/usage/git blocks and repainting the terminal."""
+    wdir = worker_dir(name)
+    parts = [
+        name,
+        _file_sig(HOME / "registry.json"),
+        _file_sig(HOME / "config.json"),
+        _file_sig(HOME / "usage.json"),
+        _file_sig(HOME / "reports" / f"{name}.log"),
+        _file_sig(wdir / "busy"),
+        _file_sig(wdir / "task.md"),
+        int(time.time() // 30),
+    ]
+    if isinstance(w, dict):
+        if w.get("host"):
+            with _REMOTE_SIDEBAR_LOCK:
+                key = (name, str(w.get("host")), str(w.get("session") or ""),
+                       str(w.get("dir") or ""), agent_of(w).name)
+                rec = _REMOTE_SIDEBAR_CACHE.get(key)
+                parts.append(rec["fetched_at"] if rec else None)
+                parts.append(int(time.monotonic() // max(1.0, REMOTE_SIDEBAR_TTL)))
+        else:
+            sid = w.get("session")
+            if sid:
+                ag = agent_of(w)
+                if ag.name == "agy" and "agy_dir" in globals():
+                    tpath = globals()["agy_dir"]() / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl"
+                    parts.append(_file_sig(tpath))
+                elif not ag.external:
+                    tpath = transcript(sid)
+                    parts.append(_file_sig(tpath) if tpath else None)
+            d_path = w.get("dir") or ""
+            if d_path:
+                now_m = time.monotonic()
+                rec = git_cache.get(d_path) if git_cache is not None else None
+                parts.append(rec[0] if (rec and (now_m - rec[0]) < git_ttl) else int(now_m // max(1.0, git_ttl)))
+    return tuple(parts)
+
+
 def show_worker_sidebar(name):
     """Live-refresh loop for a worker's right-side plan/steps sidebar pane."""
     me = os.environ.get("TMUX_PANE", "")
@@ -3389,6 +3507,8 @@ def show_worker_sidebar(name):
     top, shown, content, due, main_pane = 0, None, None, 0, None
     git_cache = {}
     remote_dirty = [False]
+    pane_check_due, last_sig, dirty = 0.0, None, True
+    last_reg_sig, cur_name, cur_w = None, name, None
 
     def _on_remote_update():
         remote_dirty[0] = True
@@ -3399,12 +3519,14 @@ def show_worker_sidebar(name):
     try:
         while True:
             size = shutil.get_terminal_size()
-            if time.monotonic() >= due and code_changed(code):
+            now_m = time.monotonic()
+            if now_m >= due and code_changed(code):
                 reload = True
                 break
-            if time.monotonic() >= due or content is None or content[0] != size or remote_dirty[0]:
+            if now_m >= due or content is None or content[0] != size or remote_dirty[0]:
+                was_remote_dirty = remote_dirty[0]
                 remote_dirty[0] = False
-                if me:
+                if me and (main_pane is None or now_m >= pane_check_due):
                     panes = window_panes(me)
                     main_pane = next((p for p, role, _ in panes if role == WORKER_MAIN_ROLE), None)
                     if main_pane is None:
@@ -3412,45 +3534,61 @@ def show_worker_sidebar(name):
                         main_pane = others[0] if others else None
                     if main_pane is None:
                         return  # worker pane is gone: exit so the window closes cleanly
-                cur_name = resolve(name)
-                if me and cur_name not in read_registry()[1]:
-                    my_win = tmux("display-message", "-p", "-t", me, "#{window_id}", check=False).strip()
-                    if my_win:
-                        for n, w in read_registry()[1].items():
-                            if local_worker_window(w) == my_win:
-                                cur_name = n
-                                break
-                try:
-                    content = (
-                        size,
-                        *worker_sidebar_blocks(
-                            cur_name,
-                            max(16, size.columns - 1),
-                            git_cache=git_cache,
-                            on_remote_update=_on_remote_update,
-                        ),
-                    )
-                except Exception as e:
-                    content = (size, bar(f" {cur_name}", "err ", max(16, size.columns - 1)),
-                               [fixed([("", repr(e))])], ())
+                    pane_check_due = now_m + WORKER_SIDEBAR_PANE_CHECK_REFRESH
+                reg_sig = _file_sig(HOME / "registry.json")
+                if reg_sig != last_reg_sig or cur_w is None:
+                    cur_name = resolve(name)
+                    workers_map = read_registry()[1]
+                    if me and cur_name not in workers_map:
+                        my_win = tmux("display-message", "-p", "-t", me, "#{window_id}", check=False).strip()
+                        if my_win:
+                            for n, w in workers_map.items():
+                                if local_worker_window(w) == my_win:
+                                    cur_name = n
+                                    break
+                    cur_w = workers_map.get(cur_name)
+                    last_reg_sig = reg_sig
+                sig = _worker_sidebar_sig(cur_name, cur_w, git_cache=git_cache)
+                if content is None or content[0] != size or was_remote_dirty or sig != last_sig:
+                    try:
+                        content = (
+                            size,
+                            *worker_sidebar_blocks(
+                                cur_name,
+                                max(16, size.columns - 1),
+                                git_cache=git_cache,
+                                on_remote_update=_on_remote_update,
+                            ),
+                        )
+                        last_sig = _worker_sidebar_sig(cur_name, cur_w, git_cache=git_cache)
+                    except Exception as e:
+                        content = (size, bar(f" {cur_name}", "err ", max(16, size.columns - 1)),
+                                   [fixed([("", repr(e))])], ())
+                        last_sig = None
+                    dirty = True
                 due = time.monotonic() + WORKER_SIDEBAR_REFRESH
-            body, _ = unfold(content[2], set())
-            lines, top, _ = dash_view(content[1], body, size.lines, top, content[3] if len(content) > 3 else ())
-            frame = "\x1b[K\r\n".join(paint(fit(line, size.columns - 1)) for line in lines)
-            if frame != shown:
-                sys.stdout.write("\x1b[H" + frame + "\x1b[K\x1b[J")
-                sys.stdout.flush()
-                shown = frame
+            if dirty:
+                body, _ = unfold(content[2], set())
+                lines, top, _ = dash_view(content[1], body, size.lines, top, content[3] if len(content) > 3 else ())
+                frame = "\x1b[K\r\n".join(paint(fit(line, size.columns - 1)) for line in lines)
+                if frame != shown:
+                    sys.stdout.write("\x1b[H" + frame + "\x1b[K\x1b[J")
+                    sys.stdout.flush()
+                    shown = frame
+                dirty = False
             ready, _, _ = select.select([fd, wake] if saved else [wake], [], [], max(0.0, due - time.monotonic()))
             if wake in ready:
                 os.read(wake, 512)
+                dirty = True
             if fd not in ready:
                 continue
             data = os.read(fd, 4096)
             if not data:
                 return
             scroll, clicks, _ = dash_input(data, max(1, size.lines - 3))
-            top += scroll
+            if scroll:
+                top += scroll
+                dirty = True
             if clicks and main_pane and me:
                 tmux("select-pane", "-t", main_pane, check=False)
     finally:
@@ -12176,9 +12314,10 @@ def check_reminders(run_pid):
                                                             "killed": "stale alert watcher stopped, lock freed",
                                                             "stuck": "current run holds watch.lock without beating; needs agentsec --restart"}.get(did, did))
             health.check("alert watcher", watch)
-            health.check("agy worker watches", check_agy_worker_watches)
-            health.check("stuck dialogs", check_stuck)
-            health.check("worker stalls", check_stalls)
+            with _lifecycle_tmux_tick_cache():
+                health.check("agy worker watches", check_agy_worker_watches)
+                health.check("stuck dialogs", check_stuck)
+                health.check("worker stalls", check_stalls)
             if time.monotonic() - last_runaway >= RUNAWAY_CHECK_SECS:
                 if health.check("runaway spending", check_runaway):
                     last_runaway = time.monotonic()
@@ -15029,6 +15168,7 @@ def check_stuck(now_t=None):
                 elif h is not None:
                     screen_after = h.capture_screen(target, lines=0, suggestion="drop")
                 else:
+                    _invalidate_tick_pane_cache(target)
                     screen_after = pane_text(target, suggestion="drop")
                 if not screen_dialog(screen_after, agent=agent):
                     if w["status"] == "WAITING_PERMISSION" and w.get("permission_source") == "screen":
@@ -15553,7 +15693,8 @@ def _proc_role(comm, argv):
     # agentsec helpers: watch / statusline / sidebar / dashboard / hooks are not active user commands,
     # except `agentsec hook cursor-launch` (wrapper around Cursor's agent) and `agentsec wait` (active delegation wait).
     py_script = Path(_first_script_arg(argv)).name if (_PYTHON_BINS_RE.match(cmd0) and rest) else ""
-    if cmd0 == "agentsec-agy-statusline" or py_script == "agentsec-agy-statusline":
+    sh_script = Path(_first_script_arg(argv)).name if (cmd0 in ("sh", "dash", "bash") and rest) else ""
+    if cmd0 == "agentsec-agy-statusline" or py_script == "agentsec-agy-statusline" or sh_script == "agentsec-agy-statusline":
         return "prune"
     is_agentsec = cmd0 == "agentsec" or py_script == "agentsec"
     if is_agentsec:

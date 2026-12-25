@@ -4,8 +4,11 @@ import { Profiler } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { App } from '../src/App';
+import { BottomStatusBar } from '../src/components/BottomStatusBar';
 import { MainWorkspace } from '../src/components/MainWorkspace';
 import { HighlightedCodeBlock, MarkdownRenderer } from '../src/components/MarkdownRenderer';
+import { RightInspector } from '../src/components/RightInspector';
+import { SessionSidebar } from '../src/components/SessionSidebar';
 import {
   STREAM_INITIAL_WINDOW,
   STREAM_LOAD_MORE_STEP,
@@ -895,5 +898,199 @@ describe('Frontend Render Performance, Zustand Selectors, GPU Pause & LRU Cache'
     expect(screen.getByText('Live decision queue selector check?')).toBeTruthy();
     expect(screen.getByText(/Verify fine-grained selector live todo refresh/)).toBeTruthy();
     expect(screen.getByText('Live reminder selector check')).toBeTruthy();
+  });
+
+  it('toggles animations-paused on window blur/focus and Electron activity events, pauses TerminalDrawer cursorBlink on blur, and uses stepped GPU-contained animations', async () => {
+    const cssText = fs.readFileSync(
+      path.resolve(__dirname, '../src/styles/theme.css'),
+      'utf8',
+    );
+    expect(cssText).toContain('.animations-paused');
+    expect(cssText).toContain('.animations-paused .pending-outgoing-status-icon.is-spinning');
+    expect(cssText).toContain('.animations-paused .thinking-dot');
+    expect(cssText).toContain('contain: layout style paint');
+
+    await useWorkbenchStore.getState().enterDemoMode();
+    const { container, unmount: unmountApp } = render(<App />);
+    const frame = container.querySelector('.app-frame');
+    expect(frame).toBeTruthy();
+    expect(document.documentElement.classList.contains('animations-paused')).toBe(false);
+    expect(frame?.classList.contains('animations-paused')).toBe(false);
+
+    // Unfocus / blur pauses all infinite animations even while document remains visible
+    act(() => {
+      window.dispatchEvent(new Event('blur'));
+    });
+    expect(document.documentElement.classList.contains('animations-paused')).toBe(true);
+    expect(frame?.classList.contains('animations-paused')).toBe(true);
+
+    // Focus restores animations
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    expect(document.documentElement.classList.contains('animations-paused')).toBe(false);
+    expect(frame?.classList.contains('animations-paused')).toBe(false);
+    unmountApp();
+
+    // TerminalDrawer pauses cursorBlink on window blur and restores on focus
+    const { unmount: unmountTerminal } = render(
+      <TerminalDrawer serverId="demo-syd" sessionName="secretary" mode="bottom" />,
+    );
+    await waitFor(() => {
+      expect(mockTermInstances.length).toBeGreaterThan(0);
+    });
+    const term = mockTermInstances[mockTermInstances.length - 1];
+    expect(term.options.cursorBlink).toBe(true);
+
+    act(() => {
+      window.dispatchEvent(new Event('blur'));
+    });
+    expect(term.options.cursorBlink).toBe(false);
+
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    expect(term.options.cursorBlink).toBe(true);
+    unmountTerminal();
+  });
+
+  it('skips React state churn and re-renders on unchanged state.updated/queue.updated/turn.updated/inspector.updated WS payloads and isolates BottomStatusBar from turnsCache churn', () => {
+    const serverId = 'srv-dedup';
+    const secKey = sessionCacheKey(serverId, 'secretary');
+    const baseState = {
+      server: {
+        server_id: serverId,
+        hostname: 'devbox',
+        platform: 'linux',
+        version: '2.0.0',
+        home: '/home/dev/.agentsec',
+      },
+      sessions: [
+        makeSession('secretary', { status: 'idle' }),
+        makeSession('w-1', { status: 'running' }),
+      ],
+      decisions: [],
+      todos: [],
+      reminders: [],
+      updated_at: '2026-12-25T10:00:00Z',
+    };
+    const initialTurn = makeTurn(1);
+    const initialInsp = makeInspector('secretary');
+
+    useWorkbenchStore.setState({
+      mode: 'live',
+      selectedServerId: serverId,
+      activeServerId: serverId,
+      activeSessionName: 'secretary',
+      serverOrder: [serverId],
+      servers: {
+        [serverId]: {
+          profile: {
+            id: serverId,
+            name: 'Local Daemon',
+            kind: 'local',
+            url: 'http://127.0.0.1:17830',
+          },
+          connectionStatus: 'connected',
+          state: baseState,
+        },
+      },
+      turnsCache: {
+        [secKey]: {
+          session: 'secretary',
+          engine: 'agy',
+          turns: [initialTurn],
+          tui_state: { status: 'idle' },
+        },
+      },
+      inspectorCache: {
+        [secKey]: initialInsp,
+      },
+    });
+
+    const workspaceSpy = vi.fn();
+    const sidebarSpy = vi.fn();
+    const statusBarSpy = vi.fn();
+    const inspectorSpy = vi.fn();
+
+    render(
+      <>
+        <Profiler id="sb" onRender={sidebarSpy}>
+          <SessionSidebar />
+        </Profiler>
+        <Profiler id="mw" onRender={workspaceSpy}>
+          <MainWorkspace />
+        </Profiler>
+        <Profiler id="ri" onRender={inspectorSpy}>
+          <RightInspector />
+        </Profiler>
+        <Profiler id="bsb" onRender={statusBarSpy}>
+          <BottomStatusBar />
+        </Profiler>
+      </>,
+    );
+
+    const before = {
+      sb: sidebarSpy.mock.calls.length,
+      mw: workspaceSpy.mock.calls.length,
+      ri: inspectorSpy.mock.calls.length,
+      bsb: statusBarSpy.mock.calls.length,
+      servers: useWorkbenchStore.getState().servers,
+      turnsCache: useWorkbenchStore.getState().turnsCache,
+      inspectorCache: useWorkbenchStore.getState().inspectorCache,
+    };
+
+    // Emit repeated identical WS payloads (different updated_at, cloned arrays/objects)
+    act(() => {
+      for (let i = 1; i <= 5; i += 1) {
+        useWorkbenchStore.getState().handleWsEvent(serverId, {
+          id: i,
+          type: 'state.updated',
+          payload: {
+            state: {
+              ...JSON.parse(JSON.stringify(baseState)),
+              updated_at: `2026-12-25T10:00:0${i}Z`,
+            },
+          },
+        });
+        useWorkbenchStore.getState().handleWsEvent(serverId, {
+          id: 100 + i,
+          type: 'queue.updated',
+          payload: { decisions: [], todos: [] },
+        });
+        useWorkbenchStore.getState().handleWsEvent(serverId, {
+          id: 200 + i,
+          type: 'turn.updated',
+          session: 'secretary',
+          payload: { turn: JSON.parse(JSON.stringify(initialTurn)) },
+        });
+        useWorkbenchStore.getState().handleWsEvent(serverId, {
+          id: 300 + i,
+          type: 'inspector.updated',
+          session: 'secretary',
+          payload: { steps: [], subtasks: [], children: [] },
+        });
+      }
+    });
+
+    expect(useWorkbenchStore.getState().servers).toBe(before.servers);
+    expect(useWorkbenchStore.getState().turnsCache).toBe(before.turnsCache);
+    expect(useWorkbenchStore.getState().inspectorCache).toBe(before.inspectorCache);
+    expect(sidebarSpy.mock.calls.length).toBe(before.sb);
+    expect(workspaceSpy.mock.calls.length).toBe(before.mw);
+    expect(inspectorSpy.mock.calls.length).toBe(before.ri);
+    expect(statusBarSpy.mock.calls.length).toBe(before.bsb);
+
+    // Appending a new turn to active session must NOT re-render BottomStatusBar
+    const bsbBeforeTurn = statusBarSpy.mock.calls.length;
+    act(() => {
+      useWorkbenchStore.getState().handleWsEvent(serverId, {
+        id: 400,
+        type: 'turn.appended',
+        session: 'secretary',
+        payload: { turn: makeTurn(2) },
+      });
+    });
+    expect(statusBarSpy.mock.calls.length).toBe(bsbBeforeTurn);
   });
 });

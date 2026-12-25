@@ -280,6 +280,9 @@ function createBrowserFallbackBridge(): DesktopBridge {
     onWindowMaximizedChange() {
       return () => {};
     },
+    onWindowActivityChange() {
+      return () => {};
+    },
     async getVoiceSettings(): Promise<VoiceSettingsPublic> {
       return loadWebVoiceSettings();
     },

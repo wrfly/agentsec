@@ -23,6 +23,7 @@ export type {
   VoiceSettingsUpdate,
   VoiceTranscribeRequest,
   VoiceTranscribeResult,
+  WindowActivityState,
   WindowStateResult,
 } from '../../electron/types';
 

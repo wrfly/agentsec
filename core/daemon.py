@@ -2583,11 +2583,25 @@ class AgentSecDaemon:
         # Background poller for live state/turn/tui WS events
         self._enable_event_poller = bool(enable_event_poller)
         self._poll_interval = max(0.05, float(poll_interval))
+        self._poll_idle_max_interval = max(self._poll_interval, 4.0)
+        self._poll_idle_grace_sec = 10.0
+        self._poll_bg_idle_capture_sec = 5.0
+        self._poll_sec_idle_capture_sec = 2.0
+        self._poll_tmux_index_ttl_sec = 5.0
+        self._poll_current_interval = self._poll_interval
+        self._last_poll_activity_monotonic: float = time.monotonic()
+        self._poll_wake_event = threading.Event()
         self._state_broadcast_throttle_sec = max(0.0, float(state_broadcast_throttle_sec))
         self._last_state_broadcast_monotonic: float = float("-inf")
         self._state_broadcast_pending: bool = False
+        self._last_state_snapshot_digest: Optional[str] = None
         self._last_registry_status_sig: Optional[str] = None
+        self._last_polled_reg_sig: Optional[tuple[int, int]] = None
+        self._last_polled_reg: Optional[dict[str, Any]] = None
         self._poll_tmux_panes_local = threading.local()
+        self._tmux_pane_index_cache: dict[Optional[str], tuple[float, Optional[list[dict[str, str]]]]] = {}
+        self._last_screen_capture_monotonic: dict[str, float] = {}
+        self._last_claude_subagent_dir_sigs: dict[str, tuple[int, int]] = {}
         self._stop_event = threading.Event()
         self._poller_thread: Optional[threading.Thread] = None
         self._last_tui_states: dict[str, dict[str, Any]] = {}
@@ -3801,7 +3815,19 @@ class AgentSecDaemon:
         poll_cache = getattr(self._poll_tmux_panes_local, "cache", None)
         if poll_cache is not None:
             if sock not in poll_cache:
-                poll_cache[sock] = self._list_cli_tmux_panes_all(sock)
+                now_m = time.monotonic()
+                cached_entry = self._tmux_pane_index_cache.get(sock)
+                if (
+                    cached_entry is not None
+                    and self._poll_tmux_index_ttl_sec > 0.0
+                    and (now_m - cached_entry[0]) < self._poll_tmux_index_ttl_sec
+                ):
+                    poll_cache[sock] = cached_entry[1]
+                else:
+                    fresh = self._list_cli_tmux_panes_all(sock)
+                    poll_cache[sock] = fresh
+                    if fresh is not None:
+                        self._tmux_pane_index_cache[sock] = (now_m, fresh)
             batch_panes = poll_cache[sock]
             if batch_panes is not None:
                 return self._resolve_cli_tmux_target_from_index(name, meta, sock, batch_panes)
@@ -4761,6 +4787,7 @@ class AgentSecDaemon:
         """Deliver text to a session via Direct Secretary, live PTY, TmuxControlBridge,
         local/socket `tmux` CLI, remote SSH tmux, or durable UMB + `events/*.json` watch queue."""
         safe_name = _validate_worker_name(session_name)
+        self._wake_poller(safe_name)
 
         if safe_name == "secretary" and self.secretary is not None:
             reply = self.secretary.handle_user_message(text)
@@ -5107,6 +5134,7 @@ class AgentSecDaemon:
                 cap = _tmux_cli_run(eff_sock, "capture-pane", "-p", "-J", "-e", "-t", pane_target, timeout=5.0)
                 if cap.returncode == 0:
                     return cap.stdout
+                self._tmux_pane_index_cache.pop(eff_sock, None)
         rhost_pair = self._build_remote_host(meta)
         if rhost_pair is not None:
             rhost, rwin = rhost_pair
@@ -6526,6 +6554,7 @@ class AgentSecDaemon:
         permission, or trust) using live cursor-relative navigation, Write-in text entry,
         multi-select Space toggling, or Esc skip/cancel."""
         safe_name = _validate_worker_name(name)
+        self._wake_poller(safe_name)
         meta = self._session_meta(safe_name)
         action = str(body.get("action") or "").strip().lower()
         if not action:
@@ -6734,6 +6763,7 @@ class AgentSecDaemon:
         act = str(action or "").strip().lower()
         if act not in _VALID_CONTROL_ACTIONS:
             raise ValueError(f"unsupported control action: {action!r}")
+        self._wake_poller(safe_name)
 
         meta = self._session_meta(safe_name)
         worker_sock = _validate_sim_socket_name(meta.get("tmux_socket"))
@@ -7709,11 +7739,28 @@ class AgentSecDaemon:
         }
         return json.dumps(summary, sort_keys=True, ensure_ascii=False)
 
+    def _wake_poller(self, session_name: Optional[str] = None) -> None:
+        """Reset idle polling backoff and wake the background event poller immediately."""
+        self._last_poll_activity_monotonic = time.monotonic()
+        self._poll_current_interval = self._poll_interval
+        if session_name:
+            self._last_screen_capture_monotonic.pop(session_name, None)
+        self._poll_wake_event.set()
+
+    @staticmethod
+    def _state_snapshot_digest(snap: Mapping[str, Any]) -> str:
+        """Return a deterministic semantic digest of `state_snapshot()` excluding volatile `updated_at`."""
+        stable = {k: v for k, v in snap.items() if k != "updated_at"}
+        return hashlib.sha256(
+            json.dumps(stable, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+        ).hexdigest()
+
     def _broadcast_state_updated(
         self,
         *,
         urgent: bool = True,
         reason: Optional[str] = None,
+        dedup: bool = False,
     ) -> bool:
         """Broadcast `state.updated`, coalescing low-priority updates within
         `_state_broadcast_throttle_sec` while delivering urgent changes immediately."""
@@ -7725,13 +7772,83 @@ class AgentSecDaemon:
                     return False
             self._last_state_broadcast_monotonic = now
             self._state_broadcast_pending = False
-        payload: dict[str, Any] = {"state": self.state_snapshot()}
+        snap = self.state_snapshot()
+        digest = self._state_snapshot_digest(snap)
+        if dedup and digest == self._last_state_snapshot_digest:
+            return False
+        self._last_state_snapshot_digest = digest
+        payload: dict[str, Any] = {"state": snap}
         if reason:
             payload["reason"] = reason
         self.broadcast_event("state.updated", payload)
         return True
 
-    def _poll_once(self, prev_sigs: dict[str, tuple[int, int]]) -> None:
+    def _should_capture_screen_on_poll(
+        self,
+        sname: str,
+        *,
+        now_m: float,
+        had_delta: bool,
+        reg_changed: bool,
+        has_bridge: bool,
+        has_live_pty: bool,
+    ) -> bool:
+        """Decide whether `_poll_once` should capture `sname`'s terminal screen on this tick.
+
+        In-memory PTY snapshots, persistent `tmux -CC` bridges, initial ticks, active/dialog/draft
+        sessions, and sessions with transcript/registry changes always capture immediately. Calm
+        idle sessions that require a `tmux` CLI subprocess fork are throttled to cut idle fork rate.
+        """
+        if has_bridge or has_live_pty or had_delta or reg_changed:
+            return True
+        prev_tui = self._last_tui_states.get(sname)
+        if prev_tui is None:
+            return True
+        if (
+            prev_tui.get("status") != "idle"
+            or prev_tui.get("prompt_dialog")
+            or prev_tui.get("has_user_draft")
+        ):
+            return True
+        threshold = (
+            self._poll_sec_idle_capture_sec
+            if sname == "secretary"
+            else self._poll_bg_idle_capture_sec
+        )
+        last_cap = self._last_screen_capture_monotonic.get(sname, float("-inf"))
+        return (now_m - last_cap) >= threshold
+
+    def _has_active_tui_session(self) -> bool:
+        for tui in self._last_tui_states.values():
+            if not isinstance(tui, Mapping):
+                continue
+            if tui.get("status") != "idle" or tui.get("prompt_dialog"):
+                return True
+        return False
+
+    def _compute_next_poll_interval(self, now_m: Optional[float] = None) -> float:
+        """Compute adaptive sleep interval for `_event_poller_loop`:
+        - No WS clients: sleep up to 5s (woken immediately when a client connects).
+        - Active TUI or recent activity (within `_poll_idle_grace_sec`): base `_poll_interval`.
+        - Calm idle (all sessions idle beyond grace): back off exponentially up to `_poll_idle_max_interval`.
+        """
+        with self._ws_lock:
+            has_clients = bool(self._event_clients)
+        if not has_clients:
+            self._poll_current_interval = self._poll_interval
+            return max(self._poll_interval, 5.0)
+        cur_m = time.monotonic() if now_m is None else now_m
+        if self._has_active_tui_session() or (cur_m - self._last_poll_activity_monotonic) < self._poll_idle_grace_sec:
+            self._poll_current_interval = self._poll_interval
+            return self._poll_interval
+        next_iv = min(
+            self._poll_idle_max_interval,
+            max(self._poll_interval, self._poll_current_interval * 1.5),
+        )
+        self._poll_current_interval = next_iv
+        return next_iv
+
+    def _poll_once(self, prev_sigs: dict[str, tuple[int, int]]) -> bool:
         watched = {
             "registry": self.home / "registry.json",
             "queue": self.home / "queue.md",
@@ -7748,10 +7865,12 @@ class AgentSecDaemon:
         with self._ws_lock:
             has_clients = bool(self._event_clients)
         if not has_clients:
-            return
+            return False
 
+        now_m = time.monotonic()
         urgent_state_change = False
         normal_state_change = False
+        poll_had_activity = bool(changed)
 
         if "queue" in changed or "notices" in changed:
             q_data = self.queue_store.load_queue()
@@ -7770,9 +7889,18 @@ class AgentSecDaemon:
             urgent_state_change = True
 
         # Incremental transcript & TUI state change detection for active sessions
-        reg = self._read_registry()
+        reg_sig = prev_sigs.get("registry")
+        reg_changed = "registry" in changed
+        if reg_changed:
+            self._tmux_pane_index_cache.clear()
+        if self._last_polled_reg is not None and not reg_changed and reg_sig == self._last_polled_reg_sig:
+            reg = self._last_polled_reg
+        else:
+            reg = self._read_registry()
+            self._last_polled_reg = reg
+            self._last_polled_reg_sig = reg_sig
         reg_status_sig = self._registry_status_signature(reg)
-        if "registry" in changed:
+        if reg_changed:
             if self._last_registry_status_sig is None or reg_status_sig != self._last_registry_status_sig:
                 urgent_state_change = True
             else:
@@ -7796,18 +7924,23 @@ class AgentSecDaemon:
         metrics_changed = False
         dialog_changed = False
         status_changed = False
+        has_tmux_bin = bool(shutil.which("tmux"))
 
-        # Batch tmux `list-panes -a` lazily once per socket for this entire poll tick
+        # Batch tmux `list-panes -a` lazily once per socket (and reuse across calm ticks within TTL)
         self._poll_tmux_panes_local.cache = {}
         try:
             for sname in session_names:
                 meta = self._session_meta(sname)
+                had_delta = False
                 src, tpath = self._resolve_transcript_source(sname, meta)
                 if src is not None and tpath is not None:
                     with contextlib.suppress(Exception):
                         delta = self.transcripts.read_delta_turns(src, tpath)
                         seen_set = self._seen_turn_ids.setdefault(sname, set())
                         delta_turns = delta.get("turns") or []
+                        if delta_turns:
+                            had_delta = True
+                            poll_had_activity = True
                         for raw_turn in delta_turns:
                             nt = _normalize_turn(raw_turn)
                             tid = nt["turn_id"]
@@ -7816,70 +7949,98 @@ class AgentSecDaemon:
                             self.broadcast_event(ev_type, {"session": sname, "turn": nt}, session=sname)
 
                         if src in ("agy", "claude", "codex"):
-                            live_m = delta.get("live_metrics")
-                            if isinstance(live_m, dict):
-                                m_sig = json.dumps(live_m, sort_keys=True, ensure_ascii=False)
-                                prev_m_sig = self._last_metrics_sigs.get(sname)
-                                if prev_m_sig != m_sig:
-                                    self._last_metrics_sigs[sname] = m_sig
-                                    if prev_m_sig is not None or live_m.get("tokens_total") is not None:
-                                        metrics_changed = True
-                            if delta_turns:
-                                metrics_changed = True
-                            norm_steps = [
-                                {
-                                    "index": i + 1,
-                                    "title": str(st.get("title") or ""),
-                                    "status": str(st.get("status") or "pending"),
-                                    **({"kind": str(st["kind"])} if st.get("kind") else {}),
-                                    **({"detail": str(st["detail"])} if st.get("detail") else {}),
-                                }
-                                for i, st in enumerate(delta.get("live_steps") or [])
-                                if isinstance(st, dict) and st.get("title")
-                            ]
-                            norm_subtasks = self._collect_live_subtasks(
-                                src,
-                                tpath,
-                                delta.get("live_subtasks") or [],
+                            is_unchanged = bool(delta.get("unchanged"))
+                            disk_subagents_changed = False
+                            if src == "claude" and isinstance(tpath, Path):
+                                sub_dir = tpath.parent / tpath.stem / "subagents"
+                                sub_sig = self._file_sig(sub_dir)
+                                if self._last_claude_subagent_dir_sigs.get(sname) != sub_sig:
+                                    self._last_claude_subagent_dir_sigs[sname] = sub_sig
+                                    disk_subagents_changed = True
+                            skip_inspector_rehash = (
+                                is_unchanged
+                                and not delta_turns
+                                and not disk_subagents_changed
+                                and sname in self._last_inspector_sigs
+                                and sname in self._last_metrics_sigs
                             )
-                            sig_digest = hashlib.sha256(
-                                json.dumps(
-                                    {"steps": norm_steps, "subtasks": norm_subtasks},
-                                    sort_keys=True,
-                                    ensure_ascii=False,
-                                ).encode("utf-8")
-                            ).hexdigest()
-                            prev_sig = self._last_inspector_sigs.get(sname)
-                            if prev_sig != sig_digest and (norm_steps or norm_subtasks or prev_sig is not None):
-                                self._last_inspector_sigs[sname] = sig_digest
-                                self.broadcast_event(
-                                    "inspector.updated",
+                            if not skip_inspector_rehash:
+                                live_m = delta.get("live_metrics")
+                                if isinstance(live_m, dict):
+                                    m_sig = json.dumps(live_m, sort_keys=True, ensure_ascii=False)
+                                    prev_m_sig = self._last_metrics_sigs.get(sname)
+                                    if prev_m_sig != m_sig:
+                                        self._last_metrics_sigs[sname] = m_sig
+                                        if prev_m_sig is not None or live_m.get("tokens_total") is not None:
+                                            metrics_changed = True
+                                if delta_turns:
+                                    metrics_changed = True
+                                norm_steps = [
                                     {
-                                        "session": sname,
-                                        "steps": norm_steps,
-                                        "subtasks": norm_subtasks,
-                                    },
-                                    session=sname,
+                                        "index": i + 1,
+                                        "title": str(st.get("title") or ""),
+                                        "status": str(st.get("status") or "pending"),
+                                        **({"kind": str(st["kind"])} if st.get("kind") else {}),
+                                        **({"detail": str(st["detail"])} if st.get("detail") else {}),
+                                    }
+                                    for i, st in enumerate(delta.get("live_steps") or [])
+                                    if isinstance(st, dict) and st.get("title")
+                                ]
+                                norm_subtasks = self._collect_live_subtasks(
+                                    src,
+                                    tpath,
+                                    delta.get("live_subtasks") or [],
                                 )
-                            new_counts = (
-                                len(norm_subtasks),
-                                sum(1 for st in norm_subtasks if str(st.get("status") or "").lower() == "running"),
-                            )
-                            prev_counts = self._last_subtask_counts.get(sname, (0, 0))
-                            self._last_subtask_counts[sname] = new_counts
-                            if prev_counts != new_counts:
-                                subtask_counts_changed = True
+                                sig_digest = hashlib.sha256(
+                                    json.dumps(
+                                        {"steps": norm_steps, "subtasks": norm_subtasks},
+                                        sort_keys=True,
+                                        ensure_ascii=False,
+                                    ).encode("utf-8")
+                                ).hexdigest()
+                                prev_sig = self._last_inspector_sigs.get(sname)
+                                if prev_sig != sig_digest and (norm_steps or norm_subtasks or prev_sig is not None):
+                                    self._last_inspector_sigs[sname] = sig_digest
+                                    poll_had_activity = True
+                                    self.broadcast_event(
+                                        "inspector.updated",
+                                        {
+                                            "session": sname,
+                                            "steps": norm_steps,
+                                            "subtasks": norm_subtasks,
+                                        },
+                                        session=sname,
+                                    )
+                                new_counts = (
+                                    len(norm_subtasks),
+                                    sum(1 for st in norm_subtasks if str(st.get("status") or "").lower() == "running"),
+                                )
+                                prev_counts = self._last_subtask_counts.get(sname, (0, 0))
+                                self._last_subtask_counts[sname] = new_counts
+                                if prev_counts != new_counts:
+                                    subtask_counts_changed = True
 
+                has_bridge = self._bridge_matches_meta(meta)
                 has_live_pty = bool(
                     (ps := self.pty_host.get_session(sname)) is not None and ps.is_alive()
                 )
-                if self._bridge_matches_meta(meta) or has_live_pty or (shutil.which("tmux") and not meta.get("host")):
+                can_capture = has_bridge or has_live_pty or (has_tmux_bin and not meta.get("host"))
+                if can_capture and self._should_capture_screen_on_poll(
+                    sname,
+                    now_m=now_m,
+                    had_delta=had_delta,
+                    reg_changed=reg_changed,
+                    has_bridge=has_bridge,
+                    has_live_pty=has_live_pty,
+                ):
+                    self._last_screen_capture_monotonic[sname] = now_m
                     screen = self._capture_session_screen(sname)
                     if screen:
                         tui = self._project_session_tui(sname, screen, meta=meta)
                         prev_tui = self._last_tui_states.get(sname)
                         if _tui_state_semantic_key(prev_tui) != _tui_state_semantic_key(tui):
                             self._last_tui_states[sname] = tui
+                            poll_had_activity = True
                             self.broadcast_event("tui.state", {"session": sname, "tui_state": tui}, session=sname)
                             prev_dlg = prev_tui.get("prompt_dialog") if prev_tui else None
                             cur_dlg = tui.get("prompt_dialog")
@@ -7907,13 +8068,26 @@ class AgentSecDaemon:
             for stale in list(self._last_metrics_sigs.keys()):
                 if stale not in known_sessions:
                     self._last_metrics_sigs.pop(stale, None)
+            for stale in list(self._last_screen_capture_monotonic.keys()):
+                if stale not in known_sessions:
+                    self._last_screen_capture_monotonic.pop(stale, None)
+            for stale in list(self._last_claude_subagent_dir_sigs.keys()):
+                if stale not in known_sessions:
+                    self._last_claude_subagent_dir_sigs.pop(stale, None)
 
             if urgent_state_change or dialog_changed or status_changed:
                 self._broadcast_state_updated(urgent=True)
-            elif normal_state_change or subtask_counts_changed or metrics_changed or self._state_broadcast_pending:
-                self._broadcast_state_updated(urgent=False)
+            elif self._state_broadcast_pending:
+                self._broadcast_state_updated(urgent=False, dedup=False)
+            elif normal_state_change or subtask_counts_changed or metrics_changed:
+                self._broadcast_state_updated(urgent=False, dedup=True)
         finally:
             self._poll_tmux_panes_local.cache = None
+
+        if poll_had_activity:
+            self._last_poll_activity_monotonic = now_m
+            self._poll_current_interval = self._poll_interval
+        return poll_had_activity
 
     def _event_poller_loop(self) -> None:
         sigs: dict[str, tuple[int, int]] = {}
@@ -7925,7 +8099,13 @@ class AgentSecDaemon:
             ("reminders", "reminders.json"),
         ):
             sigs[key] = self._file_sig(self.home / fname)
-        while not self._stop_event.wait(self._poll_interval):
+        while not self._stop_event.is_set():
+            wait_sec = self._compute_next_poll_interval()
+            woken = self._poll_wake_event.wait(wait_sec)
+            if self._stop_event.is_set():
+                break
+            if woken:
+                self._poll_wake_event.clear()
             with contextlib.suppress(Exception):
                 self._poll_once(sigs)
 
@@ -8169,6 +8349,7 @@ class AgentSecDaemon:
                                 else []
                             )
                             daemon._event_clients.append(sub)
+                        daemon._wake_poller()
                         ws.send_json({
                             "type": "hello",
                             "id": cur_seq,
@@ -9307,6 +9488,7 @@ class AgentSecDaemon:
                 return
             self._stopped = True
             self._stop_event.set()
+            self._poll_wake_event.set()
             for unsub in self._tmux_event_unsubs:
                 with contextlib.suppress(Exception):
                     unsub()
