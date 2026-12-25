@@ -1100,10 +1100,16 @@ class TmuxControlBridge:
         submit: bool = True,
         check_draft_fn: Optional[Callable[[str], Any]] = None,
         *,
+        check_dialog_fn: Optional[Callable[[str], Any]] = None,
         submit_delay: float = 0.05,
         timeout: float = 5.0,
     ) -> dict[str, Any]:
         """Safely inject text into `target` via unique buffer + bracketed `paste-buffer -p -d`.
+
+        If `check_dialog_fn` or `check_draft_fn` indicates an active prompt dialog
+        (`prompt_dialog`, `status == "waiting_permission"`, or `reason == "dialog_active"`),
+        injection is ALWAYS aborted without touching the pane and
+        `{"ok": False, "reason": "dialog_active", "error": ...}` is returned.
 
         If `check_draft_fn` is provided and indicates the user has an unsent draft
         in the target input box, injection is aborted without touching the pane and
@@ -1113,8 +1119,40 @@ class TmuxControlBridge:
         if not tgt:
             raise ValueError("inject_text target must not be empty")
 
+        def _extract_dialog_block(check_res: Any) -> Optional[dict[str, Any]]:
+            if isinstance(check_res, dict):
+                if (
+                    check_res.get("prompt_dialog")
+                    or check_res.get("status") == "waiting_permission"
+                    or check_res.get("reason") == "dialog_active"
+                ):
+                    return {
+                        "ok": False,
+                        "reason": "dialog_active",
+                        "error": str(
+                            check_res.get("error")
+                            or "Target terminal has an active prompt dialog; resolve or skip it before sending input"
+                        ),
+                    }
+            return None
+
+        if check_dialog_fn is not None:
+            dlg_check = check_dialog_fn(tgt)
+            dlg_block = _extract_dialog_block(dlg_check)
+            if dlg_block is not None:
+                return dlg_block
+            if not isinstance(dlg_check, dict) and bool(dlg_check):
+                return {
+                    "ok": False,
+                    "reason": "dialog_active",
+                    "error": "Target terminal has an active prompt dialog; resolve or skip it before sending input",
+                }
+
         if check_draft_fn is not None:
             draft_check = check_draft_fn(tgt)
+            dlg_block = _extract_dialog_block(draft_check)
+            if dlg_block is not None:
+                return dlg_block
             has_draft = False
             draft_text = ""
             if isinstance(draft_check, dict):

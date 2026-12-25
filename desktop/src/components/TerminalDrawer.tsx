@@ -14,6 +14,7 @@ import {
   useWorkbenchStore,
   type TerminalMode,
 } from '../store/workbenchStore';
+import { isShellToggleShortcut } from './ShellDrawer';
 
 const HEIGHT_STORAGE_KEY = 'agentsec.desktop.terminal_height';
 const DEFAULT_DRAWER_HEIGHT = 320;
@@ -160,6 +161,46 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
       const cols = term.cols || 110;
       const rows = term.rows || 24;
       const pty = client.openPtyStream(sessionName, cols, rows);
+
+      if (typeof term.attachCustomKeyEventHandler === 'function') {
+        term.attachCustomKeyEventHandler((ev: KeyboardEvent) => {
+          if (isShellToggleShortcut(ev)) {
+            return false;
+          }
+          if (
+            ev.type === 'keydown' &&
+            ev.ctrlKey &&
+            ev.shiftKey &&
+            !ev.altKey &&
+            !ev.metaKey
+          ) {
+            const k = ev.key.toLowerCase();
+            if (k === 'c') {
+              const sel =
+                typeof term.getSelection === 'function' ? term.getSelection() : '';
+              if (sel && navigator.clipboard?.writeText) {
+                void navigator.clipboard.writeText(sel).catch(() => {});
+                ev.preventDefault();
+                return false;
+              }
+            } else if (k === 'v') {
+              if (navigator.clipboard?.readText) {
+                ev.preventDefault();
+                void navigator.clipboard
+                  .readText()
+                  .then((text) => {
+                    if (text && !cancelled) {
+                      pty.sendInput(text);
+                    }
+                  })
+                  .catch(() => {});
+                return false;
+              }
+            }
+          }
+          return true;
+        });
+      }
 
       const offOpen = pty.onOpen
         ? pty.onOpen(() => {

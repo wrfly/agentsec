@@ -44,6 +44,149 @@ DEFAULT_COLS = 120
 DEFAULT_ROWS = 36
 DEFAULT_RING_BYTES = 512 * 1024  # 512 KiB raw PTY scrollback buffer
 PASTE_CHUNK_BYTES = 512
+DEFAULT_MAX_SHELLS = 32
+
+# Internal agent/multiplexer environment variables stripped from user interactive shells
+INTERNAL_SHELL_ENV_EXACT = frozenset({
+    "AGENTSEC_WORKER",
+    "AGENTSEC_HOME",
+    "AGENTSEC_TOKEN",
+    "ANTIGRAVITY",
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "TMUX",
+    "TMUX_PANE",
+    "TMUX_PLUGIN_MANAGER_PATH",
+})
+INTERNAL_SHELL_ENV_PREFIXES = (
+    "AGENTSEC_",
+    "ANTIGRAVITY_",
+    "CLAUDECODE_",
+    "CLAUDE_CODE_",
+    "TMUX_",
+)
+
+
+def _is_internal_shell_env_key(key: str) -> bool:
+    if key in INTERNAL_SHELL_ENV_EXACT:
+        return True
+    return any(key.startswith(prefix) for prefix in INTERNAL_SHELL_ENV_PREFIXES)
+
+
+def build_clean_shell_env(
+    base_env: Optional[Mapping[str, str]] = None,
+    *,
+    cwd: Optional[str] = None,
+    extra_env: Optional[Mapping[str, str]] = None,
+) -> dict[str, str]:
+    """Build a clean interactive user terminal environment stripped of internal agent/tmux vars."""
+    source = os.environ if base_env is None else base_env
+    clean: dict[str, str] = {}
+    for k, v in source.items():
+        ks = str(k)
+        if _is_internal_shell_env_key(ks):
+            continue
+        clean[ks] = str(v)
+    clean["TERM"] = "xterm-256color"
+    clean["COLORTERM"] = "truecolor"
+    if cwd:
+        clean["PWD"] = str(cwd)
+    if extra_env:
+        for k, v in extra_env.items():
+            ks = str(k)
+            if not _is_internal_shell_env_key(ks):
+                clean[ks] = str(v)
+    return clean
+
+
+def resolve_local_home(base_env: Optional[Mapping[str, str]] = None) -> str:
+    """Resolve a valid existing home directory fallback for local interactive shells."""
+    source = os.environ if base_env is None else base_env
+    env_home = str(source.get("HOME") or "").strip()
+    if env_home and "\x00" not in env_home:
+        with contextlib.suppress(OSError):
+            if os.path.isdir(env_home):
+                return os.path.abspath(env_home)
+    with contextlib.suppress(OSError, RuntimeError):
+        expanded = os.path.expanduser("~")
+        if expanded and expanded != "~" and os.path.isdir(expanded):
+            return os.path.abspath(expanded)
+    return "/"
+
+
+def resolve_local_cwd(
+    cwd: Optional[str] = None,
+    *,
+    base_env: Optional[Mapping[str, str]] = None,
+) -> str:
+    """Validate and resolve a local working directory, falling back to `$HOME` if missing/invalid."""
+    fallback = resolve_local_home(base_env)
+    raw = str(cwd or "").strip()
+    if not raw or "\x00" in raw or "\r" in raw or "\n" in raw:
+        return fallback
+    if raw == "~":
+        candidate = fallback
+    elif raw.startswith("~/"):
+        candidate = os.path.join(fallback, raw[2:])
+    elif os.path.isabs(raw):
+        candidate = raw
+    else:
+        return fallback
+    with contextlib.suppress(OSError):
+        if os.path.isdir(candidate):
+            return os.path.abspath(candidate)
+    return fallback
+
+
+def resolve_default_shell(base_env: Optional[Mapping[str, str]] = None) -> list[str]:
+    """Resolve the user's default login/interactive shell argv (`$SHELL` -> zsh -> bash -> sh)."""
+    source = os.environ if base_env is None else base_env
+    candidates: list[str] = []
+    env_shell = str(source.get("SHELL") or "").strip()
+    if env_shell and os.path.isabs(env_shell) and "\x00" not in env_shell:
+        candidates.append(env_shell)
+    candidates.extend([
+        "/bin/zsh",
+        "/usr/bin/zsh",
+        "/bin/bash",
+        "/usr/bin/bash",
+        "/bin/sh",
+    ])
+    chosen = "/bin/sh"
+    for cand in candidates:
+        with contextlib.suppress(OSError):
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                chosen = cand
+                break
+    shell_base = os.path.basename(chosen).lower()
+    if shell_base in ("bash", "zsh", "fish", "ksh", "mksh"):
+        return [chosen, "-l"]
+    return [chosen, "-i"]
+
+
+def _format_shell_title(
+    shell_name: str,
+    *,
+    cwd: str = "",
+    host: str = "",
+    host_alias: str = "",
+) -> str:
+    label_shell = (shell_name or "shell").strip() or "shell"
+    if host:
+        host_label = (host_alias or host).strip()
+        if "@" in host_label and not host_alias:
+            host_label = host_label.split("@", 1)[1]
+        if cwd:
+            leaf = os.path.basename(cwd.rstrip("/"))
+            if leaf:
+                return f"{label_shell} · {host_label}:{leaf}"
+        return f"{label_shell} · {host_label}"
+    if cwd:
+        clean = cwd.rstrip("/")
+        leaf = os.path.basename(clean) if clean else "/"
+        if leaf:
+            return f"{label_shell} · {leaf}"
+    return label_shell
 
 # Tmux-compatible key name -> terminal byte sequence mapping
 KEY_SEQUENCES: dict[str, bytes] = {
@@ -251,28 +394,44 @@ class PosixPtyBackend(PtyBackend):
         env: Mapping[str, str],
         cols: int,
         rows: int,
+        *,
+        inherit_env: bool = True,
+        controlling_tty: bool = False,
     ) -> tuple[subprocess.Popen[Any], int, Optional[int]]:
         if pty is None or fcntl is None or termios is None:
             raise RuntimeError("PosixPtyBackend requires POSIX pty/fcntl/termios modules")
         master_fd, slave_fd = pty.openpty()
         try:
             self.resize(master_fd, cols, rows)
-            merged_env = os.environ.copy()
-            merged_env.setdefault("TERM", "xterm-256color")
-            merged_env.setdefault("PYTHONUTF8", "1")
-            for k, v in env.items():
-                merged_env[str(k)] = str(v)
+            if inherit_env:
+                merged_env = os.environ.copy()
+                merged_env.setdefault("TERM", "xterm-256color")
+                merged_env.setdefault("PYTHONUTF8", "1")
+                for k, v in env.items():
+                    merged_env[str(k)] = str(v)
+            else:
+                merged_env = {str(k): str(v) for k, v in env.items()}
+                merged_env.setdefault("TERM", "xterm-256color")
 
-            proc = subprocess.Popen(
-                list(argv),
-                cwd=str(cwd),
-                env=merged_env,
-                stdin=slave_fd,
-                stdout=slave_fd,
-                stderr=slave_fd,
-                start_new_session=True,
-                close_fds=True,
-            )
+            popen_kwargs: dict[str, Any] = {
+                "cwd": str(cwd),
+                "env": merged_env,
+                "stdin": slave_fd,
+                "stdout": slave_fd,
+                "stderr": slave_fd,
+                "start_new_session": True,
+                "close_fds": True,
+            }
+            if controlling_tty and hasattr(termios, "TIOCSCTTY"):
+                def _acquire_ctty() -> None:
+                    try:
+                        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+                    except OSError:
+                        pass
+
+                popen_kwargs["preexec_fn"] = _acquire_ctty
+
+            proc = subprocess.Popen(list(argv), **popen_kwargs)
         except Exception:
             with contextlib.suppress(OSError):
                 os.close(master_fd)
@@ -298,27 +457,50 @@ class PosixPtyBackend(PtyBackend):
             fcntl.ioctl(master_fd, termios.TIOCSWINSZ, winsize)
 
     def kill_process_tree(self, proc: subprocess.Popen[Any], pgid: Optional[int], grace: float = 1.5) -> None:
+        def _pgid_alive(gid: Optional[int]) -> bool:
+            if gid is None:
+                return False
+            try:
+                os.killpg(gid, 0)
+                return True
+            except ProcessLookupError:
+                return False
+            except PermissionError:
+                return True
+            except OSError:
+                return False
+
         if proc.poll() is not None:
             with contextlib.suppress(subprocess.TimeoutExpired, OSError):
                 proc.wait(timeout=0.5)
             return
-        # Prefer process group termination to clean up sub-processes cleanly
+        # Send SIGHUP first (interactive shells ignore SIGTERM by POSIX spec), then SIGTERM
+        # so both shells and non-shell child processes in the process group terminate cleanly.
         if pgid is not None:
+            if hasattr(signal, "SIGHUP"):
+                with contextlib.suppress(OSError):
+                    os.killpg(pgid, signal.SIGHUP)
             with contextlib.suppress(OSError):
                 os.killpg(pgid, signal.SIGTERM)
         else:
+            if hasattr(signal, "SIGHUP"):
+                with contextlib.suppress(OSError):
+                    proc.send_signal(signal.SIGHUP)
             with contextlib.suppress(OSError):
                 proc.terminate()
 
+        reaped = False
         deadline = time.monotonic() + max(0.1, float(grace))
         while time.monotonic() < deadline:
-            if proc.poll() is not None:
+            if not reaped and proc.poll() is not None:
                 with contextlib.suppress(subprocess.TimeoutExpired, OSError):
                     proc.wait(timeout=0.5)
+                reaped = True
+            if reaped and not _pgid_alive(pgid):
                 return
             time.sleep(0.05)
 
-        if proc.poll() is None:
+        if proc.poll() is None or _pgid_alive(pgid):
             if pgid is not None:
                 with contextlib.suppress(OSError):
                     os.killpg(pgid, signal.SIGKILL)
@@ -376,6 +558,8 @@ class PtySession:
         rows: int = DEFAULT_ROWS,
         ring_bytes: int = DEFAULT_RING_BYTES,
         on_exit: Optional[Callable[["PtySession"], None]] = None,
+        inherit_env: bool = True,
+        controlling_tty: bool = False,
     ):
         self.id = session_id
         self.name = name
@@ -392,14 +576,26 @@ class PtySession:
         self._on_exit = on_exit
         self._buffer = RingTerminalBuffer(max_bytes=ring_bytes)
         self._subscribers: list[PtyStreamCallback] = []
+        self._exit_listeners: list[Callable[["PtySession"], None]] = []
         self._sub_lock = threading.Lock()
         self._write_lock = threading.Lock()
         self._stop = threading.Event()
         self._closed = False
 
-        self._proc, self._master_fd, self._pgid = self._backend.spawn_process(
-            self.argv, self.cwd, env, self.cols, self.rows
-        )
+        if isinstance(self._backend, PosixPtyBackend):
+            self._proc, self._master_fd, self._pgid = self._backend.spawn_process(
+                self.argv,
+                self.cwd,
+                env,
+                self.cols,
+                self.rows,
+                inherit_env=inherit_env,
+                controlling_tty=controlling_tty,
+            )
+        else:
+            self._proc, self._master_fd, self._pgid = self._backend.spawn_process(
+                self.argv, self.cwd, env, self.cols, self.rows
+            )
         self.pid = self._proc.pid
         self.pgid = self._pgid
 
@@ -432,8 +628,7 @@ class PtySession:
                     if not chunk:
                         break
                     self.last_output_at = time.time()
-                    self._buffer.append(chunk)
-                    self._emit(chunk)
+                    self._append_and_emit(chunk)
                 else:
                     if self._proc.poll() is not None:
                         # Drain any final bytes before exiting loop
@@ -455,6 +650,11 @@ class PtySession:
             if self._on_exit is not None:
                 with contextlib.suppress(Exception):
                     self._on_exit(self)
+            with self._sub_lock:
+                exit_cbs = list(self._exit_listeners)
+            for cb in exit_cbs:
+                with contextlib.suppress(Exception):
+                    cb(self)
 
     def _drain_remaining(self, fd: int) -> None:
         while True:
@@ -466,8 +666,7 @@ class PtySession:
                 if not chunk:
                     break
                 self.last_output_at = time.time()
-                self._buffer.append(chunk)
-                self._emit(chunk)
+                self._append_and_emit(chunk)
             except OSError:
                 break
 
@@ -478,6 +677,14 @@ class PtySession:
                 self._master_fd = -1
                 with contextlib.suppress(OSError):
                     os.close(fd)
+
+    def _append_and_emit(self, chunk: bytes) -> None:
+        with self._sub_lock:
+            self._buffer.append(chunk)
+            subs = list(self._subscribers)
+        for cb in subs:
+            with contextlib.suppress(Exception):
+                cb(self.id, chunk)
 
     def _emit(self, chunk: bytes) -> None:
         with self._sub_lock:
@@ -495,10 +702,32 @@ class PtySession:
 
         return _detach
 
+    def snapshot_and_attach(self, callback: PtyStreamCallback) -> tuple[bytes, Callable[[], None]]:
+        """Atomically capture current scrollback bytes and subscribe to subsequent chunks."""
+        with self._sub_lock:
+            snap = self._buffer.snapshot_bytes()
+            self._subscribers.append(callback)
+
+        def _detach() -> None:
+            self.detach(callback)
+
+        return snap, _detach
+
     def detach(self, callback: PtyStreamCallback) -> None:
         with self._sub_lock:
             with contextlib.suppress(ValueError):
                 self._subscribers.remove(callback)
+
+    def on_exit(self, callback: Callable[["PtySession"], None]) -> Callable[[], None]:
+        with self._sub_lock:
+            self._exit_listeners.append(callback)
+
+        def _unsub() -> None:
+            with self._sub_lock:
+                with contextlib.suppress(ValueError):
+                    self._exit_listeners.remove(callback)
+
+        return _unsub
 
     def is_alive(self) -> bool:
         return self._proc.poll() is None
@@ -819,6 +1048,207 @@ class PtyDaemonHost:
         for sess in sessions:
             with contextlib.suppress(Exception):
                 sess.kill(grace=grace)
+
+
+# ---------- Interactive User Shell Manager (VS Code-style Integrated Terminal) ----------
+
+
+class InteractiveShell:
+    """Single user-facing interactive OS shell PTY (local `$SHELL` or remote `ssh -tt`)."""
+
+    def __init__(
+        self,
+        *,
+        shell_id: str,
+        pty_session: PtySession,
+        shell_name: str,
+        cwd: str,
+        host: str = "",
+        host_alias: str = "",
+        title: str = "",
+    ):
+        self.id = shell_id
+        self.pty = pty_session
+        self.shell_name = shell_name
+        self.cwd = cwd
+        self.host = host
+        self.host_alias = host_alias
+        self.title = title or _format_shell_title(
+            shell_name, cwd=cwd, host=host, host_alias=host_alias
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "title": self.title,
+            "shell_name": self.shell_name,
+            "cwd": self.cwd,
+            "host": self.host,
+            "host_alias": self.host_alias,
+            "remote": bool(self.host),
+            "pid": self.pty.pid,
+            "pgid": self.pty.pgid,
+            "cols": self.pty.cols,
+            "rows": self.pty.rows,
+            "alive": self.pty.is_alive(),
+            "exit_code": self.pty.exit_code,
+            "created_at": self.pty.created_at,
+            "exited_at": self.pty.exited_at,
+            "last_output_at": self.pty.last_output_at,
+        }
+
+
+class InteractiveShellManager:
+    """Lifecycle manager for standalone interactive user shells (`/api/shells`, `/ws/shell/<id>`).
+
+    Completely decoupled from `PtyDaemonHost` (which hosts agent TUI workers on `/ws/pty/<session>`).
+    Shells remain alive across WebSocket disconnects and drawer hide/show cycles; processes are
+    only terminated on explicit `delete_shell()` or daemon `shutdown_all()`.
+    """
+
+    def __init__(
+        self,
+        *,
+        pty_backend: Optional[PtyBackend] = None,
+        ring_bytes: int = DEFAULT_RING_BYTES,
+        max_shells: int = DEFAULT_MAX_SHELLS,
+    ):
+        self._backend = pty_backend or default_pty_backend()
+        self._ring_bytes = int(ring_bytes)
+        self._max_shells = max(1, int(max_shells))
+        self._lock = threading.RLock()
+        self._shells: dict[str, InteractiveShell] = {}
+
+    @staticmethod
+    def _clamp_size(cols: int, rows: int) -> tuple[int, int]:
+        c = max(10, min(500, int(cols or DEFAULT_COLS)))
+        r = max(4, min(200, int(rows or DEFAULT_ROWS)))
+        return c, r
+
+    def _ensure_capacity(self) -> None:
+        with self._lock:
+            if len(self._shells) >= self._max_shells:
+                raise ValueError(f"maximum interactive shell limit reached ({self._max_shells})")
+
+    def create_local_shell(
+        self,
+        *,
+        cwd: Optional[str] = None,
+        cols: int = DEFAULT_COLS,
+        rows: int = DEFAULT_ROWS,
+        title: Optional[str] = None,
+        shell_argv: Optional[Sequence[str]] = None,
+        base_env: Optional[Mapping[str, str]] = None,
+        extra_env: Optional[Mapping[str, str]] = None,
+    ) -> InteractiveShell:
+        self._ensure_capacity()
+        c, r = self._clamp_size(cols, rows)
+        resolved_cwd = resolve_local_cwd(cwd, base_env=base_env)
+        argv = list(shell_argv) if shell_argv else resolve_default_shell(base_env=base_env)
+        clean_env = build_clean_shell_env(base_env=base_env, cwd=resolved_cwd, extra_env=extra_env)
+        shell_name = os.path.basename(argv[0]) if argv else "sh"
+        shell_id = f"sh-{uuid.uuid4().hex[:8]}"
+
+        pty_sess = PtySession(
+            session_id=shell_id,
+            name=shell_id,
+            cwd=resolved_cwd,
+            argv=argv,
+            env=clean_env,
+            backend=self._backend,
+            cols=c,
+            rows=r,
+            ring_bytes=self._ring_bytes,
+            inherit_env=False,
+            controlling_tty=True,
+        )
+        shell = InteractiveShell(
+            shell_id=shell_id,
+            pty_session=pty_sess,
+            shell_name=shell_name,
+            cwd=resolved_cwd,
+            host="",
+            host_alias="",
+            title=(str(title).strip() if title else ""),
+        )
+        with self._lock:
+            self._shells[shell_id] = shell
+        return shell
+
+    def create_remote_shell(
+        self,
+        *,
+        host: str,
+        argv: Sequence[str],
+        cwd: str = "",
+        host_alias: str = "",
+        cols: int = DEFAULT_COLS,
+        rows: int = DEFAULT_ROWS,
+        title: Optional[str] = None,
+        base_env: Optional[Mapping[str, str]] = None,
+    ) -> InteractiveShell:
+        self._ensure_capacity()
+        c, r = self._clamp_size(cols, rows)
+        local_cwd = resolve_local_home(base_env=base_env)
+        clean_env = build_clean_shell_env(base_env=base_env, cwd=local_cwd)
+        shell_id = f"sh-{uuid.uuid4().hex[:8]}"
+
+        pty_sess = PtySession(
+            session_id=shell_id,
+            name=shell_id,
+            cwd=local_cwd,
+            argv=list(argv),
+            env=clean_env,
+            backend=self._backend,
+            cols=c,
+            rows=r,
+            ring_bytes=self._ring_bytes,
+            inherit_env=False,
+            controlling_tty=True,
+        )
+        shell = InteractiveShell(
+            shell_id=shell_id,
+            pty_session=pty_sess,
+            shell_name="ssh",
+            cwd=str(cwd or ""),
+            host=str(host),
+            host_alias=str(host_alias or ""),
+            title=(str(title).strip() if title else ""),
+        )
+        with self._lock:
+            self._shells[shell_id] = shell
+        return shell
+
+    def get_shell(self, shell_id: str) -> Optional[InteractiveShell]:
+        with self._lock:
+            return self._shells.get(str(shell_id))
+
+    def list_shells(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [sh.to_dict() for sh in self._shells.values()]
+
+    def resize_shell(self, shell_id: str, cols: int, rows: int) -> None:
+        sh = self.get_shell(shell_id)
+        if sh is None:
+            raise KeyError(f"unknown interactive shell: {shell_id!r}")
+        c, r = self._clamp_size(cols, rows)
+        sh.pty.resize(c, r)
+
+    def delete_shell(self, shell_id: str, *, grace: float = 1.5) -> bool:
+        with self._lock:
+            sh = self._shells.pop(str(shell_id), None)
+        if sh is None:
+            return False
+        sh.pty.kill(grace=grace)
+        return True
+
+    def shutdown_all(self, grace: float = 1.5) -> None:
+        with self._lock:
+            shells = list(self._shells.values())
+            self._shells.clear()
+        for sh in shells:
+            with contextlib.suppress(Exception):
+                sh.pty.kill(grace=grace)
 
 
 # Register 'daemon' host backend with core.host while keeping 'tmux' as default

@@ -5,10 +5,12 @@ import type {
 import type {
   AttachmentUploadRequest,
   CreateReminderRequest,
+  CreateShellRequest,
   DaemonState,
   DecisionItem,
   FileContentResponse,
   InsightsResponse,
+  InteractiveShellSession,
   MemoryBriefRequest,
   MemoryBriefResponse,
   MemoryItemContentResponse,
@@ -28,6 +30,9 @@ import type {
   SessionSummary,
   SessionTurnsResponse,
   SessionVoiceResponse,
+  ShellCreateResponse,
+  ShellDeleteResponse,
+  ShellListResponse,
   SimRunRequest,
   SimRunResponse,
   SpawnSessionRequest,
@@ -43,12 +48,32 @@ import { isAutoHandledWorkspaceTrustDialog } from '../utils/dialogNotifications'
 export class DaemonHttpError extends Error {
   readonly status: number;
   readonly path: string;
+  readonly body: string;
+  readonly payload?: Record<string, unknown>;
+  readonly reason?: string;
+  readonly errorDetail?: string;
 
   constructor(status: number, path: string, body: string) {
     super(`HTTP ${status} ${path}: ${body}`);
     this.name = 'DaemonHttpError';
     this.status = status;
     this.path = path;
+    this.body = body;
+    try {
+      const parsed: unknown = JSON.parse(body);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const rec = parsed as Record<string, unknown>;
+        this.payload = rec;
+        if (typeof rec.reason === 'string' && rec.reason.trim()) {
+          this.reason = rec.reason.trim();
+        }
+        if (typeof rec.error === 'string' && rec.error.trim()) {
+          this.errorDetail = rec.error.trim();
+        }
+      }
+    } catch {
+      // non-JSON response body
+    }
   }
 }
 
@@ -59,6 +84,17 @@ export interface PtyStreamHandle {
   onOutput(listener: (chunk: string) => void): () => void;
   onClose(listener: () => void): () => void;
   onOpen?(listener: () => void): () => void;
+}
+
+export interface ShellStreamHandle {
+  sendInput(data: string | Uint8Array): void;
+  sendResize(cols: number, rows: number): void;
+  close(): void;
+  onOutput(listener: (chunk: string | Uint8Array) => void): () => void;
+  onClose(listener: () => void): () => void;
+  onOpen?(listener: () => void): () => void;
+  onExit?(listener: (exitCode: number | null) => void): () => void;
+  onReady?(listener: (shell: InteractiveShellSession) => void): () => void;
 }
 
 export interface PtyCursorState {
@@ -336,6 +372,15 @@ export interface DaemonClient {
     onStatusChange?: (connected: boolean) => void,
   ): () => void;
   openPtyStream(sessionName: string, cols: number, rows: number): PtyStreamHandle;
+  listShells?(): Promise<ShellListResponse>;
+  createShell?(req?: CreateShellRequest): Promise<ShellCreateResponse>;
+  deleteShell?(shellId: string): Promise<ShellDeleteResponse>;
+  openShellStream?(
+    shellId: string,
+    cols: number,
+    rows: number,
+    opts?: { replay?: boolean },
+  ): ShellStreamHandle;
 }
 
 function inferRepoName(dir: string): string {
@@ -1032,6 +1077,136 @@ export class HttpDaemonClient implements DaemonClient {
           listener();
         }
         return () => openListeners.delete(listener);
+      },
+    };
+  }
+
+  async listShells(): Promise<ShellListResponse> {
+    return this.request<ShellListResponse>('GET', '/api/shells');
+  }
+
+  async createShell(req: CreateShellRequest = {}): Promise<ShellCreateResponse> {
+    return this.request<ShellCreateResponse>('POST', '/api/shells', req);
+  }
+
+  async deleteShell(shellId: string): Promise<ShellDeleteResponse> {
+    return this.request<ShellDeleteResponse>(
+      'DELETE',
+      `/api/shells/${encodeURIComponent(shellId)}`,
+    );
+  }
+
+  openShellStream(
+    shellId: string,
+    cols: number,
+    rows: number,
+    opts?: { replay?: boolean },
+  ): ShellStreamHandle {
+    const qs = new URLSearchParams({
+      cols: String(cols),
+      rows: String(rows),
+    });
+    if (opts?.replay === false) {
+      qs.set('replay', '0');
+    }
+    if (this.token) qs.set('token', this.token);
+    const url = `${this.wsBaseUrl}/ws/shell/${encodeURIComponent(shellId)}?${qs.toString()}`;
+
+    const outListeners = new Set<(chunk: string | Uint8Array) => void>();
+    const closeListeners = new Set<() => void>();
+    const openListeners = new Set<() => void>();
+    const exitListeners = new Set<(exitCode: number | null) => void>();
+    const readyListeners = new Set<(shell: InteractiveShellSession) => void>();
+    const ws = new WebSocket(url);
+    ws.binaryType = 'arraybuffer';
+    const encoder = new TextEncoder();
+
+    ws.onopen = () => {
+      for (const l of openListeners) l();
+    };
+
+    ws.onmessage = (ev) => {
+      if (ev.data instanceof ArrayBuffer) {
+        const bytes = new Uint8Array(ev.data);
+        for (const l of outListeners) l(bytes);
+        return;
+      }
+      if (typeof ev.data === 'string') {
+        try {
+          const parsed = JSON.parse(ev.data) as {
+            type?: string;
+            data?: string;
+            shell?: InteractiveShellSession;
+            exit_code?: number | null;
+          };
+          if (parsed?.type === 'ready' && parsed.shell) {
+            for (const l of readyListeners) l(parsed.shell);
+            return;
+          }
+          if (parsed?.type === 'exit') {
+            const code = typeof parsed.exit_code === 'number' ? parsed.exit_code : null;
+            for (const l of exitListeners) l(code);
+            return;
+          }
+          if (parsed?.type === 'pong') {
+            return;
+          }
+          if (parsed && typeof parsed.data === 'string') {
+            if (parsed.type === 'output' || parsed.type === 'snapshot') {
+              for (const l of outListeners) l(parsed.data);
+              return;
+            }
+          }
+        } catch {
+          // raw text frame fallback
+        }
+        for (const l of outListeners) l(ev.data);
+      }
+    };
+
+    ws.onclose = () => {
+      for (const l of closeListeners) l();
+    };
+
+    return {
+      sendInput(data: string | Uint8Array) {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        if (data instanceof Uint8Array) {
+          ws.send(data);
+        } else {
+          ws.send(encoder.encode(data));
+        }
+      },
+      sendResize(nextCols: number, nextRows: number) {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'resize', cols: nextCols, rows: nextRows }));
+        }
+      },
+      close() {
+        ws.close();
+      },
+      onOutput(listener) {
+        outListeners.add(listener);
+        return () => outListeners.delete(listener);
+      },
+      onClose(listener) {
+        closeListeners.add(listener);
+        return () => closeListeners.delete(listener);
+      },
+      onOpen(listener) {
+        openListeners.add(listener);
+        if (ws.readyState === WebSocket.OPEN) {
+          listener();
+        }
+        return () => openListeners.delete(listener);
+      },
+      onExit(listener) {
+        exitListeners.add(listener);
+        return () => exitListeners.delete(listener);
+      },
+      onReady(listener) {
+        readyListeners.add(listener);
+        return () => readyListeners.delete(listener);
       },
     };
   }

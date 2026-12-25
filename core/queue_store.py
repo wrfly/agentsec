@@ -19,7 +19,9 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import threading
+import time
 import uuid
 from typing import Any, Iterator, Optional, Sequence, Union
 
@@ -473,6 +475,12 @@ class QueueStore:
         self._language_override = language
         self._max_number_override = queue_max_number
         self._thread_lock = _get_thread_lock(self.home)
+        self._queue_cache: Optional[tuple[tuple[int, int, int, int, bool], dict[str, list[dict[str, Any]]]]] = None
+        self._notices_cache: Optional[tuple[tuple[int, int, int, int], dict[str, list[dict[str, Any]]]]] = None
+
+    @staticmethod
+    def _clone_sections(data: dict[str, list[dict[str, Any]]]) -> dict[str, list[dict[str, Any]]]:
+        return {k: [dict(item) for item in v] for k, v in data.items()}
 
     @property
     def queue_path(self) -> Path:
@@ -712,6 +720,10 @@ class QueueStore:
         if not retire_closed_lines(lines, num, section_fn, fallback_date=fallback_date):
             return False
         _atomic_write_text(path, "\n".join(lines) + "\n")
+        if path == self.queue_path:
+            self._queue_cache = None
+        elif path == self.notices_path:
+            self._notices_cache = None
         return True
 
     def _claim_reused_number_locked(
@@ -753,10 +765,32 @@ class QueueStore:
             "ideas": [],
             "done": [],
         }
-        if not self.queue_path.is_file():
+        try:
+            st = self.queue_path.stat()
+            if not stat.S_ISREG(st.st_mode):
+                with self._thread_lock:
+                    self._queue_cache = None
+                return result
+        except OSError:
+            with self._thread_lock:
+                self._queue_cache = None
             return result
-        raw_text = self.queue_path.read_text(encoding="utf-8", errors="replace")
-        lines, _ = repair_queue_lines(raw_text.splitlines(), zh=self._is_zh())
+        zh = self._is_zh()
+        sig = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, zh)
+        is_racy = abs(time.time_ns() - st.st_mtime_ns) < 50_000_000
+        with self._thread_lock:
+            cached = self._queue_cache
+            if not is_racy and cached is not None and cached[0] == sig:
+                return self._clone_sections(cached[1])
+        try:
+            with open(self.queue_path, "r", encoding="utf-8", errors="replace") as fh:
+                fst = os.fstat(fh.fileno())
+                raw_text = fh.read()
+        except OSError:
+            with self._thread_lock:
+                self._queue_cache = None
+            return result
+        lines, _ = repair_queue_lines(raw_text.splitlines(), zh=zh)
         section: Optional[str] = None
         for line in lines:
             if line.startswith("## "):
@@ -767,6 +801,13 @@ class QueueStore:
             item = parse_queue_line(line, section=section)
             if item is not None:
                 result[section].append(item)
+        fsig = (fst.st_dev, fst.st_ino, fst.st_mtime_ns, fst.st_size, zh)
+        post_racy = abs(time.time_ns() - fst.st_mtime_ns) < 50_000_000
+        with self._thread_lock:
+            if post_racy:
+                self._queue_cache = None
+            else:
+                self._queue_cache = (fsig, self._clone_sections(result))
         return result
 
     def add_queue_item(
@@ -833,6 +874,7 @@ class QueueStore:
             _section_append(lines, sec_key, item_line, queue_section_of)
             lines = [l for i, l in enumerate(lines) if l.strip() or i == 0 or lines[i - 1].strip()]
             _atomic_write_text(self.queue_path, "\n".join(lines) + "\n")
+            self._queue_cache = None
 
             parsed = parse_queue_line(item_line, section=sec_key)
             assert parsed is not None
@@ -945,6 +987,7 @@ class QueueStore:
             _section_append(lines, target_key, new_line, queue_section_of)
             lines = [l for i, l in enumerate(lines) if l.strip() or i == 0 or lines[i - 1].strip()]
             _atomic_write_text(self.queue_path, "\n".join(lines) + "\n")
+            self._queue_cache = None
 
             if target_key == "todo" and from_section != "todo":
                 self._note_to_ask(int(target_num))
@@ -973,9 +1016,30 @@ class QueueStore:
     def load_notices(self) -> dict[str, list[dict[str, Any]]]:
         """Load `notices.md` into `{"open": [...], "done": [...]}`."""
         result: dict[str, list[dict[str, Any]]] = {"open": [], "done": []}
-        if not self.notices_path.is_file():
+        try:
+            st = self.notices_path.stat()
+            if not stat.S_ISREG(st.st_mode):
+                with self._thread_lock:
+                    self._notices_cache = None
+                return result
+        except OSError:
+            with self._thread_lock:
+                self._notices_cache = None
             return result
-        raw_text = self.notices_path.read_text(encoding="utf-8", errors="replace")
+        sig = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+        is_racy = abs(time.time_ns() - st.st_mtime_ns) < 50_000_000
+        with self._thread_lock:
+            cached = self._notices_cache
+            if not is_racy and cached is not None and cached[0] == sig:
+                return self._clone_sections(cached[1])
+        try:
+            with open(self.notices_path, "r", encoding="utf-8", errors="replace") as fh:
+                fst = os.fstat(fh.fileno())
+                raw_text = fh.read()
+        except OSError:
+            with self._thread_lock:
+                self._notices_cache = None
+            return result
         section: Optional[str] = None
         for raw_line in raw_text.splitlines():
             clean = LINE_NUMBER_RE.sub("", raw_line)
@@ -987,6 +1051,13 @@ class QueueStore:
             item = parse_notice_line(clean, section=section)
             if item is not None:
                 result[section].append(item)
+        fsig = (fst.st_dev, fst.st_ino, fst.st_mtime_ns, fst.st_size)
+        post_racy = abs(time.time_ns() - fst.st_mtime_ns) < 50_000_000
+        with self._thread_lock:
+            if post_racy:
+                self._notices_cache = None
+            else:
+                self._notices_cache = (fsig, self._clone_sections(result))
         return result
 
     def add_notice(
@@ -1016,6 +1087,7 @@ class QueueStore:
             _section_append(lines, "open", item_line, notice_section_of, done_key="done")
             lines = [l for i, l in enumerate(lines) if l.strip() or i == 0 or lines[i - 1].strip()]
             _atomic_write_text(self.notices_path, "\n".join(lines) + "\n")
+            self._notices_cache = None
 
             parsed = parse_notice_line(item_line, section="open")
             assert parsed is not None
@@ -1067,6 +1139,7 @@ class QueueStore:
             _section_append(lines, "done", done_line, notice_section_of, done_key="done")
             lines = [l for i, l in enumerate(lines) if l.strip() or i == 0 or lines[i - 1].strip()]
             _atomic_write_text(self.notices_path, "\n".join(lines) + "\n")
+            self._notices_cache = None
 
             parsed = parse_notice_line(done_line, section="done")
             assert parsed is not None

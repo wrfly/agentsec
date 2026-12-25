@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { getDesktopBridge } from '../api/bridge';
 import {
+  DaemonHttpError,
   HttpDaemonClient,
   normalizeSessionStatus,
   type DaemonClient,
@@ -90,6 +91,19 @@ export interface ToastMessage {
   id: number;
   message: string;
   kind: 'info' | 'success' | 'error';
+}
+
+export interface ShellTabItem {
+  id: string;
+  serverId: string;
+  title: string;
+  shellName: string;
+  cwd: string;
+  host: string;
+  hostAlias: string;
+  remote: boolean;
+  alive: boolean;
+  exitCode: number | null;
 }
 
 export interface PendingReplyEntry {
@@ -1184,6 +1198,11 @@ interface WorkbenchState {
   selectedReportPath: string | null;
   terminalMode: TerminalMode;
   preferredTerminalMode: 'bottom' | 'split';
+  shellDrawerOpen: boolean;
+  shellDrawerMaximized: boolean;
+  shellTabs: ShellTabItem[];
+  activeShellTabId: string | null;
+  creatingShell: boolean;
   sendShortcut: SendShortcutMode;
   theme: ThemeMode;
   themePreference: ThemePreference;
@@ -1242,6 +1261,21 @@ interface WorkbenchState {
   setPreferredTerminalMode: (mode: 'bottom' | 'split') => void;
   setSendShortcut: (mode: SendShortcutMode) => void;
   toggleTerminalDrawer: () => void;
+  setShellDrawerOpen: (open: boolean) => void;
+  setShellDrawerMaximized: (maximized: boolean) => void;
+  toggleShellDrawerMaximized: () => void;
+  toggleShellDrawer: () => Promise<void>;
+  createShellTab: (opts?: {
+    serverId?: string;
+    cwd?: string;
+    host?: string;
+    title?: string;
+    cols?: number;
+    rows?: number;
+  }) => Promise<ShellTabItem | null>;
+  selectShellTab: (tabId: string) => void;
+  closeShellTab: (tabId: string) => Promise<void>;
+  markShellTabExited: (tabId: string, exitCode: number | null) => void;
   toggleTheme: () => void;
   setThemePreference: (pref: ThemePreference) => void;
   toggleOutline: () => void;
@@ -1378,6 +1412,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   selectedReportPath: null,
   terminalMode: 'closed',
   preferredTerminalMode: getInitialPreferredTerminalMode(),
+  shellDrawerOpen: false,
+  shellDrawerMaximized: false,
+  shellTabs: [],
+  activeShellTabId: null,
+  creatingShell: false,
   sendShortcut: getInitialSendShortcut(),
   themePreference: getInitialThemePreference(),
   theme: resolveTheme(getInitialThemePreference()),
@@ -1774,6 +1813,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       navStack: [{ serverId: firstServerId, sessionName: 'secretary' }],
       viewTab: 'stream',
       selectedReportPath: null,
+      shellDrawerOpen: false,
+      shellDrawerMaximized: false,
+      shellTabs: [],
+      activeShellTabId: null,
+      creatingShell: false,
       turnsCache: {},
       pendingReplyBySession: {},
       pendingOutgoingBySession: {},
@@ -1937,6 +1981,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       navStack: [{ serverId: firstConnectedId, sessionName: targetSessionName }],
       viewTab: 'stream',
       selectedReportPath: null,
+      shellDrawerOpen: false,
+      shellDrawerMaximized: false,
+      shellTabs: [],
+      activeShellTabId: null,
+      creatingShell: false,
       turnsCache: {},
       pendingReplyBySession: {},
       pendingOutgoingBySession: {},
@@ -2403,6 +2452,140 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }));
   },
 
+  setShellDrawerOpen(open) {
+    set({ shellDrawerOpen: open });
+  },
+
+  setShellDrawerMaximized(maximized) {
+    set({ shellDrawerMaximized: maximized });
+  },
+
+  toggleShellDrawerMaximized() {
+    set((state) => ({ shellDrawerMaximized: !state.shellDrawerMaximized }));
+  },
+
+  async toggleShellDrawer() {
+    const state = get();
+    if (state.shellDrawerOpen) {
+      set({ shellDrawerOpen: false });
+      return;
+    }
+    set({ shellDrawerOpen: true });
+    if (state.shellTabs.length === 0 && !state.creatingShell) {
+      await get().createShellTab();
+    }
+  },
+
+  async createShellTab(opts) {
+    const state = get();
+    const targetServerId =
+      opts?.serverId || state.selectedServerId || state.serverOrder[0] || '';
+    const client = targetServerId ? getDaemonClient(targetServerId) : undefined;
+    if (!client || typeof client.createShell !== 'function') {
+      get().showToast(t('toast.shellUnavailable'), 'error');
+      return null;
+    }
+
+    const serverEntry = state.servers[targetServerId];
+    const sessionMeta = serverEntry?.state?.sessions.find(
+      (s) => s.name === state.activeSessionName,
+    );
+    const resolvedCwd =
+      opts?.cwd !== undefined
+        ? opts.cwd
+        : sessionMeta?.dir || serverEntry?.state?.server.home || '';
+    const resolvedHost =
+      opts?.host !== undefined ? opts.host : sessionMeta?.host || '';
+
+    set({ creatingShell: true });
+    try {
+      const resp = await client.createShell({
+        cwd: resolvedCwd || undefined,
+        host: resolvedHost || undefined,
+        title: opts?.title,
+        cols: opts?.cols ?? 120,
+        rows: opts?.rows ?? 36,
+      });
+      const sh = resp.shell;
+      const tab: ShellTabItem = {
+        id: sh.id,
+        serverId: targetServerId,
+        title: sh.title || sh.shell_name || sh.id,
+        shellName: sh.shell_name || 'shell',
+        cwd: sh.cwd || resolvedCwd,
+        host: sh.host || resolvedHost,
+        hostAlias: sh.host_alias || '',
+        remote: Boolean(sh.remote || sh.host),
+        alive: sh.alive !== false,
+        exitCode: typeof sh.exit_code === 'number' ? sh.exit_code : null,
+      };
+      set((cur) => ({
+        shellTabs: [...cur.shellTabs, tab],
+        activeShellTabId: tab.id,
+        shellDrawerOpen: true,
+        creatingShell: false,
+      }));
+      return tab;
+    } catch (err) {
+      set({ creatingShell: false });
+      get().showToast(
+        t('toast.shellCreateFailed', {
+          error: err instanceof Error ? err.message : String(err),
+        }),
+        'error',
+      );
+      return null;
+    }
+  },
+
+  selectShellTab(tabId) {
+    set((state) => {
+      if (!state.shellTabs.some((tab) => tab.id === tabId)) return state;
+      return {
+        activeShellTabId: tabId,
+        shellDrawerOpen: true,
+      };
+    });
+  },
+
+  async closeShellTab(tabId) {
+    const state = get();
+    const idx = state.shellTabs.findIndex((tab) => tab.id === tabId);
+    if (idx === -1) return;
+    const target = state.shellTabs[idx];
+    const nextTabs = state.shellTabs.filter((tab) => tab.id !== tabId);
+    let nextActive = state.activeShellTabId;
+    if (state.activeShellTabId === tabId) {
+      const fallback = nextTabs[Math.min(idx, nextTabs.length - 1)] ?? null;
+      nextActive = fallback ? fallback.id : null;
+    }
+
+    set({
+      shellTabs: nextTabs,
+      activeShellTabId: nextActive,
+      ...(nextTabs.length === 0
+        ? { shellDrawerOpen: false, shellDrawerMaximized: false }
+        : {}),
+    });
+
+    const client = getDaemonClient(target.serverId);
+    if (client && typeof client.deleteShell === 'function') {
+      try {
+        await client.deleteShell(tabId);
+      } catch {
+        // Ignore 404 or transient close errors when tab already terminated
+      }
+    }
+  },
+
+  markShellTabExited(tabId, exitCode) {
+    set((state) => ({
+      shellTabs: state.shellTabs.map((tab) =>
+        tab.id === tabId ? { ...tab, alive: false, exitCode } : tab,
+      ),
+    }));
+  },
+
   toggleTheme() {
     set((state) => {
       const next: ThemeMode = state.theme === 'dark' ? 'light' : 'dark';
@@ -2761,6 +2944,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           pendingOutgoingBySession: nextPendingOutgoing,
         };
       });
+      if (
+        err instanceof DaemonHttpError &&
+        err.status === 409 &&
+        (err.reason === 'dialog_active' || /\bdialog_active\b/.test(err.body || err.message))
+      ) {
+        void get().refreshActiveSession();
+      }
       throw err;
     }
 
@@ -2779,6 +2969,21 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           pendingOutgoingBySession: nextPendingOutgoing,
         };
       });
+      if (sendRes.reason === 'dialog_active') {
+        void get().refreshActiveSession();
+        throw new DaemonHttpError(
+          409,
+          `/api/sessions/${encodeURIComponent(targetSessionName)}/send`,
+          JSON.stringify(sendRes),
+        );
+      }
+      if (sendRes.reason === 'user_draft_present') {
+        throw new DaemonHttpError(
+          409,
+          `/api/sessions/${encodeURIComponent(targetSessionName)}/send`,
+          JSON.stringify(sendRes),
+        );
+      }
       return;
     }
 
@@ -4382,6 +4587,23 @@ export function getSessionPromptDialog(
     return null;
   }
   return raw;
+}
+
+export function hasActiveSessionDialog(
+  session?: SessionSummary | null,
+  turnsResp?: SessionTurnsResponse,
+): boolean {
+  const rawDialog = turnsResp?.tui_state?.prompt_dialog ?? session?.prompt_dialog ?? null;
+  const isAutoHandled = Boolean(
+    rawDialog && isAutoHandledWorkspaceTrustDialog(rawDialog, session ?? undefined),
+  );
+  if (rawDialog && !isAutoHandled) return true;
+  if (!isAutoHandled && session?.pending_dialog) return true;
+  if (!isAutoHandled && turnsResp?.tui_state?.status === 'waiting_permission') return true;
+  if (!isAutoHandled && String(session?.status || '').toLowerCase() === 'waiting_permission') {
+    return true;
+  }
+  return false;
 }
 
 /**

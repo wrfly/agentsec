@@ -39,6 +39,7 @@ import {
 } from './RightInspector';
 import { ReviewDraftTray } from './ReviewDraftTray';
 import { SessionMoreMenu } from './SessionMoreMenu';
+import { ShellDrawer } from './ShellDrawer';
 import { StreamView } from './StreamView';
 import { TerminalDrawer } from './TerminalDrawer';
 import type { ReportFileMeta, SessionSummary, Turn } from '../types/protocol';
@@ -58,6 +59,8 @@ export const MainWorkspace: React.FC = () => {
     navStack,
     viewTab,
     terminalMode,
+    shellDrawerOpen,
+    shellDrawerMaximized,
     leftSidebarOpen,
     rightInspectorOpen,
     serverEntry,
@@ -80,6 +83,8 @@ export const MainWorkspace: React.FC = () => {
         navStack: s.navStack,
         viewTab: s.viewTab,
         terminalMode: s.terminalMode,
+        shellDrawerOpen: s.shellDrawerOpen,
+        shellDrawerMaximized: s.shellDrawerMaximized,
         leftSidebarOpen: s.leftSidebarOpen,
         rightInspectorOpen: s.rightInspectorOpen,
         serverEntry: s.servers[s.selectedServerId],
@@ -361,7 +366,11 @@ export const MainWorkspace: React.FC = () => {
 
       {/* Main Content + Optional Split Terminal */}
       <div className={`workspace-body ${terminalMode === 'split' ? 'split' : ''}`}>
-        <div className="content-column">
+        <div
+          className={`content-column ${
+            shellDrawerOpen && shellDrawerMaximized ? 'shell-maximized' : ''
+          }`}
+        >
           <BootstrapStatusOverlay />
           {viewTab === 'stream' && (
             <StreamView
@@ -405,7 +414,10 @@ export const MainWorkspace: React.FC = () => {
             sessionName={activeSessionName}
           />
 
-          <ComposerBar sessionName={activeSessionName} />
+          <ComposerBar
+            sessionName={activeSessionName}
+            activeDialog={activeDialog}
+          />
 
           {terminalMode === 'bottom' && selectedServerId && (
             <TerminalDrawer
@@ -414,6 +426,8 @@ export const MainWorkspace: React.FC = () => {
               mode="bottom"
             />
           )}
+
+          <ShellDrawer />
         </div>
 
         {terminalMode === 'split' && selectedServerId && (

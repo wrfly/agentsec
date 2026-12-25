@@ -24,6 +24,7 @@ import {
 } from '../review/replyQuote';
 import {
   getSessionPromptDialog,
+  hasActiveSessionDialog,
   modelCatalogCacheKey,
   normalizeCatalogEngine,
   sessionCacheKey,
@@ -32,6 +33,7 @@ import {
 import type {
   ModelCatalogItem,
   SlashCommandItem,
+  TuiPromptDialog,
   UploadedAttachment,
 } from '../types/protocol';
 import {
@@ -192,9 +194,13 @@ async function blobToBase64(blob: Blob): Promise<string> {
 
 interface ComposerBarProps {
   sessionName: string;
+  activeDialog?: TuiPromptDialog | null;
 }
 
-export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
+export const ComposerBar: React.FC<ComposerBarProps> = ({
+  sessionName,
+  activeDialog,
+}) => {
   const { t } = useI18n();
   const {
     selectedServerId,
@@ -262,6 +268,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
   const [sending, setSending] = useState(false);
   const [draftConflict, setDraftConflict] = useState(false);
+  const [dialogConflict, setDialogConflict] = useState(false);
   const [switchingModel, setSwitchingModel] = useState(false);
   const [slashDismissedFor, setSlashDismissedFor] = useState<string | null>(null);
   const [slashIndex, setSlashIndex] = useState(0);
@@ -292,12 +299,22 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
 
   const cacheKey = sessionCacheKey(selectedServerId, sessionName);
   const sessionMeta = serverEntry?.state?.sessions.find((s) => s.name === sessionName);
-  const activeDialog = sessionMeta
-    ? getSessionPromptDialog(sessionMeta, turnsResp)
-    : (turnsResp?.tui_state?.prompt_dialog ?? null);
   const tuiStatus = turnsResp?.tui_state?.status || 'idle';
   const isActivelyGenerating =
     tuiStatus === 'thinking' || tuiStatus === 'tool' || tuiStatus === 'streaming';
+
+  const resolvedDialog = useMemo<TuiPromptDialog | null>(() => {
+    if (activeDialog !== undefined) return activeDialog;
+    return sessionMeta
+      ? getSessionPromptDialog(sessionMeta, turnsResp)
+      : (turnsResp?.tui_state?.prompt_dialog ?? null);
+  }, [activeDialog, sessionMeta, turnsResp]);
+
+  const hasActiveDialog = Boolean(
+    resolvedDialog || hasActiveSessionDialog(sessionMeta, turnsResp),
+  );
+  const isQuestionDialog = resolvedDialog?.kind === 'question';
+  const prevHasActiveDialogRef = useRef(hasActiveDialog);
 
   const activeEngine = sessionMeta?.engine || turnsResp?.engine || 'claude';
   const normCatalogEngine = normalizeCatalogEngine(activeEngine);
@@ -383,7 +400,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
       slashMenuOpen ||
       voiceRecording ||
       cliVoiceActive ||
-      Boolean(activeDialog)
+      hasActiveDialog
     ) {
       return true;
     }
@@ -402,7 +419,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
     slashMenuOpen,
     voiceRecording,
     cliVoiceActive,
-    activeDialog,
+    hasActiveDialog,
   ]);
 
   const lastFocusNonceRef = useRef(composerFocusNonce);
@@ -602,7 +619,17 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
 
   useEffect(() => {
     setDraftConflict(false);
+    setDialogConflict(false);
   }, [sessionName]);
+
+  useEffect(() => {
+    if (hasActiveDialog) {
+      setDraftConflict(false);
+    } else if (prevHasActiveDialogRef.current) {
+      setDialogConflict(false);
+    }
+    prevHasActiveDialogRef.current = hasActiveDialog;
+  }, [hasActiveDialog]);
 
   useLayoutEffect(() => {
     syncTextareaHeight();
@@ -647,9 +674,18 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
     }
   };
 
+  const dialogGuardHint = isQuestionDialog
+    ? t('composer.dialogActiveQuestionHint')
+    : t('composer.dialogActivePermissionHint');
+
   const handleSend = async (force = false, overrideText?: string) => {
     const rawPayload = overrideText !== undefined ? overrideText : text;
     if (sending || (!rawPayload.trim() && attachments.length === 0)) return;
+    if (hasActiveDialog) {
+      setDraftConflict(false);
+      showToast(dialogGuardHint, 'info');
+      return;
+    }
     const isSlash = rawPayload.trim().startsWith('/');
     const activeReply = !isSlash && overrideText === undefined ? replyTarget : null;
     const payloadText = activeReply
@@ -671,11 +707,22 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
         clearReplyTarget(selectedServerId, sessionName);
       }
       setDraftConflict(false);
+      setDialogConflict(false);
       setSlashDismissedFor(null);
     } catch (err) {
       if (err instanceof DaemonHttpError && err.status === 409) {
-        setDraftConflict(true);
-        showToast(t('composer.draftConflictToast'), 'error');
+        const isDialogActive =
+          err.reason === 'dialog_active' ||
+          /\bdialog_active\b/.test(err.body || err.message);
+        if (isDialogActive) {
+          setDraftConflict(false);
+          setDialogConflict(true);
+          showToast(t('composer.dialogActiveToast'), 'error');
+        } else {
+          setDialogConflict(false);
+          setDraftConflict(true);
+          showToast(t('composer.draftConflictToast'), 'error');
+        }
       } else {
         showToast(
           t('composer.sendFailed', {
@@ -1051,13 +1098,41 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
       : t('composer.voiceStartLocalTitle');
   })();
 
+  const showDialogGuardBanner = hasActiveDialog || dialogConflict;
+  const dialogGuardBannerText = dialogConflict
+    ? t('composer.dialogActiveConflictMessage')
+    : dialogGuardHint;
+
   return (
     <div
       className="composer-bar"
       onDragOver={(e) => e.preventDefault()}
       onDrop={(e) => void handleDrop(e)}
     >
-      {draftConflict && (
+      {showDialogGuardBanner && (
+        <div
+          className="composer-dialog-guard"
+          role="alert"
+          data-testid="composer-dialog-guard"
+        >
+          <span className="composer-dialog-guard-text">
+            <AlertTriangle size={13} className="composer-dialog-guard-icon" />
+            <span>{dialogGuardBannerText}</span>
+          </span>
+          {dialogConflict && !hasActiveDialog && (
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              aria-label={t('common.close')}
+              onClick={() => setDialogConflict(false)}
+            >
+              <X size={12} />
+            </button>
+          )}
+        </div>
+      )}
+
+      {!showDialogGuardBanner && draftConflict && (
         <div
           className="composer-draft-conflict"
           role="alert"
@@ -1152,8 +1227,8 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
 
         <div
           className={`composer-capsule ${isVoiceActive ? 'is-recording' : ''} ${
-            replyTarget ? 'has-reply-target' : ''
-          }`}
+            showDialogGuardBanner ? 'is-dialog-blocked' : ''
+          } ${replyTarget ? 'has-reply-target' : ''}`}
           data-testid="composer-capsule"
         >
           {replyTarget && (
@@ -1459,14 +1534,16 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
                 ) : (
                   <button
                     type="button"
-                    className={`composer-send-btn ${hasContent ? 'ready' : ''}`}
+                    className={`composer-send-btn ${hasContent && !hasActiveDialog ? 'ready' : ''}`}
                     aria-label={t('composer.send')}
                     title={
-                      sendShortcut === 'enter'
-                        ? t('composer.sendTitleEnter')
-                        : t('composer.sendTitleModEnter')
+                      hasActiveDialog
+                        ? t('composer.dialogActiveSendTitle')
+                        : sendShortcut === 'enter'
+                          ? t('composer.sendTitleEnter')
+                          : t('composer.sendTitleModEnter')
                     }
-                    disabled={sending || !hasContent}
+                    disabled={sending || !hasContent || hasActiveDialog}
                     onClick={() => void handleSend()}
                   >
                     <ArrowUp size={16} strokeWidth={2.25} />
