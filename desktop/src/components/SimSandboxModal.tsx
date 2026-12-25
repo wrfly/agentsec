@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { FlaskConical, Play, X } from 'lucide-react';
 import { DaemonHttpError } from '../api/client';
 import { useI18n } from '../i18n';
@@ -55,11 +56,30 @@ export const SimSandboxModal: React.FC = () => {
   const {
     simModalOpen,
     setSimModalOpen,
-    selectedServerId,
-    serverOrder,
-    servers,
+    targetServerId,
+    serverName,
     runSimulation,
-  } = useWorkbenchStore();
+  } = useWorkbenchStore(
+    useShallow((s) => {
+      if (!s.simModalOpen) {
+        return {
+          simModalOpen: false,
+          setSimModalOpen: s.setSimModalOpen,
+          targetServerId: '',
+          serverName: '',
+          runSimulation: s.runSimulation,
+        };
+      }
+      const tid = s.selectedServerId || s.serverOrder[0] || '';
+      return {
+        simModalOpen: true,
+        setSimModalOpen: s.setSimModalOpen,
+        targetServerId: tid,
+        serverName: s.servers[tid]?.profile.name || tid,
+        runSimulation: s.runSimulation,
+      };
+    }),
+  );
 
   const [engine, setEngine] = useState<SimEngine>('claude');
   const [scenario, setScenario] = useState<SimScenario>('claude_permission_gui_approve');
@@ -81,9 +101,6 @@ export const SimSandboxModal: React.FC = () => {
   }, [simModalOpen, setSimModalOpen]);
 
   if (!simModalOpen) return null;
-
-  const targetServerId = selectedServerId || serverOrder[0] || '';
-  const serverName = servers[targetServerId]?.profile.name || targetServerId;
 
   const handleRun = async (e: React.FormEvent) => {
     e.preventDefault();

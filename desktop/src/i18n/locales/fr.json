@@ -249,6 +249,8 @@
   "stream.batchReviewExpandQuote": "Afficher toute la citation",
   "stream.batchReviewCollapseQuote": "Replier la citation",
   "stream.batchReviewMoreItems": "+{count} autres annotations",
+  "stream.loadEarlierBtn": "Afficher {count} messages précédents ({remaining} masqués)",
+  "stream.loadEarlierAll": "Tout afficher",
   "stream.reply": "Répondre",
   "stream.replyTitle": "Répondre à ce message",
   "stream.replyAria": "Répondre à ce message",

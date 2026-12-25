@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { FileText, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { buildCommentAnchor, getDomRangeTextOffsets } from '../review/anchoring';
@@ -74,19 +75,28 @@ export const ReportView: React.FC<ReportViewProps> = ({
   const {
     selectedReportPath,
     selectReport,
-    fileCache,
     sendMessage,
     uploadAttachment,
-  } = useWorkbenchStore();
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      selectedReportPath: s.selectedReportPath,
+      selectReport: s.selectReport,
+      sendMessage: s.sendMessage,
+      uploadAttachment: s.uploadAttachment,
+    })),
+  );
 
-  const drafts = useReviewStore((s) => s.drafts);
+  const draftKey = makeDraftKey(serverId, sessionName);
+  const draft = useReviewStore((s) => s.drafts[draftKey]);
   const focusedItemId = useReviewStore((s) => s.focusedItemId);
   const focusNonce = useReviewStore((s) => s.focusNonce);
   const addItem = useReviewStore((s) => s.addItem);
   const setFocusedItemId = useReviewStore((s) => s.setFocusedItemId);
 
   const activePath = selectedReportPath || reports[0]?.path || '';
-  const contentObj = activePath ? fileCache[`${serverId}::${activePath}`] : undefined;
+  const contentObj = useWorkbenchStore((s) =>
+    activePath ? s.fileCache[`${serverId}::${activePath}`] : undefined,
+  );
   const contentRef = useRef<HTMLDivElement>(null);
   const resolvedRef = useRef<Map<string, ResolvedHighlightEntry>>(new Map());
   const [pendingSelection, setPendingSelection] = useState<PendingSelection | null>(null);
@@ -112,7 +122,6 @@ export const ReportView: React.FC<ReportViewProps> = ({
     }
   }, [activePath, contentObj, selectReport]);
 
-  const draft = drafts[makeDraftKey(serverId, sessionName)];
   const reportItems = useMemo(
     () =>
       (draft?.items ?? []).filter(

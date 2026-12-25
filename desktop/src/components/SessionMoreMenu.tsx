@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   Activity,
   Brain,
@@ -35,20 +36,14 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
 }) => {
   const { t } = useI18n();
   const {
-    servers,
-    selectedServerId,
-    activeSessionName,
     terminalMode,
     themePreference,
     outlineOpen,
     focusOnly,
-    inspectorCache,
-    modelPickerOpen,
-    memoryInsightsOpen,
-    settingsModalOpen,
-    commandPaletteOpen,
-    addServerModalOpen,
-    simModalOpen,
+    anyOtherOverlayOpen,
+    sshAttachCmd,
+    sessionDiscuss,
+    sessionStatus,
     setTerminalMode,
     setThemePreference,
     toggleOutline,
@@ -61,18 +56,51 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
     controlSession,
     closeDoneWorkers,
     showToast,
-  } = useWorkbenchStore();
+  } = useWorkbenchStore(
+    useShallow((s) => {
+      const cacheKey = sessionCacheKey(s.selectedServerId, s.activeSessionName);
+      const inspector = s.inspectorCache[cacheKey];
+      const sessionMeta = s.servers[s.selectedServerId]?.state?.sessions.find(
+        (sess) => sess.name === s.activeSessionName,
+      );
+      return {
+        terminalMode: s.terminalMode,
+        themePreference: s.themePreference,
+        outlineOpen: s.outlineOpen,
+        focusOnly: s.focusOnly,
+        anyOtherOverlayOpen:
+          s.memoryInsightsOpen ||
+          s.settingsModalOpen ||
+          s.commandPaletteOpen ||
+          s.addServerModalOpen ||
+          s.simModalOpen ||
+          s.helpModalOpen ||
+          s.spawnModalOpen ||
+          s.modelPickerOpen,
+        sshAttachCmd:
+          inspector?.worker_meta.ssh_attach_cmd ||
+          sessionMeta?.ssh_attach_cmd ||
+          `tmux attach -t agentsec:${s.activeSessionName}`,
+        sessionDiscuss: Boolean(sessionMeta?.discuss),
+        sessionStatus: sessionMeta?.status,
+        setTerminalMode: s.setTerminalMode,
+        setThemePreference: s.setThemePreference,
+        toggleOutline: s.toggleOutline,
+        toggleFocusOnly: s.toggleFocusOnly,
+        openMemoryInsights: s.openMemoryInsights,
+        setCommandPaletteOpen: s.setCommandPaletteOpen,
+        setModelPickerOpen: s.setModelPickerOpen,
+        openSettingsModal: s.openSettingsModal,
+        closeAllOverlays: s.closeAllOverlays,
+        controlSession: s.controlSession,
+        closeDoneWorkers: s.closeDoneWorkers,
+        showToast: s.showToast,
+      };
+    }),
+  );
 
   const [moreOpen, setMoreOpen] = useState(false);
   const moreWrapRef = useRef<HTMLDivElement | null>(null);
-
-  const anyOtherOverlayOpen =
-    memoryInsightsOpen ||
-    settingsModalOpen ||
-    commandPaletteOpen ||
-    addServerModalOpen ||
-    simModalOpen ||
-    modelPickerOpen;
 
   useEffect(() => {
     if (anyOtherOverlayOpen && moreOpen) {
@@ -100,18 +128,6 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
       window.removeEventListener('keydown', onKeyDown, true);
     };
   }, [moreOpen]);
-
-  const cacheKey = sessionCacheKey(selectedServerId, activeSessionName);
-  const inspector = inspectorCache[cacheKey];
-  const serverEntry = servers[selectedServerId];
-  const sessionMeta = serverEntry?.state?.sessions.find(
-    (s) => s.name === activeSessionName,
-  );
-
-  const sshAttachCmd =
-    inspector?.worker_meta.ssh_attach_cmd ||
-    sessionMeta?.ssh_attach_cmd ||
-    `tmux attach -t agentsec:${activeSessionName}`;
 
   const handleCopyAttach = async () => {
     await getDesktopBridge().writeClipboardText(sshAttachCmd);
@@ -273,7 +289,7 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
             onClick={() =>
               runMenuAction(() =>
                 void controlSession(
-                  sessionMeta?.discuss ? 'discuss_off' : 'discuss_on',
+                  sessionDiscuss ? 'discuss_off' : 'discuss_on',
                 ),
               )
             }
@@ -281,7 +297,7 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
             <span className="chrome-menu-left">
               <MessageSquare size={13} />
               <span>
-                {sessionMeta?.discuss
+                {sessionDiscuss
                   ? t('topbar.menuDiscussOff')
                   : t('topbar.menuDiscussOn')}
               </span>
@@ -295,19 +311,19 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
             onClick={() =>
               runMenuAction(() =>
                 void controlSession(
-                  sessionMeta?.status === 'shelved' ? 'wake' : 'shelve',
+                  sessionStatus === 'shelved' ? 'wake' : 'shelve',
                 ),
               )
             }
           >
             <span className="chrome-menu-left">
-              {sessionMeta?.status === 'shelved' ? (
+              {sessionStatus === 'shelved' ? (
                 <PlayCircle size={13} />
               ) : (
                 <PauseCircle size={13} />
               )}
               <span>
-                {sessionMeta?.status === 'shelved'
+                {sessionStatus === 'shelved'
                   ? t('topbar.menuWake')
                   : t('topbar.menuShelve')}
               </span>

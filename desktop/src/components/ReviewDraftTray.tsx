@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   ChevronDown,
   ChevronUp,
@@ -29,7 +30,14 @@ export const ReviewDraftTray: React.FC<ReviewDraftTrayProps> = ({
   onSubmitted,
 }) => {
   const { t } = useI18n();
-  const { setViewTab, selectReport, submitReview, showToast } = useWorkbenchStore();
+  const { setViewTab, selectReport, submitReview, showToast } = useWorkbenchStore(
+    useShallow((s) => ({
+      setViewTab: s.setViewTab,
+      selectReport: s.selectReport,
+      submitReview: s.submitReview,
+      showToast: s.showToast,
+    })),
+  );
   const key = makeDraftKey(serverId, sessionName);
   const draft = useReviewStore((s) => s.drafts[key]);
   const focusedItemId = useReviewStore((s) => s.focusedItemId);

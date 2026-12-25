@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { FileCode2, MessageSquarePlus } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { buildCommentAnchor, getDomRangeTextOffsets } from '../review/anchoring';
@@ -63,7 +64,12 @@ export const GitDiffView: React.FC<GitDiffViewProps> = ({
   gitDiff,
 }) => {
   const { t } = useI18n();
-  const { sendMessage, uploadAttachment } = useWorkbenchStore();
+  const { sendMessage, uploadAttachment } = useWorkbenchStore(
+    useShallow((s) => ({
+      sendMessage: s.sendMessage,
+      uploadAttachment: s.uploadAttachment,
+    })),
+  );
   const drafts = useReviewStore((s) => s.drafts);
   const focusedItemId = useReviewStore((s) => s.focusedItemId);
   const focusNonce = useReviewStore((s) => s.focusNonce);

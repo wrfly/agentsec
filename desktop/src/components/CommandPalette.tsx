@@ -1,7 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { Command, CornerDownLeft, Server, Terminal } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { getAllVisibleSessions, useWorkbenchStore } from '../store/workbenchStore';
+import type { ServerRuntimeEntry } from '../types/protocol';
+
+const EMPTY_SERVERS: Record<string, ServerRuntimeEntry> = {};
+const EMPTY_SERVER_ORDER: string[] = [];
 
 interface PaletteAction {
   id: string;
@@ -41,7 +46,25 @@ export const CommandPalette: React.FC = () => {
     setViewTab,
     setAddServerModalOpen,
     toggleTheme,
-  } = useWorkbenchStore();
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      commandPaletteOpen: s.commandPaletteOpen,
+      setCommandPaletteOpen: s.setCommandPaletteOpen,
+      servers: s.commandPaletteOpen ? s.servers : EMPTY_SERVERS,
+      serverOrder: s.commandPaletteOpen ? s.serverOrder : EMPTY_SERVER_ORDER,
+      selectSession: s.selectSession,
+      toggleTerminalDrawer: s.toggleTerminalDrawer,
+      toggleShellDrawer: s.toggleShellDrawer,
+      toggleFocusOnly: s.toggleFocusOnly,
+      closeDoneWorkers: s.closeDoneWorkers,
+      openMemoryInsights: s.openMemoryInsights,
+      setSimModalOpen: s.setSimModalOpen,
+      setModelPickerOpen: s.setModelPickerOpen,
+      setViewTab: s.setViewTab,
+      setAddServerModalOpen: s.setAddServerModalOpen,
+      toggleTheme: s.toggleTheme,
+    })),
+  );
 
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);

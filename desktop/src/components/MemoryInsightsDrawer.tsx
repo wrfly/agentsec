@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   AlertTriangle,
   BarChart3,
@@ -27,7 +28,11 @@ import type {
   MemoryBriefResponse,
   MemoryItem,
   MemoryListResponse,
+  ServerRuntimeEntry,
 } from '../types/protocol';
+
+const EMPTY_SERVERS: Record<string, ServerRuntimeEntry> = {};
+const EMPTY_SERVER_ORDER: string[] = [];
 
 const MEMORY_TYPES = [
   { id: '', label: '全部' },
@@ -253,7 +258,22 @@ export const MemoryInsightsDrawer: React.FC = () => {
     fetchMemoryBrief,
     fetchInsights,
     enterDemoMode,
-  } = useWorkbenchStore();
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      memoryInsightsOpen: s.memoryInsightsOpen,
+      memoryInsightsTab: s.memoryInsightsTab,
+      setMemoryInsightsOpen: s.setMemoryInsightsOpen,
+      setMemoryInsightsTab: s.setMemoryInsightsTab,
+      servers: s.memoryInsightsOpen ? s.servers : EMPTY_SERVERS,
+      serverOrder: s.memoryInsightsOpen ? s.serverOrder : EMPTY_SERVER_ORDER,
+      selectedServerId: s.selectedServerId,
+      activeSessionName: s.activeSessionName,
+      fetchMemory: s.fetchMemory,
+      fetchMemoryBrief: s.fetchMemoryBrief,
+      fetchInsights: s.fetchInsights,
+      enterDemoMode: s.enterDemoMode,
+    })),
+  );
 
   const [targetServerId, setTargetServerId] = useState<string>('');
 

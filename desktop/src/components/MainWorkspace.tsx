@@ -1,4 +1,5 @@
 import React from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   ArrowLeft,
   FileCode2,
@@ -41,14 +42,18 @@ import { SessionMoreMenu } from './SessionMoreMenu';
 import { ShellDrawer } from './ShellDrawer';
 import { StreamView } from './StreamView';
 import { TerminalDrawer } from './TerminalDrawer';
+import type { ReportFileMeta, SessionSummary, Turn } from '../types/protocol';
 
 export { formatCompactModelChip };
+
+const EMPTY_TURNS: Turn[] = [];
+const EMPTY_REPORTS: ReportFileMeta[] = [];
+const EMPTY_SESSIONS: SessionSummary[] = [];
 
 export const MainWorkspace: React.FC = () => {
   const { t } = useI18n();
   const isElectron = getDesktopBridge().isElectron;
   const {
-    servers,
     selectedServerId,
     activeSessionName,
     navStack,
@@ -58,8 +63,9 @@ export const MainWorkspace: React.FC = () => {
     shellDrawerMaximized,
     leftSidebarOpen,
     rightInspectorOpen,
-    turnsCache,
-    inspectorCache,
+    serverEntry,
+    turnsResp,
+    inspector,
     popBreadcrumb,
     jumpBreadcrumb,
     setViewTab,
@@ -68,12 +74,34 @@ export const MainWorkspace: React.FC = () => {
     toggleRightInspector,
     sendTuiAction,
     answerDialog,
-  } = useWorkbenchStore();
+  } = useWorkbenchStore(
+    useShallow((s) => {
+      const cacheKey = sessionCacheKey(s.selectedServerId, s.activeSessionName);
+      return {
+        selectedServerId: s.selectedServerId,
+        activeSessionName: s.activeSessionName,
+        navStack: s.navStack,
+        viewTab: s.viewTab,
+        terminalMode: s.terminalMode,
+        shellDrawerOpen: s.shellDrawerOpen,
+        shellDrawerMaximized: s.shellDrawerMaximized,
+        leftSidebarOpen: s.leftSidebarOpen,
+        rightInspectorOpen: s.rightInspectorOpen,
+        serverEntry: s.servers[s.selectedServerId],
+        turnsResp: s.turnsCache[cacheKey],
+        inspector: s.inspectorCache[cacheKey],
+        popBreadcrumb: s.popBreadcrumb,
+        jumpBreadcrumb: s.jumpBreadcrumb,
+        setViewTab: s.setViewTab,
+        toggleTerminalDrawer: s.toggleTerminalDrawer,
+        toggleLeftSidebar: s.toggleLeftSidebar,
+        toggleRightInspector: s.toggleRightInspector,
+        sendTuiAction: s.sendTuiAction,
+        answerDialog: s.answerDialog,
+      };
+    }),
+  );
 
-  const cacheKey = sessionCacheKey(selectedServerId, activeSessionName);
-  const turnsResp = turnsCache[cacheKey];
-  const inspector = inspectorCache[cacheKey];
-  const serverEntry = servers[selectedServerId];
   const sessionMeta = serverEntry?.state?.sessions.find(
     (s) => s.name === activeSessionName,
   );
@@ -82,7 +110,7 @@ export const MainWorkspace: React.FC = () => {
     ? getSessionPromptDialog(sessionMeta, turnsResp)
     : (tui?.prompt_dialog ?? null);
 
-  const serverSessions = serverEntry?.state?.sessions ?? [];
+  const serverSessions = serverEntry?.state?.sessions ?? EMPTY_SESSIONS;
   const isDrilledIn = navStack.length > 1;
   const canShowRightInspector =
     isSecretaryActiveSession(activeSessionName, sessionMeta) ||
@@ -348,14 +376,14 @@ export const MainWorkspace: React.FC = () => {
             <StreamView
               serverId={selectedServerId}
               sessionName={activeSessionName}
-              turns={turnsResp?.turns ?? []}
+              turns={turnsResp?.turns ?? EMPTY_TURNS}
             />
           )}
           {viewTab === 'report' && (
             <ReportView
               serverId={selectedServerId}
               sessionName={activeSessionName}
-              reports={inspector?.reports ?? []}
+              reports={inspector?.reports ?? EMPTY_REPORTS}
             />
           )}
           {viewTab === 'diff' && (

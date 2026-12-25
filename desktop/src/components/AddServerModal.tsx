@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { Download, KeyRound, Link2, Server, X } from 'lucide-react';
 import { getDesktopBridge } from '../api/bridge';
 import { useI18n } from '../i18n';
@@ -8,7 +9,13 @@ import type { ServerConnectionKind, ServerProfile, SshHostEntry } from '../types
 export const AddServerModal: React.FC = () => {
   const { t } = useI18n();
   const { addServerModalOpen, setAddServerModalOpen, addAndConnectServer } =
-    useWorkbenchStore();
+    useWorkbenchStore(
+      useShallow((s) => ({
+        addServerModalOpen: s.addServerModalOpen,
+        setAddServerModalOpen: s.setAddServerModalOpen,
+        addAndConnectServer: s.addAndConnectServer,
+      })),
+    );
 
   const [kind, setKind] = useState<ServerConnectionKind>('ssh');
   const [name, setName] = useState('');

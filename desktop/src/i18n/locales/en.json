@@ -249,6 +249,8 @@
   "stream.batchReviewExpandQuote": "Show full quote",
   "stream.batchReviewCollapseQuote": "Collapse quote",
   "stream.batchReviewMoreItems": "+{count} more annotations",
+  "stream.loadEarlierBtn": "Show earlier {count} messages ({remaining} hidden)",
+  "stream.loadEarlierAll": "Show all",
   "stream.reply": "Reply",
   "stream.replyTitle": "Reply to this message",
   "stream.replyAria": "Reply to this message",

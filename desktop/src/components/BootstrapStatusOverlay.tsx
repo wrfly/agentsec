@@ -1,4 +1,5 @@
 import React from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -44,13 +45,18 @@ function resolveStepStates(
 
 export const BootstrapStatusOverlay: React.FC = () => {
   const { t } = useI18n();
-  const { localBootstrap, servers, retryLocalBootstrap, enterDemoMode } =
-    useWorkbenchStore();
-
-  const hasConnectedLiveServer = Object.values(servers).some(
-    (entry) =>
-      entry.profile.kind !== 'demo' && entry.connectionStatus === 'connected',
-  );
+  const { localBootstrap, hasConnectedLiveServer, retryLocalBootstrap, enterDemoMode } =
+    useWorkbenchStore(
+      useShallow((s) => ({
+        localBootstrap: s.localBootstrap,
+        hasConnectedLiveServer: Object.values(s.servers).some(
+          (entry) =>
+            entry.profile.kind !== 'demo' && entry.connectionStatus === 'connected',
+        ),
+        retryLocalBootstrap: s.retryLocalBootstrap,
+        enterDemoMode: s.enterDemoMode,
+      })),
+    );
 
   if (
     !localBootstrap ||

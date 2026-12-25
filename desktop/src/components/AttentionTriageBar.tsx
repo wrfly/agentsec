@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { ChevronDown, ChevronUp, ShieldAlert } from 'lucide-react';
 import { useI18n } from '../i18n';
 import {
@@ -19,7 +20,17 @@ export const AttentionTriageBar: React.FC = () => {
     turnsCache,
     selectSession,
     sendTuiActionForSession,
-  } = useWorkbenchStore();
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      servers: s.servers,
+      serverOrder: s.serverOrder,
+      selectedServerId: s.selectedServerId,
+      activeSessionName: s.activeSessionName,
+      turnsCache: s.turnsCache,
+      selectSession: s.selectSession,
+      sendTuiActionForSession: s.sendTuiActionForSession,
+    })),
+  );
 
   const [expanded, setExpanded] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);

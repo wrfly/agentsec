@@ -1,5 +1,8 @@
 import type { Turn } from '../types/protocol';
-import { parseBatchReviewTurn } from './batchReviewParser';
+import {
+  parseBatchReviewTurn,
+  type ParsedBatchReviewMessage,
+} from './batchReviewParser';
 
 export interface ReplyTarget {
   turnId: string;
@@ -283,22 +286,36 @@ export function isReplyQuoteHeading(heading: string): boolean {
   return REPLY_HEADING_NOISE_RE.test(trimmed);
 }
 
+export interface PreParsedTurnReplyInfo {
+  parsedReply?: ParsedReplyQuoteMessage | null;
+  parsedBatch?: ParsedBatchReviewMessage | null;
+}
+
 /**
  * Extract the primary text body of a `Turn` for replying, intentionally unwrapping
  * nested reply quotes and BatchReview annotations so replying to a reply never
  * recursively nests older quotes.
  */
-export function extractTurnReplyBody(turn: Turn): string {
+export function extractTurnReplyBody(
+  turn: Turn,
+  preParsed?: PreParsedTurnReplyInfo,
+): string {
   if (turn.role !== 'user' && turn.role !== 'assistant') return '';
 
   if (turn.role === 'user') {
-    const parsedReply = parseReplyQuoteTurn(turn);
+    const parsedReply =
+      preParsed && 'parsedReply' in preParsed
+        ? preParsed.parsedReply
+        : parseReplyQuoteTurn(turn);
     if (parsedReply) {
       const bodyClean = stripAttachmentImageLines(parsedReply.body);
       return bodyClean || parsedReply.quote;
     }
 
-    const parsedBatch = parseBatchReviewTurn(turn);
+    const parsedBatch =
+      preParsed && 'parsedBatch' in preParsed
+        ? preParsed.parsedBatch
+        : parseBatchReviewTurn(turn);
     if (parsedBatch) {
       const parts: string[] = [];
       for (const item of parsedBatch.items) {
@@ -339,9 +356,12 @@ export function extractTurnReplyBody(turn: Turn): string {
  * Build a `ReplyTarget` for an eligible text-bearing `user` or `assistant` turn.
  * Returns `null` for system turns, tool-only turns, or turns with no textual body.
  */
-export function buildReplyTargetFromTurn(turn: Turn): ReplyTarget | null {
+export function buildReplyTargetFromTurn(
+  turn: Turn,
+  preParsed?: PreParsedTurnReplyInfo,
+): ReplyTarget | null {
   if (turn.role !== 'user' && turn.role !== 'assistant') return null;
-  const rawBody = extractTurnReplyBody(turn);
+  const rawBody = extractTurnReplyBody(turn, preParsed);
   if (!rawBody) return null;
   const excerpt = summarizeReplyText(rawBody);
   if (!excerpt) return null;

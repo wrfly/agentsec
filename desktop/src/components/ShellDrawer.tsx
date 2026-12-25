@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   ChevronDown,
   Maximize2,
@@ -99,7 +100,7 @@ interface ShellTabPaneProps {
   maximized: boolean;
 }
 
-const ShellTabPane: React.FC<ShellTabPaneProps> = ({
+const ShellTabPane: React.FC<ShellTabPaneProps> = React.memo(({
   tab,
   isActive,
   drawerVisible,
@@ -113,6 +114,7 @@ const ShellTabPane: React.FC<ShellTabPaneProps> = ({
   const mountRef = useRef<HTMLDivElement>(null);
   const fitRef = useRef<(() => void) | null>(null);
   const focusRef = useRef<(() => void) | null>(null);
+  const syncBlinkRef = useRef<(() => void) | null>(null);
   const isVisibleRef = useRef<boolean>(drawerVisible && isActive);
   const [connState, setConnState] = useState<'connecting' | 'connected' | 'disconnected'>(
     'connecting',
@@ -141,12 +143,16 @@ const ShellTabPane: React.FC<ShellTabPaneProps> = ({
 
       if (cancelled || !mountRef.current) return;
 
+      const isDocHidden =
+        typeof document !== 'undefined' &&
+        (document.visibilityState === 'hidden' || Boolean(document.hidden));
+
       const term = new Terminal({
         fontFamily: "'JetBrains Mono', 'Fira Code', ui-monospace, monospace",
         fontSize: 12.5,
         lineHeight: 1.32,
         scrollback: 3000,
-        cursorBlink: true,
+        cursorBlink: !isDocHidden && isVisibleRef.current,
         cursorStyle: 'block',
         allowProposedApi: true,
         theme: SHELL_XTERM_THEME,
@@ -293,14 +299,30 @@ const ShellTabPane: React.FC<ShellTabPaneProps> = ({
       const onWindowResize = () => safeFit();
       window.addEventListener('resize', onWindowResize);
 
+      const syncCursorBlink = () => {
+        if (cancelled || !term.options) return;
+        const docHidden =
+          typeof document !== 'undefined' &&
+          (document.visibilityState === 'hidden' || Boolean(document.hidden));
+        term.options.cursorBlink = !docHidden && isVisibleRef.current;
+      };
+      syncBlinkRef.current = syncCursorBlink;
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', syncCursorBlink);
+      }
+
       cleanupFn = () => {
         fitRef.current = null;
         focusRef.current = null;
+        syncBlinkRef.current = null;
         if (rafId && typeof cancelAnimationFrame === 'function') {
           cancelAnimationFrame(rafId);
         }
         clearTimeout(settleTimer);
         window.removeEventListener('resize', onWindowResize);
+        if (typeof document !== 'undefined') {
+          document.removeEventListener('visibilitychange', syncCursorBlink);
+        }
         resizeObserver?.disconnect();
         offOpen();
         offOut();
@@ -319,8 +341,9 @@ const ShellTabPane: React.FC<ShellTabPaneProps> = ({
     };
   }, [tab.id, tab.serverId, reconnectNonce, markShellTabExited]);
 
-  // Refit & focus whenever drawer becomes visible, tab becomes active, or height/maximized changes
+  // Refit, focus & sync cursorBlink whenever drawer visibility, active tab, or size changes
   useEffect(() => {
+    syncBlinkRef.current?.();
     if (!drawerVisible || !isActive) return;
     fitRef.current?.();
     focusRef.current?.();
@@ -392,7 +415,8 @@ const ShellTabPane: React.FC<ShellTabPaneProps> = ({
       />
     </div>
   );
-};
+});
+ShellTabPane.displayName = 'ShellTabPane';
 
 export const ShellDrawer: React.FC = () => {
   const { t } = useI18n();
@@ -407,7 +431,20 @@ export const ShellDrawer: React.FC = () => {
     createShellTab,
     selectShellTab,
     closeShellTab,
-  } = useWorkbenchStore();
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      shellDrawerOpen: s.shellDrawerOpen,
+      shellDrawerMaximized: s.shellDrawerMaximized,
+      shellTabs: s.shellTabs,
+      activeShellTabId: s.activeShellTabId,
+      creatingShell: s.creatingShell,
+      setShellDrawerOpen: s.setShellDrawerOpen,
+      toggleShellDrawerMaximized: s.toggleShellDrawerMaximized,
+      createShellTab: s.createShellTab,
+      selectShellTab: s.selectShellTab,
+      closeShellTab: s.closeShellTab,
+    })),
+  );
 
   const [drawerHeight, setDrawerHeight] = useState<number>(readInitialShellHeight);
   const dragCleanupRef = useRef<(() => void) | null>(null);

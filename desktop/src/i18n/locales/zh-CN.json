@@ -249,6 +249,8 @@
   "stream.batchReviewExpandQuote": "展开引用",
   "stream.batchReviewCollapseQuote": "收起引用",
   "stream.batchReviewMoreItems": "另有 {count} 条批注",
+  "stream.loadEarlierBtn": "显示更早 {count} 条消息（还有 {remaining} 条）",
+  "stream.loadEarlierAll": "显示全部",
   "stream.reply": "回复",
   "stream.replyTitle": "引用回复此消息",
   "stream.replyAria": "回复此消息",

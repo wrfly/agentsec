@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   AlertTriangle,
   ArrowUpLeft,
@@ -209,8 +210,8 @@ export const RightInspector: React.FC = () => {
     selectedServerId,
     activeSessionName,
     rightInspectorOpen,
-    turnsCache,
-    inspectorCache,
+    turnsResp,
+    inspector,
     toggleRightInspector,
     decideQueueItem,
     completeNotice,
@@ -219,7 +220,29 @@ export const RightInspector: React.FC = () => {
     cancelReminder,
     diveIntoWorker,
     selectSession,
-  } = useWorkbenchStore();
+  } = useWorkbenchStore(
+    useShallow((s) => {
+      const key = sessionCacheKey(s.selectedServerId, s.activeSessionName);
+      return {
+        servers: s.servers,
+        serverOrder: s.serverOrder,
+        activeServerId: s.activeServerId,
+        selectedServerId: s.selectedServerId,
+        activeSessionName: s.activeSessionName,
+        rightInspectorOpen: s.rightInspectorOpen,
+        turnsResp: s.turnsCache[key],
+        inspector: s.inspectorCache[key],
+        toggleRightInspector: s.toggleRightInspector,
+        decideQueueItem: s.decideQueueItem,
+        completeNotice: s.completeNotice,
+        createReminder: s.createReminder,
+        parseReminder: s.parseReminder,
+        cancelReminder: s.cancelReminder,
+        diveIntoWorker: s.diveIntoWorker,
+        selectSession: s.selectSession,
+      };
+    }),
+  );
 
   const [customAnswers, setCustomAnswers] = useState<Record<string, string>>({});
   const [decidingCardKeys, setDecidingCardKeys] = useState<Record<string, string>>({});
@@ -278,9 +301,6 @@ export const RightInspector: React.FC = () => {
   const activeSessionMeta = serverSessions.find(
     (s) => s.name === activeSessionName,
   );
-  const cacheKey = sessionCacheKey(selectedServerId, activeSessionName);
-  const inspector = inspectorCache[cacheKey];
-  const turnsResp = turnsCache[cacheKey];
   const isSecretaryWindow = isSecretaryActiveSession(
     activeSessionName,
     activeSessionMeta,
