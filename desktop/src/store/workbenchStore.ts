@@ -98,6 +98,183 @@ let navigateBridgeUnsub: (() => void) | null = null;
 export const OPTIMISTIC_TURN_PREFIX = 'optimistic-user-';
 const OPTIMISTIC_TURN_TTL_MS = 20_000;
 export const PENDING_REPLY_TTL_MS = 20_000;
+export const MAX_CACHED_SESSIONS = 6;
+
+/**
+ * Insert or update a key in a plain-object LRU cache (JS string keys preserve
+ * insertion order: oldest first, most-recently-used last).
+ * Evicts the oldest non-pinned keys once size exceeds `maxEntries`.
+ */
+export function upsertLruRecord<T>(
+  cache: Record<string, T>,
+  key: string,
+  value: T,
+  maxEntries = MAX_CACHED_SESSIONS,
+  pinnedKey?: string,
+): Record<string, T> {
+  const next: Record<string, T> = {};
+  for (const k of Object.keys(cache)) {
+    if (k !== key) {
+      next[k] = cache[k];
+    }
+  }
+  next[key] = value;
+
+  const cap = Math.max(1, maxEntries);
+  const keys = Object.keys(next);
+  if (keys.length > cap) {
+    let remaining = keys.length;
+    for (const k of keys) {
+      if (remaining <= cap) break;
+      if (k === key || (pinnedKey && k === pinnedKey)) continue;
+      delete next[k];
+      remaining -= 1;
+    }
+  }
+  return next;
+}
+
+/**
+ * Update an already-cached key in place without promoting a background session
+ * ahead of recently viewed sessions, while still enforcing `maxEntries`.
+ */
+export function updateExistingLruRecord<T>(
+  cache: Record<string, T>,
+  key: string,
+  value: T,
+  maxEntries = MAX_CACHED_SESSIONS,
+  pinnedKey?: string,
+): Record<string, T> {
+  if (!(key in cache)) return cache;
+  const next: Record<string, T> = { ...cache, [key]: value };
+  const cap = Math.max(1, maxEntries);
+  const keys = Object.keys(next);
+  if (keys.length > cap) {
+    let remaining = keys.length;
+    for (const k of keys) {
+      if (remaining <= cap) break;
+      if (k === key || (pinnedKey && k === pinnedKey)) continue;
+      delete next[k];
+      remaining -= 1;
+    }
+  }
+  return next;
+}
+
+function touchLruRecord<T>(
+  cache: Record<string, T>,
+  key: string,
+): Record<string, T> {
+  if (!(key in cache)) return cache;
+  const keys = Object.keys(cache);
+  if (keys[keys.length - 1] === key) return cache;
+  const next: Record<string, T> = {};
+  for (const k of keys) {
+    if (k !== key) next[k] = cache[k];
+  }
+  next[key] = cache[key];
+  return next;
+}
+
+function omitServerPrefix<T>(
+  cache: Record<string, T>,
+  serverId: string,
+): Record<string, T> {
+  const prefix = `${serverId}::`;
+  let changed = false;
+  for (const k of Object.keys(cache)) {
+    if (k.startsWith(prefix)) {
+      changed = true;
+      break;
+    }
+  }
+  if (!changed) return cache;
+  const next: Record<string, T> = {};
+  for (const k of Object.keys(cache)) {
+    if (!k.startsWith(prefix)) {
+      next[k] = cache[k];
+    }
+  }
+  return next;
+}
+
+function arePromptDialogsEqual(
+  a: TuiPromptDialog | null | undefined,
+  b: TuiPromptDialog | null | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return !a && !b;
+  if (
+    a.kind !== b.kind ||
+    a.title !== b.title ||
+    a.command_or_detail !== b.command_or_detail ||
+    a.question_index !== b.question_index ||
+    a.question_total !== b.question_total ||
+    a.selected_index !== b.selected_index ||
+    a.is_multi_select !== b.is_multi_select ||
+    a.has_write_in !== b.has_write_in ||
+    a.write_in_active !== b.write_in_active ||
+    a.write_in_draft !== b.write_in_draft
+  ) {
+    return false;
+  }
+  const aOpts = a.options ?? [];
+  const bOpts = b.options ?? [];
+  if (aOpts.length !== bOpts.length) return false;
+  for (let i = 0; i < aOpts.length; i += 1) {
+    const ao = aOpts[i];
+    const bo = bOpts[i];
+    if (
+      ao.label !== bo.label ||
+      ao.description !== bo.description ||
+      ao.recommended !== bo.recommended ||
+      ao.selected !== bo.selected ||
+      ao.checked !== bo.checked ||
+      (ao.keys ?? []).join('\0') !== (bo.keys ?? []).join('\0')
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function areTuiStatesEqual(
+  a: TuiState | undefined,
+  b: TuiState | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return !a && !b;
+  return (
+    a.status === b.status &&
+    a.active_tool === b.active_tool &&
+    a.spinner_text === b.spinner_text &&
+    a.stream_tokens === b.stream_tokens &&
+    arePromptDialogsEqual(a.prompt_dialog, b.prompt_dialog)
+  );
+}
+
+function areWorkerChildrenEqual(
+  a: SessionInspector['children'],
+  b: SessionInspector['children'],
+): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const ac = a[i];
+    const bc = b[i];
+    if (
+      ac.name !== bc.name ||
+      ac.status !== bc.status ||
+      ac.engine !== bc.engine ||
+      ac.summary !== bc.summary ||
+      ac.host !== bc.host ||
+      ac.children_count !== bc.children_count
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
 function clearPendingReplyTimer(key: string): void {
   const timer = pendingReplyTimers.get(key);
@@ -1473,6 +1650,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       return {
         servers: nextServers,
         serverOrder: nextOrder,
+        turnsCache: omitServerPrefix(state.turnsCache, serverId),
+        inspectorCache: omitServerPrefix(state.inspectorCache, serverId),
+        fileCache: omitServerPrefix(state.fileCache, serverId),
+        modelsCatalogCache: omitServerPrefix(state.modelsCatalogCache, serverId),
+        commandsCache: omitServerPrefix(state.commandsCache, serverId),
         pendingReplyBySession: nextPending,
         activeServerId:
           state.activeServerId === serverId ? 'all' : state.activeServerId,
@@ -1495,11 +1677,14 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const client = clientsRegistry.get(serverId);
     const shouldReset = opts?.resetBreadcrumbs ?? true;
 
+    const selectedKey = sessionCacheKey(serverId, sessionName);
     set((state) => ({
       selectedServerId: serverId,
       activeSessionName: sessionName,
       loadingSession: true,
       selectedReportPath: null,
+      turnsCache: touchLruRecord(state.turnsCache, selectedKey),
+      inspectorCache: touchLruRecord(state.inspectorCache, selectedKey),
       navStack: shouldReset
         ? [{ serverId, sessionName }]
         : state.navStack.length > 0
@@ -1530,21 +1715,34 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             : turns.live_subtasks ?? [],
       };
       set((state) => {
+        const activeKey = sessionCacheKey(
+          state.selectedServerId,
+          state.activeSessionName,
+        );
         const prevTurns = state.turnsCache[key]?.turns ?? [];
         const mergedTurns = reconcileOptimisticTurns(turns.turns, prevTurns);
         const nextTurnsResp =
           mergedTurns === turns.turns ? turns : { ...turns, turns: mergedTurns };
         return {
-          turnsCache: {
-            ...state.turnsCache,
-            [key]: nextTurnsResp,
-          },
+          turnsCache: upsertLruRecord(
+            state.turnsCache,
+            key,
+            nextTurnsResp,
+            MAX_CACHED_SESSIONS,
+            activeKey,
+          ),
           pendingReplyBySession: reconcilePendingReplyAfterTurnsFetch(
             state.pendingReplyBySession,
             key,
             nextTurnsResp,
           ),
-          inspectorCache: { ...state.inspectorCache, [key]: mergedInspector },
+          inspectorCache: upsertLruRecord(
+            state.inspectorCache,
+            key,
+            mergedInspector,
+            MAX_CACHED_SESSIONS,
+            activeKey,
+          ),
           loadingSession: false,
         };
       });
@@ -2096,14 +2294,18 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           turns: [],
           tui_state: { status: 'idle' },
         };
+        const activeKey = sessionCacheKey(s.selectedServerId, s.activeSessionName);
         return {
-          turnsCache: {
-            ...s.turnsCache,
-            [key]: {
+          turnsCache: upsertLruRecord(
+            s.turnsCache,
+            key,
+            {
               ...baseResp,
               turns: [...curTurns, optTurn],
             },
-          },
+            MAX_CACHED_SESSIONS,
+            activeKey,
+          ),
           pendingReplyBySession: nextPendingReplyBySession,
         };
       });
@@ -2115,15 +2317,22 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           .getSessionTurns(activeSessionName)
           .then((fresh) => {
             set((s) => {
+              const activeKey = sessionCacheKey(
+                s.selectedServerId,
+                s.activeSessionName,
+              );
               const prev = s.turnsCache[key]?.turns ?? [];
               const merged = reconcileOptimisticTurns(fresh.turns, prev);
               const nextTurnsResp =
                 merged === fresh.turns ? fresh : { ...fresh, turns: merged };
               return {
-                turnsCache: {
-                  ...s.turnsCache,
-                  [key]: nextTurnsResp,
-                },
+                turnsCache: upsertLruRecord(
+                  s.turnsCache,
+                  key,
+                  nextTurnsResp,
+                  MAX_CACHED_SESSIONS,
+                  activeKey,
+                ),
                 pendingReplyBySession: reconcilePendingReplyAfterTurnsFetch(
                   s.pendingReplyBySession,
                   key,
@@ -2857,7 +3066,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
                 ? { children_count: cand.children.length }
                 : {}),
             }));
-          if (derivedChildren.length > 0 || existingInsp.children.length > 0) {
+          if (
+            (derivedChildren.length > 0 || existingInsp.children.length > 0) &&
+            !areWorkerChildrenEqual(existingInsp.children, derivedChildren)
+          ) {
             if (nextInspectorCache === s.inspectorCache) {
               nextInspectorCache = { ...s.inspectorCache };
             }
@@ -2891,10 +3103,17 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         ? (payload.children as SessionInspector['children'])
         : undefined;
       set((s) => {
+        const activeKey = sessionCacheKey(s.selectedServerId, s.activeSessionName);
+        const isActive = key === activeKey;
+        const existingInCache = s.inspectorCache[key];
+        // Do not allocate unbounded inspectorCache entries for unopened background sessions
+        if (!existingInCache && !isActive) {
+          return s;
+        }
         const sessMeta = s.servers[serverId]?.state?.sessions.find(
           (sess) => sess.name === sessionName,
         );
-        const existing: SessionInspector = s.inspectorCache[key] ?? {
+        const existing: SessionInspector = existingInCache ?? {
           session: sessionName,
           worker_meta: {
             name: sessionName,
@@ -2923,20 +3142,46 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         };
         const existingTurns = s.turnsCache[key];
         const nextTurnsCache = existingTurns
-          ? {
-              ...s.turnsCache,
-              [key]: {
-                ...existingTurns,
-                ...(nextSteps !== undefined ? { live_steps: nextSteps } : {}),
-                ...(nextSubtasks !== undefined ? { live_subtasks: nextSubtasks } : {}),
-              },
-            }
+          ? isActive
+            ? upsertLruRecord(
+                s.turnsCache,
+                key,
+                {
+                  ...existingTurns,
+                  ...(nextSteps !== undefined ? { live_steps: nextSteps } : {}),
+                  ...(nextSubtasks !== undefined ? { live_subtasks: nextSubtasks } : {}),
+                },
+                MAX_CACHED_SESSIONS,
+                activeKey,
+              )
+            : updateExistingLruRecord(
+                s.turnsCache,
+                key,
+                {
+                  ...existingTurns,
+                  ...(nextSteps !== undefined ? { live_steps: nextSteps } : {}),
+                  ...(nextSubtasks !== undefined ? { live_subtasks: nextSubtasks } : {}),
+                },
+                MAX_CACHED_SESSIONS,
+                activeKey,
+              )
           : s.turnsCache;
         return {
-          inspectorCache: {
-            ...s.inspectorCache,
-            [key]: updatedInspector,
-          },
+          inspectorCache: isActive
+            ? upsertLruRecord(
+                s.inspectorCache,
+                key,
+                updatedInspector,
+                MAX_CACHED_SESSIONS,
+                activeKey,
+              )
+            : updateExistingLruRecord(
+                s.inspectorCache,
+                key,
+                updatedInspector,
+                MAX_CACHED_SESSIONS,
+                activeKey,
+              ),
           turnsCache: nextTurnsCache,
         };
       });
@@ -2971,7 +3216,33 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const turn = payload.turn as Turn;
       const key = sessionCacheKey(serverId, sessionName);
       set((s) => {
-        const existing = s.turnsCache[key] ?? {
+        const activeKey = sessionCacheKey(s.selectedServerId, s.activeSessionName);
+        const isActive = key === activeKey;
+        const cached = s.turnsCache[key];
+
+        let nextPendingReplyBySession = s.pendingReplyBySession;
+        const pending = s.pendingReplyBySession[key];
+        if (
+          pending &&
+          turn.role === 'assistant' &&
+          turn.turn_id !== pending.baselineAssistantTurnId &&
+          !hasRunningToolCall(turn)
+        ) {
+          nextPendingReplyBySession = omitPendingReplyKey(
+            s.pendingReplyBySession,
+            key,
+          );
+        }
+
+        // Unopened background sessions must not create unbounded turnsCache entries;
+        // full turns will be fetched on demand when the user selects that session.
+        if (!cached && !isActive) {
+          return nextPendingReplyBySession === s.pendingReplyBySession
+            ? s
+            : { pendingReplyBySession: nextPendingReplyBySession };
+        }
+
+        const existing = cached ?? {
           session: sessionName,
           engine: 'agy',
           turns: [],
@@ -2996,24 +3267,24 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           idx >= 0
             ? baseTurns.map((t, i) => (i === idx ? turn : t))
             : [...baseTurns, turn];
-        let nextPendingReplyBySession = s.pendingReplyBySession;
-        const pending = s.pendingReplyBySession[key];
-        if (
-          pending &&
-          turn.role === 'assistant' &&
-          turn.turn_id !== pending.baselineAssistantTurnId &&
-          !hasRunningToolCall(turn)
-        ) {
-          nextPendingReplyBySession = omitPendingReplyKey(
-            s.pendingReplyBySession,
-            key,
-          );
-        }
+        const nextEntry: SessionTurnsResponse = { ...existing, turns: nextTurns };
+        const nextTurnsCache = isActive
+          ? upsertLruRecord(
+              s.turnsCache,
+              key,
+              nextEntry,
+              MAX_CACHED_SESSIONS,
+              activeKey,
+            )
+          : updateExistingLruRecord(
+              s.turnsCache,
+              key,
+              nextEntry,
+              MAX_CACHED_SESSIONS,
+              activeKey,
+            );
         return {
-          turnsCache: {
-            ...s.turnsCache,
-            [key]: { ...existing, turns: nextTurns },
-          },
+          turnsCache: nextTurnsCache,
           pendingReplyBySession: nextPendingReplyBySession,
         };
       });
@@ -3025,53 +3296,81 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const nextTui = (payload.tui_state as TuiState | undefined) ?? undefined;
       const dialog = payload.dialog as TuiPromptDialog | undefined;
       set((s) => {
+        const activeKey = sessionCacheKey(s.selectedServerId, s.activeSessionName);
+        const isActive = key === activeKey;
         const existing = s.turnsCache[key];
-        const nextTurnsCache = existing
-          ? {
+        let nextTurnsCache = s.turnsCache;
+        if (existing) {
+          const resolvedTui: TuiState = nextTui
+            ? nextTui
+            : {
+                ...existing.tui_state,
+                status: dialog ? 'waiting_permission' : existing.tui_state.status,
+                prompt_dialog: dialog ?? null,
+              };
+          // For background sessions, ignore noisy spinner/token ticks when status & dialog are unchanged
+          const shouldUpdateTurnsCache = isActive
+            ? !areTuiStatesEqual(existing.tui_state, resolvedTui)
+            : existing.tui_state.status !== resolvedTui.status ||
+              !arePromptDialogsEqual(
+                existing.tui_state.prompt_dialog,
+                resolvedTui.prompt_dialog,
+              );
+          if (shouldUpdateTurnsCache) {
+            nextTurnsCache = {
               ...s.turnsCache,
               [key]: {
                 ...existing,
-                tui_state: nextTui
-                  ? nextTui
-                  : {
-                      ...existing.tui_state,
-                      status: dialog ? 'waiting_permission' : existing.tui_state.status,
-                      prompt_dialog: dialog ?? null,
-                    },
+                tui_state: resolvedTui,
               },
-            }
-          : s.turnsCache;
+            };
+          }
+        }
 
         const entry = s.servers[serverId];
         let nextServers = s.servers;
         if (entry?.state) {
           const effectiveDialog =
             nextTui !== undefined ? nextTui.prompt_dialog ?? null : dialog ?? null;
-          const updatedSessions = entry.state.sessions.map((sess) => {
-            if (sess.name !== sessionName) return sess;
-            return {
-              ...sess,
-              pending_dialog: Boolean(effectiveDialog),
-              prompt_dialog: effectiveDialog,
-              ...(effectiveDialog
-                ? { needs_user: true }
-                : sess.status === 'waiting_permission'
-                  ? { needs_user: false }
-                  : {}),
-              status: effectiveDialog
-                ? ('waiting_permission' as const)
-                : sess.status === 'waiting_permission'
-                  ? ('running' as const)
-                  : sess.status,
-            };
-          });
-          nextServers = {
-            ...s.servers,
-            [serverId]: {
-              ...entry,
-              state: { ...entry.state, sessions: updatedSessions },
-            },
-          };
+          const sessIdx = entry.state.sessions.findIndex(
+            (sess) => sess.name === sessionName,
+          );
+          if (sessIdx >= 0) {
+            const sess = entry.state.sessions[sessIdx];
+            const nextPendingDialog = Boolean(effectiveDialog);
+            const nextStatus: SessionStatus = effectiveDialog
+              ? 'waiting_permission'
+              : sess.status === 'waiting_permission'
+                ? 'running'
+                : sess.status;
+            const nextNeedsUser = effectiveDialog
+              ? true
+              : sess.status === 'waiting_permission'
+                ? false
+                : sess.needs_user;
+            const changed =
+              nextStatus !== sess.status ||
+              nextPendingDialog !== Boolean(sess.pending_dialog) ||
+              nextNeedsUser !== sess.needs_user ||
+              !arePromptDialogsEqual(sess.prompt_dialog ?? null, effectiveDialog);
+            if (changed) {
+              const updatedSessions = entry.state.sessions.slice();
+              updatedSessions[sessIdx] = {
+                ...sess,
+                pending_dialog: nextPendingDialog,
+                prompt_dialog: effectiveDialog,
+                ...(nextNeedsUser !== undefined ? { needs_user: nextNeedsUser } : {}),
+                status: nextStatus,
+              };
+              nextServers = {
+                ...s.servers,
+                [serverId]: {
+                  ...entry,
+                  state: { ...entry.state, sessions: updatedSessions },
+                },
+              };
+            }
+          }
         }
 
         let nextPendingReplyBySession = s.pendingReplyBySession;
@@ -3105,6 +3404,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           }
         }
 
+        if (
+          nextTurnsCache === s.turnsCache &&
+          nextServers === s.servers &&
+          nextPendingReplyBySession === s.pendingReplyBySession
+        ) {
+          return s;
+        }
         return {
           turnsCache: nextTurnsCache,
           servers: nextServers,
@@ -3128,12 +3434,16 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
     if (event.type === 'voice.state' && sessionName) {
       const key = sessionCacheKey(serverId, sessionName);
-      set((s) => ({
-        voiceActiveBySession: {
-          ...s.voiceActiveBySession,
-          [key]: Boolean(payload.active),
-        },
-      }));
+      const nextActive = Boolean(payload.active);
+      set((s) => {
+        if (Boolean(s.voiceActiveBySession[key]) === nextActive) return s;
+        return {
+          voiceActiveBySession: {
+            ...s.voiceActiveBySession,
+            [key]: nextActive,
+          },
+        };
+      });
       return;
     }
 

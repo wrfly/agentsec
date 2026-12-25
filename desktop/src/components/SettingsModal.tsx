@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   Check,
   Download,
@@ -29,7 +30,14 @@ import {
   useI18n,
   type BuiltinLocaleId,
 } from '../i18n';
-import type { LocalVoiceDetection, VoiceEngineMode } from '../types/protocol';
+import type {
+  LocalVoiceDetection,
+  ServerRuntimeEntry,
+  VoiceEngineMode,
+} from '../types/protocol';
+
+const EMPTY_SERVERS: Record<string, ServerRuntimeEntry> = {};
+const EMPTY_SERVER_ORDER: string[] = [];
 import {
   getDaemonClient,
   useWorkbenchStore,
@@ -112,7 +120,42 @@ export const SettingsModal: React.FC = () => {
     refreshAllServers,
     toggleDemoMode,
     showToast,
-  } = useWorkbenchStore();
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      settingsModalOpen: s.settingsModalOpen,
+      settingsTab: s.settingsTab,
+      mode: s.mode,
+      themePreference: s.themePreference,
+      leftSidebarOpen: s.leftSidebarOpen,
+      rightInspectorOpen: s.rightInspectorOpen,
+      outlineOpen: s.outlineOpen,
+      focusOnly: s.focusOnly,
+      preferredTerminalMode: s.preferredTerminalMode,
+      sendShortcut: s.sendShortcut,
+      voiceSettings: s.voiceSettings,
+      servers: s.settingsModalOpen ? s.servers : EMPTY_SERVERS,
+      serverOrder: s.settingsModalOpen ? s.serverOrder : EMPTY_SERVER_ORDER,
+      activeServerId: s.activeServerId,
+      selectedServerId: s.selectedServerId,
+      setSettingsModalOpen: s.setSettingsModalOpen,
+      setSettingsTab: s.setSettingsTab,
+      setThemePreference: s.setThemePreference,
+      setLeftSidebarOpen: s.setLeftSidebarOpen,
+      setRightInspectorOpen: s.setRightInspectorOpen,
+      setOutlineOpen: s.setOutlineOpen,
+      setFocusOnly: s.setFocusOnly,
+      setPreferredTerminalMode: s.setPreferredTerminalMode,
+      setSendShortcut: s.setSendShortcut,
+      loadVoiceSettings: s.loadVoiceSettings,
+      updateVoiceSettings: s.updateVoiceSettings,
+      selectServer: s.selectServer,
+      renameServer: s.renameServer,
+      setAddServerModalOpen: s.setAddServerModalOpen,
+      refreshAllServers: s.refreshAllServers,
+      toggleDemoMode: s.toggleDemoMode,
+      showToast: s.showToast,
+    })),
+  );
 
   const [appInfo, setAppInfo] = useState<{
     platform: string;

@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { AddServerModal } from './components/AddServerModal';
 import { BottomStatusBar } from './components/BottomStatusBar';
 import { CommandPalette } from './components/CommandPalette';
@@ -15,25 +16,24 @@ import { SimSandboxModal } from './components/SimSandboxModal';
 import { WindowTitleBar } from './components/WindowTitleBar';
 import { useI18nStore } from './i18n';
 import { sessionCacheKey, useWorkbenchStore } from './store/workbenchStore';
+import type { SessionSummary } from './types/protocol';
+
+const EMPTY_SESSIONS: SessionSummary[] = [];
+
+function isDocumentHidden(): boolean {
+  if (typeof document === 'undefined') return false;
+  return document.visibilityState === 'hidden' || Boolean(document.hidden);
+}
 
 export const App: React.FC = () => {
   const [windowMaximized, setWindowMaximized] = useState(false);
+  const [windowHidden, setWindowHidden] = useState<boolean>(isDocumentHidden);
+
   const {
     theme,
     themePreference,
     toast,
     leftSidebarOpen,
-    rightInspectorOpen,
-    servers,
-    selectedServerId,
-    activeSessionName,
-    turnsCache,
-    inspectorCache,
-    commandPaletteOpen,
-    addServerModalOpen,
-    memoryInsightsOpen,
-    simModalOpen,
-    settingsModalOpen,
     bootstrap,
     setThemePreference,
     setCommandPaletteOpen,
@@ -44,7 +44,43 @@ export const App: React.FC = () => {
     toggleLeftSidebar,
     toggleRightInspector,
     popBreadcrumb,
-  } = useWorkbenchStore();
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      theme: s.theme,
+      themePreference: s.themePreference,
+      toast: s.toast,
+      leftSidebarOpen: s.leftSidebarOpen,
+      bootstrap: s.bootstrap,
+      setThemePreference: s.setThemePreference,
+      setCommandPaletteOpen: s.setCommandPaletteOpen,
+      setAddServerModalOpen: s.setAddServerModalOpen,
+      openSettingsModal: s.openSettingsModal,
+      setSettingsModalOpen: s.setSettingsModalOpen,
+      toggleTerminalDrawer: s.toggleTerminalDrawer,
+      toggleLeftSidebar: s.toggleLeftSidebar,
+      toggleRightInspector: s.toggleRightInspector,
+      popBreadcrumb: s.popBreadcrumb,
+    })),
+  );
+
+  // Derived boolean selector: avoids re-rendering App on every WS event / turnsCache tick
+  const showRightInspector = useWorkbenchStore((s) => {
+    if (!s.rightInspectorOpen) return false;
+    const serverSessions =
+      s.servers[s.selectedServerId]?.state?.sessions ?? EMPTY_SESSIONS;
+    const activeSessionMeta = serverSessions.find(
+      (sess) => sess.name === s.activeSessionName,
+    );
+    if (isSecretaryActiveSession(s.activeSessionName, activeSessionMeta)) {
+      return true;
+    }
+    const activeCacheKey = sessionCacheKey(s.selectedServerId, s.activeSessionName);
+    return hasWorkerInspectorDetails(s.inspectorCache[activeCacheKey], {
+      activeSessionName: s.activeSessionName,
+      turnsResp: s.turnsCache[activeCacheKey],
+      serverSessions,
+    });
+  });
 
   const locale = useI18nStore((s) => s.locale);
 
@@ -59,6 +95,25 @@ export const App: React.FC = () => {
   useEffect(() => {
     document.documentElement.lang = locale;
   }, [locale]);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return undefined;
+    const syncVisibility = () => {
+      const hidden = isDocumentHidden();
+      setWindowHidden(hidden);
+      if (hidden) {
+        document.documentElement.setAttribute('data-window-hidden', 'true');
+      } else {
+        document.documentElement.removeAttribute('data-window-hidden');
+      }
+    };
+    syncVisibility();
+    document.addEventListener('visibilitychange', syncVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', syncVisibility);
+      document.documentElement.removeAttribute('data-window-hidden');
+    };
+  }, []);
 
   useEffect(() => {
     if (
@@ -79,9 +134,10 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const st = useWorkbenchStore.getState();
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        setCommandPaletteOpen(!commandPaletteOpen);
+        setCommandPaletteOpen(!st.commandPaletteOpen);
         return;
       }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'j') {
@@ -100,7 +156,7 @@ export const App: React.FC = () => {
       }
       if ((e.metaKey || e.ctrlKey) && e.key === ',') {
         e.preventDefault();
-        if (settingsModalOpen) {
+        if (st.settingsModalOpen) {
           setSettingsModalOpen(false);
         } else {
           openSettingsModal('appearance');
@@ -117,15 +173,15 @@ export const App: React.FC = () => {
           return;
         }
         if (
-          commandPaletteOpen ||
-          addServerModalOpen ||
-          memoryInsightsOpen ||
-          simModalOpen ||
-          settingsModalOpen
+          st.commandPaletteOpen ||
+          st.addServerModalOpen ||
+          st.memoryInsightsOpen ||
+          st.simModalOpen ||
+          st.settingsModalOpen
         ) {
-          if (settingsModalOpen) {
+          if (st.settingsModalOpen) {
             setSettingsModalOpen(false);
-          } else if (addServerModalOpen) {
+          } else if (st.addServerModalOpen) {
             setAddServerModalOpen(false);
           }
           return;
@@ -146,11 +202,6 @@ export const App: React.FC = () => {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
-    commandPaletteOpen,
-    addServerModalOpen,
-    memoryInsightsOpen,
-    simModalOpen,
-    settingsModalOpen,
     setCommandPaletteOpen,
     setAddServerModalOpen,
     openSettingsModal,
@@ -160,22 +211,6 @@ export const App: React.FC = () => {
     toggleRightInspector,
     popBreadcrumb,
   ]);
-
-  const serverSessions = servers[selectedServerId]?.state?.sessions ?? [];
-  const activeSessionMeta = serverSessions.find(
-    (s) => s.name === activeSessionName,
-  );
-  const activeCacheKey = sessionCacheKey(selectedServerId, activeSessionName);
-  const activeInspector = inspectorCache[activeCacheKey];
-  const activeTurns = turnsCache[activeCacheKey];
-  const showRightInspector =
-    rightInspectorOpen &&
-    (isSecretaryActiveSession(activeSessionName, activeSessionMeta) ||
-      hasWorkerInspectorDetails(activeInspector, {
-        activeSessionName,
-        turnsResp: activeTurns,
-        serverSessions,
-      }));
 
   const gridCols = [
     leftSidebarOpen ? '264px' : '',
@@ -189,6 +224,7 @@ export const App: React.FC = () => {
     <div
       className={`app-frame ${windowMaximized ? 'maximized' : ''}`}
       data-theme={theme}
+      data-window-hidden={windowHidden ? 'true' : undefined}
     >
       <WindowTitleBar onMaximizedChange={setWindowMaximized} />
       <div

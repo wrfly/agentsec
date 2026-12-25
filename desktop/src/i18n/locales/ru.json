@@ -233,6 +233,8 @@
   "stream.batchReviewExpandQuote": "Показать цитату полностью",
   "stream.batchReviewCollapseQuote": "Свернуть цитату",
   "stream.batchReviewMoreItems": "Ещё {count} заметок",
+  "stream.loadEarlierBtn": "Показать ещё {count} ранних сообщений (скрыто {remaining})",
+  "stream.loadEarlierAll": "Показать все",
 
   "composer.draftConflictMessage": "В целевом терминале есть неотправленный черновик; отправка приостановлена.",
   "composer.draftConflictToast": "В терминале найден черновик; подтвердите принудительную отправку при необходимости",

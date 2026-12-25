@@ -1,10 +1,19 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   ArrowDown,
   Bot,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Clock,
   FileCode2,
   FileText,
@@ -40,7 +49,7 @@ import {
   shouldShowThinkingBubble,
   useWorkbenchStore,
 } from '../store/workbenchStore';
-import type { Turn, TurnBlock } from '../types/protocol';
+import type { ReviewItem, Turn, TurnBlock } from '../types/protocol';
 import { HighlightedCodeBlock, MarkdownRenderer, parseFencedCodeBlock } from './MarkdownRenderer';
 import {
   SelectionAnnotationOverlay,
@@ -48,6 +57,12 @@ import {
 } from './SelectionAnnotationOverlay';
 
 const NEAR_BOTTOM_THRESHOLD_PX = 96;
+export const STREAM_WINDOW_THRESHOLD = 80;
+export const STREAM_INITIAL_WINDOW = 60;
+export const STREAM_LOAD_MORE_STEP = 60;
+
+const EMPTY_REVIEW_ITEMS: ReviewItem[] = [];
+const EMPTY_NUMBER_SET: ReadonlySet<number> = new Set<number>();
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif)$/i;
 const RASTER_DATA_IMAGE_RE = /^data:image\/(?:png|jpe?g|webp|gif);/i;
 const BARE_TIME_RE = /^\d{1,2}:\d{2}(?::\d{2})?$/;
@@ -317,7 +332,7 @@ const ChatImageThumb: React.FC<{
   serverId: string;
   imagePath: string;
   onPreview: (src: string, filename: string, rawPath: string) => void;
-}> = ({ serverId, imagePath, onPreview }) => {
+}> = React.memo(({ serverId, imagePath, onPreview }) => {
   const { t } = useI18n();
   const [failed, setFailed] = useState(false);
   const filename = getFileBasename(imagePath);
@@ -367,7 +382,8 @@ const ChatImageThumb: React.FC<{
       </span>
     </button>
   );
-};
+});
+ChatImageThumb.displayName = 'ChatImageThumb';
 
 const SUBTASK_TOOL_NAMES = new Set([
   'invoke_subagent',
@@ -383,11 +399,14 @@ function isSubtaskToolName(name: string): boolean {
   return SUBTASK_TOOL_NAMES.has(String(name || '').trim().toLowerCase());
 }
 
-const ToolGroupBlock: React.FC<{ block: TurnBlock }> = ({ block }) => {
+const ToolGroupBlock: React.FC<{ block: TurnBlock }> = React.memo(({ block }) => {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const calls = block.tool_calls ?? [];
-  const subtaskCalls = calls.filter((c) => isSubtaskToolName(c.name));
+  const subtaskCalls = useMemo(
+    () => calls.filter((c) => isSubtaskToolName(c.name)),
+    [calls],
+  );
   const hasSubtasks = subtaskCalls.length > 0;
 
   return (
@@ -469,7 +488,8 @@ const ToolGroupBlock: React.FC<{ block: TurnBlock }> = ({ block }) => {
       )}
     </div>
   );
-};
+});
+ToolGroupBlock.displayName = 'ToolGroupBlock';
 
 interface LightboxState {
   src: string;
@@ -480,7 +500,7 @@ interface LightboxState {
 const LONG_QUOTE_CHAR_LIMIT = 240;
 const LONG_QUOTE_LINE_LIMIT = 4;
 
-const BatchReviewQuoteBlock: React.FC<{ quote: string }> = ({ quote }) => {
+const BatchReviewQuoteBlock: React.FC<{ quote: string }> = React.memo(({ quote }) => {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const isLong =
@@ -511,13 +531,14 @@ const BatchReviewQuoteBlock: React.FC<{ quote: string }> = ({ quote }) => {
       )}
     </blockquote>
   );
-};
+});
+BatchReviewQuoteBlock.displayName = 'BatchReviewQuoteBlock';
 
 const BatchReviewBubble: React.FC<{
   parsed: ParsedBatchReviewMessage;
   serverId: string;
   onPreviewImage: (src: string, filename: string, rawPath: string) => void;
-}> = ({ parsed, serverId, onPreviewImage }) => {
+}> = React.memo(({ parsed, serverId, onPreviewImage }) => {
   const { t } = useI18n();
   const showIndex = parsed.items.length > 1;
 
@@ -631,7 +652,330 @@ const BatchReviewBubble: React.FC<{
       )}
     </div>
   );
-};
+});
+BatchReviewBubble.displayName = 'BatchReviewBubble';
+
+const AnnotationBadges: React.FC<{
+  annotations: ReviewItem[];
+  focusedAnnotationId: string | null;
+  onFocusAnnotation: (itemId: string) => void;
+}> = React.memo(({ annotations, focusedAnnotationId, onFocusAnnotation }) => {
+  if (annotations.length === 0) return null;
+  return (
+    <div className="block-badges">
+      {annotations.map((ann) => (
+        <button
+          key={ann.id}
+          type="button"
+          className={`annotation-badge-chip ${
+            focusedAnnotationId === ann.id ? 'focused' : ''
+          }`}
+          onClick={() => onFocusAnnotation(ann.id)}
+          title={ann.comment}
+        >
+          <span>{formatCircledNumber(ann.index)}</span>
+          <span
+            style={{
+              maxWidth: 220,
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            {ann.comment}
+          </span>
+        </button>
+      ))}
+    </div>
+  );
+});
+AnnotationBadges.displayName = 'AnnotationBadges';
+
+interface TurnBlockItemProps {
+  turnId: string;
+  block: TurnBlock;
+  serverId: string;
+  blockAnnotations: ReviewItem[];
+  focusedAnnotationId: string | null;
+  setBlockRef: (key: string, el: HTMLElement | null) => void;
+  onPreviewImage: (src: string, filename: string, rawPath: string) => void;
+  onFocusAnnotation: (itemId: string) => void;
+}
+
+const TurnBlockItem: React.FC<TurnBlockItemProps> = React.memo(
+  ({
+    turnId,
+    block,
+    serverId,
+    blockAnnotations,
+    focusedAnnotationId,
+    setBlockRef,
+    onPreviewImage,
+    onFocusAnnotation,
+  }) => {
+    const blockKey = `${turnId}::${block.block_index}`;
+    const domId = `block-${turnId}-${block.block_index}`;
+
+    const containerRef = useCallback(
+      (el: HTMLElement | null) => {
+        setBlockRef(blockKey, el);
+      },
+      [blockKey, setBlockRef],
+    );
+
+    const parsedCode = useMemo(
+      () =>
+        block.type === 'code'
+          ? parseFencedCodeBlock(block.raw_markdown, block.language)
+          : null,
+      [block.type, block.raw_markdown, block.language],
+    );
+
+    const extractedImages = useMemo(
+      () =>
+        block.type !== 'tool_group' && block.type !== 'code'
+          ? extractBlockImages(block.raw_markdown)
+          : null,
+      [block.type, block.raw_markdown],
+    );
+
+    if (block.type === 'tool_group') {
+      return <ToolGroupBlock block={block} />;
+    }
+
+    if (block.type === 'code' && parsedCode) {
+      return (
+        <div id={domId} className="block-wrapper">
+          <div ref={containerRef}>
+            <HighlightedCodeBlock
+              language={parsedCode.language}
+              code={parsedCode.code}
+            />
+          </div>
+          <AnnotationBadges
+            annotations={blockAnnotations}
+            focusedAnnotationId={focusedAnnotationId}
+            onFocusAnnotation={onFocusAnnotation}
+          />
+        </div>
+      );
+    }
+
+    const cleanMarkdown = extractedImages?.cleanMarkdown ?? '';
+    const imagePaths = extractedImages?.imagePaths ?? [];
+
+    if (!cleanMarkdown && imagePaths.length === 0 && blockAnnotations.length === 0) {
+      return null;
+    }
+
+    return (
+      <div id={domId} className="block-wrapper">
+        {cleanMarkdown && (
+          <div ref={containerRef}>
+            <MarkdownRenderer markdown={cleanMarkdown} />
+          </div>
+        )}
+
+        {imagePaths.length > 0 && (
+          <div className="chat-image-gallery" data-testid="chat-image-gallery">
+            {imagePaths.map((imgPath) => (
+              <ChatImageThumb
+                key={imgPath}
+                serverId={serverId}
+                imagePath={imgPath}
+                onPreview={onPreviewImage}
+              />
+            ))}
+          </div>
+        )}
+
+        <AnnotationBadges
+          annotations={blockAnnotations}
+          focusedAnnotationId={focusedAnnotationId}
+          onFocusAnnotation={onFocusAnnotation}
+        />
+      </div>
+    );
+  },
+);
+TurnBlockItem.displayName = 'TurnBlockItem';
+
+interface TurnRowProps {
+  turn: Turn;
+  serverId: string;
+  turnAnnotations: ReviewItem[];
+  focusedAnnotationId: string | null;
+  setBlockRef: (key: string, el: HTMLElement | null) => void;
+  onPreviewImage: (src: string, filename: string, rawPath: string) => void;
+  onFocusAnnotation: (itemId: string) => void;
+}
+
+const TurnRow: React.FC<TurnRowProps> = React.memo(
+  ({
+    turn,
+    serverId,
+    turnAnnotations,
+    focusedAnnotationId,
+    setBlockRef,
+    onPreviewImage,
+    onFocusAnnotation,
+  }) => {
+    const { t } = useI18n();
+    const isSystem = turn.role === 'system';
+
+    const localTime = useMemo(
+      () => formatTurnLocalTime(turn.timestamp),
+      [turn.timestamp],
+    );
+
+    const parsedBatchReview = useMemo(
+      () => (turn.role === 'user' ? parseBatchReviewTurn(turn) : null),
+      [turn],
+    );
+
+    const annotationsByBlock = useMemo(() => {
+      if (turnAnnotations.length === 0) return null;
+      const map = new Map<number, ReviewItem[]>();
+      for (const item of turnAnnotations) {
+        const idx = item.anchor.block_index;
+        if (typeof idx !== 'number') continue;
+        const list = map.get(idx);
+        if (list) list.push(item);
+        else map.set(idx, [item]);
+      }
+      return map;
+    }, [turnAnnotations]);
+
+    const annotatedBlockIndices = useMemo<ReadonlySet<number>>(() => {
+      if (!annotationsByBlock || annotationsByBlock.size === 0) {
+        return EMPTY_NUMBER_SET;
+      }
+      return new Set(annotationsByBlock.keys());
+    }, [annotationsByBlock]);
+
+    const isToolOnly = useMemo(
+      () => isToolOnlyAssistantTurn(turn, annotatedBlockIndices),
+      [turn, annotatedBlockIndices],
+    );
+
+    return (
+      <div className={`turn-row ${turn.role}`}>
+        <article
+          className={`turn-card ${turn.role}${
+            isToolOnly ? ' turn-card-tool-only' : ''
+          }${parsedBatchReview ? ' turn-card-batch-review' : ''}`}
+        >
+          {isSystem && (
+            <div className="turn-header">
+              <span className="turn-author">{t('stream.authorSystem')}</span>
+              {localTime.display && (
+                <time
+                  className="mono turn-time"
+                  dateTime={turn.timestamp}
+                  title={localTime.full}
+                >
+                  {localTime.display}
+                </time>
+              )}
+            </div>
+          )}
+
+          {parsedBatchReview ? (
+            <BatchReviewBubble
+              parsed={parsedBatchReview}
+              serverId={serverId}
+              onPreviewImage={onPreviewImage}
+            />
+          ) : (
+            turn.blocks.map((block) => {
+              const blockAnns =
+                annotationsByBlock?.get(block.block_index) ?? EMPTY_REVIEW_ITEMS;
+              const blockFocusedId =
+                focusedAnnotationId &&
+                blockAnns.some((a) => a.id === focusedAnnotationId)
+                  ? focusedAnnotationId
+                  : null;
+              return (
+                <TurnBlockItem
+                  key={`${turn.turn_id}::${block.block_index}`}
+                  turnId={turn.turn_id}
+                  block={block}
+                  serverId={serverId}
+                  blockAnnotations={blockAnns}
+                  focusedAnnotationId={blockFocusedId}
+                  setBlockRef={setBlockRef}
+                  onPreviewImage={onPreviewImage}
+                  onFocusAnnotation={onFocusAnnotation}
+                />
+              );
+            })
+          )}
+        </article>
+        {!isSystem && localTime.display && (
+          <time
+            className="mono turn-time turn-time-outside"
+            dateTime={turn.timestamp}
+            title={localTime.full}
+          >
+            {localTime.display}
+          </time>
+        )}
+      </div>
+    );
+  },
+);
+TurnRow.displayName = 'TurnRow';
+
+const ThinkingBubble: React.FC<{
+  scrollRootRef: React.RefObject<HTMLDivElement | null>;
+}> = React.memo(({ scrollRootRef }) => {
+  const { t } = useI18n();
+  const rowRef = useRef<HTMLDivElement | null>(null);
+  const [inView, setInView] = useState(true);
+
+  useEffect(() => {
+    const el = rowRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      setInView(true);
+      return undefined;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (entry) {
+          setInView(entry.isIntersecting);
+        }
+      },
+      { root: scrollRootRef.current, threshold: 0.05 },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [scrollRootRef]);
+
+  return (
+    <div
+      ref={rowRef}
+      className="turn-row assistant thinking-bubble-row"
+      data-testid="thinking-bubble"
+      data-in-view={inView ? 'true' : 'false'}
+      role="status"
+      aria-live="polite"
+      aria-atomic="true"
+    >
+      <div className="turn-card assistant thinking-bubble-card">
+        <span className="thinking-dots" aria-hidden="true">
+          <span className="thinking-dot" />
+          <span className="thinking-dot" />
+          <span className="thinking-dot" />
+        </span>
+        <span className="thinking-bubble-label">
+          {t('stream.thinkingBubble')}
+        </span>
+      </div>
+    </div>
+  );
+});
+ThinkingBubble.displayName = 'ThinkingBubble';
 
 interface StreamViewProps {
   serverId: string;
@@ -639,51 +983,78 @@ interface StreamViewProps {
   turns: Turn[];
 }
 
-export const StreamView: React.FC<StreamViewProps> = ({
+const StreamViewImpl: React.FC<StreamViewProps> = ({
   serverId,
   sessionName,
   turns,
 }) => {
   const { t } = useI18n();
   const { outlineOpen, toggleOutline, sendMessage, uploadAttachment } =
-    useWorkbenchStore();
+    useWorkbenchStore(
+      useShallow((s) => ({
+        outlineOpen: s.outlineOpen,
+        toggleOutline: s.toggleOutline,
+        sendMessage: s.sendMessage,
+        uploadAttachment: s.uploadAttachment,
+      })),
+    );
   const sessionKey = sessionCacheKey(serverId, sessionName);
-  const sessionMeta = useWorkbenchStore((s) =>
-    s.servers[serverId]?.state?.sessions.find((sess) => sess.name === sessionName),
-  );
-  const tuiState = useWorkbenchStore((s) => s.turnsCache[sessionKey]?.tui_state);
-  const hasPendingReply = useWorkbenchStore((s) =>
-    Boolean(s.pendingReplyBySession[sessionKey]),
-  );
-  const showThinking = useMemo(
-    () =>
-      shouldShowThinkingBubble({
-        session: sessionMeta,
-        tuiState,
-        turns,
-        pendingReply: hasPendingReply,
-      }),
-    [sessionMeta, tuiState, turns, hasPendingReply],
-  );
-  const drafts = useReviewStore((s) => s.drafts);
+  // Scalar boolean selector: avoids re-rendering StreamView on unrelated tui_state/server ticks
+  const showThinking = useWorkbenchStore((s) => {
+    const sessionMeta = s.servers[serverId]?.state?.sessions.find(
+      (sess) => sess.name === sessionName,
+    );
+    const tuiState = s.turnsCache[sessionKey]?.tui_state;
+    const hasPendingReply = Boolean(s.pendingReplyBySession[sessionKey]);
+    return shouldShowThinkingBubble({
+      session: sessionMeta,
+      tuiState,
+      turns,
+      pendingReply: hasPendingReply,
+    });
+  });
+
+  const draftKey = makeDraftKey(serverId, sessionName);
+  const draft = useReviewStore((s) => s.drafts[draftKey]);
   const focusedItemId = useReviewStore((s) => s.focusedItemId);
   const focusNonce = useReviewStore((s) => s.focusNonce);
   const addItem = useReviewStore((s) => s.addItem);
   const setFocusedItemId = useReviewStore((s) => s.setFocusedItemId);
 
-  const draft = drafts[makeDraftKey(serverId, sessionName)];
   const streamItems = useMemo(
     () => (draft?.items ?? []).filter((i) => i.anchor.source_type === 'turn'),
     [draft],
   );
+
+  const annotationsByTurn = useMemo(() => {
+    const map = new Map<string, ReviewItem[]>();
+    for (const item of streamItems) {
+      const tid = item.anchor.turn_id;
+      if (!tid) continue;
+      const list = map.get(tid);
+      if (list) list.push(item);
+      else map.set(tid, [item]);
+    }
+    return map;
+  }, [streamItems]);
 
   const scrollPaneRef = useRef<HTMLDivElement | null>(null);
   const initialScrolledSessionRef = useRef<string | null>(null);
   const isNearBottomRef = useRef<boolean>(true);
   const prevTurnsRef = useRef<Turn[]>(turns);
   const prevShowThinkingRef = useRef<boolean>(showThinking);
+  const turnsRef = useRef<Turn[]>(turns);
+  turnsRef.current = turns;
+
   const [showJumpBottom, setShowJumpBottom] = useState(false);
   const [lightbox, setLightbox] = useState<LightboxState | null>(null);
+  const [visibleLimit, setVisibleLimit] = useState<number>(STREAM_INITIAL_WINDOW);
+  const [showAllTurns, setShowAllTurns] = useState<boolean>(false);
+  const pendingScrollAdjustRef = useRef<{
+    scrollHeight: number;
+    scrollTop: number;
+  } | null>(null);
+  const pendingScrollHeadingIdRef = useRef<string | null>(null);
 
   const blockElsRef = useRef<Map<string, HTMLElement>>(new Map());
   const resolvedRef = useRef<Map<string, ResolvedHighlightEntry>>(new Map());
@@ -693,10 +1064,38 @@ export const StreamView: React.FC<StreamViewProps> = ({
     () => turns.filter((turn) => !isInternalBackgroundSystemTurn(turn)),
     [turns],
   );
+
+  const isWindowed =
+    !showAllTurns &&
+    visibleTurns.length > STREAM_WINDOW_THRESHOLD &&
+    visibleLimit < visibleTurns.length;
+  const hiddenTurnsCount = isWindowed
+    ? Math.max(0, visibleTurns.length - visibleLimit)
+    : 0;
+  const renderedTurns = useMemo(
+    () => (hiddenTurnsCount > 0 ? visibleTurns.slice(hiddenTurnsCount) : visibleTurns),
+    [visibleTurns, hiddenTurnsCount],
+  );
+
+  const turnIndexMap = useMemo(() => {
+    const map = new Map<string, number>();
+    for (let i = 0; i < visibleTurns.length; i += 1) {
+      map.set(visibleTurns[i].turn_id, i);
+    }
+    return map;
+  }, [visibleTurns]);
+
   const setBlockRef = useCallback((key: string, el: HTMLElement | null) => {
     if (el) blockElsRef.current.set(key, el);
     else blockElsRef.current.delete(key);
   }, []);
+
+  const handlePreviewImage = useCallback(
+    (src: string, filename: string, rawPath: string) => {
+      setLightbox({ src, filename, rawPath });
+    },
+    [],
+  );
 
   const scrollToBottom = useCallback(() => {
     const el = scrollPaneRef.current;
@@ -717,6 +1116,41 @@ export const StreamView: React.FC<StreamViewProps> = ({
     }
   }, []);
 
+  const handleLoadEarlier = useCallback(() => {
+    const el = scrollPaneRef.current;
+    if (el) {
+      pendingScrollAdjustRef.current = {
+        scrollHeight: el.scrollHeight,
+        scrollTop: el.scrollTop,
+      };
+    }
+    setVisibleLimit((prev) => prev + STREAM_LOAD_MORE_STEP);
+  }, []);
+
+  const handleShowAllTurns = useCallback(() => {
+    const el = scrollPaneRef.current;
+    if (el) {
+      pendingScrollAdjustRef.current = {
+        scrollHeight: el.scrollHeight,
+        scrollTop: el.scrollTop,
+      };
+    }
+    setShowAllTurns(true);
+  }, []);
+
+  // Preserve visual scroll position after prepending earlier messages
+  useLayoutEffect(() => {
+    const pending = pendingScrollAdjustRef.current;
+    if (!pending) return;
+    pendingScrollAdjustRef.current = null;
+    const el = scrollPaneRef.current;
+    if (!el) return;
+    const delta = el.scrollHeight - pending.scrollHeight;
+    if (delta > 0) {
+      el.scrollTop = pending.scrollTop + delta;
+    }
+  }, [renderedTurns.length]);
+
   // Close image lightbox on Escape (capture phase so breadcrumb Escape doesn't fire)
   useEffect(() => {
     if (!lightbox) return;
@@ -731,12 +1165,16 @@ export const StreamView: React.FC<StreamViewProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [lightbox]);
 
-  // Reset scroll tracking when switching sessions
+  // Reset scroll tracking & rendering window when switching sessions
   useEffect(() => {
     isNearBottomRef.current = true;
     setShowJumpBottom(false);
     setPendingSelection(null);
     setLightbox(null);
+    setVisibleLimit(STREAM_INITIAL_WINDOW);
+    setShowAllTurns(false);
+    pendingScrollAdjustRef.current = null;
+    pendingScrollHeadingIdRef.current = null;
     prevTurnsRef.current = turns;
     prevShowThinkingRef.current = showThinking;
     if (turns.length === 0 && !showThinking) {
@@ -807,16 +1245,45 @@ export const StreamView: React.FC<StreamViewProps> = ({
     return () => {
       clearCssReviewHighlights();
     };
-  }, [turns, streamItems, focusedItemId]);
+  }, [renderedTurns, streamItems, focusedItemId]);
 
-  // Bidirectional scroll when user focuses an annotation in Draft Tray
+  // Bidirectional scroll when user focuses an annotation in Draft Tray (auto-expanding window if needed)
   useEffect(() => {
     if (!focusedItemId) return;
+    const targetItem = streamItems.find((i) => i.id === focusedItemId);
+    const targetTurnId = targetItem?.anchor.turn_id;
+    if (targetTurnId && hiddenTurnsCount > 0) {
+      const idx = turnIndexMap.get(targetTurnId);
+      if (idx !== undefined && idx < hiddenTurnsCount) {
+        const needed = visibleTurns.length - idx;
+        setVisibleLimit((prev) => Math.max(prev, needed));
+        return;
+      }
+    }
     const hit = resolvedRef.current.get(focusedItemId);
     if (hit?.range) {
       scrollToResolvedAnnotation(hit.range);
     }
-  }, [focusedItemId, focusNonce, turns]);
+  }, [
+    focusedItemId,
+    focusNonce,
+    renderedTurns,
+    streamItems,
+    hiddenTurnsCount,
+    turnIndexMap,
+    visibleTurns.length,
+  ]);
+
+  // Complete deferred TOC scroll once an earlier turn has been expanded into the DOM
+  useEffect(() => {
+    const pendingId = pendingScrollHeadingIdRef.current;
+    if (!pendingId) return;
+    const el = document.getElementById(pendingId);
+    if (el) {
+      pendingScrollHeadingIdRef.current = null;
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }, [renderedTurns]);
 
   const outlineHeadings = useMemo(
     () => extractMeaningfulOutlineHeadings(turns),
@@ -827,7 +1294,36 @@ export const StreamView: React.FC<StreamViewProps> = ({
     [outlineHeadings],
   );
 
-  const handleMouseUp = () => {
+  const headingToTurnId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const turn of visibleTurns) {
+      for (const b of turn.blocks) {
+        map.set(`block-${turn.turn_id}-${b.block_index}`, turn.turn_id);
+      }
+    }
+    return map;
+  }, [visibleTurns]);
+
+  const handleTocClick = useCallback(
+    (headingId: string) => {
+      const existingEl = document.getElementById(headingId);
+      if (existingEl) {
+        existingEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        return;
+      }
+      const turnId = headingToTurnId.get(headingId);
+      if (!turnId) return;
+      const idx = turnIndexMap.get(turnId);
+      if (idx !== undefined && idx < hiddenTurnsCount) {
+        pendingScrollHeadingIdRef.current = headingId;
+        const needed = visibleTurns.length - idx;
+        setVisibleLimit((prev) => Math.max(prev, needed));
+      }
+    },
+    [headingToTurnId, turnIndexMap, hiddenTurnsCount, visibleTurns.length],
+  );
+
+  const handleMouseUp = useCallback(() => {
     const sel = window.getSelection();
     if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
       return;
@@ -842,7 +1338,7 @@ export const StreamView: React.FC<StreamViewProps> = ({
         if (!offsets) continue;
         const [turnId, blockIdxStr] = key.split('::');
         const blockIdx = Number.parseInt(blockIdxStr, 10);
-        const turn = turns.find((t) => t.turn_id === turnId);
+        const turn = turnsRef.current.find((item) => item.turn_id === turnId);
         const block = turn?.blocks.find((b) => b.block_index === blockIdx);
         const rect = range.getBoundingClientRect();
 
@@ -867,7 +1363,39 @@ export const StreamView: React.FC<StreamViewProps> = ({
         return;
       }
     }
-  };
+  }, []);
+
+  const handleDismissSelection = useCallback(() => {
+    setPendingSelection(null);
+    window.getSelection()?.removeAllRanges();
+  }, []);
+
+  const handleAddAnnotation = useCallback(
+    (
+      anchor: Parameters<typeof addItem>[2],
+      comment: string,
+      attachments?: Parameters<typeof addItem>[4],
+    ) => {
+      addItem(
+        serverId,
+        sessionName,
+        anchor,
+        comment,
+        attachments,
+        getDaemonClient(serverId),
+      );
+    },
+    [addItem, serverId, sessionName],
+  );
+
+  const handleAskImmediately = useCallback(
+    (anchor: { quote: { exact: string } }) => {
+      void sendMessage(t('stream.askImmediatelyPrompt', { quote: anchor.quote.exact }));
+    },
+    [sendMessage, t],
+  );
+
+  const nextBatchCount = Math.min(hiddenTurnsCount, STREAM_LOAD_MORE_STEP);
 
   return (
     <div className="stream-with-toc">
@@ -884,204 +1412,60 @@ export const StreamView: React.FC<StreamViewProps> = ({
           </div>
         ) : (
           <>
-            {visibleTurns.map((turn) => {
-            const localTime = formatTurnLocalTime(turn.timestamp);
-            const isSystem = turn.role === 'system';
-            const annotatedBlockIndices = new Set(
-              streamItems
-                .filter((i) => i.anchor.turn_id === turn.turn_id)
-                .map((i) => i.anchor.block_index)
-                .filter((idx): idx is number => typeof idx === 'number'),
-            );
-            const isToolOnly = isToolOnlyAssistantTurn(
-              turn,
-              annotatedBlockIndices,
-            );
-            const parsedBatchReview =
-              turn.role === 'user' ? parseBatchReviewTurn(turn) : null;
-
-            return (
-              <div key={turn.turn_id} className={`turn-row ${turn.role}`}>
-                <article
-                  className={`turn-card ${turn.role}${
-                    isToolOnly ? ' turn-card-tool-only' : ''
-                  }${parsedBatchReview ? ' turn-card-batch-review' : ''}`}
+            {hiddenTurnsCount > 0 && (
+              <div
+                className="stream-load-earlier-bar"
+                data-testid="stream-load-earlier-bar"
+              >
+                <button
+                  type="button"
+                  className="btn btn-sm stream-load-earlier-btn"
+                  data-testid="stream-load-earlier-btn"
+                  onClick={handleLoadEarlier}
                 >
-                  {isSystem && (
-                    <div className="turn-header">
-                      <span className="turn-author">{t('stream.authorSystem')}</span>
-                      {localTime.display && (
-                        <time
-                          className="mono turn-time"
-                          dateTime={turn.timestamp}
-                          title={localTime.full}
-                        >
-                          {localTime.display}
-                        </time>
-                      )}
-                    </div>
-                  )}
-
-                  {parsedBatchReview ? (
-                    <BatchReviewBubble
-                      parsed={parsedBatchReview}
-                      serverId={serverId}
-                      onPreviewImage={(src, filename, rawPath) =>
-                        setLightbox({ src, filename, rawPath })
-                      }
-                    />
-                  ) : turn.blocks.map((block) => {
-                    const key = `${turn.turn_id}::${block.block_index}`;
-                    const domId = `block-${turn.turn_id}-${block.block_index}`;
-                    const blockAnnotations = streamItems.filter(
-                      (i) =>
-                        i.anchor.turn_id === turn.turn_id &&
-                        i.anchor.block_index === block.block_index,
-                    );
-
-                    if (block.type === 'tool_group') {
-                      return <ToolGroupBlock key={key} block={block} />;
-                    }
-
-                    if (block.type === 'code') {
-                      const parsed = parseFencedCodeBlock(
-                        block.raw_markdown,
-                        block.language,
-                      );
-                      return (
-                        <div key={key} id={domId} className="block-wrapper">
-                          <div ref={(el) => setBlockRef(key, el)}>
-                            <HighlightedCodeBlock
-                              language={parsed.language}
-                              code={parsed.code}
-                            />
-                          </div>
-                          {blockAnnotations.length > 0 && (
-                            <div className="block-badges">
-                              {blockAnnotations.map((ann) => (
-                                <button
-                                  key={ann.id}
-                                  type="button"
-                                  className={`annotation-badge-chip ${
-                                    focusedItemId === ann.id ? 'focused' : ''
-                                  }`}
-                                  onClick={() => setFocusedItemId(ann.id)}
-                                  title={ann.comment}
-                                >
-                                  <span>{formatCircledNumber(ann.index)}</span>
-                                  <span
-                                    style={{
-                                      maxWidth: 220,
-                                      overflow: 'hidden',
-                                      textOverflow: 'ellipsis',
-                                      whiteSpace: 'nowrap',
-                                    }}
-                                  >
-                                    {ann.comment}
-                                  </span>
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    }
-
-                    const { cleanMarkdown, imagePaths } = extractBlockImages(
-                      block.raw_markdown,
-                    );
-
-                    if (!cleanMarkdown && imagePaths.length === 0 && blockAnnotations.length === 0) {
-                      return null;
-                    }
-
-                    return (
-                      <div key={key} id={domId} className="block-wrapper">
-                        {cleanMarkdown && (
-                          <div ref={(el) => setBlockRef(key, el)}>
-                            <MarkdownRenderer markdown={cleanMarkdown} />
-                          </div>
-                        )}
-
-                        {imagePaths.length > 0 && (
-                          <div className="chat-image-gallery" data-testid="chat-image-gallery">
-                            {imagePaths.map((imgPath) => (
-                              <ChatImageThumb
-                                key={imgPath}
-                                serverId={serverId}
-                                imagePath={imgPath}
-                                onPreview={(src, filename, rawPath) =>
-                                  setLightbox({ src, filename, rawPath })
-                                }
-                              />
-                            ))}
-                          </div>
-                        )}
-
-                        {blockAnnotations.length > 0 && (
-                          <div className="block-badges">
-                            {blockAnnotations.map((ann) => (
-                              <button
-                                key={ann.id}
-                                type="button"
-                                className={`annotation-badge-chip ${
-                                  focusedItemId === ann.id ? 'focused' : ''
-                                }`}
-                                onClick={() => setFocusedItemId(ann.id)}
-                                title={ann.comment}
-                              >
-                                <span>{formatCircledNumber(ann.index)}</span>
-                                <span
-                                  style={{
-                                    maxWidth: 220,
-                                    overflow: 'hidden',
-                                    textOverflow: 'ellipsis',
-                                    whiteSpace: 'nowrap',
-                                  }}
-                                >
-                                  {ann.comment}
-                                </span>
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </article>
-                {!isSystem && localTime.display && (
-                  <time
-                    className="mono turn-time turn-time-outside"
-                    dateTime={turn.timestamp}
-                    title={localTime.full}
+                  <ChevronUp size={13} />
+                  <span>
+                    {t('stream.loadEarlierBtn', {
+                      count: nextBatchCount,
+                      remaining: hiddenTurnsCount,
+                    })}
+                  </span>
+                </button>
+                {hiddenTurnsCount > STREAM_LOAD_MORE_STEP && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm stream-show-all-btn"
+                    data-testid="stream-show-all-btn"
+                    onClick={handleShowAllTurns}
                   >
-                    {localTime.display}
-                  </time>
+                    {t('stream.loadEarlierAll')}
+                  </button>
                 )}
               </div>
-            );
-          })}
-
-            {showThinking && (
-              <div
-                className="turn-row assistant thinking-bubble-row"
-                data-testid="thinking-bubble"
-                role="status"
-                aria-live="polite"
-                aria-atomic="true"
-              >
-                <div className="turn-card assistant thinking-bubble-card">
-                  <span className="thinking-dots" aria-hidden="true">
-                    <span className="thinking-dot" />
-                    <span className="thinking-dot" />
-                    <span className="thinking-dot" />
-                  </span>
-                  <span className="thinking-bubble-label">
-                    {t('stream.thinkingBubble')}
-                  </span>
-                </div>
-              </div>
             )}
+
+            {renderedTurns.map((turn) => {
+              const turnAnns =
+                annotationsByTurn.get(turn.turn_id) ?? EMPTY_REVIEW_ITEMS;
+              const turnFocusedId =
+                focusedItemId && turnAnns.some((a) => a.id === focusedItemId)
+                  ? focusedItemId
+                  : null;
+              return (
+                <TurnRow
+                  key={turn.turn_id}
+                  turn={turn}
+                  serverId={serverId}
+                  turnAnnotations={turnAnns}
+                  focusedAnnotationId={turnFocusedId}
+                  setBlockRef={setBlockRef}
+                  onPreviewImage={handlePreviewImage}
+                  onFocusAnnotation={setFocusedItemId}
+                />
+              );
+            })}
+
+            {showThinking && <ThinkingBubble scrollRootRef={scrollPaneRef} />}
           </>
         )}
       </div>
@@ -1131,11 +1515,7 @@ export const StreamView: React.FC<StreamViewProps> = ({
               key={h.id}
               type="button"
               className="toc-link"
-              onClick={() => {
-                document
-                  .getElementById(h.id)
-                  ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-              }}
+              onClick={() => handleTocClick(h.id)}
             >
               {h.label}
             </button>
@@ -1180,25 +1560,14 @@ export const StreamView: React.FC<StreamViewProps> = ({
 
       <SelectionAnnotationOverlay
         pending={pendingSelection}
-        onDismiss={() => {
-          setPendingSelection(null);
-          window.getSelection()?.removeAllRanges();
-        }}
-        onAddAnnotation={(anchor, comment, attachments) => {
-          addItem(
-            serverId,
-            sessionName,
-            anchor,
-            comment,
-            attachments,
-            getDaemonClient(serverId),
-          );
-        }}
-        onAskImmediately={(anchor) => {
-          void sendMessage(t('stream.askImmediatelyPrompt', { quote: anchor.quote.exact }));
-        }}
-        onUploadAttachment={(req) => uploadAttachment(req)}
+        onDismiss={handleDismissSelection}
+        onAddAnnotation={handleAddAnnotation}
+        onAskImmediately={handleAskImmediately}
+        onUploadAttachment={uploadAttachment}
       />
     </div>
   );
 };
+
+export const StreamView = React.memo(StreamViewImpl);
+StreamView.displayName = 'StreamView';

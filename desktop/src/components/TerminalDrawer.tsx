@@ -58,7 +58,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   mode,
 }) => {
   const { t } = useI18n();
-  const { setTerminalMode } = useWorkbenchStore();
+  const setTerminalMode = useWorkbenchStore((s) => s.setTerminalMode);
   const mountRef = useRef<HTMLDivElement>(null);
   const fitRef = useRef<(() => void) | null>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
@@ -94,12 +94,16 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
 
       if (cancelled || !mountRef.current) return;
 
+      const isHidden =
+        typeof document !== 'undefined' &&
+        (document.visibilityState === 'hidden' || Boolean(document.hidden));
+
       const term = new Terminal({
         fontFamily: "'JetBrains Mono', 'Fira Code', ui-monospace, monospace",
         fontSize: 12.5,
         lineHeight: 1.32,
         scrollback: 1500,
-        cursorBlink: true,
+        cursorBlink: !isHidden,
         allowProposedApi: true,
         theme: {
           background: '#0a0c10',
@@ -204,6 +208,18 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
       const onWindowResize = () => safeFit();
       window.addEventListener('resize', onWindowResize);
 
+      const onVisibilityChange = () => {
+        if (cancelled) return;
+        const hidden =
+          document.visibilityState === 'hidden' || Boolean(document.hidden);
+        if (term.options) {
+          term.options.cursorBlink = !hidden;
+        }
+      };
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', onVisibilityChange);
+      }
+
       cleanupFn = () => {
         fitRef.current = null;
         if (rafId && typeof cancelAnimationFrame === 'function') {
@@ -211,6 +227,9 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         }
         clearTimeout(settleTimer);
         window.removeEventListener('resize', onWindowResize);
+        if (typeof document !== 'undefined') {
+          document.removeEventListener('visibilitychange', onVisibilityChange);
+        }
         resizeObserver?.disconnect();
         offOpen();
         offOut();

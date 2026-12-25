@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useShallow } from 'zustand/react/shallow';
 import {
   AlertTriangle,
   ArrowUp,
@@ -189,22 +190,17 @@ interface ComposerBarProps {
 export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
   const { t } = useI18n();
   const {
-    servers,
     selectedServerId,
-    turnsCache,
-    modelsCatalogCache,
-    commandsCache,
+    serverEntry,
+    turnsResp,
+    sessionCommandsResp,
+    cliVoiceActive,
     loadingModels,
     modelPickerOpen,
     terminalMode,
-    memoryInsightsOpen,
-    settingsModalOpen,
-    commandPaletteOpen,
-    addServerModalOpen,
-    simModalOpen,
+    anyModalOverlayOpen,
     sendShortcut,
     voiceSettings,
-    voiceActiveBySession,
     setModelPickerOpen,
     fetchEngineModels,
     fetchSessionCommands,
@@ -214,7 +210,38 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
     toggleCliVoice,
     uploadAttachment,
     showToast,
-  } = useWorkbenchStore();
+  } = useWorkbenchStore(
+    useShallow((s) => {
+      const key = sessionCacheKey(s.selectedServerId, sessionName);
+      return {
+        selectedServerId: s.selectedServerId,
+        serverEntry: s.servers[s.selectedServerId],
+        turnsResp: s.turnsCache[key],
+        sessionCommandsResp: s.commandsCache[key],
+        cliVoiceActive: Boolean(s.voiceActiveBySession[key]),
+        loadingModels: s.loadingModels,
+        modelPickerOpen: s.modelPickerOpen,
+        terminalMode: s.terminalMode,
+        anyModalOverlayOpen:
+          s.memoryInsightsOpen ||
+          s.settingsModalOpen ||
+          s.commandPaletteOpen ||
+          s.addServerModalOpen ||
+          s.simModalOpen,
+        sendShortcut: s.sendShortcut,
+        voiceSettings: s.voiceSettings,
+        setModelPickerOpen: s.setModelPickerOpen,
+        fetchEngineModels: s.fetchEngineModels,
+        fetchSessionCommands: s.fetchSessionCommands,
+        switchSessionModel: s.switchSessionModel,
+        sendMessage: s.sendMessage,
+        controlSession: s.controlSession,
+        toggleCliVoice: s.toggleCliVoice,
+        uploadAttachment: s.uploadAttachment,
+        showToast: s.showToast,
+      };
+    }),
+  );
 
   const [text, setText] = useState('');
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
@@ -248,10 +275,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
   const [modelPopoverPos, setModelPopoverPos] =
     useState<ModelPickerPopoverPosition | null>(null);
 
-  const cacheKey = sessionCacheKey(selectedServerId, sessionName);
-  const serverEntry = servers[selectedServerId];
   const sessionMeta = serverEntry?.state?.sessions.find((s) => s.name === sessionName);
-  const turnsResp = turnsCache[cacheKey];
   const tuiStatus = turnsResp?.tui_state?.status || 'idle';
   const isActivelyGenerating =
     tuiStatus === 'thinking' || tuiStatus === 'tool' || tuiStatus === 'streaming';
@@ -261,7 +285,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
   const activeModel = turnsResp?.live_model || sessionMeta?.model || '';
   const modelChipText = formatCompactModelChip(activeModel);
   const catalogKey = modelCatalogCacheKey(selectedServerId, normCatalogEngine);
-  const dynamicCatalog = modelsCatalogCache[catalogKey];
+  const dynamicCatalog = useWorkbenchStore((s) => s.modelsCatalogCache[catalogKey]);
   const allEngineModels: ModelCatalogItem[] =
     dynamicCatalog?.models && dynamicCatalog.models.length > 0
       ? dynamicCatalog.models
@@ -275,15 +299,14 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
   const isRemoteSession = !isLocalServer || Boolean(sessionMeta?.host);
   const engineSupportsCliVoice = CLI_VOICE_ENGINES.has(String(activeEngine).toLowerCase());
   const cliVoiceSupported = !isRemoteSession && engineSupportsCliVoice;
-  const cliVoiceActive = Boolean(voiceActiveBySession[cacheKey]);
 
   const rawSlashCommands: SlashCommandItem[] = useMemo(() => {
-    const cached = commandsCache[cacheKey]?.commands;
+    const cached = sessionCommandsResp?.commands;
     if (cached && cached.length > 0) return cached;
     const base =
       FALLBACK_SLASH_COMMANDS[normCatalogEngine] ?? FALLBACK_SLASH_COMMANDS.claude;
     return isRemoteSession ? base.filter((c) => c.category !== 'voice') : base;
-  }, [commandsCache, cacheKey, normCatalogEngine, isRemoteSession]);
+  }, [sessionCommandsResp, normCatalogEngine, isRemoteSession]);
 
   const slashMatch = useMemo(() => {
     if (text.includes('\n')) return null;
@@ -329,17 +352,10 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
 
   useEffect(() => {
     if (!slashMatch || !selectedServerId) return;
-    if (!commandsCache[cacheKey]) {
+    if (!sessionCommandsResp) {
       void fetchSessionCommands(selectedServerId, sessionName);
     }
-  }, [slashMatch, selectedServerId, sessionName, cacheKey, commandsCache, fetchSessionCommands]);
-
-  const anyModalOverlayOpen =
-    memoryInsightsOpen ||
-    settingsModalOpen ||
-    commandPaletteOpen ||
-    addServerModalOpen ||
-    simModalOpen;
+  }, [slashMatch, selectedServerId, sessionName, sessionCommandsResp, fetchSessionCommands]);
 
   useEffect(() => {
     if (anyModalOverlayOpen && modelPickerOpen) {

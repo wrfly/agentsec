@@ -1,7 +1,7 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import hljs from 'highlight.js/lib/common';
 import { Check, Copy } from 'lucide-react';
-import ReactMarkdown from 'react-markdown';
+import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { getDesktopBridge } from '../api/bridge';
 import { useI18n } from '../i18n';
@@ -61,9 +61,18 @@ export function parseFencedCodeBlock(
   };
 }
 
-export const HighlightedCodeBlock: React.FC<CodeBlockProps> = ({ language, code }) => {
+const HighlightedCodeBlockImpl: React.FC<CodeBlockProps> = ({ language, code }) => {
   const { t } = useI18n();
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const highlightedHtml = useMemo(() => {
     try {
@@ -76,11 +85,17 @@ export const HighlightedCodeBlock: React.FC<CodeBlockProps> = ({ language, code 
     }
   }, [code, language]);
 
-  const handleCopy = async () => {
+  const handleCopy = useCallback(async () => {
     await getDesktopBridge().writeClipboardText(code);
     setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
-  };
+    if (copyTimerRef.current !== null) {
+      clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopied(false);
+    }, 1500);
+  }, [code]);
 
   return (
     <div className="code-block-card">
@@ -110,72 +125,86 @@ export const HighlightedCodeBlock: React.FC<CodeBlockProps> = ({ language, code 
   );
 };
 
+export const HighlightedCodeBlock = React.memo(HighlightedCodeBlockImpl);
+HighlightedCodeBlock.displayName = 'HighlightedCodeBlock';
+
+/**
+ * Module-level stable plugin & component registries so `react-markdown`
+ * never invalidates its pipeline or rebuilds the AST on unrelated re-renders.
+ */
+const REMARK_PLUGINS = [remarkGfm];
+
+const MARKDOWN_COMPONENTS: Components = {
+  code(props) {
+    const { className, children, ...rest } = props;
+    const match = /language-([\w-]+)/.exec(className || '');
+    const text = String(children ?? '').replace(/\n$/, '');
+    const isBlock = Boolean(match) || text.includes('\n');
+    if (isBlock) {
+      return <HighlightedCodeBlock language={match?.[1]} code={text} />;
+    }
+    return (
+      <code className={className} {...rest}>
+        {children}
+      </code>
+    );
+  },
+  pre({ children }) {
+    return <>{children}</>;
+  },
+  table({ children, ...rest }) {
+    return (
+      <div className="md-table-wrap">
+        <table {...rest}>{children}</table>
+      </div>
+    );
+  },
+  a({ href, children }) {
+    const trimmedHref = (href ?? '').trim();
+    const isInPageHash = trimmedHref.startsWith('#') && trimmedHref.length > 1;
+    return (
+      <a
+        href={href}
+        onClick={(e) => {
+          if (isInPageHash) {
+            return;
+          }
+          e.preventDefault();
+          if (isSafeExternalHttpUrl(trimmedHref)) {
+            try {
+              const parsed = new URL(trimmedHref);
+              void getDesktopBridge()
+                .openExternal(parsed.toString())
+                .catch(() => {});
+            } catch {
+              // ignore invalid URL
+            }
+          }
+        }}
+        style={{ color: 'var(--accent)' }}
+      >
+        {children}
+      </a>
+    );
+  },
+};
+
 interface MarkdownRendererProps {
   markdown: string;
 }
 
-export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ markdown }) => {
+const MarkdownRendererImpl: React.FC<MarkdownRendererProps> = ({ markdown }) => {
   return (
     <div className="md-body">
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        components={{
-          code(props) {
-            const { className, children, ...rest } = props;
-            const match = /language-([\w-]+)/.exec(className || '');
-            const text = String(children ?? '').replace(/\n$/, '');
-            const isBlock = Boolean(match) || text.includes('\n');
-            if (isBlock) {
-              return <HighlightedCodeBlock language={match?.[1]} code={text} />;
-            }
-            return (
-              <code className={className} {...rest}>
-                {children}
-              </code>
-            );
-          },
-          pre({ children }) {
-            return <>{children}</>;
-          },
-          table({ children, ...rest }) {
-            return (
-              <div className="md-table-wrap">
-                <table {...rest}>{children}</table>
-              </div>
-            );
-          },
-          a({ href, children }) {
-            const trimmedHref = (href ?? '').trim();
-            const isInPageHash = trimmedHref.startsWith('#') && trimmedHref.length > 1;
-            return (
-              <a
-                href={href}
-                onClick={(e) => {
-                  if (isInPageHash) {
-                    return;
-                  }
-                  e.preventDefault();
-                  if (isSafeExternalHttpUrl(trimmedHref)) {
-                    try {
-                      const parsed = new URL(trimmedHref);
-                      void getDesktopBridge()
-                        .openExternal(parsed.toString())
-                        .catch(() => {});
-                    } catch {
-                      // ignore invalid URL
-                    }
-                  }
-                }}
-                style={{ color: 'var(--accent)' }}
-              >
-                {children}
-              </a>
-            );
-          },
-        }}
+        remarkPlugins={REMARK_PLUGINS}
+        components={MARKDOWN_COMPONENTS}
       >
         {markdown}
       </ReactMarkdown>
     </div>
   );
 };
+
+export const MarkdownRenderer = React.memo(MarkdownRendererImpl);
+MarkdownRenderer.displayName = 'MarkdownRenderer';

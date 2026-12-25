@@ -233,6 +233,8 @@
   "stream.batchReviewExpandQuote": "Afficher toute la citation",
   "stream.batchReviewCollapseQuote": "Replier la citation",
   "stream.batchReviewMoreItems": "+{count} autres annotations",
+  "stream.loadEarlierBtn": "Afficher {count} messages précédents ({remaining} masqués)",
+  "stream.loadEarlierAll": "Tout afficher",
 
   "composer.draftConflictMessage": "Un brouillon non envoyé existe dans le terminal cible ; injection mise en pause.",
   "composer.draftConflictToast": "Brouillon détecté dans le terminal ; confirmez l'envoi forcé si besoin",

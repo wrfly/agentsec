@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   Activity,
   AlertCircle,
@@ -66,10 +67,7 @@ export const BottomStatusBar: React.FC = () => {
     theme,
     memoryInsightsOpen,
     settingsModalOpen,
-    commandPaletteOpen,
-    addServerModalOpen,
-    simModalOpen,
-    modelPickerOpen,
+    anyOverlayOpen,
     selectServer,
     renameServer,
     refreshAllServers,
@@ -80,7 +78,37 @@ export const BottomStatusBar: React.FC = () => {
     setSettingsModalOpen,
     closeAllOverlays,
     toggleTheme,
-  } = useWorkbenchStore();
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      mode: s.mode,
+      servers: s.servers,
+      serverOrder: s.serverOrder,
+      activeServerId: s.activeServerId,
+      selectedServerId: s.selectedServerId,
+      activeSessionName: s.activeSessionName,
+      turnsCache: s.turnsCache,
+      theme: s.theme,
+      memoryInsightsOpen: s.memoryInsightsOpen,
+      settingsModalOpen: s.settingsModalOpen,
+      anyOverlayOpen:
+        s.memoryInsightsOpen ||
+        s.settingsModalOpen ||
+        s.commandPaletteOpen ||
+        s.addServerModalOpen ||
+        s.simModalOpen ||
+        s.modelPickerOpen,
+      selectServer: s.selectServer,
+      renameServer: s.renameServer,
+      refreshAllServers: s.refreshAllServers,
+      setAddServerModalOpen: s.setAddServerModalOpen,
+      openMemoryInsights: s.openMemoryInsights,
+      setMemoryInsightsOpen: s.setMemoryInsightsOpen,
+      openSettingsModal: s.openSettingsModal,
+      setSettingsModalOpen: s.setSettingsModalOpen,
+      closeAllOverlays: s.closeAllOverlays,
+      toggleTheme: s.toggleTheme,
+    })),
+  );
 
   const [serverMenuOpen, setServerMenuOpen] = useState(false);
   const [renamingServerId, setRenamingServerId] = useState<string | null>(null);
@@ -88,14 +116,6 @@ export const BottomStatusBar: React.FC = () => {
   const popoverWrapRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
-
-  const anyOverlayOpen =
-    memoryInsightsOpen ||
-    settingsModalOpen ||
-    commandPaletteOpen ||
-    addServerModalOpen ||
-    simModalOpen ||
-    modelPickerOpen;
 
   // Never keep the upward server popover floating above an open modal/drawer
   useEffect(() => {

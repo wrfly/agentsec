@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   CheckCheck,
   ChevronDown,
@@ -210,7 +211,26 @@ export const SessionSidebar: React.FC = () => {
     closeDoneWorkers,
     selectSession,
     setCommandPaletteOpen,
-  } = useWorkbenchStore();
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      mode: s.mode,
+      servers: s.servers,
+      serverOrder: s.serverOrder,
+      activeServerId: s.activeServerId,
+      selectedServerId: s.selectedServerId,
+      activeSessionName: s.activeSessionName,
+      groupBy: s.groupBy,
+      focusOnly: s.focusOnly,
+      turnsCache: s.turnsCache,
+      inspectorCache: s.inspectorCache,
+      setGroupBy: s.setGroupBy,
+      toggleFocusOnly: s.toggleFocusOnly,
+      toggleLeftSidebar: s.toggleLeftSidebar,
+      closeDoneWorkers: s.closeDoneWorkers,
+      selectSession: s.selectSession,
+      setCommandPaletteOpen: s.setCommandPaletteOpen,
+    })),
+  );
 
   const [focusedIdx, setFocusedIdx] = useState<number>(-1);
   const [closingDone, setClosingDone] = useState(false);

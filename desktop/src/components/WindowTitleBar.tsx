@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { Minus, Square, X } from 'lucide-react';
 import { getDesktopBridge } from '../api/bridge';
 import { useI18n } from '../i18n';
@@ -31,7 +32,18 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
   const bridge = getDesktopBridge();
   const isElectron = bridge.isElectron;
   const { t } = useI18n();
-  const { servers, selectedServerId, activeSessionName } = useWorkbenchStore();
+  const { serverLabel, activeSessionName } = useWorkbenchStore(
+    useShallow((s) => {
+      const entry = s.servers[s.selectedServerId];
+      return {
+        serverLabel:
+          formatShortServerName(entry?.profile.name) ||
+          entry?.state?.server.ssh_host_label ||
+          '',
+        activeSessionName: s.activeSessionName,
+      };
+    }),
+  );
 
   // Synchronous platform from preload avoids flashing right-side window controls on macOS first paint.
   const [platform, setPlatform] = useState<string>(() => bridge.platform ?? '');
@@ -88,11 +100,6 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
   }
 
   const isMac = platform === 'darwin';
-  const serverEntry = servers[selectedServerId];
-  const serverLabel =
-    formatShortServerName(serverEntry?.profile.name) ||
-    serverEntry?.state?.server.ssh_host_label ||
-    '';
 
   const handleMinimize = () => {
     if (typeof bridge.minimizeWindow === 'function') {

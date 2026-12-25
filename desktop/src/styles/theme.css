@@ -5781,3 +5781,93 @@ button {
     transform: none;
   }
 }
+
+/* ---------- Long Conversation Incremental Window Controls ---------- */
+
+.stream-load-earlier-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 6px 0 12px;
+}
+
+.stream-load-earlier-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-radius: 999px;
+  padding: 4px 12px;
+  font-size: 12px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.stream-load-earlier-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+
+.stream-show-all-btn {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+/* ---------- Pause Infinite GPU Animations When Hidden / Out of Viewport ---------- */
+
+.thinking-bubble-row[data-in-view='false'] .thinking-dot {
+  animation-play-state: paused;
+}
+
+[data-window-hidden='true'] *,
+[data-window-hidden='true'] *::before,
+[data-window-hidden='true'] *::after,
+[data-window-hidden='true'] .thinking-dot,
+[data-window-hidden='true'] .composer-voice-pulse-dot,
+[data-window-hidden='true'] .bootstrap-overlay .spin,
+[data-window-hidden='true'] .reminder-parse-preview.loading .spin {
+  animation-play-state: paused !important;
+}
+
+/* ---------- Long Conversation Incremental Window Controls ---------- */
+
+.stream-load-earlier-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 6px 0 12px;
+}
+
+.stream-load-earlier-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-radius: 999px;
+  padding: 4px 12px;
+  font-size: 12px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.stream-load-earlier-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+
+.stream-show-all-btn {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+/* ---------- Pause Infinite GPU Animations When Hidden / Out of Viewport ---------- */
+
+.thinking-bubble-row[data-in-view='false'] .thinking-dot {
+  animation-play-state: paused;
+}
+
+[data-window-hidden='true'] *,

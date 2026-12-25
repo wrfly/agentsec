@@ -233,6 +233,8 @@
   "stream.batchReviewExpandQuote": "Show full quote",
   "stream.batchReviewCollapseQuote": "Collapse quote",
   "stream.batchReviewMoreItems": "+{count} more annotations",
+  "stream.loadEarlierBtn": "Show earlier {count} messages ({remaining} hidden)",
+  "stream.loadEarlierAll": "Show all",
 
   "composer.draftConflictMessage": "Unsent draft detected in target terminal; injection paused to prevent mixing.",
   "composer.draftConflictToast": "Unsent draft found in terminal input; confirm force send if needed",

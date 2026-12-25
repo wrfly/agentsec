@@ -233,6 +233,8 @@
   "stream.batchReviewExpandQuote": "展开引用",
   "stream.batchReviewCollapseQuote": "收起引用",
   "stream.batchReviewMoreItems": "另有 {count} 条批注",
+  "stream.loadEarlierBtn": "显示更早 {count} 条消息（还有 {remaining} 条）",
+  "stream.loadEarlierAll": "显示全部",
 
   "composer.draftConflictMessage": "目标终端内有未发送的草稿，为避免误拼已暂缓注入。",
   "composer.draftConflictToast": "终端输入框中存在未发送草稿，请确认是否强制发送",
