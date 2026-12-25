@@ -25,12 +25,11 @@ import {
 } from '../store/workbenchStore';
 import type { ServerRuntimeEntry } from '../types/protocol';
 import {
-  buildCacheHitTooltip,
-  buildContextTooltip,
-  formatMetricPct,
+  buildQuotaTooltip,
+  computeQuotaRemainingPct,
+  formatExactPct,
   formatTokenCount,
-  getCacheHitSeverity,
-  getContextSeverity,
+  getQuotaRemainingSeverity,
 } from '../utils/metrics';
 import { formatQuotaResetTime } from './RightInspector';
 
@@ -61,7 +60,6 @@ export const BottomStatusBar: React.FC = () => {
     serverOrder,
     activeServerId,
     selectedServerId,
-    activeSessionName,
     turnsCache,
     theme,
     memoryInsightsOpen,
@@ -326,31 +324,7 @@ export const BottomStatusBar: React.FC = () => {
     return undefined;
   }, [activeServerId, selectedServerId, visibleServerIds, servers]);
 
-  const activeSessionMeta = useMemo(() => {
-    const sessions = servers[selectedServerId]?.state?.sessions ?? [];
-    return sessions.find((s) => s.name === activeSessionName);
-  }, [servers, selectedServerId, activeSessionName]);
-
-  const hasSessionCtx =
-    typeof activeSessionMeta?.context_pct === 'number' &&
-    Number.isFinite(activeSessionMeta.context_pct);
-  const hasSessionCache =
-    typeof activeSessionMeta?.cache_hit_rate === 'number' &&
-    Number.isFinite(activeSessionMeta.cache_hit_rate);
-  const sessionCtxSeverity = hasSessionCtx
-    ? getContextSeverity(activeSessionMeta!.context_pct!)
-    : 'normal';
-  const sessionCacheSeverity = hasSessionCache
-    ? getCacheHitSeverity(activeSessionMeta!.cache_hit_rate!)
-    : 'good';
-  const sessionCtxTooltip = hasSessionCtx
-    ? buildContextTooltip(t, activeSessionMeta!)
-    : '';
-  const sessionCacheTooltip = hasSessionCache
-    ? buildCacheHitTooltip(t, activeSessionMeta!)
-    : '';
-
-  const costTooltipDetail = useMemo(() => {
+  const costSpendTooltip = useMemo(() => {
     if (!cost) return '';
     const parts: string[] = [
       `$${cost.today_usd.toFixed(2)}${
@@ -371,19 +345,51 @@ export const BottomStatusBar: React.FC = () => {
       Number.isFinite(cost.cache_hit_rate)
     ) {
       parts.push(
-        t('metrics.todayCacheBadge', { pct: formatMetricPct(cost.cache_hit_rate) }),
+        t('metrics.todayCacheTooltip', {
+          pct: formatExactPct(cost.cache_hit_rate),
+        }),
       );
+      if (cost.token_breakdown_today) {
+        parts.push(
+          t('metrics.tokenBreakdown', {
+            read: formatTokenCount(cost.token_breakdown_today.cache_read_tokens),
+            input: formatTokenCount(cost.token_breakdown_today.input_tokens),
+            write: formatTokenCount(cost.token_breakdown_today.cache_creation_tokens),
+            output: formatTokenCount(cost.token_breakdown_today.output_tokens),
+          }),
+        );
+      }
     }
-    if (cost.agy_5h_used_pct !== undefined) {
-      const reset = formatQuotaResetTime(cost.agy_5h_reset_at);
-      parts.push(`5h ${cost.agy_5h_used_pct}%${reset ? ` (${reset})` : ''}`);
-    }
-    if (cost.agy_7d_used_pct !== undefined) {
-      const reset = formatQuotaResetTime(cost.agy_7d_reset_at);
-      parts.push(`7d ${cost.agy_7d_used_pct}%${reset ? ` (${reset})` : ''}`);
-    }
-    return parts.join(' · ');
+    return t('statusbar.costTitle', { detail: parts.join(' · ') });
   }, [cost, t]);
+
+  const quota5h = useMemo(() => {
+    const remaining = computeQuotaRemainingPct(cost?.agy_5h_used_pct);
+    if (remaining === null || cost?.agy_5h_used_pct === undefined) return null;
+    const roundedPct = Math.round(remaining);
+    const severity = getQuotaRemainingSeverity(remaining);
+    const resetTime = formatQuotaResetTime(cost.agy_5h_reset_at);
+    const tooltip = buildQuotaTooltip(t, {
+      windowLabel: '5h',
+      usedPct: cost.agy_5h_used_pct,
+      resetTime,
+    });
+    return { remaining, roundedPct, severity, tooltip };
+  }, [cost?.agy_5h_used_pct, cost?.agy_5h_reset_at, t]);
+
+  const quota7d = useMemo(() => {
+    const remaining = computeQuotaRemainingPct(cost?.agy_7d_used_pct);
+    if (remaining === null || cost?.agy_7d_used_pct === undefined) return null;
+    const roundedPct = Math.round(remaining);
+    const severity = getQuotaRemainingSeverity(remaining);
+    const resetTime = formatQuotaResetTime(cost.agy_7d_reset_at);
+    const tooltip = buildQuotaTooltip(t, {
+      windowLabel: '7d',
+      usedPct: cost.agy_7d_used_pct,
+      resetTime,
+    });
+    return { remaining, roundedPct, severity, tooltip };
+  }, [cost?.agy_7d_used_pct, cost?.agy_7d_reset_at, t]);
 
   const startRenameServer = (serverId: string, currentName: string) => {
     setRenamingServerId(serverId);
@@ -705,74 +711,85 @@ export const BottomStatusBar: React.FC = () => {
           </span>
         )}
 
-        {(hasSessionCtx || hasSessionCache) && (
-          <span
-            className="statusbar-item mono statusbar-session-metrics"
-            data-testid="statusbar-session-metrics"
-          >
-            {hasSessionCtx && (
-              <span
-                className={`statusbar-metric-ctx ctx-${sessionCtxSeverity}`}
-                data-testid="statusbar-ctx-metric"
-                data-severity={sessionCtxSeverity}
-                title={sessionCtxTooltip}
-              >
-                {t('metrics.ctxBadge', {
-                  pct: formatMetricPct(activeSessionMeta!.context_pct!),
-                })}
-              </span>
-            )}
-            {hasSessionCache && (
-              <span
-                className={`statusbar-metric-cache cache-${sessionCacheSeverity}${
-                  hasSessionCtx ? ' statusbar-quota-sep' : ''
-                }`}
-                data-testid="statusbar-session-cache-metric"
-                data-severity={sessionCacheSeverity}
-                title={sessionCacheTooltip}
-              >
-                {t('metrics.cacheBadge', {
-                  pct: formatMetricPct(activeSessionMeta!.cache_hit_rate!),
-                })}
-              </span>
-            )}
-          </span>
-        )}
-
         {cost && (
           <span
             className="statusbar-item mono statusbar-cost"
             data-testid="statusbar-cost-glance"
-            title={t('statusbar.costTitle', { detail: costTooltipDetail })}
           >
-            <DollarSign size={11} style={{ color: 'var(--green)' }} aria-hidden="true" />
-            <span>
-              {cost.today_usd.toFixed(2)}
-              {cost.daily_budget_usd ? `/${cost.daily_budget_usd.toFixed(0)}` : ''}
+            <span
+              className="statusbar-cost-spend"
+              data-testid="statusbar-cost-spend"
+              title={costSpendTooltip}
+            >
+              <DollarSign size={11} style={{ color: 'var(--green)' }} aria-hidden="true" />
+              <span>
+                {cost.today_usd.toFixed(2)}
+                {cost.daily_budget_usd ? `/${cost.daily_budget_usd.toFixed(0)}` : ''}
+              </span>
             </span>
-            {typeof cost.cache_hit_rate === 'number' &&
-              Number.isFinite(cost.cache_hit_rate) && (
+            {quota5h && (
+              <span
+                className={`statusbar-quota-sep statusbar-quota-item quota-${quota5h.severity}`}
+                data-testid="statusbar-quota-5h"
+                data-severity={quota5h.severity}
+                data-remaining-pct={quota5h.roundedPct}
+                title={quota5h.tooltip}
+              >
+                <span className="statusbar-quota-label">5h</span>
+                {' '}
                 <span
-                  className={`statusbar-quota-sep statusbar-today-cache cache-${getCacheHitSeverity(
-                    cost.cache_hit_rate,
-                  )}`}
-                  data-testid="statusbar-today-cache"
-                  title={`${t('inspector.todayCacheHit')}: ${buildCacheHitTooltip(t, {
-                    cache_hit_rate: cost.cache_hit_rate,
-                    tokens_total: cost.tokens_today,
-                    token_breakdown: cost.token_breakdown_today,
-                  })}`}
+                  className="statusbar-quota-track"
+                  role="progressbar"
+                  aria-label={quota5h.tooltip}
+                  aria-valuenow={quota5h.roundedPct}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
                 >
-                  {t('metrics.todayCacheBadge', {
-                    pct: formatMetricPct(cost.cache_hit_rate),
-                  })}
+                  <span
+                    className="statusbar-quota-fill"
+                    data-testid="statusbar-quota-5h-fill"
+                    style={{ width: `${quota5h.remaining}%` }}
+                  />
                 </span>
-              )}
-            {cost.agy_5h_used_pct !== undefined && (
-              <span className="statusbar-quota-sep">5h {cost.agy_5h_used_pct}%</span>
+                <span
+                  className="statusbar-quota-pct"
+                  data-testid="statusbar-quota-5h-pct"
+                >
+                  {quota5h.roundedPct}%
+                </span>
+              </span>
             )}
-            {cost.agy_7d_used_pct !== undefined && (
-              <span className="statusbar-quota-sep">7d {cost.agy_7d_used_pct}%</span>
+            {quota7d && (
+              <span
+                className={`statusbar-quota-sep statusbar-quota-item quota-${quota7d.severity}`}
+                data-testid="statusbar-quota-7d"
+                data-severity={quota7d.severity}
+                data-remaining-pct={quota7d.roundedPct}
+                title={quota7d.tooltip}
+              >
+                <span className="statusbar-quota-label">7d</span>
+                {' '}
+                <span
+                  className="statusbar-quota-track"
+                  role="progressbar"
+                  aria-label={quota7d.tooltip}
+                  aria-valuenow={quota7d.roundedPct}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                >
+                  <span
+                    className="statusbar-quota-fill"
+                    data-testid="statusbar-quota-7d-fill"
+                    style={{ width: `${quota7d.remaining}%` }}
+                  />
+                </span>
+                <span
+                  className="statusbar-quota-pct"
+                  data-testid="statusbar-quota-7d-pct"
+                >
+                  {quota7d.roundedPct}%
+                </span>
+              </span>
             )}
           </span>
         )}

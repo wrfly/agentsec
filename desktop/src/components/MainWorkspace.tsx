@@ -176,6 +176,7 @@ export const MainWorkspace: React.FC = () => {
               type="button"
               className="btn btn-sm topbar-back-btn"
               onClick={() => void popBreadcrumb()}
+              aria-label={t('common.back')}
               title={t('topbar.backTitle')}
             >
               <ArrowLeft size={13} />

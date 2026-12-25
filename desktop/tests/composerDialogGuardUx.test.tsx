@@ -278,4 +278,75 @@ describe('ComposerBar active-dialog guard & 409 dialog_active draft/attachment p
       }
     }
   });
+
+  it('does not block ComposerBar for auto-handled own-workspace trust dialogs (PR #74 compatibility)', () => {
+    const key = sessionCacheKey('local', 'secretary');
+    const ownTrustDialog: TuiPromptDialog = {
+      kind: 'trust',
+      title: 'Do you trust the contents of this directory?',
+      command_or_detail: '/home/dev/repo',
+      workspace_trust: true,
+      auto_handled: true,
+      trust_path: '/home/dev/repo',
+      options: [{ index: 0, label: 'Yes, trust this folder', keys: ['1'] }],
+    };
+    useWorkbenchStore.setState({
+      turnsCache: {
+        [key]: {
+          session: 'secretary',
+          engine: 'agy',
+          turns: [],
+          offset: 0,
+          tui_state: {
+            status: 'waiting_permission',
+            has_user_draft: false,
+            prompt_dialog: ownTrustDialog,
+          },
+        },
+      },
+    });
+
+    render(<ComposerBar sessionName="secretary" />);
+    expect(screen.queryByTestId('composer-dialog-guard')).not.toBeInTheDocument();
+  });
+
+  it('preserves reply quote target alongside draft text when blocked by active dialog or 409 dialog_active', async () => {
+    const key = sessionCacheKey('local', 'secretary');
+    const sendSpy = vi.fn().mockRejectedValue(
+      new DaemonHttpError(
+        409,
+        '/api/sessions/secretary/send',
+        JSON.stringify({
+          ok: false,
+          reason: 'dialog_active',
+          error: 'Target terminal has an active prompt dialog',
+        }),
+      ),
+    );
+    useWorkbenchStore.setState({
+      sendMessage: sendSpy,
+      replyTargetBySession: {
+        [key]: {
+          turnId: 'turn-42',
+          role: 'assistant',
+          excerpt: 'Original assistant recommendation',
+        },
+      },
+    });
+
+    render(<ComposerBar sessionName="secretary" />);
+    expect(screen.getByTestId('composer-reply-bar')).toBeInTheDocument();
+    const textarea = screen.getByPlaceholderText(/发消息给 secretary/) as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: '同意这条建议' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('composer-dialog-guard')).toBeInTheDocument();
+    });
+
+    expect(textarea.value).toBe('同意这条建议');
+    expect(screen.getByTestId('composer-reply-bar')).toBeInTheDocument();
+    expect(useWorkbenchStore.getState().replyTargetBySession[key]?.turnId).toBe('turn-42');
+    expect(screen.queryByRole('button', { name: /强制发送|Force Send/ })).not.toBeInTheDocument();
+  });
 });

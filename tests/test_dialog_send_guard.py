@@ -543,6 +543,90 @@ class DialogSendGuardTests(unittest.TestCase):
         finally:
             self.daemon.tmux_bridge = None
 
+    def test_historical_answered_questions_never_false_block_and_worker_pty_send_blocks_force(self) -> None:
+        # 1. agy historical ask_question followed by GENERIC tool result + newer PLANNER_RESPONSE
+        self.agy_transcript.write_text(
+            "\n".join([
+                json.dumps({
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "tool_calls": [
+                        {
+                            "name": "ask_question",
+                            "args": {
+                                "questions": json.dumps([
+                                    {"question": "历史问题？", "options": ["是", "否"]}
+                                ], ensure_ascii=False),
+                            },
+                        }
+                    ],
+                }, ensure_ascii=False),
+                json.dumps({"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "是"}, ensure_ascii=False),
+                json.dumps({"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "response": "已完成"}, ensure_ascii=False),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        fake_pty_idle = _RecordingPtySession(IDLE_SCREEN)
+        with mock.patch.object(self.daemon.pty_host, "get_session", return_value=fake_pty_idle):
+            res_agy = self.daemon._deliver_text("secretary", "后续消息", submit=True)
+        self.assertTrue(res_agy["ok"])
+        self.assertEqual(len(fake_pty_idle.sent), 1)
+
+        # 2. claude historical AskUserQuestion followed by tool_result + subsequent assistant/user turns
+        self.claude_transcript.write_text(
+            "\n".join([
+                json.dumps({
+                    "type": "assistant",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "tool_use",
+                                "id": "toolu_old_1",
+                                "name": "AskUserQuestion",
+                                "input": {"questions": [{"question": "Old?", "options": [{"label": "A"}]}]},
+                            }
+                        ],
+                    },
+                }),
+                json.dumps({
+                    "type": "user",
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "tool_result", "tool_use_id": "toolu_old_1", "content": "A"}],
+                    },
+                }),
+                json.dumps({
+                    "type": "assistant",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "All done."}],
+                    },
+                }),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        fake_pty_claude = _RecordingPtySession(IDLE_SCREEN)
+        with mock.patch.object(self.daemon.pty_host, "get_session", return_value=fake_pty_claude):
+            res_cl = self.daemon._deliver_text("w-claude", "next task", submit=True)
+        self.assertTrue(res_cl["ok"])
+        self.assertEqual(len(fake_pty_claude.sent), 1)
+
+        # 3. /api/workers/<name>/send blocks active dialog on PTY even with force=True
+        fake_pty_dlg = _RecordingPtySession(CLAUDE_PERMISSION_SCREEN)
+        with mock.patch.object(self.daemon.pty_host, "get_session", return_value=fake_pty_dlg):
+            code, body = _http_json(
+                f"{self.base}/api/workers/w-claude/send",
+                method="POST",
+                token=self.token,
+                body={"text": "force attempt", "force": True},
+            )
+        self.assertEqual(code, 409)
+        self.assertFalse(body["ok"])
+        self.assertEqual(body["reason"], "dialog_active")
+        self.assertEqual(fake_pty_dlg.sent, [])
+
 
 if __name__ == "__main__":
     unittest.main()
