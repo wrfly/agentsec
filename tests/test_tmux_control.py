@@ -13,13 +13,16 @@ from typing import Any, Callable, Optional
 
 from core.tmux_control import (
     ControlProtocolParser,
+    PANE_CURSOR_FORMAT,
     TmuxCommandError,
     TmuxControlBridge,
     TmuxDisconnectedError,
     TmuxTimeoutError,
     build_control_command,
+    compose_tmux_pty_snapshot,
     decode_tmux_octal,
     parse_async_notification,
+    parse_pane_cursor_state,
     tmux_quote,
 )
 
@@ -556,6 +559,15 @@ class TmuxBridgeLiveIntegrationTests(unittest.TestCase):
                 bridge.send_command(f"delete-buffer -b {tmux_quote(bname)}")
                 self.assertEqual(got, payload, f"tilde payload corrupted for idx={buf_idx}")
 
+            # Verify pane cursor state query reports live visibility & coordinates
+            cur_initial = bridge.get_pane_cursor_state(pane_id)
+            self.assertIsNotNone(cur_initial)
+            assert cur_initial is not None
+            self.assertTrue(cur_initial["visible"])
+            self.assertEqual(cur_initial["cursor_flag"], 1)
+            self.assertGreater(cur_initial.get("pane_width", 0), 0)
+            self.assertGreater(cur_initial.get("pane_height", 0), 0)
+
             proc_ref = bridge._proc
         finally:
             bridge.stop()
@@ -563,6 +575,75 @@ class TmuxBridgeLiveIntegrationTests(unittest.TestCase):
         # Verify clean shutdown with zero zombie process
         self.assertFalse(bridge.connected)
         self.assertIsNotNone(proc_ref.poll())
+
+
+class TestPaneCursorSyncHelpers(unittest.TestCase):
+    def test_parse_pane_cursor_state_handles_valid_and_invalid_inputs(self) -> None:
+        hidden = parse_pane_cursor_state("0\t95\t36\t1\t96\t37\n")
+        self.assertEqual(
+            hidden,
+            {
+                "visible": False,
+                "cursor_flag": 0,
+                "x": 95,
+                "y": 36,
+                "alternate_on": True,
+                "pane_width": 96,
+                "pane_height": 37,
+            },
+        )
+        visible = parse_pane_cursor_state("1\t13\t0\t0\t120\t30")
+        self.assertEqual(
+            visible,
+            {
+                "visible": True,
+                "cursor_flag": 1,
+                "x": 13,
+                "y": 0,
+                "alternate_on": False,
+                "pane_width": 120,
+                "pane_height": 30,
+            },
+        )
+        self.assertIsNone(parse_pane_cursor_state(""))
+        self.assertIsNone(parse_pane_cursor_state("bad\tdata"))
+
+    def test_compose_tmux_pty_snapshot_syncs_dectcem_cup_and_alt_screen(self) -> None:
+        raw_tui = "● Ran gh run watch\n> \nGemini Neon (High)\nstatus $17.21\n\n"
+        # cursor_flag=0 (Ink/BubbleTea TUI hides hardware cursor): emits \x1b[?25l
+        hidden_snap = compose_tmux_pty_snapshot(
+            raw_tui,
+            {"visible": False, "cursor_flag": 0, "x": 13, "y": 3, "alternate_on": True},
+        )
+        self.assertTrue(hidden_snap.startswith("\x1b[?1049h"))
+        self.assertTrue(hidden_snap.endswith("\x1b[4;14H\x1b[?25l"))
+        self.assertIn("status $17.21", hidden_snap)
+
+        # cursor_flag=1 (visible cursor at `> ` above bottom status bar): emits CUP + \x1b[?25h
+        visible_tui = compose_tmux_pty_snapshot(
+            raw_tui,
+            {"visible": True, "cursor_flag": 1, "x": 2, "y": 1, "alternate_on": True},
+        )
+        self.assertTrue(visible_tui.startswith("\x1b[?1049h"))
+        self.assertTrue(visible_tui.endswith("\x1b[2;3H\x1b[?25h"))
+
+        # Normal bash shell (cursor_flag=1, alternate_on=0)
+        shell_snap = compose_tmux_pty_snapshot(
+            "dev@host:~$ \n\n\n",
+            {"visible": True, "cursor_flag": 1, "x": 12, "y": 0, "alternate_on": False},
+        )
+        self.assertFalse(shell_snap.startswith("\x1b[?1049h"))
+        self.assertEqual(shell_snap, "dev@host:~$ \x1b[1;13H\x1b[?25h")
+
+        # None cursor state leaves raw snapshot untouched
+        self.assertEqual(compose_tmux_pty_snapshot(raw_tui, None), raw_tui)
+        self.assertIn("#{cursor_flag}", PANE_CURSOR_FORMAT)
+        self.assertIn("#{alternate_on}", PANE_CURSOR_FORMAT)
+
+        # Ensure type annotations resolve cleanly (e.g. Mapping import present)
+        import typing
+        hints = typing.get_type_hints(compose_tmux_pty_snapshot)
+        self.assertIn("cursor_state", hints)
 
 
 if __name__ == "__main__":
