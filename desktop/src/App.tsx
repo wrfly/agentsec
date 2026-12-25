@@ -11,6 +11,7 @@ import {
 } from './components/RightInspector';
 import { SessionSidebar } from './components/SessionSidebar';
 import { SettingsModal } from './components/SettingsModal';
+import { isShellToggleShortcut } from './components/ShellDrawer';
 import { SimSandboxModal } from './components/SimSandboxModal';
 import { WindowTitleBar } from './components/WindowTitleBar';
 import { useI18nStore } from './i18n';
@@ -41,6 +42,7 @@ export const App: React.FC = () => {
     openSettingsModal,
     setSettingsModalOpen,
     toggleTerminalDrawer,
+    toggleShellDrawer,
     toggleLeftSidebar,
     toggleRightInspector,
     popBreadcrumb,
@@ -76,6 +78,18 @@ export const App: React.FC = () => {
     }
     return undefined;
   }, [themePreference, setThemePreference]);
+
+  useEffect(() => {
+    const onShellShortcutCapture = (e: KeyboardEvent) => {
+      if (isShellToggleShortcut(e)) {
+        e.preventDefault();
+        e.stopPropagation();
+        void toggleShellDrawer();
+      }
+    };
+    window.addEventListener('keydown', onShellShortcutCapture, true);
+    return () => window.removeEventListener('keydown', onShellShortcutCapture, true);
+  }, [toggleShellDrawer]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -156,6 +170,7 @@ export const App: React.FC = () => {
     openSettingsModal,
     setSettingsModalOpen,
     toggleTerminalDrawer,
+    toggleShellDrawer,
     toggleLeftSidebar,
     toggleRightInspector,
     popBreadcrumb,

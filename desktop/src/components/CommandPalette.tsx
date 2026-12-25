@@ -32,6 +32,7 @@ export const CommandPalette: React.FC = () => {
     serverOrder,
     selectSession,
     toggleTerminalDrawer,
+    toggleShellDrawer,
     toggleFocusOnly,
     closeDoneWorkers,
     openMemoryInsights,
@@ -120,6 +121,16 @@ export const CommandPalette: React.FC = () => {
         },
       },
       {
+        id: 'cmd-shell',
+        label: t('palette.cmdShellLabel'),
+        sublabel: t('palette.cmdShellSub'),
+        kind: 'command',
+        run: () => {
+          void toggleShellDrawer();
+          setCommandPaletteOpen(false);
+        },
+      },
+      {
         id: 'cmd-terminal',
         label: t('palette.cmdTerminalLabel'),
         sublabel: t('palette.cmdTerminalSub'),
@@ -192,6 +203,7 @@ export const CommandPalette: React.FC = () => {
     selectSession,
     setCommandPaletteOpen,
     toggleTerminalDrawer,
+    toggleShellDrawer,
     toggleFocusOnly,
     closeDoneWorkers,
     openMemoryInsights,

@@ -38,6 +38,7 @@ import {
 } from './RightInspector';
 import { ReviewDraftTray } from './ReviewDraftTray';
 import { SessionMoreMenu } from './SessionMoreMenu';
+import { ShellDrawer } from './ShellDrawer';
 import { StreamView } from './StreamView';
 import { TerminalDrawer } from './TerminalDrawer';
 
@@ -53,6 +54,8 @@ export const MainWorkspace: React.FC = () => {
     navStack,
     viewTab,
     terminalMode,
+    shellDrawerOpen,
+    shellDrawerMaximized,
     leftSidebarOpen,
     rightInspectorOpen,
     turnsCache,
@@ -334,7 +337,11 @@ export const MainWorkspace: React.FC = () => {
 
       {/* Main Content + Optional Split Terminal */}
       <div className={`workspace-body ${terminalMode === 'split' ? 'split' : ''}`}>
-        <div className="content-column">
+        <div
+          className={`content-column ${
+            shellDrawerOpen && shellDrawerMaximized ? 'shell-maximized' : ''
+          }`}
+        >
           <BootstrapStatusOverlay />
           {viewTab === 'stream' && (
             <StreamView
@@ -387,6 +394,8 @@ export const MainWorkspace: React.FC = () => {
               mode="bottom"
             />
           )}
+
+          <ShellDrawer />
         </div>
 
         {terminalMode === 'split' && selectedServerId && (
