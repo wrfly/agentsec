@@ -228,6 +228,8 @@
   "stream.lightboxClose": "Fermer (Esc)",
   "stream.askImmediatelyPrompt": "À propos de « {quote} », pouvez-vous préciser :",
   "stream.thinkingBubble": "Réflexion en cours...",
+  "stream.outgoingSending": "Envoi en cours…",
+  "stream.outgoingQueued": "En file d'attente…",
   "stream.batchReviewFrom": "Depuis {session}",
   "stream.batchReviewSummary": "Note générale",
   "stream.batchReviewExpandQuote": "Afficher toute la citation",

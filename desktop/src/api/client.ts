@@ -133,7 +133,13 @@ export interface DaemonClient {
   cancelReminder(rid: string): Promise<{ ok: boolean; id?: string }>;
   getReviewDraft(target: string): Promise<ReviewDraft | null>;
   saveReviewDraft(target: string, draft: ReviewDraft): Promise<{ ok: boolean }>;
-  submitReview(payload: ReviewSubmitPayload): Promise<{ ok: boolean; routed_to?: string }>;
+  submitReview(payload: ReviewSubmitPayload): Promise<{
+    ok: boolean;
+    routed_to?: string;
+    review_id?: string;
+    formatted_text?: string;
+    full_markdown?: string;
+  }>;
   uploadAttachment(req: AttachmentUploadRequest): Promise<UploadedAttachment>;
   getMemory(params?: MemoryQueryParams): Promise<MemoryListResponse>;
   getMemoryItem(file: string): Promise<MemoryItemContentResponse>;
@@ -556,10 +562,20 @@ export class HttpDaemonClient implements DaemonClient {
     );
   }
 
-  async submitReview(
-    payload: ReviewSubmitPayload,
-  ): Promise<{ ok: boolean; routed_to?: string }> {
-    return this.request<{ ok: boolean; routed_to?: string }>(
+  async submitReview(payload: ReviewSubmitPayload): Promise<{
+    ok: boolean;
+    routed_to?: string;
+    review_id?: string;
+    formatted_text?: string;
+    full_markdown?: string;
+  }> {
+    return this.request<{
+      ok: boolean;
+      routed_to?: string;
+      review_id?: string;
+      formatted_text?: string;
+      full_markdown?: string;
+    }>(
       'POST',
       '/api/reviews/submit',
       payload,

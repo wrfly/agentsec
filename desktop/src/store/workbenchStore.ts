@@ -7,6 +7,11 @@ import {
 } from '../api/client';
 import { DEMO_SERVER_PROFILES, MockServerAdapter } from '../api/mockAdapter';
 import { t, useI18nStore } from '../i18n';
+import {
+  buildOptimisticBatchReviewMarkdown,
+  extractBatchReviewId,
+  parseBatchReviewText,
+} from '../review/batchReviewParser';
 import { useReviewStore } from '../review/reviewStore';
 import type {
   AttachmentUploadRequest,
@@ -86,11 +91,24 @@ export interface PendingReplyEntry {
   sawActiveTui: boolean;
 }
 
+export type PendingOutgoingStatus = 'sending' | 'queued';
+
+export interface PendingOutgoingMessage {
+  clientId: string;
+  text: string;
+  attachments: UploadedAttachment[];
+  createdAt: number;
+  status: PendingOutgoingStatus;
+  reviewId?: string;
+  baselineTurnIds?: string[];
+  baselineTurnCount?: number;
+}
+
 const clientsRegistry = new Map<string, DaemonClient>();
 const wsUnsubs = new Map<string, () => void>();
 const pendingReplyTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const attachmentPreviewRegistry = new Map<string, string>();
-let optimisticTurnCounter = 0;
+let pendingOutgoingCounter = 0;
 let lastPendingReplySentAt = 0;
 let bootstrapBridgeUnsub: (() => void) | null = null;
 let navigateBridgeUnsub: (() => void) | null = null;
@@ -98,6 +116,8 @@ let navigateBridgeUnsub: (() => void) | null = null;
 export const OPTIMISTIC_TURN_PREFIX = 'optimistic-user-';
 const OPTIMISTIC_TURN_TTL_MS = 20_000;
 export const PENDING_REPLY_TTL_MS = 20_000;
+export const PENDING_OUTGOING_STALE_MS = 120_000;
+export const PENDING_OUTGOING_TIME_SKEW_MS = 5_000;
 
 function clearPendingReplyTimer(key: string): void {
   const timer = pendingReplyTimers.get(key);
@@ -320,6 +340,330 @@ function normalizeTurnCoreText(turn: Turn): string {
     .replace(/\n*(?:附图：|\[Attachments\])\s*(?:\n[ \t]*[-*]\s+[^\n]+)+/gi, '')
     .replace(/\n*>\s*附件：[^\n]+/g, '');
   return joined.replace(/\s+/g, ' ').trim();
+}
+
+function getTurnRawText(turn: Turn): string {
+  return (turn.blocks ?? [])
+    .map((b) => b.raw_markdown || '')
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+function parseTurnIsoTimestampMs(rawTimestamp?: string): number | null {
+  const s = String(rawTimestamp || '').trim();
+  if (!s || /^\d{1,2}:\d{2}(?::\d{2})?$/.test(s)) return null;
+  const ms = Date.parse(s);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+/**
+ * Returns true when an outgoing composer payload is a pure single-line `/` slash control
+ * command (e.g. `/compact`, `/clear`, `/model opus`) without attachments. File paths like
+ * `/home/dev/file.py` contain `/` in the first token and return false so they still get
+ * optimistic chat bubbles.
+ */
+export function isPureSlashControlCommand(
+  text: string,
+  attachments?: UploadedAttachment[],
+): boolean {
+  if (attachments && attachments.length > 0) return false;
+  const clean = String(text || '').trim();
+  if (!clean || !clean.startsWith('/') || /[\r\n]/.test(clean)) return false;
+  return /^\/[a-z][a-z0-9_-]*(?:$|\s)/i.test(clean);
+}
+
+/**
+ * Normalize outgoing / incoming user turn text for reliable deduplication:
+ * strips BatchReview protocol headers, `[Attachments]` / `附图：` footers, standalone
+ * uploaded image paths, and blockquote `>` prefixes, then collapses whitespace.
+ */
+export function normalizeOutgoingComparisonText(raw: string): string {
+  let text = String(raw || '').replace(/\r\n/g, '\n');
+  text = text.replace(
+    /^\s*\[(?:BatchReview\s+[^\]]+|agentsec\s+划词批注[^\]]*)\][^\n]*\n?/im,
+    '',
+  );
+  text = text.replace(
+    /\n*(?:附图[：:]|\[Attachments\]|\*\*附图\/附件\*\*[：:])\s*(?:\n[ \t]*[-*]\s+[^\n]+)+/gi,
+    '',
+  );
+  text = text.replace(/\n*>\s*附件[：:][^\n]+/g, '');
+  text = text.replace(
+    /^\s*(?:[-*]\s+)?`?(?:\/|~\/)[^`\n]*\/(?:\.user_uploaded|attachments)\/[^`\n]+\.(?:png|jpe?g|webp|gif)`?\s*$/gim,
+    '',
+  );
+  text = text.replace(/^[ \t]*>[ \t]?/gm, '');
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+function commonPrefixLength(a: string, b: string): number {
+  const limit = Math.min(a.length, b.length);
+  let i = 0;
+  while (i < limit && a.charCodeAt(i) === b.charCodeAt(i)) {
+    i += 1;
+  }
+  return i;
+}
+
+function batchReviewContentMatches(pendingText: string, serverText: string): boolean {
+  const pParsed = parseBatchReviewText(pendingText);
+  const sParsed = parseBatchReviewText(serverText);
+  if (!pParsed || !sParsed) return false;
+  if (pParsed.items.length === 0 || sParsed.items.length === 0) return false;
+
+  const isSpilledSummary = Boolean(sParsed.remainingCount && sParsed.remainingCount > 0);
+  if (!isSpilledSummary && pParsed.items.length !== sParsed.items.length) {
+    return false;
+  }
+
+  const compareCount = Math.min(pParsed.items.length, sParsed.items.length);
+  for (let i = 0; i < compareCount; i += 1) {
+    const pi = pParsed.items[i];
+    const si = sParsed.items[i];
+    const pComment = pi.comment.replace(/\s+/g, ' ').trim();
+    const sComment = si.comment.replace(/\s+/g, ' ').trim();
+    const pQuote = pi.quote.replace(/\s+/g, ' ').trim();
+    const sQuote = si.quote.replace(/\s+/g, ' ').trim();
+
+    const commentMatch =
+      (!pComment && !sComment) ||
+      (Boolean(pComment && sComment) &&
+        (sComment === pComment ||
+          sComment.includes(pComment) ||
+          pComment.includes(sComment)));
+    const quoteMatch =
+      (!pQuote && !sQuote) ||
+      (Boolean(pQuote && sQuote) &&
+        (sQuote === pQuote || sQuote.includes(pQuote) || pQuote.includes(sQuote)));
+    if (!commentMatch || !quoteMatch) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function pendingMatchesServerTurnText(
+  pending: PendingOutgoingMessage,
+  serverRawText: string,
+): boolean {
+  if (batchReviewContentMatches(pending.text, serverRawText)) {
+    return true;
+  }
+  const pNorm = normalizeOutgoingComparisonText(pending.text);
+  const sNorm = normalizeOutgoingComparisonText(serverRawText);
+
+  if (pNorm && sNorm) {
+    if (sNorm === pNorm) return true;
+    const minLen = Math.min(pNorm.length, sNorm.length);
+    if (minLen >= 6 && (sNorm.includes(pNorm) || pNorm.includes(sNorm))) {
+      return true;
+    }
+    if (minLen >= 16 && commonPrefixLength(pNorm, sNorm) / minLen >= 0.8) {
+      return true;
+    }
+    return false;
+  }
+
+  if (!pNorm && pending.attachments.length > 0) {
+    if (!sNorm) return true;
+    for (const att of pending.attachments) {
+      const needles = [att.remote_path, att.path, att.filename, att.id].filter(
+        (v): v is string => Boolean(v && v.trim()),
+      );
+      if (needles.some((needle) => serverRawText.includes(needle))) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Reconcile optimistic `PendingOutgoingMessage` items against real server turns:
+ * 1. Exact BatchReview `rev-...` ID match -> remove immediately.
+ * 2. Normalized text / BatchReview structure / high prefix overlap with turn timestamp
+ *    `>= createdAt - 5s` (and not a pre-existing baseline turn) -> remove immediately.
+ * 3. Safety fallbacks for `'queued'` items:
+ *    - Any newly arrived `user` turn created after `pending.createdAt - 5s` that already
+ *      has a subsequent new `assistant` reply -> remove to avoid stale duplicates.
+ *    - Stale timeout (>= 120s) once the session stream has progressed -> remove safely.
+ */
+export function reconcilePendingOutgoing(
+  serverTurns: Turn[],
+  pendingList: PendingOutgoingMessage[] | undefined,
+  nowMs = Date.now(),
+): PendingOutgoingMessage[] {
+  if (!pendingList || pendingList.length === 0) {
+    return pendingList ?? [];
+  }
+
+  const realTurns = serverTurns
+    .filter((t) => !t.turn_id.startsWith(OPTIMISTIC_TURN_PREFIX))
+    .map((turn, idx) => {
+      const rawText = getTurnRawText(turn);
+      return {
+        turn,
+        idx,
+        rawText,
+        reviewId: extractBatchReviewId(rawText),
+        isoTsMs: parseTurnIsoTimestampMs(turn.timestamp),
+      };
+    });
+
+  const consumedServerIds = new Set<string>();
+  const afterDirectMatch: PendingOutgoingMessage[] = [];
+
+  for (const pending of pendingList) {
+    const pendingReviewId = (
+      pending.reviewId ||
+      extractBatchReviewId(pending.text) ||
+      ''
+    ).toLowerCase();
+    const baselineSet = pending.baselineTurnIds
+      ? new Set(pending.baselineTurnIds)
+      : null;
+
+    const matched = realTurns.find((cand) => {
+      if (cand.turn.role !== 'user') return false;
+      if (consumedServerIds.has(cand.turn.turn_id)) return false;
+
+      // 1. Exact BatchReview rev-... ID match
+      if (
+        pendingReviewId &&
+        cand.reviewId &&
+        cand.reviewId.toLowerCase() === pendingReviewId
+      ) {
+        return true;
+      }
+
+      // Guard against falsely matching historical turns that already existed before send
+      if (baselineSet && baselineSet.has(cand.turn.turn_id)) {
+        return false;
+      }
+      if (
+        cand.isoTsMs !== null &&
+        cand.isoTsMs < pending.createdAt - PENDING_OUTGOING_TIME_SKEW_MS
+      ) {
+        return false;
+      }
+
+      // 2. Normalized text / BatchReview structure / prefix overlap match
+      return pendingMatchesServerTurnText(pending, cand.rawText);
+    });
+
+    if (matched) {
+      consumedServerIds.add(matched.turn.turn_id);
+    } else {
+      afterDirectMatch.push(pending);
+    }
+  }
+
+  // 3. Safety fallbacks for queued entries
+  const kept: PendingOutgoingMessage[] = [];
+  for (const pending of afterDirectMatch) {
+    if (pending.status !== 'queued') {
+      kept.push(pending);
+      continue;
+    }
+
+    const baselineSet = pending.baselineTurnIds
+      ? new Set(pending.baselineTurnIds)
+      : null;
+
+    // Fallback A: new user turn created after pending.createdAt - 5s followed by a new assistant reply
+    const fallbackUser = realTurns.find((cand) => {
+      if (cand.turn.role !== 'user') return false;
+      if (consumedServerIds.has(cand.turn.turn_id)) return false;
+      if (baselineSet && baselineSet.has(cand.turn.turn_id)) return false;
+      if (
+        cand.isoTsMs !== null &&
+        cand.isoTsMs < pending.createdAt - PENDING_OUTGOING_TIME_SKEW_MS
+      ) {
+        return false;
+      }
+      return realTurns.some(
+        (later) =>
+          later.idx > cand.idx &&
+          later.turn.role === 'assistant' &&
+          (!baselineSet || !baselineSet.has(later.turn.turn_id)),
+      );
+    });
+    if (fallbackUser) {
+      consumedServerIds.add(fallbackUser.turn.turn_id);
+      continue;
+    }
+
+    // Fallback B: stale timeout (>= 120s) and stream has progressed
+    if (nowMs - pending.createdAt >= PENDING_OUTGOING_STALE_MS) {
+      const streamProgressed =
+        realTurns.some(
+          (rt) =>
+            (!baselineSet || !baselineSet.has(rt.turn.turn_id)) &&
+            (rt.isoTsMs === null ||
+              rt.isoTsMs >= pending.createdAt - PENDING_OUTGOING_TIME_SKEW_MS),
+        ) ||
+        (pending.baselineTurnCount !== undefined &&
+          realTurns.length > pending.baselineTurnCount);
+      if (streamProgressed) {
+        continue;
+      }
+    }
+
+    kept.push(pending);
+  }
+
+  if (kept.length === pendingList.length) {
+    return pendingList;
+  }
+  return kept;
+}
+
+function reconcilePendingOutgoingMap(
+  map: Record<string, PendingOutgoingMessage[]>,
+  key: string,
+  serverTurns: Turn[],
+  nowMs = Date.now(),
+): Record<string, PendingOutgoingMessage[]> {
+  const cur = map[key];
+  if (!cur || cur.length === 0) return map;
+  const kept = reconcilePendingOutgoing(serverTurns, cur, nowMs);
+  if (kept === cur) return map;
+  const next = { ...map };
+  if (kept.length === 0) {
+    delete next[key];
+  } else {
+    next[key] = kept;
+  }
+  return next;
+}
+
+function omitPendingOutgoingKey(
+  map: Record<string, PendingOutgoingMessage[]>,
+  key: string,
+): Record<string, PendingOutgoingMessage[]> {
+  if (!(key in map)) return map;
+  const next = { ...map };
+  delete next[key];
+  return next;
+}
+
+function removePendingOutgoingItem(
+  map: Record<string, PendingOutgoingMessage[]>,
+  key: string,
+  clientId: string,
+): Record<string, PendingOutgoingMessage[]> {
+  const cur = map[key];
+  if (!cur || cur.length === 0) return map;
+  const filtered = cur.filter((item) => item.clientId !== clientId);
+  if (filtered.length === cur.length) return map;
+  const next = { ...map };
+  if (filtered.length === 0) {
+    delete next[key];
+  } else {
+    next[key] = filtered;
+  }
+  return next;
 }
 
 export function reconcileOptimisticTurns(
@@ -569,6 +913,7 @@ interface WorkbenchState {
   helpModalTab: HelpModalTab;
   turnsCache: Record<string, SessionTurnsResponse>;
   pendingReplyBySession: Record<string, PendingReplyEntry>;
+  pendingOutgoingBySession: Record<string, PendingOutgoingMessage[]>;
   inspectorCache: Record<string, SessionInspector>;
   fileCache: Record<string, FileContentResponse>;
   modelsCatalogCache: Record<string, EngineModelCatalog>;
@@ -639,6 +984,16 @@ interface WorkbenchState {
     attachments?: UploadedAttachment[],
     opts?: { force?: boolean },
   ) => Promise<void>;
+  submitReview: (
+    serverId?: string,
+    sessionName?: string,
+  ) => Promise<{
+    ok: boolean;
+    routed_to?: string;
+    review_id?: string;
+    formatted_text?: string;
+    full_markdown?: string;
+  }>;
   sendTuiAction: (keys: string[]) => Promise<void>;
   sendTuiActionForSession: (
     serverId: string,
@@ -741,6 +1096,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   helpModalTab: 'shortcuts',
   turnsCache: {},
   pendingReplyBySession: {},
+  pendingOutgoingBySession: {},
   inspectorCache: {},
   fileCache: {},
   modelsCatalogCache: {},
@@ -1079,6 +1435,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       selectedReportPath: null,
       turnsCache: {},
       pendingReplyBySession: {},
+      pendingOutgoingBySession: {},
       inspectorCache: {},
       fileCache: {},
       modelsCatalogCache: {},
@@ -1237,6 +1594,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       selectedReportPath: null,
       turnsCache: {},
       pendingReplyBySession: {},
+      pendingOutgoingBySession: {},
       inspectorCache: {},
       fileCache: {},
       modelsCatalogCache: {},
@@ -1272,6 +1630,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         serverOrder: [],
         turnsCache: {},
         pendingReplyBySession: {},
+        pendingOutgoingBySession: {},
         inspectorCache: {},
         fileCache: {},
       });
@@ -1470,10 +1829,17 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           nextPending = omitPendingReplyKey(nextPending, k);
         }
       }
+      let nextPendingOutgoing = state.pendingOutgoingBySession;
+      for (const k of Object.keys(state.pendingOutgoingBySession)) {
+        if (k.startsWith(prefix)) {
+          nextPendingOutgoing = omitPendingOutgoingKey(nextPendingOutgoing, k);
+        }
+      }
       return {
         servers: nextServers,
         serverOrder: nextOrder,
         pendingReplyBySession: nextPending,
+        pendingOutgoingBySession: nextPendingOutgoing,
         activeServerId:
           state.activeServerId === serverId ? 'all' : state.activeServerId,
       };
@@ -1543,6 +1909,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             state.pendingReplyBySession,
             key,
             nextTurnsResp,
+          ),
+          pendingOutgoingBySession: reconcilePendingOutgoingMap(
+            state.pendingOutgoingBySession,
+            key,
+            mergedTurns,
           ),
           inspectorCache: { ...state.inspectorCache, [key]: mergedInspector },
           loadingSession: false,
@@ -1898,8 +2269,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   async sendMessage(text, attachments, opts) {
-    const { selectedServerId, activeSessionName } = get();
-    const client = clientsRegistry.get(selectedServerId);
+    const targetServerId = get().selectedServerId;
+    const targetSessionName = get().activeSessionName;
+    const client = clientsRegistry.get(targetServerId);
     const cleanText = text.trim();
     const attList = attachments ?? [];
     if (!client || (!cleanText && attList.length === 0)) return;
@@ -1908,15 +2280,41 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       if (att.preview_data_url) {
         if (att.path) registerAttachmentPreview(att.path, att.preview_data_url);
         if (att.remote_path) registerAttachmentPreview(att.remote_path, att.preview_data_url);
+        if (att.id) registerAttachmentPreview(att.id, att.preview_data_url);
       }
     }
 
-    const key = sessionCacheKey(selectedServerId, activeSessionName);
-    const baselineAssistantTurnId = getLastAssistantTurnId(
-      get().turnsCache[key]?.turns,
-    );
+    const key = sessionCacheKey(targetServerId, targetSessionName);
+    const existingTurnsBeforeSend = get().turnsCache[key]?.turns ?? [];
+    const baselineAssistantTurnId = getLastAssistantTurnId(existingTurnsBeforeSend);
     const nowMs = Math.max(Date.now(), lastPendingReplySentAt + 1);
     lastPendingReplySentAt = nowMs;
+
+    const isSlashCmd = isPureSlashControlCommand(cleanText, attList);
+    let clientId: string | null = null;
+    if (!isSlashCmd) {
+      pendingOutgoingCounter += 1;
+      clientId = `pending-out-${nowMs}-${pendingOutgoingCounter}`;
+      const baselineTurnIds = existingTurnsBeforeSend
+        .filter((t) => !t.turn_id.startsWith(OPTIMISTIC_TURN_PREFIX))
+        .map((t) => t.turn_id);
+      const pendingEntry: PendingOutgoingMessage = {
+        clientId,
+        text: cleanText,
+        attachments: attList,
+        createdAt: nowMs,
+        status: 'sending',
+        reviewId: extractBatchReviewId(cleanText) ?? undefined,
+        baselineTurnIds,
+        baselineTurnCount: baselineTurnIds.length,
+      };
+      set((s) => ({
+        pendingOutgoingBySession: {
+          ...s.pendingOutgoingBySession,
+          [key]: [...(s.pendingOutgoingBySession[key] ?? []), pendingEntry],
+        },
+      }));
+    }
 
     const schedulePendingTimeout = () => {
       clearPendingReplyTimer(key);
@@ -1935,17 +2333,19 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
     // Enter optimistic pending-reply state immediately before network round-trip
     // (critical for remote SSH or synchronous DirectSecretary sends)
-    set((s) => ({
-      pendingReplyBySession: {
-        ...s.pendingReplyBySession,
-        [key]: {
-          sentAt: nowMs,
-          baselineAssistantTurnId,
-          sawActiveTui: false,
+    if (!isSlashCmd) {
+      set((s) => ({
+        pendingReplyBySession: {
+          ...s.pendingReplyBySession,
+          [key]: {
+            sentAt: nowMs,
+            baselineAssistantTurnId,
+            sawActiveTui: false,
+          },
         },
-      },
-    }));
-    schedulePendingTimeout();
+      }));
+      schedulePendingTimeout();
+    }
 
     let sendRes: {
       ok: boolean;
@@ -1959,7 +2359,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       error?: string;
     };
     try {
-      sendRes = await client.sendMessage(activeSessionName, {
+      sendRes = await client.sendMessage(targetSessionName, {
         text: cleanText,
         attachments: attList.length > 0 ? attList : undefined,
         force: opts?.force,
@@ -1967,9 +2367,16 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     } catch (err) {
       set((s) => {
         const cur = s.pendingReplyBySession[key];
-        if (!cur || cur.sentAt !== nowMs) return s;
+        const nextPendingReply =
+          cur && cur.sentAt === nowMs
+            ? omitPendingReplyKey(s.pendingReplyBySession, key)
+            : s.pendingReplyBySession;
+        const nextPendingOutgoing = clientId
+          ? removePendingOutgoingItem(s.pendingOutgoingBySession, key, clientId)
+          : s.pendingOutgoingBySession;
         return {
-          pendingReplyBySession: omitPendingReplyKey(s.pendingReplyBySession, key),
+          pendingReplyBySession: nextPendingReply,
+          pendingOutgoingBySession: nextPendingOutgoing,
         };
       });
       throw err;
@@ -1978,9 +2385,16 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     if (sendRes && sendRes.ok === false) {
       set((s) => {
         const cur = s.pendingReplyBySession[key];
-        if (!cur || cur.sentAt !== nowMs) return s;
+        const nextPendingReply =
+          cur && cur.sentAt === nowMs
+            ? omitPendingReplyKey(s.pendingReplyBySession, key)
+            : s.pendingReplyBySession;
+        const nextPendingOutgoing = clientId
+          ? removePendingOutgoingItem(s.pendingOutgoingBySession, key, clientId)
+          : s.pendingOutgoingBySession;
         return {
-          pendingReplyBySession: omitPendingReplyKey(s.pendingReplyBySession, key),
+          pendingReplyBySession: nextPendingReply,
+          pendingOutgoingBySession: nextPendingOutgoing,
         };
       });
       return;
@@ -1989,9 +2403,16 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     if (sendRes?.delivery === 'tmux_slash' || sendRes?.delivery === 'model_control') {
       set((s) => {
         const cur = s.pendingReplyBySession[key];
-        if (!cur || cur.sentAt !== nowMs) return s;
+        const nextPendingReply =
+          cur && cur.sentAt === nowMs
+            ? omitPendingReplyKey(s.pendingReplyBySession, key)
+            : s.pendingReplyBySession;
+        const nextPendingOutgoing = clientId
+          ? removePendingOutgoingItem(s.pendingOutgoingBySession, key, clientId)
+          : s.pendingOutgoingBySession;
         return {
-          pendingReplyBySession: omitPendingReplyKey(s.pendingReplyBySession, key),
+          pendingReplyBySession: nextPendingReply,
+          pendingOutgoingBySession: nextPendingOutgoing,
         };
       });
       const cmdLabel = sendRes.command || sendRes.slash_command || cleanText;
@@ -2001,12 +2422,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           .getState()
           .then((fresh) => {
             set((s) => {
-              const entry = s.servers[selectedServerId];
+              const entry = s.servers[targetServerId];
               if (!entry) return s;
               return {
                 servers: {
                   ...s.servers,
-                  [selectedServerId]: { ...entry, state: fresh },
+                  [targetServerId]: { ...entry, state: fresh },
                 },
               };
             });
@@ -2026,18 +2447,14 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const preview = attList[idx]?.preview_data_url;
       if (preview) registerAttachmentPreview(p, preview);
     });
-
-    const attPaths =
+    const updatedAttachments: UploadedAttachment[] =
       resolvedFromServer.length > 0
-        ? resolvedFromServer
-        : attList
-            .map((a) => a.remote_path || a.path || a.preview_data_url || '')
-            .filter(Boolean);
-    const attBlock =
-      attPaths.length > 0
-        ? `${cleanText ? '\n\n' : ''}附图：\n${attPaths.map((p) => `- \`${p}\``).join('\n')}`
-        : '';
-    const optimisticMd = `${cleanText}${attBlock}`.trim();
+        ? attList.map((att, idx) =>
+            resolvedFromServer[idx]
+              ? { ...att, remote_path: resolvedFromServer[idx] }
+              : att,
+          )
+        : attList;
 
     const latestAssistantAfterSend = getLastAssistantTurnId(
       get().turnsCache[key]?.turns,
@@ -2051,68 +2468,46 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           latestAssistantAfterSend !== baselineAssistantTurnId,
       );
 
-    if (optimisticMd) {
-      optimisticTurnCounter += 1;
-      const optTurn: Turn = {
-        turn_id: `${OPTIMISTIC_TURN_PREFIX}${nowMs}-${optimisticTurnCounter}`,
-        role: 'user',
-        timestamp: new Date(nowMs).toISOString(),
-        blocks: [
+    set((s) => {
+      const curPending = s.pendingReplyBySession[key];
+      const nextPendingReplyBySession =
+        alreadyRepliedDuringSend && curPending?.sentAt === nowMs
+          ? omitPendingReplyKey(s.pendingReplyBySession, key)
+          : s.pendingReplyBySession;
+
+      let nextPendingOutgoingBySession = s.pendingOutgoingBySession;
+      if (clientId && s.pendingOutgoingBySession[key]?.some((p) => p.clientId === clientId)) {
+        const updatedList = s.pendingOutgoingBySession[key].map((p) =>
+          p.clientId === clientId
+            ? {
+                ...p,
+                status: 'queued' as const,
+                attachments: updatedAttachments,
+              }
+            : p,
+        );
+        nextPendingOutgoingBySession = reconcilePendingOutgoingMap(
           {
-            block_index: 0,
-            type: 'markdown',
-            section_heading: '',
-            raw_markdown: optimisticMd,
+            ...s.pendingOutgoingBySession,
+            [key]: updatedList,
           },
-        ],
+          key,
+          s.turnsCache[key]?.turns ?? [],
+        );
+      }
+
+      return {
+        pendingReplyBySession: nextPendingReplyBySession,
+        pendingOutgoingBySession: nextPendingOutgoingBySession,
       };
+    });
 
-      set((s) => {
-        const existing = s.turnsCache[key];
-        const curTurns = existing?.turns ?? [];
-        const tail = curTurns[curTurns.length - 1];
-        const curPending = s.pendingReplyBySession[key];
-        let nextPendingReplyBySession = s.pendingReplyBySession;
-        if (alreadyRepliedDuringSend && curPending?.sentAt === nowMs) {
-          nextPendingReplyBySession = omitPendingReplyKey(
-            s.pendingReplyBySession,
-            key,
-          );
-        }
-
-        if (
-          tail &&
-          tail.role === 'user' &&
-          !tail.turn_id.startsWith(OPTIMISTIC_TURN_PREFIX) &&
-          (!cleanText || normalizeTurnCoreText(tail) === cleanText.replace(/\s+/g, ' '))
-        ) {
-          return nextPendingReplyBySession === s.pendingReplyBySession
-            ? s
-            : { pendingReplyBySession: nextPendingReplyBySession };
-        }
-        const baseResp: SessionTurnsResponse = existing ?? {
-          session: activeSessionName,
-          engine: 'agy',
-          turns: [],
-          tui_state: { status: 'idle' },
-        };
-        return {
-          turnsCache: {
-            ...s.turnsCache,
-            [key]: {
-              ...baseResp,
-              turns: [...curTurns, optTurn],
-            },
-          },
-          pendingReplyBySession: nextPendingReplyBySession,
-        };
-      });
-
+    if (clientId) {
       setTimeout(() => {
-        const activeClient = clientsRegistry.get(selectedServerId);
+        const activeClient = clientsRegistry.get(targetServerId);
         if (!activeClient) return;
         void activeClient
-          .getSessionTurns(activeSessionName)
+          .getSessionTurns(targetSessionName)
           .then((fresh) => {
             set((s) => {
               const prev = s.turnsCache[key]?.turns ?? [];
@@ -2129,20 +2524,192 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
                   key,
                   nextTurnsResp,
                 ),
+                pendingOutgoingBySession: reconcilePendingOutgoingMap(
+                  s.pendingOutgoingBySession,
+                  key,
+                  merged,
+                ),
               };
             });
           })
           .catch(() => {});
       }, 650);
-    } else if (alreadyRepliedDuringSend) {
-      set((s) => {
-        const curPending = s.pendingReplyBySession[key];
-        if (!curPending || curPending.sentAt !== nowMs) return s;
-        return {
-          pendingReplyBySession: omitPendingReplyKey(s.pendingReplyBySession, key),
-        };
-      });
     }
+  },
+
+  async submitReview(serverIdArg, sessionNameArg) {
+    const targetServerId = serverIdArg ?? get().selectedServerId;
+    const targetSessionName = sessionNameArg ?? get().activeSessionName;
+    const client = clientsRegistry.get(targetServerId);
+    const draft = useReviewStore.getState().getDraft(targetServerId, targetSessionName);
+    if (!client || !draft || draft.items.length === 0) {
+      return { ok: false };
+    }
+
+    const allAttachments: UploadedAttachment[] = [];
+    for (const item of draft.items) {
+      for (const att of item.attachments ?? []) {
+        allAttachments.push(att);
+        if (att.preview_data_url) {
+          if (att.path) registerAttachmentPreview(att.path, att.preview_data_url);
+          if (att.remote_path) registerAttachmentPreview(att.remote_path, att.preview_data_url);
+          if (att.id) registerAttachmentPreview(att.id, att.preview_data_url);
+        }
+      }
+    }
+
+    const routedSession =
+      draft.route_mode === 'via_secretary' ? 'secretary' : targetSessionName;
+    const routedKey = sessionCacheKey(targetServerId, routedSession);
+    const existingTurns = get().turnsCache[routedKey]?.turns ?? [];
+    const baselineTurnIds = existingTurns
+      .filter((t) => !t.turn_id.startsWith(OPTIMISTIC_TURN_PREFIX))
+      .map((t) => t.turn_id);
+    const nowMs = Math.max(Date.now(), lastPendingReplySentAt + 1);
+    lastPendingReplySentAt = nowMs;
+
+    pendingOutgoingCounter += 1;
+    const clientId = `pending-out-${nowMs}-${pendingOutgoingCounter}`;
+    const optimisticMd = buildOptimisticBatchReviewMarkdown(draft, targetSessionName);
+    const pendingEntry: PendingOutgoingMessage = {
+      clientId,
+      text: optimisticMd,
+      attachments: allAttachments,
+      createdAt: nowMs,
+      status: 'sending',
+      baselineTurnIds,
+      baselineTurnCount: baselineTurnIds.length,
+    };
+
+    set((s) => ({
+      pendingOutgoingBySession: {
+        ...s.pendingOutgoingBySession,
+        [routedKey]: [...(s.pendingOutgoingBySession[routedKey] ?? []), pendingEntry],
+      },
+    }));
+
+    let res: {
+      ok: boolean;
+      routed_to?: string;
+      review_id?: string;
+      formatted_text?: string;
+      full_markdown?: string;
+    };
+    try {
+      res = await useReviewStore
+        .getState()
+        .submitDraft(client, targetServerId, targetSessionName);
+    } catch (err) {
+      set((s) => ({
+        pendingOutgoingBySession: removePendingOutgoingItem(
+          s.pendingOutgoingBySession,
+          routedKey,
+          clientId,
+        ),
+      }));
+      throw err;
+    }
+
+    if (!res.ok) {
+      set((s) => ({
+        pendingOutgoingBySession: removePendingOutgoingItem(
+          s.pendingOutgoingBySession,
+          routedKey,
+          clientId,
+        ),
+      }));
+      return res;
+    }
+
+    const finalSession = res.routed_to || routedSession;
+    const finalKey = sessionCacheKey(targetServerId, finalSession);
+    const resolvedReviewId =
+      res.review_id ||
+      extractBatchReviewId(res.formatted_text || res.full_markdown || '') ||
+      undefined;
+
+    set((s) => {
+      const sourceList = s.pendingOutgoingBySession[routedKey] ?? [];
+      const found = sourceList.find((p) => p.clientId === clientId);
+      if (!found) {
+        // Already reconciled by a real turn arriving during the HTTP round-trip
+        return s;
+      }
+
+      const updatedEntry: PendingOutgoingMessage = {
+        ...found,
+        status: 'queued',
+        ...(resolvedReviewId ? { reviewId: resolvedReviewId } : {}),
+      };
+
+      let nextMap = s.pendingOutgoingBySession;
+      if (finalKey === routedKey) {
+        nextMap = {
+          ...nextMap,
+          [routedKey]: sourceList.map((p) =>
+            p.clientId === clientId ? updatedEntry : p,
+          ),
+        };
+      } else {
+        nextMap = removePendingOutgoingItem(nextMap, routedKey, clientId);
+        const destExisting = s.turnsCache[finalKey]?.turns ?? [];
+        const destBaseline = destExisting
+          .filter((t) => !t.turn_id.startsWith(OPTIMISTIC_TURN_PREFIX))
+          .map((t) => t.turn_id);
+        nextMap = {
+          ...nextMap,
+          [finalKey]: [
+            ...(nextMap[finalKey] ?? []),
+            {
+              ...updatedEntry,
+              baselineTurnIds: destBaseline,
+              baselineTurnCount: destBaseline.length,
+            },
+          ],
+        };
+      }
+
+      nextMap = reconcilePendingOutgoingMap(
+        nextMap,
+        finalKey,
+        s.turnsCache[finalKey]?.turns ?? [],
+      );
+      return { pendingOutgoingBySession: nextMap };
+    });
+
+    setTimeout(() => {
+      const activeClient = clientsRegistry.get(targetServerId);
+      if (!activeClient) return;
+      void activeClient
+        .getSessionTurns(finalSession)
+        .then((fresh) => {
+          set((s) => {
+            const prev = s.turnsCache[finalKey]?.turns ?? [];
+            const merged = reconcileOptimisticTurns(fresh.turns, prev);
+            const nextTurnsResp =
+              merged === fresh.turns ? fresh : { ...fresh, turns: merged };
+            return {
+              turnsCache: {
+                ...s.turnsCache,
+                [finalKey]: nextTurnsResp,
+              },
+              pendingReplyBySession: reconcilePendingReplyAfterTurnsFetch(
+                s.pendingReplyBySession,
+                finalKey,
+                nextTurnsResp,
+              ),
+              pendingOutgoingBySession: reconcilePendingOutgoingMap(
+                s.pendingOutgoingBySession,
+                finalKey,
+                merged,
+              ),
+            };
+          });
+        })
+        .catch(() => {});
+    }, 650);
+
+    return res;
   },
 
   async sendTuiAction(keys) {
@@ -2326,6 +2893,14 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const key = sessionCacheKey(selectedServerId, activeSessionName);
       set((s) => ({
         pendingReplyBySession: omitPendingReplyKey(s.pendingReplyBySession, key),
+        ...(action === 'shelve' || action === 'close'
+          ? {
+              pendingOutgoingBySession: omitPendingOutgoingKey(
+                s.pendingOutgoingBySession,
+                key,
+              ),
+            }
+          : {}),
       }));
     }
     get().showToast(t('toast.controlExecuted', { action }), 'info');
@@ -2580,6 +3155,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           set((s) => ({
             pendingReplyBySession: omitPendingReplyKey(
               s.pendingReplyBySession,
+              closedKey,
+            ),
+            pendingOutgoingBySession: omitPendingOutgoingKey(
+              s.pendingOutgoingBySession,
               closedKey,
             ),
           }));
@@ -3015,6 +3594,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             [key]: { ...existing, turns: nextTurns },
           },
           pendingReplyBySession: nextPendingReplyBySession,
+          pendingOutgoingBySession: reconcilePendingOutgoingMap(
+            s.pendingOutgoingBySession,
+            key,
+            nextTurns,
+          ),
         };
       });
       return;

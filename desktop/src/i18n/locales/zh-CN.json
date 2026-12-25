@@ -228,6 +228,8 @@
   "stream.lightboxClose": "关闭 (Esc)",
   "stream.askImmediatelyPrompt": "针对引用「{quote}」，请进一步说明：",
   "stream.thinkingBubble": "正在思考...",
+  "stream.outgoingSending": "正在发送…",
+  "stream.outgoingQueued": "排队中，等待处理…",
   "stream.batchReviewFrom": "来自 {session}",
   "stream.batchReviewSummary": "补充说明",
   "stream.batchReviewExpandQuote": "展开引用",
