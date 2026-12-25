@@ -1714,6 +1714,12 @@ button {
 .chat-scroll-pane {
   --chat-user-bg: #132238;
   --chat-user-border: #264673;
+  --chat-user-pending-bg: rgba(148, 163, 184, 0.08);
+  --chat-user-pending-border: rgba(148, 163, 184, 0.36);
+  --chat-user-pending-text: rgba(230, 235, 245, 0.84);
+  --chat-user-pending-status: #9aa5ba;
+  --chat-user-pending-quote-bg: rgba(148, 163, 184, 0.08);
+  --chat-user-pending-quote-bar: rgba(148, 163, 184, 0.45);
   --chat-assistant-bg: #111f1a;
   --chat-assistant-border: #214033;
   --chat-tool-bg: #221c11;
@@ -1730,6 +1736,12 @@ button {
 [data-theme='light'] .chat-scroll-pane {
   --chat-user-bg: #ebf5ff;
   --chat-user-border: #bfd9fc;
+  --chat-user-pending-bg: #f1f4f8;
+  --chat-user-pending-border: #b8c2d1;
+  --chat-user-pending-text: #384355;
+  --chat-user-pending-status: #526075;
+  --chat-user-pending-quote-bg: rgba(100, 116, 139, 0.08);
+  --chat-user-pending-quote-bar: rgba(100, 116, 139, 0.45);
   --chat-assistant-bg: #f1fbf5;
   --chat-assistant-border: #c6e9d5;
   --chat-tool-bg: #fff8e7;
@@ -1890,6 +1902,79 @@ button {
   background: var(--chat-user-bg);
   border: 1px solid var(--chat-user-border);
   border-radius: 14px 14px 4px 14px;
+  transition: background-color 160ms ease, border-color 160ms ease, opacity 160ms ease;
+}
+
+@keyframes pending-outgoing-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes pending-outgoing-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.turn-row.user.turn-row-pending {
+  animation: pending-outgoing-enter 140ms ease-out;
+}
+
+.turn-card.user.turn-card-pending {
+  background: var(--chat-user-pending-bg);
+  border: 1.5px dashed var(--chat-user-pending-border);
+  color: var(--chat-user-pending-text);
+  filter: saturate(0.75);
+  box-shadow: none;
+}
+
+.turn-card.user.turn-card-pending .batch-review-quote,
+.turn-card.user.turn-card-pending .reply-quote-ref {
+  background: var(--chat-user-pending-quote-bg);
+  border-left-color: var(--chat-user-pending-quote-bar);
+}
+
+.turn-card.user.turn-card-pending .reply-quote-body,
+.turn-card.user.turn-card-pending .batch-review-comment,
+.turn-card.user.turn-card-pending .batch-review-summary-body {
+  color: var(--chat-user-pending-text);
+}
+
+.turn-card.user.turn-card-pending .batch-review-index,
+.turn-card.user.turn-card-pending .batch-review-source-file,
+.turn-card.user.turn-card-pending .batch-review-file-chip {
+  background: var(--chat-user-pending-quote-bg);
+  border-color: var(--chat-user-pending-border);
+}
+
+.pending-outgoing-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  margin-top: 6px;
+  font-size: 11px;
+  line-height: 1.25;
+  color: var(--chat-user-pending-status);
+  user-select: none;
+}
+
+.pending-outgoing-status-icon {
+  flex-shrink: 0;
+  opacity: 0.86;
+}
+
+.pending-outgoing-status-icon.is-spinning {
+  animation: pending-outgoing-spin 1.1s linear infinite;
 }
 
 .turn-card.assistant {
@@ -6094,6 +6179,14 @@ button {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .turn-row.user.turn-row-pending {
+    animation: none;
+  }
+
+  .pending-outgoing-status-icon.is-spinning {
+    animation: none;
+  }
+
   .thinking-bubble-row {
     animation: none;
   }

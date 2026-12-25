@@ -430,17 +430,25 @@ describe('Dynamic Thinking Chat Bubble', () => {
       expect(useWorkbenchStore.getState().pendingReplyBySession[key]).toBeDefined();
       expect(screen.getByTestId('thinking-bubble')).toBeInTheDocument();
 
-      // Real user turn flushes (replacing optimistic turn) while still waiting -> stays visible
-      const flushedTurns = afterSendTurns.map((t) =>
-        t.turn_id.startsWith(OPTIMISTIC_TURN_PREFIX)
-          ? { ...t, turn_id: 'srv-user-99' }
-          : t,
-      );
+      // Real user turn flushes (reconciling pending outgoing) while still waiting -> stays visible
+      const realUserTurn: Turn = {
+        turn_id: 'srv-user-99',
+        role: 'user',
+        timestamp: new Date().toISOString(),
+        blocks: [
+          {
+            block_index: 0,
+            type: 'markdown',
+            raw_markdown: '请帮我汇总今天的 PR 进展',
+          },
+        ],
+      };
+      const flushedTurns = [...afterSendTurns, realUserTurn];
       act(() => {
         useWorkbenchStore.getState().handleWsEvent(serverId, {
           type: 'turn.appended',
           session: 'secretary',
-          payload: { turn: flushedTurns[flushedTurns.length - 1] },
+          payload: { turn: realUserTurn },
         });
       });
       rerender(
@@ -683,10 +691,13 @@ describe('Dynamic Thinking Chat Bubble', () => {
       expect(useWorkbenchStore.getState().pendingReplyBySession[key]).toBeDefined();
       expect(getActivePendingReplyTimerCount()).toBe(1);
 
-      const turnsWithOpt = useWorkbenchStore.getState().turnsCache[key]?.turns ?? [];
+      const pendingOut = useWorkbenchStore.getState().pendingOutgoingBySession[key] ?? [];
       expect(
-        turnsWithOpt[turnsWithOpt.length - 1]?.turn_id.startsWith(OPTIMISTIC_TURN_PREFIX),
+        pendingOut.some(
+          (p) => p.text === '稍后会被 interrupt' && p.status === 'queued',
+        ),
       ).toBe(true);
+      const turnsWithOpt = useWorkbenchStore.getState().turnsCache[key]?.turns ?? [];
 
       const { rerender, unmount } = render(
         <StreamView serverId={serverId} sessionName="secretary" turns={turnsWithOpt} />,

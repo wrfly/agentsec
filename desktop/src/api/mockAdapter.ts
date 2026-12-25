@@ -1939,7 +1939,7 @@ export class MockServerAdapter implements DaemonClient {
 
   async submitReview(
     payload: ReviewSubmitPayload,
-  ): Promise<{ ok: boolean; routed_to?: string }> {
+  ): Promise<{ ok: boolean; routed_to?: string; review_id?: string }> {
     const routedTo =
       payload.route_mode === 'via_secretary' ? 'secretary' : payload.target_session;
     const target = this.data.turnsBySession[routedTo] ?? {
@@ -2045,9 +2045,9 @@ export class MockServerAdapter implements DaemonClient {
     this.emit({
       type: 'review.submitted',
       session: routedTo,
-      payload: { routed_to: routedTo, count: payload.items.length },
+      payload: { routed_to: routedTo, review_id: reviewId, count: payload.items.length },
     });
-    return { ok: true, routed_to: routedTo };
+    return { ok: true, routed_to: routedTo, review_id: reviewId };
   }
 
   async uploadAttachment(req: AttachmentUploadRequest): Promise<UploadedAttachment> {

@@ -1,4 +1,4 @@
-import type { Turn } from '../types/protocol';
+import type { ReviewDraft, Turn } from '../types/protocol';
 
 export type BatchReviewSourceType =
   | 'turn'
@@ -28,6 +28,7 @@ export interface ParsedBatchReviewMessage {
 }
 
 const HEADER_RE = /^\s*\[(?:BatchReview\s+[^\]]+|agentsec\s+划词批注[^\]]*)\](.*)$/i;
+const BATCH_REVIEW_ID_RE = /\[BatchReview\s+(rev-[^\s\]]+)\]/i;
 const BATCH_REVIEW_HEADING_RE =
   /^(?:批注\s*)?#\d+\s+(?:`?(?:turn|report_file|git_diff|tmux_capture_block)`?\b|·)/i;
 const ORIGIN_SESSION_RE = /^\s*-\s*原会话\s*[:：]\s*`?([^`\n]+?)`?\s*$/;
@@ -486,6 +487,110 @@ export function isBatchReviewTurn(turn: Turn): boolean {
     return HEADER_RE.test(raw);
   }
   return false;
+}
+
+/**
+ * Extract a server-assigned `rev-...` BatchReview ID from raw message text (if present).
+ */
+export function extractBatchReviewId(rawText: string): string | null {
+  const m = String(rawText || '').match(BATCH_REVIEW_ID_RE);
+  return m && m[1] ? m[1].trim() : null;
+}
+
+/**
+ * Format a local `ReviewDraft` into the exact `BatchReview` markdown shape understood by
+ * `parseBatchReviewText`, so optimistic outgoing review bubbles reuse the exact same
+ * structured quote + annotation + attachment card rendering as confirmed turns.
+ */
+export function buildOptimisticBatchReviewMarkdown(
+  draft: ReviewDraft,
+  originSession?: string,
+  reviewId?: string,
+): string {
+  const idToken = reviewId?.trim() || 'pending';
+  const items = draft.items ?? [];
+  const origin = originSession || draft.origin_session || draft.target_session;
+  const lines: string[] = [];
+
+  if (draft.route_mode === 'via_secretary') {
+    lines.push(`[BatchReview ${idToken}] 用户批注转交秘书统筹（共 ${items.length} 条）`);
+    lines.push(`- 原会话：\`${origin}\``);
+  } else {
+    lines.push(
+      `[BatchReview ${idToken}] 划词批注反馈（目标：\`${draft.target_session}\`，共 ${items.length} 条）`,
+    );
+  }
+
+  items.forEach((item, idx) => {
+    const parts: string[] = [`\`${item.anchor.source_type}\``];
+    if (item.anchor.file_path) {
+      let loc = `\`${item.anchor.file_path}\``;
+      if (item.anchor.line_start !== undefined) {
+        loc +=
+          item.anchor.line_end && item.anchor.line_end !== item.anchor.line_start
+            ? ` L${item.anchor.line_start}-L${item.anchor.line_end}`
+            : ` L${item.anchor.line_start}`;
+      }
+      parts.push(loc);
+    } else if (item.anchor.turn_id) {
+      let loc = `turn \`${item.anchor.turn_id}\``;
+      if (item.anchor.block_index !== undefined) {
+        loc += ` block #${item.anchor.block_index}`;
+      }
+      parts.push(loc);
+    }
+    if (item.anchor.section_heading) {
+      parts.push(`节「${item.anchor.section_heading}」`);
+    }
+
+    const exact = String(item.anchor.quote?.exact || '').trim();
+    const comment = String(item.comment || '').trim();
+    const attPaths: string[] = [];
+    if (Array.isArray(item.attachments) && item.attachments.length > 0) {
+      for (const att of item.attachments) {
+        const ref = att.remote_path || att.path || att.preview_data_url || att.filename || att.id;
+        if (ref) attPaths.push(ref);
+      }
+    } else if (Array.isArray(item.attachment_ids) && item.attachment_ids.length > 0) {
+      for (const aid of item.attachment_ids) {
+        if (aid) attPaths.push(aid);
+      }
+    }
+
+    lines.push('');
+    lines.push(`### #${idx + 1} ${parts.join(' · ')}`);
+    if (exact) {
+      lines.push(
+        exact
+          .split('\n')
+          .map((l) => (l ? `> ${l}` : '>'))
+          .join('\n'),
+      );
+      if (comment || attPaths.length > 0) {
+        lines.push('');
+      }
+    }
+    if (comment) {
+      lines.push(`**批注/指令**：${comment}`);
+    }
+    if (attPaths.length > 0) {
+      if (comment) {
+        lines.push('');
+      }
+      lines.push('**附图/附件**：');
+      for (const p of attPaths) {
+        lines.push(`- \`${p}\``);
+      }
+    }
+  });
+
+  if (draft.summary_note?.trim()) {
+    lines.push('');
+    lines.push('### 总体补充');
+    lines.push(draft.summary_note.trim());
+  }
+
+  return lines.join('\n');
 }
 
 /**

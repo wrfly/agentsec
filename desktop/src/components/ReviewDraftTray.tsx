@@ -29,7 +29,7 @@ export const ReviewDraftTray: React.FC<ReviewDraftTrayProps> = ({
   onSubmitted,
 }) => {
   const { t } = useI18n();
-  const { setViewTab, selectReport } = useWorkbenchStore();
+  const { setViewTab, selectReport, submitReview, showToast } = useWorkbenchStore();
   const key = makeDraftKey(serverId, sessionName);
   const draft = useReviewStore((s) => s.drafts[key]);
   const focusedItemId = useReviewStore((s) => s.focusedItemId);
@@ -40,7 +40,6 @@ export const ReviewDraftTray: React.FC<ReviewDraftTrayProps> = ({
   const setRouteMode = useReviewStore((s) => s.setRouteMode);
   const clearDraft = useReviewStore((s) => s.clearDraft);
   const setFocusedItemId = useReviewStore((s) => s.setFocusedItemId);
-  const submitDraft = useReviewStore((s) => s.submitDraft);
 
   const [collapsed, setCollapsed] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -55,9 +54,18 @@ export const ReviewDraftTray: React.FC<ReviewDraftTrayProps> = ({
 
   const handleSubmit = async () => {
     if (!client || isSubmitting) return;
-    const res = await submitDraft(client, serverId, sessionName);
-    if (res.ok) {
-      onSubmitted?.(res.routed_to || sessionName);
+    try {
+      const res = await submitReview(serverId, sessionName);
+      if (res.ok) {
+        onSubmitted?.(res.routed_to || sessionName);
+      }
+    } catch (err) {
+      showToast(
+        t('composer.sendFailed', {
+          error: err instanceof Error ? err.message : String(err),
+        }),
+        'error',
+      );
     }
   };
 

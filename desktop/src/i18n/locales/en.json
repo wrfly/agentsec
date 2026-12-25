@@ -238,6 +238,8 @@
   "stream.lightboxClose": "Close (Esc)",
   "stream.askImmediatelyPrompt": "Regarding \"{quote}\", please elaborate:",
   "stream.thinkingBubble": "Thinking...",
+  "stream.outgoingSending": "Sending…",
+  "stream.outgoingQueued": "Queued, waiting for agent…",
   "stream.batchReviewFrom": "From {session}",
   "stream.batchReviewSummary": "Summary",
   "stream.batchReviewExpandQuote": "Show full quote",
