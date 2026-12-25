@@ -30,7 +30,9 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import threading
+import time
 from typing import Any, Mapping, Optional, Sequence
 from urllib.parse import quote as url_quote
 
@@ -115,6 +117,11 @@ _MODEL_CONTEXT_WINDOWS: list[tuple[str, int]] = [
 _CLAUDE_ALIASES = frozenset({"opus", "sonnet", "haiku", "fable", "mythos"})
 _UNSAFE_SID_CHARS = frozenset("/\\*?[]#%\x00\n\r")
 _BLOCKED_SECRET_DIR_NAMES = frozenset({".ssh", ".aws", ".gnupg", ".kube", ".docker"})
+_HIST_MONTH_DIR_RE = re.compile(r"^(\d{4})-(\d{2})$")
+_HIST_DAY_DIR_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+_HIST_FILE_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?:[^0-9]|$)")
+DEFAULT_TODAY_SUMMARY_TTL_SEC = 30.0
+DEFAULT_HISTORY_CACHE_MAX = 256
 
 
 def safe_int(val: Any, default: int = 0) -> int:
@@ -502,9 +509,17 @@ def _claude_response_parts(usage: Mapping[str, Any]) -> list[int]:
 class UsageMetricsCollector:
     """Thread-safe incremental usage & context collector for `agy`, `claude`, and `codex`."""
 
-    def __init__(self, *, max_cache_entries: int = 2048):
+    def __init__(
+        self,
+        *,
+        max_cache_entries: int = 512,
+        max_history_cache_entries: int = DEFAULT_HISTORY_CACHE_MAX,
+        today_summary_ttl_sec: float = DEFAULT_TODAY_SUMMARY_TTL_SEC,
+    ):
         self._lock = threading.RLock()
         self._max_cache = max(32, int(max_cache_entries))
+        self._max_history_cache = max(32, int(max_history_cache_entries))
+        self._today_summary_ttl = max(0.0, float(today_summary_ttl_sec))
         self._agy_db_cache: dict[str, dict[str, Any]] = {}
         self._agy_jsonl_cache: dict[str, dict[str, Any]] = {}
         self._claude_jsonl_cache: dict[str, dict[str, Any]] = {}
@@ -512,22 +527,88 @@ class UsageMetricsCollector:
         self._history_cache: dict[str, tuple[tuple[int, int, int], Optional[tuple[str, str]]]] = {}
         self._claude_proj_dir_cache: dict[str, tuple[int, dict[str, Path]]] = {}
         self._claude_dir_map_cache: dict[str, tuple[tuple[tuple[str, int], ...], dict[str, Path]]] = {}
+        self._claude_subagents_cache: dict[str, tuple[int, list[Path]]] = {}
         self._codex_index_cache: dict[str, tuple[tuple[tuple[str, int], ...], list[tuple[str, Path]]]] = {}
+        self._safe_path_cache: dict[tuple[str, tuple[str, ...]], tuple[Path, int]] = {}
+        self._today_summary_cache: dict[Any, tuple[float, dict[str, Any]]] = {}
 
-    def _trim_cache(self, cache: dict[str, Any]) -> None:
-        if len(cache) > self._max_cache:
+    def clear_today_summary_cache(self) -> None:
+        """Invalidate the cached `collect_today_summary()` results."""
+        with self._lock:
+            self._today_summary_cache.clear()
+
+    def clear_caches(self) -> None:
+        """Reset all internal caches (useful for unit tests and manual refresh)."""
+        with self._lock:
+            self._agy_db_cache.clear()
+            self._agy_jsonl_cache.clear()
+            self._claude_jsonl_cache.clear()
+            self._codex_jsonl_cache.clear()
+            self._history_cache.clear()
+            self._claude_proj_dir_cache.clear()
+            self._claude_dir_map_cache.clear()
+            self._claude_subagents_cache.clear()
+            self._codex_index_cache.clear()
+            self._safe_path_cache.clear()
+            self._today_summary_cache.clear()
+
+    def _trim_cache(self, cache: dict[Any, Any], max_entries: Optional[int] = None) -> None:
+        limit = self._max_cache if max_entries is None else max(1, int(max_entries))
+        if len(cache) > limit:
             # Drop oldest inserted keys
-            excess = len(cache) - self._max_cache
+            excess = len(cache) - limit
             for k in list(cache.keys())[:excess]:
                 cache.pop(k, None)
 
+    def _resolve_safe_file_cached(
+        self,
+        path: Optional[Path],
+        allowed_roots: Sequence[Path],
+    ) -> tuple[Optional[Path], Optional[os.stat_result]]:
+        """Symlink-safe file check that avoids redundant `realpath` calls for already-validated
+        non-symlink regular files whose inode has not changed."""
+        if path is None:
+            return None, None
+        raw = str(path)
+        if not raw or "\x00" in raw:
+            return None, None
+        roots_key = tuple(str(r) for r in allowed_roots if r is not None)
+        cache_key = (raw, roots_key)
+        with self._lock:
+            cached = self._safe_path_cache.get(cache_key)
+        if cached is not None:
+            cached_real, cached_ino = cached
+            try:
+                lst = os.lstat(os.path.expanduser(raw))
+                if stat.S_ISREG(lst.st_mode) and lst.st_ino == cached_ino:
+                    return cached_real, lst
+            except OSError:
+                pass
+            with self._lock:
+                self._safe_path_cache.pop(cache_key, None)
+
+        safe_p = _safe_file_in_roots(path, allowed_roots)
+        if safe_p is None:
+            return None, None
+        try:
+            lst = os.lstat(os.path.expanduser(raw))
+            if stat.S_ISREG(lst.st_mode):
+                with self._lock:
+                    self._safe_path_cache[cache_key] = (safe_p, lst.st_ino)
+                    self._trim_cache(self._safe_path_cache, self._max_cache * 2)
+                return safe_p, lst
+            return safe_p, safe_p.stat()
+        except OSError:
+            return None, None
+
     # ----- Low-level cached readers -----
 
-    def _read_agy_db(self, db_path: Path) -> Optional[dict[str, Any]]:
-        if not db_path.is_file():
-            return None
+    def _read_agy_db(self, db_path: Path, *, st: Optional[os.stat_result] = None) -> Optional[dict[str, Any]]:
         try:
-            st = db_path.stat()
+            if st is None:
+                st = db_path.stat()
+            if not stat.S_ISREG(st.st_mode):
+                return None
             wal = db_path.with_name(db_path.name + "-wal")
             try:
                 wst = wal.stat()
@@ -627,11 +708,12 @@ class UsageMetricsCollector:
             self._trim_cache(self._agy_db_cache)
         return rec
 
-    def _read_agy_jsonl(self, path: Path) -> Optional[dict[str, Any]]:
-        if not path.is_file():
-            return None
+    def _read_agy_jsonl(self, path: Path, *, st: Optional[os.stat_result] = None) -> Optional[dict[str, Any]]:
         try:
-            st = path.stat()
+            if st is None:
+                st = path.stat()
+            if not stat.S_ISREG(st.st_mode):
+                return None
         except OSError:
             return None
 
@@ -722,11 +804,12 @@ class UsageMetricsCollector:
             self._trim_cache(self._agy_jsonl_cache)
         return rec
 
-    def _read_claude_jsonl(self, path: Path) -> Optional[dict[str, Any]]:
-        if not path.is_file():
-            return None
+    def _read_claude_jsonl(self, path: Path, *, st: Optional[os.stat_result] = None) -> Optional[dict[str, Any]]:
         try:
-            st = path.stat()
+            if st is None:
+                st = path.stat()
+            if not stat.S_ISREG(st.st_mode):
+                return None
         except OSError:
             return None
 
@@ -827,11 +910,12 @@ class UsageMetricsCollector:
             self._trim_cache(self._claude_jsonl_cache)
         return rec
 
-    def _read_codex_jsonl(self, path: Path) -> Optional[dict[str, Any]]:
-        if not path.is_file():
-            return None
+    def _read_codex_jsonl(self, path: Path, *, st: Optional[os.stat_result] = None) -> Optional[dict[str, Any]]:
         try:
-            st = path.stat()
+            if st is None:
+                st = path.stat()
+            if not stat.S_ISREG(st.st_mode):
+                return None
         except OSError:
             return None
 
@@ -1027,7 +1111,7 @@ class UsageMetricsCollector:
             return None
         for cdir in claude_dirs:
             hit = self._claude_dir_map(cdir).get(session_id)
-            if hit is not None and hit.is_file():
+            if hit is not None:
                 return hit
         return None
 
@@ -1087,12 +1171,36 @@ class UsageMetricsCollector:
         for cdir in codex_dirs:
             entries = self._codex_dir_index(cdir)
             for fname, fpath in reversed(entries):
-                if fname.startswith("rollout-") and fname.endswith(suffix) and fpath.is_file():
+                if fname.startswith("rollout-") and fname.endswith(suffix):
                     return fpath
             for fname, fpath in reversed(entries):
-                if session_id in fname and fpath.is_file():
+                if session_id in fname:
                     return fpath
         return None
+
+    def _list_claude_subagents(self, sub_dir: Path, sub_roots: Sequence[Path]) -> list[Path]:
+        try:
+            sub_st = sub_dir.stat()
+            if not stat.S_ISDIR(sub_st.st_mode):
+                return []
+        except OSError:
+            return []
+        skey = str(sub_dir)
+        mtime_ns = sub_st.st_mtime_ns
+        with self._lock:
+            cached = self._claude_subagents_cache.get(skey)
+        if cached and cached[0] == mtime_ns:
+            return cached[1]
+        found: list[Path] = []
+        with contextlib.suppress(OSError):
+            for sf in sorted(sub_dir.glob("*.jsonl")):
+                safe_sf = _safe_file_in_roots(sf, sub_roots)
+                if safe_sf is not None:
+                    found.append(safe_sf)
+        with self._lock:
+            self._claude_subagents_cache[skey] = (mtime_ns, found)
+            self._trim_cache(self._claude_subagents_cache)
+        return found
 
     # ----- Session-level collection -----
 
@@ -1114,9 +1222,12 @@ class UsageMetricsCollector:
         if eng == "agy":
             db_rec = None
             if _is_safe_session_id(sid):
-                db_cand = _safe_file_in_roots(agy_dir / "conversations" / f"{sid}.db", [agy_dir])
+                db_cand, db_st = self._resolve_safe_file_cached(
+                    agy_dir / "conversations" / f"{sid}.db",
+                    [agy_dir],
+                )
                 if db_cand is not None:
-                    db_rec = self._read_agy_db(db_cand)
+                    db_rec = self._read_agy_db(db_cand, st=db_st)
             if db_rec and db_rec.get("has_usage"):
                 return {
                     "buckets": db_rec["buckets"],
@@ -1125,14 +1236,18 @@ class UsageMetricsCollector:
                     "latest_model": db_rec["latest_model"],
                     "reported_window": None,
                 }
-            tpath = _safe_file_in_roots(transcript_path, [agy_dir, *extra_roots]) if transcript_path else None
+            tpath, tp_st = (
+                self._resolve_safe_file_cached(transcript_path, [agy_dir, *extra_roots])
+                if transcript_path
+                else (None, None)
+            )
             if tpath is None and _is_safe_session_id(sid):
-                tpath = _safe_file_in_roots(
+                tpath, tp_st = self._resolve_safe_file_cached(
                     agy_dir / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl",
                     [agy_dir],
                 )
             if tpath is not None:
-                jrec = self._read_agy_jsonl(tpath)
+                jrec = self._read_agy_jsonl(tpath, st=tp_st)
                 if jrec and jrec.get("has_usage"):
                     return {
                         "buckets": jrec["buckets"],
@@ -1146,16 +1261,17 @@ class UsageMetricsCollector:
         # 2. claude / ttadk
         if eng in ("claude", "ttadk"):
             allowed_claude = [*claude_dirs, *extra_roots]
-            main = (
-                _safe_file_in_roots(transcript_path, allowed_claude)
+            main, main_st = (
+                self._resolve_safe_file_cached(transcript_path, allowed_claude)
                 if transcript_path is not None
-                else None
+                else (None, None)
             )
             if main is None:
                 main = self._find_claude_main(sid, claude_dirs)
+                main_st = None
             if main is None:
                 return None
-            main_rec = self._read_claude_jsonl(main)
+            main_rec = self._read_claude_jsonl(main, st=main_st)
             if not main_rec:
                 return None
             merged_buckets = {k: list(v) for k, v in main_rec["buckets"].items()}
@@ -1163,18 +1279,14 @@ class UsageMetricsCollector:
             eff_sid = sid if _is_safe_session_id(sid) else (main.stem if _is_safe_session_id(main.stem) else "")
             if eff_sid:
                 sub_dir = main.parent / eff_sid / "subagents"
-                if sub_dir.is_dir():
-                    sub_roots = [main.parent, *allowed_claude]
-                    for sf in sorted(sub_dir.glob("*.jsonl")):
-                        safe_sf = _safe_file_in_roots(sf, sub_roots)
-                        if safe_sf is None:
-                            continue
-                        srec = self._read_claude_jsonl(safe_sf)
-                        if not srec:
-                            continue
-                        for k, v in srec["buckets"].items():
-                            merged_buckets[k] = [t + u for t, u in zip(merged_buckets.get(k, [0] * USAGE_PARTS), v)]
-                        totals = [t + u for t, u in zip(totals, srec["totals"])]
+                sub_files = self._list_claude_subagents(sub_dir, [main.parent, *allowed_claude])
+                for safe_sf in sub_files:
+                    srec = self._read_claude_jsonl(safe_sf)
+                    if not srec:
+                        continue
+                    for k, v in srec["buckets"].items():
+                        merged_buckets[k] = [t + u for t, u in zip(merged_buckets.get(k, [0] * USAGE_PARTS), v)]
+                    totals = [t + u for t, u in zip(totals, srec["totals"])]
             if not any(totals) and not main_rec["latest_ctx"]:
                 return None
             return {
@@ -1188,16 +1300,17 @@ class UsageMetricsCollector:
         # 3. codex
         if eng == "codex":
             allowed_codex = [*codex_dirs, *extra_roots]
-            rpath = (
-                _safe_file_in_roots(transcript_path, allowed_codex)
+            rpath, r_st = (
+                self._resolve_safe_file_cached(transcript_path, allowed_codex)
                 if transcript_path is not None
-                else None
+                else (None, None)
             )
             if rpath is None:
                 rpath = self._find_codex_rollout(sid, codex_dirs)
+                r_st = None
             if rpath is None:
                 return None
-            crec = self._read_codex_jsonl(rpath)
+            crec = self._read_codex_jsonl(rpath, st=r_st)
             if not crec or not crec.get("has_usage"):
                 return None
             return {
@@ -1285,8 +1398,45 @@ class UsageMetricsCollector:
 
     # ----- Global today summary collection -----
 
-    def _archived_history_sessions(self, home: Path) -> list[tuple[str, str]]:
-        """Return list of `(session_id, engine_hint)` from `<home>/history/*/*.md` frontmatter."""
+    @staticmethod
+    def _history_dir_before_cutoff(dir_name: str, cutoff: dt.date) -> bool:
+        m_mon = _HIST_MONTH_DIR_RE.match(dir_name)
+        if m_mon:
+            y, m = int(m_mon.group(1)), int(m_mon.group(2))
+            if 1 <= m <= 12:
+                return (y, m) < (cutoff.year, cutoff.month)
+            return False
+        m_day = _HIST_DAY_DIR_RE.match(dir_name)
+        if m_day:
+            try:
+                d = dt.date(int(m_day.group(1)), int(m_day.group(2)), int(m_day.group(3)))
+                return d < cutoff
+            except ValueError:
+                return False
+        return False
+
+    @staticmethod
+    def _history_file_before_cutoff(file_name: str, cutoff: dt.date) -> bool:
+        m_file = _HIST_FILE_DATE_RE.match(file_name)
+        if not m_file:
+            return False
+        try:
+            d = dt.date(int(m_file.group(1)), int(m_file.group(2)), int(m_file.group(3)))
+            return d < cutoff
+        except ValueError:
+            return False
+
+    def _archived_history_sessions(
+        self,
+        home: Path,
+        *,
+        since_date: Optional[dt.date] = None,
+    ) -> list[tuple[str, str]]:
+        """Return list of `(session_id, engine_hint)` from `<home>/history/*/*.md` frontmatter.
+
+        Prunes `YYYY-MM` / `YYYY-MM-DD` directories and `YYYY-MM-DD-*` files strictly older than
+        `since_date` (defaults to `today - 1 day` for midnight-boundary safety).
+        """
         hist_root = home / "history"
         if not hist_root.is_dir():
             return []
@@ -1294,26 +1444,47 @@ class UsageMetricsCollector:
             real_hist = Path(os.path.realpath(str(hist_root)))
         except OSError:
             return []
+        cutoff = since_date if since_date is not None else (dt.datetime.now().astimezone().date() - dt.timedelta(days=1))
         found: list[tuple[str, str]] = []
+        active_keys: set[str] = set()
+        hist_prefix = str(real_hist) + os.sep
         with contextlib.suppress(OSError):
-            with os.scandir(hist_root) as day_it:
+            with os.scandir(real_hist) as day_it:
                 for day_entry in day_it:
                     if not day_entry.is_dir(follow_symlinks=False):
+                        continue
+                    if day_entry.name.lower() in _BLOCKED_SECRET_DIR_NAMES:
+                        continue
+                    if self._history_dir_before_cutoff(day_entry.name, cutoff):
                         continue
                     with contextlib.suppress(OSError):
                         with os.scandir(day_entry.path) as file_it:
                             for f in file_it:
                                 if not f.name.endswith(".md") or f.name == "INDEX.md":
                                     continue
-                                safe_f = _safe_file_in_roots(Path(f.path), [real_hist])
-                                if safe_f is None:
+                                if self._history_file_before_cutoff(f.name, cutoff):
                                     continue
-                                try:
-                                    st = safe_f.stat()
-                                    sig = (st.st_ino, st.st_mtime_ns, st.st_size)
-                                except OSError:
+                                if f.name.lower() in _BLOCKED_SECRET_DIR_NAMES:
                                     continue
+                                if f.is_symlink():
+                                    safe_f = _safe_file_in_roots(Path(f.path), [real_hist])
+                                    if safe_f is None:
+                                        continue
+                                    try:
+                                        st = safe_f.stat()
+                                    except OSError:
+                                        continue
+                                else:
+                                    try:
+                                        st = f.stat(follow_symlinks=False)
+                                        if not stat.S_ISREG(st.st_mode):
+                                            continue
+                                    except OSError:
+                                        continue
+                                    safe_f = real_hist / day_entry.name / f.name
+                                sig = (st.st_ino, st.st_mtime_ns, st.st_size)
                                 fkey = str(safe_f)
+                                active_keys.add(fkey)
                                 with self._lock:
                                     cached = self._history_cache.get(fkey)
                                 if cached and cached[0] == sig:
@@ -1335,10 +1506,24 @@ class UsageMetricsCollector:
                                                 pair = (sid, eng)
                                     with self._lock:
                                         self._history_cache[fkey] = (sig, pair)
-                                        self._trim_cache(self._history_cache)
+                                        self._trim_cache(self._history_cache, self._max_history_cache)
                                 if pair:
                                     found.append(pair)
+        # Drop out-of-window entries for this history root so RSS stays bounded across day rollovers
+        with self._lock:
+            for k in [k for k in self._history_cache if k.startswith(hist_prefix) and k not in active_keys]:
+                self._history_cache.pop(k, None)
         return found
+
+    @staticmethod
+    def _clone_today_summary(summary: Mapping[str, Any]) -> dict[str, Any]:
+        bd = summary.get("token_breakdown_today")
+        return {
+            "computed_usd": summary.get("computed_usd"),
+            "tokens_today": summary.get("tokens_today"),
+            "cache_hit_rate": summary.get("cache_hit_rate"),
+            "token_breakdown_today": dict(bd) if isinstance(bd, Mapping) else None,
+        }
 
     def collect_today_summary(
         self,
@@ -1350,28 +1535,35 @@ class UsageMetricsCollector:
         codex_dirs: Sequence[Path],
         custom_prices: Optional[Mapping[str, Sequence[float]]] = None,
         now_dt: Optional[dt.datetime] = None,
+        force_refresh: bool = False,
+        ttl_sec: Optional[float] = None,
     ) -> dict[str, Any]:
         """Compute today's global token total, cache hit rate, breakdown, and USD spend.
 
         Matches `bin/agentsec` `spend_today_line()` / `usage_by_owner(since=today)`.
+        Results are cached in memory for `today_summary_ttl_sec` (default 30s); pass
+        `force_refresh=True` or `ttl_sec=0` (or call `clear_today_summary_cache()`) to bypass.
         """
         now_local = now_dt.astimezone() if now_dt is not None else dt.datetime.now().astimezone()
         today = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+        cutoff_date = (today - dt.timedelta(days=1)).date()
         prices = {**PRICES, **(custom_prices or {})}
 
         # Deduplicate sessions by canonical key so active + archived never double-count
         seen_ids: set[str] = set()
         seen_paths: set[str] = set()
         candidates: list[tuple[str, str, Optional[Path], Sequence[Path]]] = []
+        source_key_parts: list[tuple[str, str, str, str]] = []
 
         for item in session_sources:
             eng = str(item.get("engine") or "").strip().lower()
             sid = str(item.get("session_id") or "").strip()
             raw_tp = item.get("transcript_path")
             tp = Path(str(raw_tp)) if raw_tp else None
+            raw_cdir = str(item.get("codex_dir") or "").strip()
             extra_codex = list(codex_dirs)
-            if item.get("codex_dir"):
-                extra_codex.insert(0, Path(str(item["codex_dir"])))
+            if raw_cdir:
+                extra_codex.insert(0, Path(raw_cdir))
             if sid:
                 if sid in seen_ids:
                     continue
@@ -1384,8 +1576,27 @@ class UsageMetricsCollector:
             else:
                 continue
             candidates.append((eng, sid, tp, extra_codex))
+            source_key_parts.append((eng, sid, str(tp) if tp is not None else "", raw_cdir))
 
-        for sid, eng_hint in self._archived_history_sessions(home):
+        eff_ttl = self._today_summary_ttl if ttl_sec is None else max(0.0, float(ttl_sec))
+        prices_key = tuple(sorted((str(k), tuple(float(x) for x in v)) for k, v in (custom_prices or {}).items()))
+        cache_key = (
+            str(home),
+            today.strftime("%Y-%m-%d"),
+            str(agy_dir),
+            tuple(str(d) for d in claude_dirs),
+            tuple(str(d) for d in codex_dirs),
+            prices_key,
+            tuple(sorted(source_key_parts)),
+        )
+        now_mono = time.monotonic()
+        if not force_refresh and eff_ttl > 0.0:
+            with self._lock:
+                cached_entry = self._today_summary_cache.get(cache_key)
+            if cached_entry is not None and (now_mono - cached_entry[0]) < eff_ttl:
+                return self._clone_today_summary(cached_entry[1])
+
+        for sid, eng_hint in self._archived_history_sessions(home, since_date=cutoff_date):
             if sid in seen_ids:
                 continue
             seen_ids.add(sid)
@@ -1444,7 +1655,7 @@ class UsageMetricsCollector:
         tokens_today = tot_prompt + tot_out
         hit_rate = calc_cache_hit_pct(tot_inp, tot_write, tot_read)
 
-        return {
+        result = {
             "computed_usd": round(total_usd, 4) if has_usd else None,
             "tokens_today": tokens_today if tokens_today > 0 else None,
             "cache_hit_rate": hit_rate,
@@ -1459,3 +1670,7 @@ class UsageMetricsCollector:
                 else None
             ),
         }
+        with self._lock:
+            self._today_summary_cache[cache_key] = (time.monotonic(), result)
+            self._trim_cache(self._today_summary_cache, 64)
+        return self._clone_today_summary(result)

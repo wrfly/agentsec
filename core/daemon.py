@@ -961,6 +961,85 @@ def _normalize_tui_state(raw: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
+STATE_QUEUE_DONE_LIMIT = 20
+STATE_NOTICES_DONE_LIMIT = 20
+STATE_RECENT_EVENTS_LIMIT = 10
+STATE_EVENT_TEXT_MAX_CHARS = 500
+DEFAULT_STATE_BROADCAST_THROTTLE_SEC = 2.0
+
+_SPINNER_BRAILLE_RE = re.compile(r"[\u2800-\u28ff]+")
+_SPINNER_LEAD_GLYPH_RE = re.compile(r"^[\s·✢✳✶✻✽∗✦✧✺✹✸✷*◐◑◒◓•●⏺]+")
+_SPINNER_ELAPSED_RE = re.compile(
+    r"(?:\b\d+\s*h\s*\d+\s*m(?:\s*\d+\s*s)?\b"
+    r"|\b\d+\s*m\s*\d+\s*s\b"
+    r"|\b\d+(?:\.\d+)?\s*(?:secs?|seconds?|s)\b"
+    r"|\b\d{1,2}:\d{2}(?::\d{2})?\b)",
+    re.I,
+)
+
+
+def _normalize_spinner_text_for_diff(text: str) -> str:
+    """Normalize pure visual-frame jitter (braille spinner glyphs & incrementing elapsed timers)
+    so `_poll_once` only broadcasts `tui.state` on genuine semantic changes."""
+    s = str(text or "")
+    if not s:
+        return ""
+    s = _SPINNER_BRAILLE_RE.sub("", s)
+    s = _SPINNER_LEAD_GLYPH_RE.sub("", s)
+    s = _SPINNER_ELAPSED_RE.sub("<T>", s)
+    return " ".join(s.split())
+
+
+def _tui_state_semantic_key(tui: Optional[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
+    """Build the semantic comparison key for `tui_state` deduplication in `_poll_once`."""
+    if tui is None:
+        return None
+    return {
+        "status": tui.get("status"),
+        "raw_status": tui.get("raw_status"),
+        "spinner_text": _normalize_spinner_text_for_diff(str(tui.get("spinner_text") or "")),
+        "active_tool": str(tui.get("active_tool") or ""),
+        "has_user_draft": bool(tui.get("has_user_draft")),
+        "user_draft_text": str(tui.get("user_draft_text") or ""),
+        "prompt_dialog": tui.get("prompt_dialog"),
+    }
+
+
+def _slim_queue_payload(queue_data: Mapping[str, Any], *, full: bool = False) -> dict[str, Any]:
+    """Return a slimmed queue dict with recent `done` items capped and `done_total` attached."""
+    done_all = list(queue_data.get("done") or [])
+    done_out = done_all if full else done_all[:STATE_QUEUE_DONE_LIMIT]
+    return {
+        **queue_data,
+        "done": done_out,
+        "done_total": len(done_all),
+    }
+
+
+def _slim_notices_payload(notices_data: Mapping[str, Any], *, full: bool = False) -> dict[str, Any]:
+    """Return a slimmed notices dict with recent `done` items capped and `done_total` attached."""
+    done_all = list(notices_data.get("done") or [])
+    done_out = done_all if full else done_all[:STATE_NOTICES_DONE_LIMIT]
+    return {
+        **notices_data,
+        "done": done_out,
+        "done_total": len(done_all),
+    }
+
+
+def _slim_recent_event(ev: Mapping[str, Any], *, full: bool = False) -> dict[str, Any]:
+    """Cap oversized `text` payloads in slim `state_snapshot().recent_events`."""
+    out = dict(ev)
+    if full:
+        return out
+    txt = str(out.get("text") or "")
+    if len(txt) > STATE_EVENT_TEXT_MAX_CHARS:
+        out["text"] = txt[:STATE_EVENT_TEXT_MAX_CHARS] + "…"
+        out["text_truncated"] = True
+        out["text_length"] = len(txt)
+    return out
+
+
 def _normalize_turn(turn: Mapping[str, Any]) -> dict[str, Any]:
     """Normalize a `TranscriptStreamer` TurnCard to align 100% with Desktop `Turn` schema."""
     norm_blocks: list[dict[str, Any]] = []
@@ -1320,15 +1399,26 @@ def _locked_registry(state_dir: Path, *, write: bool = True):
                     fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 
-def _extract_subline_details(path: Path) -> dict[int, tuple[list[str], list[dict[str, Any]]]]:
-    """Extract optional indented detail/option lines under `#<num>` items in `queue.md`."""
-    if not path.is_file():
-        return {}
+def _extract_subline_details(
+    path: Path,
+    *,
+    raw_text: Optional[str] = None,
+) -> dict[int, tuple[list[str], list[dict[str, Any]]]]:
+    """Extract optional indented detail/option lines under open `#<num>` items in `queue.md`."""
+    if raw_text is None:
+        if not path.is_file():
+            return {}
+        raw_text = path.read_text(encoding="utf-8", errors="replace")
     out: dict[int, tuple[list[str], list[dict[str, Any]]]] = {}
     cur_num: Optional[int] = None
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    in_closed = False
+    for line in raw_text.splitlines():
         if line.startswith("## "):
             cur_num = None
+            sec_low = line[3:].strip().lower()
+            in_closed = ("done" in sec_low) or ("已处理" in line) or ("已决定" in line)
+            continue
+        if in_closed:
             continue
         m = re.match(r"^\s*[-*]\s+(?:\[[ xX]\]\s+)?#(\d+)(?:@\S+)?\s+", line)
         if m:
@@ -1356,12 +1446,21 @@ def _extract_subline_details(path: Path) -> dict[int, tuple[list[str], list[dict
     return out
 
 
-def _parse_legacy_checkbox_queue_md(home: Path) -> list[dict[str, Any]]:
+def _parse_legacy_checkbox_queue_md(
+    home: Path,
+    *,
+    raw_text: Optional[str] = None,
+) -> list[dict[str, Any]]:
     """Fallback reader for legacy Phase-1 `## 待决定` `- [ ] #num` checkbox sections."""
-    path = home / "queue.md"
-    if not path.is_file():
+    if raw_text is None:
+        path = home / "queue.md"
+        if not path.is_file():
+            return []
+        text = path.read_text(encoding="utf-8", errors="replace")
+    else:
+        text = raw_text
+    if "- [ ]" not in text:
         return []
-    text = path.read_text(encoding="utf-8", errors="replace")
     items: list[dict[str, Any]] = []
     section = ""
     current: Optional[dict[str, Any]] = None
@@ -1414,11 +1513,24 @@ def _parse_legacy_checkbox_queue_md(home: Path) -> list[dict[str, Any]]:
     return items
 
 
-def _parse_queue_md(home: Path, store: Optional[QueueStore] = None) -> list[dict[str, Any]]:
+def _parse_queue_md(
+    home: Path,
+    store: Optional[QueueStore] = None,
+    *,
+    queue_data: Optional[Mapping[str, Any]] = None,
+) -> list[dict[str, Any]]:
     """Parse open decision items from `<home>/queue.md` via `QueueStore` (+ legacy compat)."""
-    qs = store or QueueStore(home)
-    loaded = qs.load_queue()
-    sublines = _extract_subline_details(home / "queue.md")
+    if queue_data is not None:
+        loaded = queue_data
+    else:
+        qs = store or QueueStore(home)
+        loaded = qs.load_queue()
+    qpath = home / "queue.md"
+    raw_text: Optional[str] = None
+    if qpath.is_file():
+        raw_text = qpath.read_text(encoding="utf-8", errors="replace")
+    has_open = bool(loaded.get("doing") or loaded.get("todo"))
+    sublines = _extract_subline_details(qpath, raw_text=raw_text) if (has_open and raw_text is not None) else {}
 
     section_labels = {
         "doing": "待答",
@@ -1457,11 +1569,12 @@ def _parse_queue_md(home: Path, store: Optional[QueueStore] = None) -> list[dict
             })
 
     # Merge any legacy Phase-1 `## 待决定` `- [ ] #num` items not in canonical sections
-    for leg in _parse_legacy_checkbox_queue_md(home):
-        num_i = int(leg["number"])
-        if num_i not in seen_nums:
-            seen_nums.add(num_i)
-            items.append(leg)
+    if raw_text is not None and "- [ ]" in raw_text:
+        for leg in _parse_legacy_checkbox_queue_md(home, raw_text=raw_text):
+            num_i = int(leg["number"])
+            if num_i not in seen_nums:
+                seen_nums.add(num_i)
+                items.append(leg)
 
     return items
 
@@ -1500,10 +1613,18 @@ def _mark_queue_item_answered(home: Path, number: int, answer: str) -> bool:
         return changed
 
 
-def _parse_notices_md(home: Path, store: Optional[QueueStore] = None) -> list[dict[str, Any]]:
+def _parse_notices_md(
+    home: Path,
+    store: Optional[QueueStore] = None,
+    *,
+    notices_data: Optional[Mapping[str, Any]] = None,
+) -> list[dict[str, Any]]:
     """Parse open to-do items from `<home>/notices.md` via `QueueStore`."""
-    qs = store or QueueStore(home)
-    loaded = qs.load_notices()
+    if notices_data is not None:
+        loaded = notices_data
+    else:
+        qs = store or QueueStore(home)
+        loaded = qs.load_notices()
     items: list[dict[str, Any]] = []
     for entry in loaded.get("open") or []:
         num = entry.get("num")
@@ -2359,6 +2480,7 @@ class AgentSecDaemon:
         sim_tmux_socket: Optional[str] = None,
         enable_event_poller: bool = True,
         poll_interval: float = 1.0,
+        state_broadcast_throttle_sec: float = DEFAULT_STATE_BROADCAST_THROTTLE_SEC,
     ):
         if host not in ("127.0.0.1", "localhost", "::1"):
             raise ValueError(f"Daemon must bind to loopback only (127.0.0.1), got {host!r}")
@@ -2418,6 +2540,11 @@ class AgentSecDaemon:
         # Background poller for live state/turn/tui WS events
         self._enable_event_poller = bool(enable_event_poller)
         self._poll_interval = max(0.05, float(poll_interval))
+        self._state_broadcast_throttle_sec = max(0.0, float(state_broadcast_throttle_sec))
+        self._last_state_broadcast_monotonic: float = 0.0
+        self._state_broadcast_pending: bool = False
+        self._last_registry_status_sig: Optional[str] = None
+        self._poll_tmux_panes_local = threading.local()
         self._stop_event = threading.Event()
         self._poller_thread: Optional[threading.Thread] = None
         self._last_tui_states: dict[str, dict[str, Any]] = {}
@@ -2521,6 +2648,9 @@ class AgentSecDaemon:
         with self._ws_lock:
             self._event_seq += 1
             seq = self._event_seq
+            if event_type == "state.updated":
+                self._last_state_broadcast_monotonic = time.monotonic()
+                self._state_broadcast_pending = False
             event: dict[str, Any] = {
                 "id": seq,
                 "seq": seq,
@@ -3379,7 +3509,13 @@ class AgentSecDaemon:
             return True
         return _tmux_bridge_socket(self.tmux_bridge) == worker_sock
 
-    def _default_tmux_matches_home(self, tmux_sess: str, pane_lines: Sequence[str]) -> bool:
+    def _default_tmux_matches_home(
+        self,
+        tmux_sess: str,
+        pane_lines: Sequence[str],
+        *,
+        secretary_pane_lines: Optional[Sequence[str]] = None,
+    ) -> bool:
         """Verify that a default-socket (`sock=None`) tmux session belongs to `self.home`,
         so isolated `tmp_home` daemon instances in unit tests never touch the host's live tmux."""
         if self.sim_tmux_socket is not None:
@@ -3420,23 +3556,180 @@ class AgentSecDaemon:
         if verdict is not None:
             return verdict
 
-        sec_probe = _tmux_cli_run(
-            None,
-            "list-panes",
-            "-t",
-            f"={tmux_sess}:secretary",
-            "-F",
-            "#{pane_id}\t#{window_id}\t#{@agentsec-role}\t#{pane_current_path}\t#{pane_start_command}",
-            timeout=2.0,
-        )
-        if sec_probe.returncode == 0 and sec_probe.stdout.strip():
-            sec_verdict = _inspect_lines(sec_probe.stdout.splitlines())
-            if sec_verdict is not None:
-                return sec_verdict
+        if secretary_pane_lines is not None:
+            if secretary_pane_lines:
+                sec_verdict = _inspect_lines(secretary_pane_lines)
+                if sec_verdict is not None:
+                    return sec_verdict
+        else:
+            sec_probe = _tmux_cli_run(
+                None,
+                "list-panes",
+                "-t",
+                f"={tmux_sess}:secretary",
+                "-F",
+                "#{pane_id}\t#{window_id}\t#{@agentsec-role}\t#{pane_current_path}\t#{pane_start_command}",
+                timeout=2.0,
+            )
+            if sec_probe.returncode == 0 and sec_probe.stdout.strip():
+                sec_verdict = _inspect_lines(sec_probe.stdout.splitlines())
+                if sec_verdict is not None:
+                    return sec_verdict
 
         with contextlib.suppress(OSError):
             return home_real == (_effective_user_home() / ".agentsec").resolve()
         return False
+
+    _TMUX_ALL_PANES_FMT = (
+        "#{session_name}\t#{window_id}\t#{window_name}\t#{pane_id}\t#{@agentsec-role}\t#{pane_current_path}\t#{pane_start_command}"
+    )
+
+    def _list_cli_tmux_panes_all(self, sock: Optional[str]) -> Optional[list[dict[str, str]]]:
+        """Batch-query all tmux panes on `sock` in a single `tmux list-panes -a` fork.
+
+        Returns parsed pane dicts (or `[]` when no tmux server is running on `sock`), or `None`
+        when the output does not match the expected 7-column format so callers fall back cleanly.
+        """
+        if not shutil.which("tmux"):
+            return []
+        if sock is None and self.sim_tmux_socket is not None:
+            return []
+        probe = _tmux_cli_run(sock, "list-panes", "-a", "-F", self._TMUX_ALL_PANES_FMT, timeout=2.0)
+        if probe.returncode != 0:
+            err_low = (probe.stderr or "").lower()
+            if (
+                "no server running" in err_low
+                or "error connecting" in err_low
+                or "no current client" in err_low
+                or "can't find" in err_low
+            ):
+                return []
+            return None
+        panes: list[dict[str, str]] = []
+        for raw_ln in (probe.stdout or "").splitlines():
+            if not raw_ln.strip():
+                continue
+            parts = raw_ln.split("\t", 6)
+            if len(parts) < 4:
+                return None
+            panes.append({
+                "session_name": parts[0].strip(),
+                "window_id": parts[1].strip(),
+                "window_name": parts[2].strip(),
+                "pane_id": parts[3].strip(),
+                "role": parts[4].strip() if len(parts) > 4 else "",
+                "current_path": parts[5].strip() if len(parts) > 5 else "",
+                "start_command": parts[6].strip() if len(parts) > 6 else "",
+            })
+        return panes
+
+    def _resolve_cli_tmux_target_from_index(
+        self,
+        name: str,
+        meta: Mapping[str, Any],
+        sock: Optional[str],
+        panes: Sequence[Mapping[str, str]],
+    ) -> tuple[Optional[str], str, Optional[str]]:
+        """Resolve `(pane_id, window_id, sock)` using a pre-fetched `tmux list-panes -a` snapshot."""
+        if not panes:
+            return None, "", sock
+        cfg = self._read_config()
+        tmux_sess = str(meta.get("tmux_session") or cfg.get("tmux_session") or "agentsec").strip()
+        has_explicit_sess = bool(str(meta.get("tmux_session") or "").strip())
+        is_sec = name == "secretary" or str(meta.get("role") or "") == "secretary"
+        role_hint = "secretary" if is_sec else "worker"
+
+        def _fmt_line(p: Mapping[str, str]) -> str:
+            return "\t".join((
+                p["pane_id"],
+                p["window_id"],
+                p["role"],
+                p["current_path"],
+                p["start_command"],
+            ))
+
+        sec_lines = [
+            _fmt_line(p)
+            for p in panes
+            if p["session_name"] == tmux_sess
+            and (p["window_name"] == "secretary" or p["role"].lower() == "secretary")
+        ]
+
+        direct_pane = name if name.startswith("%") else str(meta.get("pane_id") or meta.get("pane") or "").strip()
+        win_id = str(meta.get("local_window") or ("" if meta.get("host") else meta.get("window")) or "").strip()
+
+        if direct_pane.startswith("%"):
+            for p in panes:
+                if p["pane_id"] != direct_pane:
+                    continue
+                sess_name = p["session_name"]
+                pane_role = p["role"].lower()
+                sess_ok = (
+                    sess_name == tmux_sess
+                    if (sock is None and not name.startswith("%"))
+                    else (not has_explicit_sess or sess_name == tmux_sess)
+                )
+                role_ok = name.startswith("%") or pane_role not in _AUXILIARY_PANE_ROLES
+                if sess_ok and role_ok:
+                    if sock is not None or self._default_tmux_matches_home(
+                        sess_name or tmux_sess,
+                        [_fmt_line(p)],
+                        secretary_pane_lines=sec_lines,
+                    ):
+                        return direct_pane, p["window_id"] or win_id, sock
+                break
+
+        if name.startswith("%"):
+            return None, "", sock
+
+        candidates: list[str] = []
+        local_win = str(meta.get("local_window") or "").strip()
+        raw_win = str(meta.get("window") or "").strip()
+        host_str = str(meta.get("host") or "").strip()
+        host_alias = str(meta.get("host_alias") or "").strip()
+
+        if local_win:
+            candidates.append(f"={tmux_sess}:{local_win}" if ":" not in local_win and not local_win.startswith("%") else local_win)
+        if raw_win and not host_str:
+            if has_explicit_sess and ":" not in raw_win and not raw_win.startswith("%"):
+                candidates.append(f"={tmux_sess}:{raw_win}")
+            else:
+                candidates.append(raw_win)
+        if host_str and host_alias:
+            candidates.append(f"={tmux_sess}:{name}@{host_alias}")
+        candidates.append(f"={tmux_sess}:{name}")
+
+        seen_cands: set[str] = set()
+        for cand in candidates:
+            if not cand or cand in seen_cands:
+                continue
+            seen_cands.add(cand)
+            cand_sess: Optional[str] = None
+            cand_win = cand
+            if ":" in cand:
+                s_part, w_part = cand.split(":", 1)
+                cand_sess = s_part.lstrip("=")
+                cand_win = w_part
+            filtered_lines: list[str] = []
+            for p in panes:
+                if cand_sess is not None and p["session_name"] != cand_sess:
+                    continue
+                if (sock is None or has_explicit_sess) and p["session_name"] != tmux_sess:
+                    continue
+                if p["window_id"] == cand_win or p["window_name"] == cand_win or p["pane_id"] == cand_win:
+                    filtered_lines.append(_fmt_line(p))
+            if not filtered_lines:
+                continue
+            if sock is None and not self._default_tmux_matches_home(
+                tmux_sess,
+                filtered_lines,
+                secretary_pane_lines=sec_lines,
+            ):
+                continue
+            pid, wid = _pick_agent_pane(filtered_lines, role_hint=role_hint, fallback_win_id=win_id)
+            if pid:
+                return pid, wid, sock
+        return None, "", sock
 
     def _resolve_cli_tmux_target(
         self,
@@ -3450,6 +3743,14 @@ class AgentSecDaemon:
             return None, "", sock
         if sock is None and self.sim_tmux_socket is not None:
             return None, "", None
+
+        poll_cache = getattr(self._poll_tmux_panes_local, "cache", None)
+        if poll_cache is not None:
+            if sock not in poll_cache:
+                poll_cache[sock] = self._list_cli_tmux_panes_all(sock)
+            batch_panes = poll_cache[sock]
+            if batch_panes is not None:
+                return self._resolve_cli_tmux_target_from_index(name, meta, sock, batch_panes)
 
         cfg = self._read_config()
         tmux_sess = str(meta.get("tmux_session") or cfg.get("tmux_session") or "agentsec").strip()
@@ -3635,9 +3936,9 @@ class AgentSecDaemon:
 
     # ---------- Aggregated Domain Operations ----------
 
-    def list_workers(self) -> list[dict[str, Any]]:
-        reg = self._read_registry()
-        reg_workers = reg.get("workers") if isinstance(reg, dict) else {}
+    def list_workers(self, *, reg: Optional[Mapping[str, Any]] = None) -> list[dict[str, Any]]:
+        reg = reg if reg is not None else self._read_registry()
+        reg_workers = reg.get("workers") if isinstance(reg, Mapping) else {}
         if not isinstance(reg_workers, dict):
             reg_workers = {}
 
@@ -3794,10 +4095,16 @@ class AgentSecDaemon:
             custom_prices=custom_prices,
         )
 
-    def list_sessions(self) -> list[dict[str, Any]]:
+    def list_sessions(
+        self,
+        *,
+        cfg: Optional[Mapping[str, Any]] = None,
+        reg: Optional[Mapping[str, Any]] = None,
+        sec_meta: Optional[Mapping[str, Any]] = None,
+    ) -> list[dict[str, Any]]:
         """Build unified Daemon v1 `SessionSummary[]` (secretary + active + shelved + PTY)."""
-        cfg = self._read_config()
-        reg = self._read_registry()
+        cfg = cfg if cfg is not None else self._read_config()
+        reg = reg if reg is not None else self._read_registry()
         tmux_sess = str(cfg.get("tmux_session") or "agentsec")
         reg_workers = reg.get("workers") if isinstance(reg.get("workers"), dict) else {}
 
@@ -3814,7 +4121,7 @@ class AgentSecDaemon:
         sessions: list[dict[str, Any]] = []
 
         # 1. Secretary session
-        sec_meta = self._session_meta("secretary")
+        sec_meta = dict(sec_meta) if sec_meta is not None else self._session_meta("secretary")
         sec_snap = self.secretary.status_snapshot() if self.secretary is not None else {}
         sec_busy = bool(sec_snap.get("busy")) or sec_meta.get("status") == "running"
         sec_cli_pane, _, _ = (
@@ -3965,16 +4272,16 @@ class AgentSecDaemon:
 
         return sessions
 
-    def list_decisions(self) -> list[dict[str, Any]]:
-        items = _parse_queue_md(self.home, store=self.queue_store)
+    def list_decisions(self, *, queue_data: Optional[Mapping[str, Any]] = None) -> list[dict[str, Any]]:
+        items = _parse_queue_md(self.home, store=self.queue_store, queue_data=queue_data)
         if self.secretary is not None:
             for d in self.secretary.list_decisions():
                 if d.get("status") == "pending":
                     items.insert(0, {**d, "source": "direct_secretary"})
         return items
 
-    def list_todos(self) -> list[dict[str, Any]]:
-        return _parse_notices_md(self.home, store=self.queue_store)
+    def list_todos(self, *, notices_data: Optional[Mapping[str, Any]] = None) -> list[dict[str, Any]]:
+        return _parse_notices_md(self.home, store=self.queue_store, notices_data=notices_data)
 
     def _write_legacy_watch_event_file(
         self,
@@ -4313,7 +4620,7 @@ class AgentSecDaemon:
         )
 
         queue_after = self.queue_store.load_queue()
-        decisions_after = self.list_decisions()
+        decisions_after = self.list_decisions(queue_data=queue_after)
         res = {
             "id": f"q-{int(num)}",
             "number": int(num),
@@ -4330,7 +4637,7 @@ class AgentSecDaemon:
                 "answer": ans,
                 "move_to": updated.get("section"),
                 "target_worker": worker_target,
-                "queue": queue_after,
+                "queue": _slim_queue_payload(queue_after),
                 "decisions": decisions_after,
             },
         )
@@ -4341,13 +4648,13 @@ class AgentSecDaemon:
         """Atomically complete `#num` in `notices.md` via `QueueStore` and broadcast."""
         completed = self.queue_store.complete_notice(int(num))
         notices_after = self.queue_store.load_notices()
-        todos_after = self.list_todos()
+        todos_after = self.list_todos(notices_data=notices_after)
         self.broadcast_event("todo_done", {"number": int(num)})
         self.broadcast_event(
             "queue.updated",
             {
                 "notice_completed": int(num),
-                "notices": notices_after,
+                "notices": _slim_notices_payload(notices_after),
                 "todos": todos_after,
                 "decisions": self.list_decisions(),
             },
@@ -6878,26 +7185,35 @@ class AgentSecDaemon:
 
     # ---------- Unified State Snapshot ----------
 
-    def state_snapshot(self) -> dict[str, Any]:
+    def state_snapshot(self, *, full: bool = False) -> dict[str, Any]:
         self.umb.sync_from_legacy_events(self.home, target="secretary")
         srv = self.server_info()
         queue_data = self.queue_store.load_queue()
         notices_data = self.queue_store.load_notices()
-        decisions = self.list_decisions()
-        todos = self.list_todos()
+        decisions = self.list_decisions(queue_data=queue_data)
+        todos = self.list_todos(notices_data=notices_data)
         reminders = _read_reminders(self.home)
         cfg = self._read_config()
         reg = self._read_registry()
-        sec_meta = self._session_meta("secretary")
+        sec_reg = reg.get("secretary") if isinstance(reg.get("secretary"), dict) else {}
+        sec_meta = self._resolve_secretary_meta(cfg, sec_reg)
         today_usage = self._collect_today_usage(cfg, reg, sec_meta)
         cost = _read_cost_and_quota(self.home, today_usage=today_usage)
-        sessions = self.list_sessions()
+        sessions = self.list_sessions(cfg=cfg, reg=reg, sec_meta=sec_meta)
+        queue_out = _slim_queue_payload(queue_data, full=full)
+        notices_out = _slim_notices_payload(notices_data, full=full)
+        raw_events = (
+            self.umb.list_events(limit=40)
+            if full
+            else self.umb.list_recent_events(limit=STATE_RECENT_EVENTS_LIMIT)
+        )
+        recent_events = [_slim_recent_event(ev, full=full) for ev in raw_events]
         return {
             # Unified Daemon v1 fields (aligned with desktop/src/types/protocol.ts)
             "server": srv,
             "sessions": sessions,
-            "queue": queue_data,
-            "notices": notices_data,
+            "queue": queue_out,
+            "notices": notices_out,
             "decisions": decisions,
             "todos": todos,
             "reminders": reminders,
@@ -6914,7 +7230,7 @@ class AgentSecDaemon:
                 "started_at": self._started_at,
                 "home": str(self.home),
             },
-            "workers": self.list_workers(),
+            "workers": self.list_workers(reg=reg),
             "pty_sessions": self.pty_host.list_sessions(),
             "focused_id": self.pty_host.focused_id,
             "secretary": self.secretary.status_snapshot() if self.secretary is not None else {
@@ -6925,7 +7241,7 @@ class AgentSecDaemon:
                 "messages": [],
                 "pending_decisions": [],
             },
-            "recent_events": self.umb.list_events(limit=40),
+            "recent_events": recent_events,
         }
 
     def _run_cli_action(self, cli_args: list[str], *, stdin_text: Optional[str] = None) -> dict[str, Any]:
@@ -6961,6 +7277,55 @@ class AgentSecDaemon:
         except OSError:
             return (0, 0)
 
+    @staticmethod
+    def _registry_status_signature(reg: Mapping[str, Any]) -> str:
+        """Return a canonical digest of high-priority registry fields (worker set & statuses)."""
+        workers = reg.get("workers") if isinstance(reg.get("workers"), Mapping) else {}
+        sec = reg.get("secretary") if isinstance(reg.get("secretary"), Mapping) else {}
+        summary = {
+            "secretary": (
+                str(sec.get("status") or ""),
+                str(sec.get("state") or ""),
+                str(sec.get("model") or ""),
+            ),
+            "workers": {
+                str(k): (
+                    str(v.get("status") or ""),
+                    str(v.get("state") or ""),
+                    bool(v.get("needs_user")),
+                    bool(v.get("discuss")),
+                    str(v.get("host") or ""),
+                    str(v.get("model") or ""),
+                    str(v.get("agent") or ""),
+                )
+                for k, v in sorted(workers.items())
+                if isinstance(v, Mapping)
+            },
+        }
+        return json.dumps(summary, sort_keys=True, ensure_ascii=False)
+
+    def _broadcast_state_updated(
+        self,
+        *,
+        urgent: bool = True,
+        reason: Optional[str] = None,
+    ) -> bool:
+        """Broadcast `state.updated`, coalescing low-priority updates within
+        `_state_broadcast_throttle_sec` while delivering urgent changes immediately."""
+        now = time.monotonic()
+        with self._ws_lock:
+            if not urgent and self._state_broadcast_throttle_sec > 0.0:
+                if (now - self._last_state_broadcast_monotonic) < self._state_broadcast_throttle_sec:
+                    self._state_broadcast_pending = True
+                    return False
+            self._last_state_broadcast_monotonic = now
+            self._state_broadcast_pending = False
+        payload: dict[str, Any] = {"state": self.state_snapshot()}
+        if reason:
+            payload["reason"] = reason
+        self.broadcast_event("state.updated", payload)
+        return True
+
     def _poll_once(self, prev_sigs: dict[str, tuple[int, int]]) -> None:
         watched = {
             "registry": self.home / "registry.json",
@@ -6980,21 +7345,35 @@ class AgentSecDaemon:
         if not has_clients:
             return
 
+        urgent_state_change = False
+        normal_state_change = False
+
         if "queue" in changed or "notices" in changed:
+            q_data = self.queue_store.load_queue()
+            n_data = self.queue_store.load_notices()
             self.broadcast_event(
                 "queue.updated",
                 {
-                    "queue": self.queue_store.load_queue(),
-                    "notices": self.queue_store.load_notices(),
-                    "decisions": self.list_decisions(),
-                    "todos": self.list_todos(),
+                    "queue": _slim_queue_payload(q_data),
+                    "notices": _slim_notices_payload(n_data),
+                    "decisions": self.list_decisions(queue_data=q_data),
+                    "todos": self.list_todos(notices_data=n_data),
                 },
             )
-        if changed:
-            self.broadcast_event("state.updated", {"state": self.state_snapshot()})
+            urgent_state_change = True
+        if "reminders" in changed:
+            urgent_state_change = True
 
         # Incremental transcript & TUI state change detection for active sessions
         reg = self._read_registry()
+        reg_status_sig = self._registry_status_signature(reg)
+        if "registry" in changed:
+            if self._last_registry_status_sig is None or reg_status_sig != self._last_registry_status_sig:
+                urgent_state_change = True
+            else:
+                normal_state_change = True
+        self._last_registry_status_sig = reg_status_sig
+
         session_names = ["secretary"]
         workers = reg.get("workers") if isinstance(reg.get("workers"), dict) else {}
         for wname, meta in workers.items():
@@ -7011,112 +7390,123 @@ class AgentSecDaemon:
         subtask_counts_changed = False
         metrics_changed = False
         dialog_changed = False
-        for sname in session_names:
-            meta = self._session_meta(sname)
-            src, tpath = self._resolve_transcript_source(sname, meta)
-            if src is not None and tpath is not None:
-                with contextlib.suppress(Exception):
-                    delta = self.transcripts.read_delta_turns(src, tpath)
-                    seen_set = self._seen_turn_ids.setdefault(sname, set())
-                    delta_turns = delta.get("turns") or []
-                    for raw_turn in delta_turns:
-                        nt = _normalize_turn(raw_turn)
-                        tid = nt["turn_id"]
-                        ev_type = "turn.updated" if tid in seen_set else "turn.appended"
-                        seen_set.add(tid)
-                        self.broadcast_event(ev_type, {"session": sname, "turn": nt}, session=sname)
+        status_changed = False
 
-                    if src in ("agy", "claude", "codex"):
-                        live_m = delta.get("live_metrics")
-                        if isinstance(live_m, dict):
-                            m_sig = json.dumps(live_m, sort_keys=True, ensure_ascii=False)
-                            prev_m_sig = self._last_metrics_sigs.get(sname)
-                            if prev_m_sig != m_sig:
-                                self._last_metrics_sigs[sname] = m_sig
-                                if prev_m_sig is not None or live_m.get("tokens_total") is not None:
-                                    metrics_changed = True
-                        if delta_turns:
-                            metrics_changed = True
-                        norm_steps = [
-                            {
-                                "index": i + 1,
-                                "title": str(st.get("title") or ""),
-                                "status": str(st.get("status") or "pending"),
-                                **({"kind": str(st["kind"])} if st.get("kind") else {}),
-                                **({"detail": str(st["detail"])} if st.get("detail") else {}),
-                            }
-                            for i, st in enumerate(delta.get("live_steps") or [])
-                            if isinstance(st, dict) and st.get("title")
-                        ]
-                        norm_subtasks = self._collect_live_subtasks(
-                            src,
-                            tpath,
-                            delta.get("live_subtasks") or [],
-                        )
-                        sig_digest = hashlib.sha256(
-                            json.dumps(
-                                {"steps": norm_steps, "subtasks": norm_subtasks},
-                                sort_keys=True,
-                                ensure_ascii=False,
-                            ).encode("utf-8")
-                        ).hexdigest()
-                        prev_sig = self._last_inspector_sigs.get(sname)
-                        if prev_sig != sig_digest and (norm_steps or norm_subtasks or prev_sig is not None):
-                            self._last_inspector_sigs[sname] = sig_digest
-                            self.broadcast_event(
-                                "inspector.updated",
+        # Batch tmux `list-panes -a` lazily once per socket for this entire poll tick
+        self._poll_tmux_panes_local.cache = {}
+        try:
+            for sname in session_names:
+                meta = self._session_meta(sname)
+                src, tpath = self._resolve_transcript_source(sname, meta)
+                if src is not None and tpath is not None:
+                    with contextlib.suppress(Exception):
+                        delta = self.transcripts.read_delta_turns(src, tpath)
+                        seen_set = self._seen_turn_ids.setdefault(sname, set())
+                        delta_turns = delta.get("turns") or []
+                        for raw_turn in delta_turns:
+                            nt = _normalize_turn(raw_turn)
+                            tid = nt["turn_id"]
+                            ev_type = "turn.updated" if tid in seen_set else "turn.appended"
+                            seen_set.add(tid)
+                            self.broadcast_event(ev_type, {"session": sname, "turn": nt}, session=sname)
+
+                        if src in ("agy", "claude", "codex"):
+                            live_m = delta.get("live_metrics")
+                            if isinstance(live_m, dict):
+                                m_sig = json.dumps(live_m, sort_keys=True, ensure_ascii=False)
+                                prev_m_sig = self._last_metrics_sigs.get(sname)
+                                if prev_m_sig != m_sig:
+                                    self._last_metrics_sigs[sname] = m_sig
+                                    if prev_m_sig is not None or live_m.get("tokens_total") is not None:
+                                        metrics_changed = True
+                            if delta_turns:
+                                metrics_changed = True
+                            norm_steps = [
                                 {
-                                    "session": sname,
-                                    "steps": norm_steps,
-                                    "subtasks": norm_subtasks,
-                                },
-                                session=sname,
+                                    "index": i + 1,
+                                    "title": str(st.get("title") or ""),
+                                    "status": str(st.get("status") or "pending"),
+                                    **({"kind": str(st["kind"])} if st.get("kind") else {}),
+                                    **({"detail": str(st["detail"])} if st.get("detail") else {}),
+                                }
+                                for i, st in enumerate(delta.get("live_steps") or [])
+                                if isinstance(st, dict) and st.get("title")
+                            ]
+                            norm_subtasks = self._collect_live_subtasks(
+                                src,
+                                tpath,
+                                delta.get("live_subtasks") or [],
                             )
-                        new_counts = (
-                            len(norm_subtasks),
-                            sum(1 for st in norm_subtasks if str(st.get("status") or "").lower() == "running"),
-                        )
-                        prev_counts = self._last_subtask_counts.get(sname, (0, 0))
-                        self._last_subtask_counts[sname] = new_counts
-                        if prev_counts != new_counts:
-                            subtask_counts_changed = True
-
-            has_live_pty = bool(
-                (ps := self.pty_host.get_session(sname)) is not None and ps.is_alive()
-            )
-            if self._bridge_matches_meta(meta) or has_live_pty or (shutil.which("tmux") and not meta.get("host")):
-                screen = self._capture_session_screen(sname)
-                if screen:
-                    tui = self._project_session_tui(sname, screen, meta=meta)
-                    prev_tui = self._last_tui_states.get(sname)
-                    if prev_tui != tui:
-                        self._last_tui_states[sname] = tui
-                        self.broadcast_event("tui.state", {"session": sname, "tui_state": tui}, session=sname)
-                        prev_dlg = prev_tui.get("prompt_dialog") if prev_tui else None
-                        cur_dlg = tui.get("prompt_dialog")
-                        if prev_dlg != cur_dlg:
-                            dialog_changed = True
-                        if cur_dlg and prev_dlg != cur_dlg:
-                            self.broadcast_event(
-                                "tui.dialog",
-                                {"session": sname, "dialog": cur_dlg, "tui_state": tui},
-                                session=sname,
+                            sig_digest = hashlib.sha256(
+                                json.dumps(
+                                    {"steps": norm_steps, "subtasks": norm_subtasks},
+                                    sort_keys=True,
+                                    ensure_ascii=False,
+                                ).encode("utf-8")
+                            ).hexdigest()
+                            prev_sig = self._last_inspector_sigs.get(sname)
+                            if prev_sig != sig_digest and (norm_steps or norm_subtasks or prev_sig is not None):
+                                self._last_inspector_sigs[sname] = sig_digest
+                                self.broadcast_event(
+                                    "inspector.updated",
+                                    {
+                                        "session": sname,
+                                        "steps": norm_steps,
+                                        "subtasks": norm_subtasks,
+                                    },
+                                    session=sname,
+                                )
+                            new_counts = (
+                                len(norm_subtasks),
+                                sum(1 for st in norm_subtasks if str(st.get("status") or "").lower() == "running"),
                             )
+                            prev_counts = self._last_subtask_counts.get(sname, (0, 0))
+                            self._last_subtask_counts[sname] = new_counts
+                            if prev_counts != new_counts:
+                                subtask_counts_changed = True
 
-        # Prune cached inspector signatures & subtask counts for sessions no longer in registry
-        known_sessions = {"secretary", *workers.keys()}
-        for stale in list(self._last_inspector_sigs.keys()):
-            if stale not in known_sessions:
-                self._last_inspector_sigs.pop(stale, None)
-        for stale in list(self._last_subtask_counts.keys()):
-            if stale not in known_sessions:
-                self._last_subtask_counts.pop(stale, None)
-        for stale in list(self._last_metrics_sigs.keys()):
-            if stale not in known_sessions:
-                self._last_metrics_sigs.pop(stale, None)
+                has_live_pty = bool(
+                    (ps := self.pty_host.get_session(sname)) is not None and ps.is_alive()
+                )
+                if self._bridge_matches_meta(meta) or has_live_pty or (shutil.which("tmux") and not meta.get("host")):
+                    screen = self._capture_session_screen(sname)
+                    if screen:
+                        tui = self._project_session_tui(sname, screen, meta=meta)
+                        prev_tui = self._last_tui_states.get(sname)
+                        if _tui_state_semantic_key(prev_tui) != _tui_state_semantic_key(tui):
+                            self._last_tui_states[sname] = tui
+                            self.broadcast_event("tui.state", {"session": sname, "tui_state": tui}, session=sname)
+                            prev_dlg = prev_tui.get("prompt_dialog") if prev_tui else None
+                            cur_dlg = tui.get("prompt_dialog")
+                            if prev_dlg != cur_dlg:
+                                dialog_changed = True
+                            if cur_dlg and prev_dlg != cur_dlg:
+                                self.broadcast_event(
+                                    "tui.dialog",
+                                    {"session": sname, "dialog": cur_dlg, "tui_state": tui},
+                                    session=sname,
+                                )
+                            if prev_tui is not None and prev_tui.get("status") != tui.get("status"):
+                                status_changed = True
 
-        if (subtask_counts_changed or metrics_changed or dialog_changed) and not changed:
-            self.broadcast_event("state.updated", {"state": self.state_snapshot()})
+            # Prune cached inspector signatures & subtask counts for sessions no longer in registry
+            known_sessions = {"secretary", *workers.keys()}
+            for stale in list(self._last_inspector_sigs.keys()):
+                if stale not in known_sessions:
+                    self._last_inspector_sigs.pop(stale, None)
+            for stale in list(self._last_subtask_counts.keys()):
+                if stale not in known_sessions:
+                    self._last_subtask_counts.pop(stale, None)
+            for stale in list(self._last_metrics_sigs.keys()):
+                if stale not in known_sessions:
+                    self._last_metrics_sigs.pop(stale, None)
+
+            if urgent_state_change or dialog_changed or status_changed:
+                self._broadcast_state_updated(urgent=True)
+            elif normal_state_change or subtask_counts_changed or metrics_changed or self._state_broadcast_pending:
+                self._broadcast_state_updated(urgent=False)
+        finally:
+            self._poll_tmux_panes_local.cache = None
 
     def _event_poller_loop(self) -> None:
         sigs: dict[str, tuple[int, int]] = {}
@@ -7711,7 +8101,9 @@ class AgentSecDaemon:
                         self._send_json(daemon.server_info())
                         return
                     if path == "/api/state":
-                        self._send_json(daemon.state_snapshot())
+                        full_raw = (query.get("full") or [""])[0].strip().lower()
+                        full_mode = full_raw in ("1", "true", "yes")
+                        self._send_json(daemon.state_snapshot(full=full_mode))
                         return
                     if path == "/api/models":
                         if not self._require_auth(query, allow_query=False):
