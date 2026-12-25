@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import os
 import queue
 import shutil
@@ -568,6 +569,17 @@ class TmuxBridgeLiveIntegrationTests(unittest.TestCase):
             self.assertGreater(cur_initial.get("pane_width", 0), 0)
             self.assertGreater(cur_initial.get("pane_height", 0), 0)
 
+            # Verify fast single-roundtrip `send_raw_bytes` (`send-keys -H`) delivers ASCII + UTF-8 + arrows
+            outputs.clear()
+            out_got.clear()
+            t0 = time.monotonic()
+            bridge.send_raw_bytes(pane_id, "RAW_中文_OK\r")
+            self.assertTrue(out_got.wait(timeout=2.0), "expected live %output after send_raw_bytes")
+            echo_ms = (time.monotonic() - t0) * 1000.0
+            self.assertLess(echo_ms, 500.0, f"send_raw_bytes echo too slow: {echo_ms:.1f}ms")
+            captured_raw = bridge.capture_pane(pane_id, join_wrapped=True, keep_ansi=False)
+            self.assertIn("RAW_中文_OK", captured_raw)
+
             proc_ref = bridge._proc
         finally:
             bridge.stop()
@@ -575,6 +587,145 @@ class TmuxBridgeLiveIntegrationTests(unittest.TestCase):
         # Verify clean shutdown with zero zombie process
         self.assertFalse(bridge.connected)
         self.assertIsNotNone(proc_ref.poll())
+
+
+class TestTmuxLowLatencyPrimitives(unittest.TestCase):
+    def test_send_raw_bytes_hex_encoding_and_chunking(self) -> None:
+        sent_cmds: list[str] = []
+
+        def _responder(cmd: str, proc: _FakeTmuxProc) -> None:
+            sent_cmds.append(cmd)
+            proc.emit_ok("")
+
+        fake_proc = _FakeTmuxProc(_responder)
+        bridge = TmuxControlBridge(cmd=["fake-tmux"], process_factory=lambda _c: fake_proc)
+        bridge.start()
+        try:
+            # ASCII + Chinese UTF-8 + arrow escape sequence in one roundtrip
+            bridge.send_raw_bytes("%7", "a中\x1b[A")
+            self.assertEqual(len(sent_cmds), 1)
+            self.assertEqual(
+                sent_cmds[0],
+                'send-keys -H -t "%7" -- 61 e4 b8 ad 1b 5b 41',
+            )
+
+            # Payloads larger than 256 bytes chunk safely across multiple `send-keys -H` commands
+            sent_cmds.clear()
+            bridge.send_raw_bytes("%7", "Z" * 300)
+            self.assertEqual(len(sent_cmds), 2)
+            self.assertTrue(sent_cmds[0].startswith('send-keys -H -t "%7" -- '))
+            self.assertEqual(len(sent_cmds[0].split("-- ", 1)[1].split()), 256)
+            self.assertEqual(len(sent_cmds[1].split("-- ", 1)[1].split()), 44)
+        finally:
+            bridge.stop()
+
+    def test_set_panes_output_batches_and_falls_back(self) -> None:
+        sent_cmds: list[str] = []
+
+        def _responder(cmd: str, proc: _FakeTmuxProc) -> None:
+            sent_cmds.append(cmd)
+            proc.emit_ok("")
+
+        fake_proc = _FakeTmuxProc(_responder)
+        bridge = TmuxControlBridge(cmd=["fake-tmux"], process_factory=lambda _c: fake_proc)
+        bridge.start()
+        try:
+            ok = bridge.set_panes_output({"%1": False, "%2": False, "%0": True}, pause_after=5)
+            self.assertTrue(ok)
+            self.assertEqual(len(sent_cmds), 1)
+            self.assertIn("-f pause-after=5", sent_cmds[0])
+            self.assertIn('-A "%1:off"', sent_cmds[0])
+            self.assertIn('-A "%2:off"', sent_cmds[0])
+            self.assertIn('-A "%0:on"', sent_cmds[0])
+        finally:
+            bridge.stop()
+
+        # Fallback path when server rejects combined -f/-A flags
+        fallback_cmds: list[str] = []
+
+        def _reject_combined(cmd: str, proc: _FakeTmuxProc) -> None:
+            fallback_cmds.append(cmd)
+            if cmd.count(" -A ") > 1:
+                proc.emit_error("unknown option")
+            else:
+                proc.emit_ok("")
+
+        fake_proc2 = _FakeTmuxProc(_reject_combined)
+        bridge2 = TmuxControlBridge(cmd=["fake-tmux"], process_factory=lambda _c: fake_proc2)
+        bridge2.start()
+        try:
+            self.assertTrue(bridge2.set_panes_output({"%1": False, "%0": True}, pause_after=5))
+            self.assertTrue(any('refresh-client -A "%1:off"' == c for c in fallback_cmds))
+            self.assertTrue(any('refresh-client -A "%0:on"' == c for c in fallback_cmds))
+        finally:
+            bridge2.stop()
+
+    def test_send_raw_bytes_handles_lone_surrogates_and_raw_io_chunked_scan(self) -> None:
+        import io as _io
+
+        sent_cmds: list[str] = []
+
+        def _responder(cmd: str, proc: _FakeTmuxProc) -> None:
+            sent_cmds.append(cmd)
+            proc.emit_ok("")
+
+        fake_proc = _FakeTmuxProc(_responder)
+        bridge = TmuxControlBridge(cmd=["fake-tmux"], process_factory=lambda _c: fake_proc)
+        bridge.start()
+        try:
+            # Lone UTF-16 surrogate must not raise UnicodeEncodeError (`errors="replace"` -> '?' = 0x3f)
+            bridge.send_raw_bytes("%7", "a\ud800b")
+            self.assertEqual(sent_cmds[-1], 'send-keys -H -t "%7" -- 61 3f 62')
+        finally:
+            bridge.stop()
+
+        # Verify RawIOBase chunked reader with incremental scan_pos across multi-chunk lines
+        r_fd, w_fd = os.pipe()
+        raw_stdout = _io.FileIO(r_fd, mode="r", closefd=True)
+        received_events: list[dict[str, Any]] = []
+        done_ev = threading.Event()
+
+        class _RawPipeProc:
+            def __init__(self) -> None:
+                self.stdout = raw_stdout
+                self.stderr = _PipeStream()
+                self.stdin = _PipeStream()
+                self._rc: Optional[int] = None
+
+            def poll(self) -> Optional[int]:
+                return self._rc
+
+            def wait(self, timeout: Optional[float] = None) -> int:
+                self._rc = 0
+                return 0
+
+            def terminate(self) -> None:
+                self._rc = 0
+
+            def kill(self) -> None:
+                self._rc = 0
+
+        raw_proc = _RawPipeProc()
+        bridge_raw = TmuxControlBridge(cmd=["fake-raw"], process_factory=lambda _c: raw_proc)
+        bridge_raw.on_event("output", lambda ev: (received_events.append(ev), done_ev.set() if len(received_events) >= 2 else None))
+        bridge_raw.start()
+        try:
+            # Split one long %output line across 3 separate pipe writes, followed by a 2nd line
+            long_body = b"X" * 5000
+            line1 = b"%output %0 " + long_body + b"\n"
+            line2 = b"%output %0 tail_ok\n"
+            os.write(w_fd, line1[:1500])
+            time.sleep(0.02)
+            os.write(w_fd, line1[1500:3500])
+            time.sleep(0.02)
+            os.write(w_fd, line1[3500:] + line2)
+            self.assertTrue(done_ev.wait(timeout=2.0), f"expected 2 parsed events, got {len(received_events)}")
+            self.assertEqual(received_events[0]["data"], long_body)
+            self.assertEqual(received_events[1]["data"], b"tail_ok")
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(w_fd)
+            bridge_raw.stop()
 
 
 class TestPaneCursorSyncHelpers(unittest.TestCase):

@@ -969,6 +969,8 @@ export class HttpDaemonClient implements DaemonClient {
   openPtyStream(sessionName: string, cols: number, rows: number): PtyStreamHandle {
     let currentCols = Number.isFinite(cols) && cols > 0 ? Math.floor(cols) : 110;
     let currentRows = Number.isFinite(rows) && rows > 0 ? Math.floor(rows) : 24;
+    let lastSentCols = currentCols;
+    let lastSentRows = currentRows;
     let pendingResize = false;
 
     const qs = new URLSearchParams({
@@ -986,7 +988,11 @@ export class HttpDaemonClient implements DaemonClient {
     ws.onopen = () => {
       if (pendingResize && ws.readyState === WebSocket.OPEN) {
         pendingResize = false;
-        ws.send(JSON.stringify({ type: 'resize', cols: currentCols, rows: currentRows }));
+        if (currentCols !== lastSentCols || currentRows !== lastSentRows) {
+          lastSentCols = currentCols;
+          lastSentRows = currentRows;
+          ws.send(JSON.stringify({ type: 'resize', cols: currentCols, rows: currentRows }));
+        }
       }
       for (const l of openListeners) l();
     };
@@ -1054,9 +1060,14 @@ export class HttpDaemonClient implements DaemonClient {
         currentRows = safeRows;
         if (ws.readyState === WebSocket.OPEN) {
           pendingResize = false;
+          if (safeCols === lastSentCols && safeRows === lastSentRows) {
+            return;
+          }
+          lastSentCols = safeCols;
+          lastSentRows = safeRows;
           ws.send(JSON.stringify({ type: 'resize', cols: safeCols, rows: safeRows }));
         } else if (ws.readyState === WebSocket.CONNECTING) {
-          pendingResize = true;
+          pendingResize = safeCols !== lastSentCols || safeRows !== lastSentRows;
         }
       },
       close() {

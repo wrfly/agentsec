@@ -17,6 +17,7 @@ from __future__ import annotations
 from collections import deque
 import contextlib
 from dataclasses import dataclass, field
+import io
 import re
 import secrets
 import shlex
@@ -58,6 +59,8 @@ _ERROR_RE = re.compile(r"^%error\s+(\d+)\s+(\d+)\s+(\d+)\s*$")
 _OCTAL_ESCAPE_RE = re.compile(rb"\\([0-7]{3}|\\)")
 
 _BUF_CHUNK_SIZE = 4096
+_RAW_HEX_CHUNK_BYTES = 256
+_READ_CHUNK_BYTES = 65536
 
 PANE_CURSOR_FORMAT = "#{cursor_flag}\t#{cursor_x}\t#{cursor_y}\t#{alternate_on}\t#{pane_width}\t#{pane_height}"
 
@@ -153,6 +156,8 @@ def decode_tmux_octal(raw: Union[bytes, bytearray, str]) -> bytes:
     preserving raw UTF-8 byte sequences emitted under `tmux -u`.
     """
     data = raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)
+    if b"\\" not in data:
+        return data
 
     def _repl(m: re.Match[bytes]) -> bytes:
         tok = m.group(1)
@@ -794,24 +799,58 @@ class TmuxControlBridge:
         exit_reason = "eof"
         stdout = getattr(proc, "stdout", None)
         parser = ControlProtocolParser()
+
+        def _process_line(raw_line: bytes) -> None:
+            nonlocal exit_reason
+            parsed = parser.feed_line(raw_line)
+            if parsed is None:
+                return
+            if parsed["kind"] == "response":
+                self._handle_response(proc, parsed)
+            elif parsed["kind"] == "event":
+                with self._lock:
+                    if self._proc is not proc:
+                        return
+                ev = parsed["event"]
+                if ev.get("type") == "exit":
+                    exit_reason = ev.get("reason") or "exit"
+                self._emit_event(ev)
+
         try:
-            while stdout is not None:
-                raw_line = stdout.readline()
-                if not raw_line:
-                    break
-                parsed = parser.feed_line(raw_line)
-                if parsed is None:
-                    continue
-                if parsed["kind"] == "response":
-                    self._handle_response(proc, parsed)
-                elif parsed["kind"] == "event":
-                    with self._lock:
-                        if self._proc is not proc:
-                            continue
-                    ev = parsed["event"]
-                    if ev.get("type") == "exit":
-                        exit_reason = ev.get("reason") or "exit"
-                    self._emit_event(ev)
+            if stdout is not None:
+                if isinstance(stdout, io.RawIOBase):
+                    # Unbuffered OS pipe (`bufsize=0`): read up to 64 KiB per syscall instead of
+                    # `FileIO.readline()`'s 1-byte-per-syscall loop, returning immediately as soon
+                    # as any bytes arrive while slashing kernel/CPU overhead during output bursts.
+                    # Track `scan_pos` so multi-chunk lines without newlines stay O(N), not O(L^2).
+                    buf = bytearray()
+                    scan_pos = 0
+                    while True:
+                        chunk = stdout.read(_READ_CHUNK_BYTES)
+                        if not chunk:
+                            if buf:
+                                _process_line(bytes(buf))
+                                buf.clear()
+                            break
+                        buf.extend(chunk)
+                        start = 0
+                        search_from = scan_pos
+                        while True:
+                            nl = buf.find(b"\n", search_from)
+                            if nl < 0:
+                                break
+                            _process_line(bytes(buf[start : nl + 1]))
+                            start = nl + 1
+                            search_from = start
+                        if start:
+                            del buf[:start]
+                        scan_pos = len(buf)
+                else:
+                    while True:
+                        raw_line = stdout.readline()
+                        if not raw_line:
+                            break
+                        _process_line(raw_line)
         except Exception as exc:
             exit_reason = f"reader error: {exc}"
         finally:
@@ -940,6 +979,40 @@ class TmuxControlBridge:
         except TmuxCommandError:
             return False
 
+    def set_panes_output(
+        self,
+        pane_states: Mapping[str, bool],
+        *,
+        pause_after: int = 5,
+        timeout: float = 5.0,
+    ) -> bool:
+        """Batch-update `%output` gating for multiple panes in a single `refresh-client` command.
+
+        Falls back to individual `set_pane_output` calls if the server rejects combined flags.
+        """
+        items: list[tuple[str, bool]] = []
+        for raw_pid, enabled in pane_states.items():
+            pid = str(raw_pid or "").strip()
+            if pid:
+                items.append((pid, bool(enabled)))
+        if not items:
+            return True
+        parts = ["refresh-client"]
+        if any(en for _, en in items) and pause_after and pause_after > 0:
+            parts += ["-f", f"pause-after={int(pause_after)}"]
+        for pid, enabled in items:
+            state = "on" if enabled else "off"
+            parts += ["-A", tmux_quote(f"{pid}:{state}")]
+        try:
+            self.send_command(" ".join(parts), timeout=timeout)
+            return True
+        except TmuxCommandError:
+            ok = True
+            for pid, enabled in items:
+                if not self.set_pane_output(pid, enabled, pause_after=pause_after, timeout=timeout):
+                    ok = False
+            return ok
+
     def set_window_size(
         self,
         window_id: str,
@@ -1054,6 +1127,31 @@ class TmuxControlBridge:
             return
         quoted_keys = " ".join(tmux_quote(str(k)) for k in keys)
         self.send_command(f"send-keys -t {tmux_quote(tgt)} -- {quoted_keys}", timeout=timeout)
+
+    def send_raw_bytes(
+        self,
+        target: str,
+        data: Union[bytes, str],
+        *,
+        timeout: float = 5.0,
+    ) -> None:
+        """Forward raw terminal bytes to `target` via `send-keys -H` in a single roundtrip.
+
+        Preserves keystrokes, UTF-8 / IME compositions, escape sequences (arrows, Shift+Tab,
+        Home/End, mouse/bracketed paste) without creating temporary paste buffers or wrapping
+        individual keystrokes in bracketed paste.
+        """
+        tgt = str(target or "").strip()
+        if not tgt:
+            raise ValueError("send_raw_bytes target must not be empty")
+        raw = data.encode("utf-8", errors="replace") if isinstance(data, str) else bytes(data)
+        if not raw:
+            return
+        quoted_tgt = tmux_quote(tgt)
+        for offset in range(0, len(raw), _RAW_HEX_CHUNK_BYTES):
+            chunk = raw[offset : offset + _RAW_HEX_CHUNK_BYTES]
+            hex_args = " ".join(f"{b:02x}" for b in chunk)
+            self.send_command(f"send-keys -H -t {quoted_tgt} -- {hex_args}", timeout=timeout)
 
     def send_literal(
         self,

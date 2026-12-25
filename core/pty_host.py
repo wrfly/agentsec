@@ -618,7 +618,7 @@ class PtySession:
                     break
                 if readable:
                     try:
-                        chunk = os.read(fd, 4096)
+                        chunk = os.read(fd, 16384)
                     except BlockingIOError:
                         continue
                     except OSError as exc:
@@ -662,7 +662,7 @@ class PtySession:
                 readable, _, _ = select.select([fd], [], [], 0.02)
                 if not readable:
                     break
-                chunk = os.read(fd, 4096)
+                chunk = os.read(fd, 16384)
                 if not chunk:
                     break
                 self.last_output_at = time.time()
