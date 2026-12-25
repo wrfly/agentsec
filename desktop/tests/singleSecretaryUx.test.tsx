@@ -481,4 +481,142 @@ describe('Single Active Secretary Architecture & Minimalist UI', () => {
       expect(useWorkbenchStore.getState().savedProfiles.map((p) => p.id)).toEqual(['local']);
     });
   });
+
+  it('restores persisted remote server from bridge.getActiveServerId() (skipping local bootstrap), supports clickable titlebar remote badge, and auto-bootstraps local daemon when switching back to Local', async () => {
+    const localProfile: ServerProfile = {
+      id: 'local',
+      name: 'Local Daemon',
+      kind: 'local',
+      url: 'http://127.0.0.1:17830',
+      token: 'tok-local',
+      autoConnect: true,
+    };
+    const remoteProfile: ServerProfile = {
+      id: 'ssh-syd',
+      name: 'syd-gpu',
+      kind: 'ssh',
+      ssh: { alias: 'syd-gpu', hostName: '10.0.1.42', user: 'dev' },
+      autoConnect: true,
+    };
+
+    let localBootstrapped = false;
+    const { bridge } = createBridge(
+      [localProfile, remoteProfile],
+      { local: 17830, 'ssh-syd': 18901 },
+    );
+    bridge.getActiveServerId = vi.fn(async () => 'ssh-syd');
+    bridge.detectLocalDaemon = vi.fn(async () => ({
+      found: localBootstrapped,
+      url: 'http://127.0.0.1:17830',
+      port: 17830,
+      token: localBootstrapped ? 'tok-local' : '',
+    }));
+    bridge.bootstrapLocal = vi.fn(async () => {
+      localBootstrapped = true;
+      return {
+        phase: 'ready' as const,
+        daemonRunning: true,
+        secretaryRunning: true,
+        daemonUrl: 'http://127.0.0.1:17830',
+        daemonPort: 17830,
+        token: 'tok-local',
+        updatedAt: Date.now(),
+      };
+    });
+    window.desktopBridge = bridge;
+    globalThis.fetch = createDaemonFetchByHost({
+      '17830': {
+        hostname: 'local-host',
+        workerName: 'w-local-booted',
+        turnText: 'Local bootstrapped hello',
+      },
+      '18901': {
+        hostname: 'syd-gpu-host',
+        workerName: 'w-remote-syd',
+        turnText: 'Remote syd hello',
+      },
+    }) as unknown as typeof fetch;
+
+    // localStorage is empty; renderer must still honor Electron's active-server.json ('ssh-syd')
+    expect(localStorage.getItem(ACTIVE_SERVER_STORAGE_KEY)).toBeNull();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(useWorkbenchStore.getState().activeServerId).toBe('ssh-syd');
+      expect(screen.getByText('Remote syd hello')).toBeInTheDocument();
+    });
+    // Local bootstrap was skipped when starting directly into remote secretary
+    expect(bridge.bootstrapLocal).not.toHaveBeenCalled();
+
+    // Clicking titlebar-remote-badge opens Settings -> Connection directly
+    fireEvent.click(screen.getByTestId('titlebar-remote-badge'));
+    const dialog = await screen.findByRole('dialog', { name: '设置中心' });
+    expect(within(dialog).getByRole('tab', { name: '连接' })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+
+    // Switching back to Local Daemon when local daemon wasn't running auto-bootstraps it cleanly
+    const profileList = within(dialog).getByTestId('settings-profile-list');
+    fireEvent.click(within(profileList).getByRole('button', { name: /Local Daemon.*切换/ }));
+
+    await waitFor(() => {
+      expect(bridge.bootstrapLocal).toHaveBeenCalledTimes(1);
+      expect(useWorkbenchStore.getState().activeServerId).toBe('local');
+      expect(useWorkbenchStore.getState().servers.local?.connectionStatus).toBe('connected');
+    });
+  });
+
+  it('disconnects newly opened SSH tunnel and preserves prior active_server_id when getState() fails during switchServer()', async () => {
+    const localProfile: ServerProfile = {
+      id: 'local',
+      name: 'Local Daemon',
+      kind: 'local',
+      url: 'http://127.0.0.1:17830',
+      token: 'tok-local',
+      autoConnect: true,
+    };
+    const brokenRemote: ServerProfile = {
+      id: 'ssh-broken',
+      name: 'broken-box',
+      kind: 'ssh',
+      ssh: { alias: 'broken-box', hostName: '10.0.9.9', user: 'dev' },
+      autoConnect: false,
+    };
+
+    const { bridge, disconnectServer } = createBridge(
+      [localProfile, brokenRemote],
+      { local: 17830, 'ssh-broken': 18999 },
+    );
+    window.desktopBridge = bridge;
+    const baseFetch = createDaemonFetchByHost({
+      '17830': {
+        hostname: 'local-host',
+        workerName: 'w-local',
+        turnText: 'Local alive',
+      },
+    });
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes(':18999')) {
+        return new Response(JSON.stringify({ error: 'daemon unreachable' }), { status: 502 });
+      }
+      return baseFetch(input);
+    }) as unknown as typeof fetch;
+
+    render(<App />);
+    await waitFor(() => {
+      expect(useWorkbenchStore.getState().activeServerId).toBe('local');
+      expect(localStorage.getItem(ACTIVE_SERVER_STORAGE_KEY)).toBe('local');
+    });
+
+    await expect(
+      useWorkbenchStore.getState().switchServer(brokenRemote),
+    ).rejects.toThrow();
+
+    // Newly opened SSH tunnel for ssh-broken must be torn down to prevent zombie tunnel leak
+    expect(disconnectServer).toHaveBeenCalledWith('ssh-broken');
+    // Failed switch must not overwrite persisted active_server_id with the broken target
+    expect(localStorage.getItem(ACTIVE_SERVER_STORAGE_KEY)).toBe('local');
+  });
 });

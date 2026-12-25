@@ -145,6 +145,14 @@ function createBrowserFallbackBridge(): DesktopBridge {
     async listServers() {
       return loadServers();
     },
+    async getActiveServerId() {
+      try {
+        const raw = (localStorage.getItem('agentsec.desktop.active_server_id') || '').trim();
+        return raw && raw !== 'all' ? raw : null;
+      } catch {
+        return null;
+      }
+    },
     async saveServer(profile: ServerProfile) {
       const list = loadServers();
       const idx = list.findIndex((s) => s.id === profile.id);

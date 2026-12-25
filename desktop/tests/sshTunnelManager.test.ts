@@ -232,4 +232,26 @@ describe('SshTunnelManager remote daemon probe escaping & socket lifecycle', () 
     expect(onTunnelClosed).toHaveBeenCalledWith('srv-a', portA);
     expect(manager.getActiveServerId()).toBeNull();
   });
+
+  it('guards in-flight connectSeq against unrelated disconnect(otherId) while allowing disconnect(targetId) to cancel', () => {
+    const manager = new SshTunnelManager();
+    const internal = manager as unknown as {
+      connectingServerId: string | null;
+      connectSeq: number;
+    };
+
+    // Simulate an in-flight connection for srv-new
+    internal.connectSeq = 5;
+    internal.connectingServerId = 'srv-new';
+
+    // Disconnecting an unrelated old server must NOT bump connectSeq or cancel srv-new
+    manager.disconnect('srv-old');
+    expect(internal.connectSeq).toBe(5);
+    expect(internal.connectingServerId).toBe('srv-new');
+
+    // Disconnecting the matching in-flight server MUST bump connectSeq and clear connectingServerId
+    manager.disconnect('srv-new');
+    expect(internal.connectSeq).toBe(6);
+    expect(internal.connectingServerId).toBeNull();
+  });
 });

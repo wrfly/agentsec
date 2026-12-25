@@ -264,8 +264,12 @@ export const RightInspector: React.FC = () => {
   const aiTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const aiReqIdRef = useRef(0);
 
-  const visibleServerIds =
-    activeServerId === 'all' ? serverOrder : [activeServerId];
+  const effectiveServerId =
+    (activeServerId && activeServerId !== 'all' ? activeServerId : '') ||
+    selectedServerId ||
+    serverOrder[0] ||
+    '';
+  const visibleServerIds = effectiveServerId ? [effectiveServerId] : [];
 
   const decisions = visibleServerIds.flatMap((sid) =>
     (servers[sid]?.state?.decisions ?? [])
@@ -339,8 +343,7 @@ export const RightInspector: React.FC = () => {
     return t('inspector.subtaskKindSubagent');
   };
 
-  const targetServerId =
-    activeServerId === 'all' ? selectedServerId || serverOrder[0] || '' : activeServerId;
+  const targetServerId = effectiveServerId;
   const targetSessions = useMemo(
     () =>
       Array.from(
@@ -784,7 +787,7 @@ export const RightInspector: React.FC = () => {
               {t('inspector.decisionsEmpty')}
             </div>
           ) : (
-            decisions.map(({ serverId, serverName, item }) => {
+            decisions.map(({ serverId, item }) => {
               const key = `${serverId}::${item.number}`;
               const hasStructuredOptions = (item.options?.length ?? 0) > 0;
               const extractedChoices = !hasStructuredOptions
@@ -799,7 +802,6 @@ export const RightInspector: React.FC = () => {
                     </span>
                     <div style={{ display: 'inline-flex', gap: 4 }}>
                       {item.worker && <span className="tag">{item.worker}</span>}
-                      {activeServerId === 'all' && <span className="tag">{serverName}</span>}
                     </div>
                   </div>
 
@@ -1487,7 +1489,7 @@ export const RightInspector: React.FC = () => {
           </div>
         ) : (
           <div className="reminder-list">
-            {reminders.map(({ serverId, serverName, item }) => (
+            {reminders.map(({ serverId, item }) => (
               <div key={`${serverId}::${item.id}`} className="reminder-card">
                 <div className="reminder-card-top">
                   <div className="reminder-meta">
@@ -1512,7 +1514,6 @@ export const RightInspector: React.FC = () => {
                       </span>
                     )}
                     <span className="tag">{item.target || 'secretary'}</span>
-                    {activeServerId === 'all' && <span className="tag">{serverName}</span>}
                   </div>
                   <button
                     type="button"

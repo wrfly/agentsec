@@ -200,6 +200,8 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('servers:list', () => serverStore?.list() ?? []);
 
+  ipcMain.handle('servers:getActiveServerId', () => serverStore?.getActiveServerId() ?? null);
+
   ipcMain.handle('servers:save', (_event, profile: ServerProfile) => {
     if (!serverStore) return [];
     return serverStore.save(profile);
@@ -239,6 +241,16 @@ function registerIpcHandlers(): void {
       allowedLoopbackPorts.clearServers();
       if (profile.kind === 'ssh') {
         const result = await tunnelManager.connect(profile);
+        if (tunnelManager.getActiveServerId() !== profile.id) {
+          return {
+            serverId: profile.id,
+            connected: false,
+            localUrl: '',
+            wsBaseUrl: '',
+            token: '',
+            error: 'SSH tunnel connection was superseded',
+          };
+        }
         registerLoopbackOrigin(result.localUrl, profile.id);
         serverStore?.setActiveServerId(profile.id);
         return result;

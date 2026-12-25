@@ -132,11 +132,15 @@ function connectSingleClient(config: ConnectConfig): Promise<Client> {
     const onReady = () => {
       if (settled) return;
       settled = true;
+      client.removeListener('error', onError);
+      // Keep a persistent no-op error listener so post-handshake socket errors never crash main
+      client.on('error', () => {});
       resolve(client);
     };
     const onError = (err: Error) => {
       if (settled) return;
       settled = true;
+      client.removeListener('ready', onReady);
       client.end();
       reject(err);
     };
@@ -234,6 +238,7 @@ function buildSshConnectConfig(params: {
 
 export class SshTunnelManager {
   private activeTunnel: ActiveTunnel | null = null;
+  private connectingServerId: string | null = null;
   private connectSeq = 0;
   private readonly onTunnelClosed?: (serverId: string, localPort: number) => void;
 
@@ -275,7 +280,14 @@ export class SshTunnelManager {
 
     // Single active secretary invariant: tear down any previous SSH tunnel before opening a new one
     const mySeq = ++this.connectSeq;
+    this.connectingServerId = profile.id;
     this.teardownActiveTunnel();
+
+    const ensureNotSuperseded = () => {
+      if (this.connectSeq !== mySeq) {
+        throw new Error('SSH tunnel connection was superseded');
+      }
+    };
 
     const sshConfigRaw = readSshConfigRaw();
     const ssh = profile.ssh;
@@ -285,6 +297,9 @@ export class SshTunnelManager {
 
     const targetHost = ssh.hostName || resolvedTarget?.hostName;
     if (!targetHost) {
+      if (this.connectSeq === mySeq) {
+        this.connectingServerId = null;
+      }
       throw new Error(`SSH hostName is required for server ${profile.name}`);
     }
     const targetPort = ssh.port ?? resolvedTarget?.port ?? 22;
@@ -306,6 +321,7 @@ export class SshTunnelManager {
 
       // Establish ProxyJump chain hop-by-hop using pure JS ssh2
       for (const hop of jumpHops) {
+        ensureNotSuperseded();
         const resolvedHop = sshConfigRaw
           ? resolveHostFromConfig(hop.host, sshConfigRaw)
           : undefined;
@@ -324,6 +340,7 @@ export class SshTunnelManager {
           }),
         );
         clients.push(hopClient);
+        ensureNotSuperseded();
 
         // Next hop target
         const nextIdx = jumpHops.indexOf(hop) + 1;
@@ -340,6 +357,7 @@ export class SshTunnelManager {
         } else {
           currentSock = await openForwardOut(hopClient, targetHost, targetPort);
         }
+        ensureNotSuperseded();
       }
 
       const targetClient = await connectSingleClient(
@@ -352,6 +370,7 @@ export class SshTunnelManager {
         }),
       );
       clients.push(targetClient);
+      ensureNotSuperseded();
 
       const meta = await this.discoverRemoteDaemon(targetClient, {
         fallbackPort: ssh.remoteDaemonPort ?? DEFAULT_DAEMON_PORT,
@@ -359,6 +378,7 @@ export class SshTunnelManager {
         remoteHome: ssh.remoteAgentSecHome ?? '$HOME/.agentsec',
         autoStartDaemon: ssh.autoStartDaemon ?? true,
       });
+      ensureNotSuperseded();
 
       const forwarder = await this.createLoopbackForwarder(
         targetClient,
@@ -373,9 +393,7 @@ export class SshTunnelManager {
       }
 
       // If another connect() or disconnectAll() happened while we were handshaking, abort cleanly
-      if (this.connectSeq !== mySeq) {
-        throw new Error('SSH tunnel connection was superseded');
-      }
+      ensureNotSuperseded();
 
       const tunnel: ActiveTunnel = {
         serverId: profile.id,
@@ -387,12 +405,17 @@ export class SshTunnelManager {
         token: meta.token,
       };
       this.activeTunnel = tunnel;
+      this.connectingServerId = null;
 
-      targetClient.on('close', () => {
+      const handleClientClosed = () => {
         if (this.activeTunnel === tunnel) {
           this.disconnect(profile.id);
         }
-      });
+      };
+      for (const client of clients) {
+        client.on('close', handleClientClosed);
+        client.on('error', handleClientClosed);
+      }
 
       return {
         serverId: profile.id,
@@ -403,6 +426,9 @@ export class SshTunnelManager {
         remotePort: meta.port,
       };
     } catch (err) {
+      if (this.connectSeq === mySeq) {
+        this.connectingServerId = null;
+      }
       if (activeSockets) {
         for (const sock of activeSockets) {
           try {
@@ -547,14 +573,24 @@ export class SshTunnelManager {
   }
 
   disconnect(serverId?: string): void {
-    if (serverId && this.activeTunnel && this.activeTunnel.serverId !== serverId) {
-      return;
+    if (serverId) {
+      const matchesActive = this.activeTunnel?.serverId === serverId;
+      const matchesConnecting = this.connectingServerId === serverId;
+      if (!matchesActive && !matchesConnecting) {
+        return;
+      }
+      if (matchesConnecting) {
+        this.connectingServerId = null;
+      }
+    } else {
+      this.connectingServerId = null;
     }
     this.connectSeq += 1;
     this.teardownActiveTunnel();
   }
 
   disconnectAll(): void {
+    this.connectingServerId = null;
     this.connectSeq += 1;
     this.teardownActiveTunnel();
   }

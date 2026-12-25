@@ -414,6 +414,12 @@ button {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  cursor: pointer;
+  transition: background 100ms ease, border-color 100ms ease;
+}
+
+.window-titlebar-remote-badge:hover {
+  border-color: var(--accent);
 }
 
 .topbar-remote-badge {

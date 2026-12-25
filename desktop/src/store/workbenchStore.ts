@@ -1312,7 +1312,10 @@ interface WorkbenchState {
   exitDemoMode: () => Promise<boolean>;
   toggleDemoMode: () => Promise<void>;
   addAndConnectServer: (profile: ServerProfile) => Promise<void>;
-  switchServer: (profileOrId: string | ServerProfile) => Promise<void>;
+  switchServer: (
+    profileOrId: string | ServerProfile,
+    opts?: { skipAutoBootstrap?: boolean },
+  ) => Promise<void>;
   disconnectActiveServer: () => Promise<void>;
   renameServer: (serverId: string, nextName: string) => Promise<void>;
   removeServer: (serverId: string) => Promise<void>;
@@ -1622,6 +1625,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     if (bridge.isElectron && typeof bridge.onBootstrapStateChange === 'function') {
       bootstrapBridgeUnsub?.();
       bootstrapBridgeUnsub = bridge.onBootstrapStateChange((bs) => {
+        const cur = get();
+        if (cur.mode === 'demo') return;
+        const activeProf = cur.activeServerId
+          ? cur.servers[cur.activeServerId]?.profile
+          : undefined;
+        if (activeProf && activeProf.kind !== 'local') return;
         set({ localBootstrap: bs });
       });
     }
@@ -1638,7 +1647,17 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       }
 
       if (bridge.isElectron) {
-        const preferredId = loadSavedActiveServerId();
+        let preferredId = loadSavedActiveServerId();
+        if (!preferredId && typeof bridge.getActiveServerId === 'function') {
+          try {
+            const persistedId = await bridge.getActiveServerId();
+            if (persistedId && persistedId !== 'all') {
+              preferredId = persistedId;
+            }
+          } catch {
+            // ignore IPC fallback error
+          }
+        }
         const initialTarget = resolveStartupProfile(saved, preferredId);
         const wantsLocalBootstrap =
           saved.length === 0 ||
@@ -1722,7 +1741,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           }
 
           try {
-            await get().switchServer(startupTarget);
+            await get().switchServer(startupTarget, {
+              skipAutoBootstrap: wantsLocalBootstrap,
+            });
             set({ localBootstrap: null });
             return;
           } catch {
@@ -1871,7 +1892,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         ? prev.activeServerId
         : '';
 
-    cleanupActiveConnection();
+    const myGen = cleanupActiveConnection();
     if (prevLiveServerId) {
       void getDesktopBridge().disconnectServer(prevLiveServerId).catch(() => {});
     }
@@ -1881,10 +1902,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const profile = applyServerAlias(rawDemo, aliases);
     const adapter = new MockServerAdapter(profile.id);
     const state = await adapter.getState();
+    if (singleActiveConnectionGen !== myGen) {
+      return;
+    }
 
     singleActiveClient = adapter;
     singleActiveServerId = profile.id;
-    const myGen = singleActiveConnectionGen;
     singleActiveWsUnsub = adapter.subscribeEvents((ev) => {
       if (singleActiveConnectionGen !== myGen) return;
       get().handleWsEvent(profile.id, ev);
@@ -1971,8 +1994,19 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const mergedProfiles = upsertProfileList(profiles, targetProfile);
     set({ savedProfiles: mergedProfiles });
 
+    const startGen = singleActiveConnectionGen;
+    let openedConnection = false;
     try {
       const conn = await bridge.connectServer(targetProfile);
+      if (conn.connected) {
+        openedConnection = true;
+      }
+      if (singleActiveConnectionGen !== startGen) {
+        if (openedConnection && singleActiveServerId !== targetProfile.id) {
+          void bridge.disconnectServer(targetProfile.id).catch(() => {});
+        }
+        return false;
+      }
       if (!conn.connected) {
         throw new Error(conn.error || 'Connection failed');
       }
@@ -1983,6 +2017,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         token: conn.token,
       });
       const daemonState = await client.getState();
+      if (singleActiveConnectionGen !== startGen) {
+        if (openedConnection && singleActiveServerId !== targetProfile.id) {
+          void bridge.disconnectServer(targetProfile.id).catch(() => {});
+        }
+        return false;
+      }
 
       const myGen = cleanupActiveConnection();
       singleActiveClient = client;
@@ -2061,6 +2101,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       get().showToast(t('toast.exitDemoSuccess'), 'success');
       return true;
     } catch {
+      if (openedConnection && singleActiveServerId !== targetProfile.id) {
+        void bridge.disconnectServer(targetProfile.id).catch(() => {});
+      }
       get().showToast(t('toast.exitDemoFailed'), 'error');
       return false;
     }
@@ -2074,7 +2117,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
   },
 
-  async switchServer(profileOrId) {
+  async switchServer(profileOrId, opts) {
     const rawProfile =
       typeof profileOrId === 'string'
         ? get().savedProfiles.find((p) => p.id === profileOrId) ??
@@ -2101,7 +2144,6 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
     if (profile.kind !== 'demo') {
       await bridge.saveServer(profile);
-      saveActiveServerId(profile.id);
     }
 
     // Atomically reset all per-server caches, shells, nav stack, and active runtime map
@@ -2133,12 +2175,52 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       activeSessionName: 'secretary',
     }));
 
+    let connectProfile = profile;
+    let openedConnection = false;
+    let didAutoBootstrap = false;
+
+    const runLocalAutoBootstrap = async (): Promise<ServerProfile> => {
+      didAutoBootstrap = true;
+      set({
+        mode: 'live',
+        localBootstrap: {
+          phase: 'checking',
+          daemonRunning: false,
+          secretaryRunning: false,
+          daemonUrl: connectProfile.url || 'http://127.0.0.1:17830',
+          daemonPort: 17830,
+          token: connectProfile.token || '',
+          updatedAt: Date.now(),
+        },
+      });
+      const bootRes = await bridge.bootstrapLocal!();
+      if (singleActiveConnectionGen !== myGen) {
+        throw new Error('Server switch was superseded');
+      }
+      set({ localBootstrap: bootRes });
+      if (bootRes.phase !== 'ready') {
+        throw new Error(bootRes.error || t('bootstrap.errorFallback'));
+      }
+      return {
+        ...connectProfile,
+        url: bootRes.daemonUrl || connectProfile.url,
+        token: bootRes.token || connectProfile.token,
+      };
+    };
+
     try {
-      let connectProfile = profile;
+      const canAutoBootstrapLocal =
+        profile.kind === 'local' &&
+        bridge.isElectron &&
+        typeof bridge.bootstrapLocal === 'function' &&
+        !opts?.skipAutoBootstrap;
+
       if (profile.kind === 'local' && bridge.isElectron) {
+        let localFound = false;
         try {
           const localInfo = await bridge.detectLocalDaemon();
           if (localInfo.found) {
+            localFound = true;
             connectProfile = {
               ...profile,
               url: localInfo.url || profile.url,
@@ -2146,13 +2228,22 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             };
           }
         } catch {
-          // fall back to profile URL/token
+          // fall back to profile URL/token or local auto-bootstrap
+        }
+        if (singleActiveConnectionGen !== myGen) {
+          return;
+        }
+        if (!localFound && canAutoBootstrapLocal) {
+          connectProfile = await runLocalAutoBootstrap();
         }
       }
 
-      const conn = await bridge.connectServer(connectProfile);
+      let conn = await bridge.connectServer(connectProfile);
+      if (conn.connected) {
+        openedConnection = true;
+      }
       if (singleActiveConnectionGen !== myGen) {
-        if (conn.connected) {
+        if (openedConnection && singleActiveServerId !== connectProfile.id) {
           void bridge.disconnectServer(connectProfile.id).catch(() => {});
         }
         return;
@@ -2161,15 +2252,48 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         throw new Error(conn.error || 'Connection failed');
       }
 
-      const client = new HttpDaemonClient({
+      let client = new HttpDaemonClient({
         serverId: connectProfile.id,
         baseUrl: conn.localUrl,
         wsBaseUrl: conn.wsBaseUrl,
         token: conn.token,
       });
 
-      const daemonState = await client.getState();
+      let daemonState: DaemonState;
+      try {
+        daemonState = await client.getState();
+      } catch (firstStateErr) {
+        if (canAutoBootstrapLocal && !didAutoBootstrap) {
+          connectProfile = await runLocalAutoBootstrap();
+          conn = await bridge.connectServer(connectProfile);
+          if (conn.connected) {
+            openedConnection = true;
+          }
+          if (singleActiveConnectionGen !== myGen) {
+            if (openedConnection && singleActiveServerId !== connectProfile.id) {
+              void bridge.disconnectServer(connectProfile.id).catch(() => {});
+            }
+            return;
+          }
+          if (!conn.connected) {
+            throw new Error(conn.error || 'Connection failed');
+          }
+          client = new HttpDaemonClient({
+            serverId: connectProfile.id,
+            baseUrl: conn.localUrl,
+            wsBaseUrl: conn.wsBaseUrl,
+            token: conn.token,
+          });
+          daemonState = await client.getState();
+        } else {
+          throw firstStateErr;
+        }
+      }
+
       if (singleActiveConnectionGen !== myGen) {
+        if (openedConnection && singleActiveServerId !== connectProfile.id) {
+          void bridge.disconnectServer(connectProfile.id).catch(() => {});
+        }
         return;
       }
 
@@ -2209,6 +2333,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
               token: conn.token || connectProfile.token,
             }
           : connectProfile;
+
+      if (resolvedProfile.kind !== 'demo') {
+        saveActiveServerId(resolvedProfile.id);
+      }
 
       set((state) => ({
         mode: 'live',
@@ -2250,6 +2378,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         'success',
       );
     } catch (err) {
+      if (openedConnection && singleActiveServerId !== connectProfile.id) {
+        void bridge.disconnectServer(connectProfile.id).catch(() => {});
+      }
       if (singleActiveConnectionGen !== myGen) {
         return;
       }
@@ -2464,6 +2595,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   async selectSession(serverId, sessionName, opts) {
     const client = getDaemonClient(serverId);
+    const reqGen = singleActiveConnectionGen;
     const shouldReset = opts?.resetBreadcrumbs ?? true;
 
     const selectedKey = sessionCacheKey(serverId, sessionName);
@@ -2491,6 +2623,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         client.getSessionTurns(sessionName),
         client.getSessionInspector(sessionName),
       ]);
+      if (singleActiveConnectionGen !== reqGen) {
+        return;
+      }
       const key = sessionCacheKey(serverId, sessionName);
       const mergedInspector: SessionInspector = {
         ...inspector,
@@ -2542,7 +2677,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       });
       void useReviewStore.getState().hydrateFromServer(client, serverId, sessionName);
     } catch {
-      set({ loadingSession: false });
+      if (singleActiveConnectionGen === reqGen) {
+        set({ loadingSession: false });
+      }
     }
   },
 
@@ -2603,13 +2740,16 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     set({ selectedReportPath: filePath, viewTab: 'report' });
     const client = getDaemonClient(selectedServerId);
     if (!client) return;
+    const reqGen = singleActiveConnectionGen;
     const cacheKey = `${selectedServerId}::${filePath}`;
     try {
       const content = await client.getFileContent(filePath);
+      if (singleActiveConnectionGen !== reqGen) return;
       set((state) => ({
         fileCache: { ...state.fileCache, [cacheKey]: content },
       }));
     } catch (err) {
+      if (singleActiveConnectionGen !== reqGen) return;
       get().showToast(
         t('toast.reportLoadFailed', {
           error: err instanceof Error ? err.message : String(err),
@@ -2688,6 +2828,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const resolvedHost =
       opts?.host !== undefined ? opts.host : sessionMeta?.host || '';
 
+    const reqGen = singleActiveConnectionGen;
     set({ creatingShell: true });
     try {
       const resp = await client.createShell({
@@ -2698,6 +2839,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         rows: opts?.rows ?? 36,
       });
       const sh = resp.shell;
+      if (singleActiveConnectionGen !== reqGen) {
+        if (typeof client.deleteShell === 'function') {
+          void client.deleteShell(sh.id).catch(() => {});
+        }
+        return null;
+      }
       const tab: ShellTabItem = {
         id: sh.id,
         serverId: targetServerId,

@@ -36,7 +36,7 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
   const bridge = getDesktopBridge();
   const isElectron = bridge.isElectron;
   const { t } = useI18n();
-  const { remoteLabel, activeSessionName } = useWorkbenchStore(
+  const { remoteLabel, activeSessionName, openSettingsModal } = useWorkbenchStore(
     useShallow((s) => {
       const entry = s.servers[s.selectedServerId];
       const isRemote = isRemoteServerProfile(entry?.profile);
@@ -49,6 +49,7 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
             ''
           : '',
         activeSessionName: s.activeSessionName,
+        openSettingsModal: s.openSettingsModal,
       };
     }),
   );
@@ -149,13 +150,22 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
         <span className="window-titlebar-dot" aria-hidden="true" />
         <span className="window-titlebar-title">{t('titlebar.brand')}</span>
         {remoteLabel && (
-          <span
+          <button
+            type="button"
             className="window-titlebar-remote-badge mono"
             data-testid="titlebar-remote-badge"
+            data-no-window-dblclick="true"
+            title={t('topbar.remoteBadgeTitle', { name: remoteLabel })}
+            aria-label={t('topbar.remoteBadgeAria', { name: remoteLabel })}
+            onClick={(e) => {
+              e.stopPropagation();
+              openSettingsModal('servers');
+            }}
+            onDoubleClick={(e) => e.stopPropagation()}
           >
             <Globe size={10} aria-hidden="true" />
             <span>{remoteLabel}</span>
-          </span>
+          </button>
         )}
         {activeSessionName && (
           <span className="window-titlebar-context mono">
