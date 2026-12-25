@@ -619,6 +619,104 @@ class TestSecretaryChatAndPtyFixes(unittest.TestCase):
             finally:
                 ws.close()
 
+    def test_ws_pty_cli_and_remote_sync_cursor_flag_position_and_resize(self) -> None:
+        from core.host import RemoteSessionHost
+
+        # 1. Local tmux CLI mirror: cursor_flag=0 -> \x1b[?25l, cursor-only update -> CUP+\x1b[?25h, resize -> re-sync
+        cli_state = {
+            "screen": "● Done\n> \nGemini Neon (High) │ $17.21\n",
+            "cursor_line": "0\t27\t2\t1\t110\t24\n",
+        }
+
+        def _fake_cli_tmux(sock: Optional[str], *args: str, timeout: float = 5.0, input_text: Optional[str] = None):
+            cmd = args[0] if args else ""
+            if cmd == "list-panes":
+                out = (
+                    f"agentsec\t%337\t@169\tworker\t{self.home}\tAGENTSEC_HOME={self.home} agentsec remote-view rv-al802\n"
+                )
+                return subprocess.CompletedProcess(["tmux", *args], 0, out, "")
+            if cmd == "capture-pane" and "%337" in args:
+                return subprocess.CompletedProcess(["tmux", *args], 0, cli_state["screen"], "")
+            if cmd == "display-message" and "%337" in args:
+                return subprocess.CompletedProcess(["tmux", *args], 0, cli_state["cursor_line"], "")
+            return subprocess.CompletedProcess(["tmux", *args], 0, "", "")
+
+        with mock.patch("core.daemon.shutil.which", return_value="/usr/bin/tmux"), mock.patch(
+            "core.daemon._tmux_cli_run", side_effect=_fake_cli_tmux
+        ):
+            ws = _MiniWs("127.0.0.1", self.daemon.port, f"/ws/pty/rv-al802?cols=110&rows=24&token={self.token}")
+            try:
+                snap1 = ws.recv_json(timeout=3.0)
+                self.assertEqual(snap1["type"], "snapshot")
+                self.assertEqual(snap1["cursor"]["cursor_flag"], 0)
+                self.assertFalse(snap1["cursor"]["visible"])
+                self.assertIn("\x1b[?25l", snap1["data"])
+
+                # Cursor becomes visible and moves to `> ` (row 1, col 2) WITHOUT screen text changing
+                cli_state["cursor_line"] = "1\t2\t1\t1\t110\t24\n"
+                snap2 = ws.recv_json(timeout=3.0)
+                self.assertEqual(snap2["type"], "snapshot")
+                self.assertEqual(snap2["cursor"]["cursor_flag"], 1)
+                self.assertTrue(snap2["cursor"]["visible"])
+                self.assertTrue(snap2["data"].endswith("\x1b[2;3H\x1b[?25h"))
+
+                # Client resize forces immediate snapshot re-sync even when text & cursor are unchanged
+                ws.send_json({"type": "resize", "cols": 90, "rows": 16})
+                snap3 = ws.recv_json(timeout=3.0)
+                self.assertEqual(snap3["type"], "snapshot")
+                self.assertEqual(snap3["cursor"]["x"], 2)
+                self.assertEqual(snap3["cursor"]["y"], 1)
+
+                # Transient display-message failure preserves last known cursor state instead of clobbering it
+                cli_state["cursor_line"] = "0\t27\t2\t1\t110\t24\n"
+                snap4 = ws.recv_json(timeout=3.0)
+                self.assertFalse(snap4["cursor"]["visible"])
+                cli_state["cursor_line"] = ""
+                cli_state["screen"] = "● Done 2\n> \nGemini Neon (High) │ $17.22\n"
+                snap5 = ws.recv_json(timeout=3.0)
+                self.assertEqual(snap5["type"], "snapshot")
+                self.assertFalse(snap5["cursor"]["visible"])
+                self.assertIn("\x1b[?25l", snap5["data"])
+            finally:
+                ws.close()
+
+        # 2. Remote --host worker fallback: syncs remote cursor_flag=0 (\x1b[?25l) & cursor_flag=1 (CUP + \x1b[?25h)
+        remote_state = {
+            "screen": "● Remote TUI\n> \nstatus $17.21\n",
+            "cursor_line": "0\t13\t2\t1\t110\t24\n",
+        }
+        rhost = RemoteSessionHost("dev@51.161.160.169", remote_session="agentsec-remote", control_dir=self.home / "ssh")
+
+        def _fake_remote_tmux(*args: str, check: bool = True, timeout: Optional[float] = None, **kwargs: Any) -> str:
+            if args and args[0] == "capture-pane":
+                return remote_state["screen"]
+            if args and args[0] == "display-message":
+                return remote_state["cursor_line"]
+            return ""
+
+        with mock.patch("core.daemon.shutil.which", side_effect=lambda b: "/usr/bin/ssh" if b == "ssh" else None), mock.patch.object(
+            self.daemon, "_build_remote_host", return_value=(rhost, "@69")
+        ), mock.patch.object(rhost, "is_alive", return_value=True), mock.patch.object(
+            rhost, "resolve_worker_pane", return_value="%99"
+        ), mock.patch.object(rhost, "_remote_tmux", side_effect=_fake_remote_tmux):
+            ws_r = _MiniWs("127.0.0.1", self.daemon.port, f"/ws/pty/rv-al802?cols=110&rows=24&token={self.token}")
+            try:
+                rsnap = ws_r.recv_json(timeout=3.0)
+                self.assertEqual(rsnap["type"], "snapshot")
+                self.assertEqual(rsnap["cursor"]["cursor_flag"], 0)
+                self.assertFalse(rsnap["cursor"]["visible"])
+                self.assertIn("\x1b[?25l", rsnap["data"])
+
+                remote_state["cursor_line"] = "1\t2\t1\t0\t110\t24\n"
+                ws_r.send_json({"type": "resize", "cols": 100, "rows": 20})
+                rsnap2 = ws_r.recv_json(timeout=3.0)
+                self.assertEqual(rsnap2["type"], "snapshot")
+                self.assertEqual(rsnap2["cursor"]["cursor_flag"], 1)
+                self.assertTrue(rsnap2["cursor"]["visible"])
+                self.assertTrue(rsnap2["data"].endswith("\x1b[2;3H\x1b[?25h"))
+            finally:
+                ws_r.close()
+
     def test_enqueue_watch_event_atomic_legacy_link_and_umb_status_sync(self) -> None:
         # 1. Enqueue two distinct desktop messages via _enqueue_watch_event
         ev1 = self.daemon._enqueue_watch_event("secretary", "问题", source="user:desktop")
