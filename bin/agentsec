@@ -2,6 +2,10 @@
 """agentsec — a Claude secretary in tmux. See DESIGN.md.
 
 Commands (the secretary calls these; you mostly only run `agentsec`):
+  agentsec init [--non-interactive] [--skip-trust] [--cli agy|claude] [--json]
+                                    initialize ~/.agentsec and ~/.agentsec/work, and guide one-time
+                                    parent workspace trust via installed CLI's official UI (alias: setup)
+  agentsec doctor [--json]          check state dir, config, ~/.agentsec/work readiness, and CLI setup
   agentsec [start] [--new|--restart] [-d] [--claude-arg ARG ...] [-- CLAUDE_ARG ...]
                                     open the secretary in its own tmux session "agentsec"
                                     (resumes the last secretary; --new starts fresh; --restart reloads
@@ -892,7 +896,7 @@ def tr(zh, en):
 
 
 @contextlib.contextmanager
-def registry():
+def registry(after_commit=None):
     """Locked read-modify-write of registry.json; hooks from several workers can race."""
     HOME.mkdir(parents=True, exist_ok=True)
     with open(HOME / "registry.lock", "w") as lock:
@@ -905,12 +909,162 @@ def registry():
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(reg, indent=2, ensure_ascii=False) + "\n")
         tmp.replace(path)
+        if after_commit is not None:
+            after_commit()
 
 
 def read_registry():
     path = HOME / "registry.json"
     reg = json.loads(path.read_text()) if path.exists() else {}
     return reg.get("focus"), reg.get("workers", {})
+
+
+_SPAWNING_LOCK = threading.Lock()
+_SPAWNING_NAMES = set()
+SPAWNING_FILE = "spawning.json"
+_SPAWNING_INTERNAL_KEYS = ("_spawn_pid", "_spawn_proc_start", "_staged_at")
+
+
+@contextlib.contextmanager
+def _spawn_lock(name):
+    """Per-worker exclusive lock held across `cmd_spawn` (including deferred-expose startup wait)
+    so concurrent `agentsec spawn <name>` calls fail fast instead of racing on windows or
+    registry.json, without holding global `registry.lock` across multi-second startup waits."""
+    locks_dir = HOME / "spawn-locks"
+    locks_dir.mkdir(parents=True, exist_ok=True)
+    mem_key = (str(HOME.resolve()), name)
+    with _SPAWNING_LOCK:
+        if mem_key in _SPAWNING_NAMES:
+            sys.exit(f"worker {name} is already starting")
+        _SPAWNING_NAMES.add(mem_key)
+    lock_path = locks_dir / f"{name}.lock"
+    lock_f = None
+    locked = False
+    try:
+        lock_f = open(lock_path, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except BlockingIOError:
+            sys.exit(f"worker {name} is already starting")
+        yield
+    finally:
+        if locked and lock_f is not None:
+            with contextlib.suppress(OSError):
+                fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+        if lock_f is not None:
+            with contextlib.suppress(OSError):
+                lock_f.close()
+        with _SPAWNING_LOCK:
+            _SPAWNING_NAMES.discard(mem_key)
+
+
+def _spawning_path(name):
+    return HOME / "workers" / name / SPAWNING_FILE
+
+
+def _read_spawning_worker(name):
+    """Read a worker's pre-exposure startup staging record, ignoring records left by a dead
+    spawner process (e.g. SIGKILL)."""
+    path = _spawning_path(name)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    spid = data.get("_spawn_pid")
+    sstart = data.get("_spawn_proc_start")
+    if spid is not None and not process_alive(spid, sstart):
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
+        return None
+    return data
+
+
+def _write_spawning_worker_locked(name, data):
+    """Atomically write workers/<name>/spawning.json (caller holds registry.lock or spawn lock)."""
+    path = _spawning_path(name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def _stage_spawning_worker(name, entry):
+    """Stage a spawning worker under registry.lock so its own startup hooks/report/watch see it
+    while external observers reading registry.json (daemon, desktop, status, watchdog) do not."""
+    staged = dict(entry)
+    staged["_spawn_pid"] = os.getpid()
+    staged["_spawn_proc_start"] = process_start(os.getpid())
+    staged["_staged_at"] = now()
+    with registry():
+        _write_spawning_worker_locked(name, staged)
+
+
+def _update_spawning_worker_locked(name, **updates):
+    """Update a staged spawning worker record (caller already holds registry.lock)."""
+    staged = _read_spawning_worker(name)
+    if staged is None:
+        return None
+    for k, v in updates.items():
+        if v is not None or k in ("pending_ask",):
+            staged[k] = v
+    _write_spawning_worker_locked(name, staged)
+    return staged
+
+
+def _clear_spawning_worker_locked(name):
+    with contextlib.suppress(OSError):
+        _spawning_path(name).unlink(missing_ok=True)
+
+
+def _clear_spawning_worker(name):
+    with contextlib.suppress(OSError):
+        with registry():
+            _clear_spawning_worker_locked(name)
+
+
+def _lookup_worker(name, *, include_spawning=False):
+    """Return a worker's metadata from registry.json, optionally checking its active pre-exposure
+    spawning.json record first so internal worker hooks/report/watch see the new incarnation even
+    when re-spawning a name whose previous dead entry still exists in registry.json."""
+    if not name:
+        return None
+    if include_spawning:
+        staged = _read_spawning_worker(name)
+        if staged is not None:
+            return staged
+    return read_registry()[1].get(name)
+
+
+def _commit_spawning_worker(name, base_entry, *, set_focus=True, use_staged=True):
+    """Atomically publish a worker into registry.json under registry.lock, merging any startup
+    hook/report updates (session ID, early report status/summary, model switches, early errors)
+    captured in spawning.json, and removing spawning.json only AFTER registry.json is replaced
+    (still under registry.lock) so lock-free readers never observe a visibility gap.
+    Returns (committed_entry, None) on success or (None, existing_conflict) if a live/shelved
+    worker with the same name was registered concurrently."""
+    with registry(after_commit=lambda: _clear_spawning_worker_locked(name)) as reg:
+        existing = reg["workers"].get(name)
+        if existing and (existing.get("status") == "SHELVED" or _worker_alive(existing)):
+            return None, existing
+        staged = _read_spawning_worker(name) if use_staged else None
+        entry = {k: v for k, v in base_entry.items() if k not in _SPAWNING_INTERNAL_KEYS}
+        if isinstance(staged, dict):
+            for k in (
+                "session", "status", "status_before", "last_report_at", "last_summary",
+                "pending_ask", "alerted_for", "model", "mode",
+            ):
+                sv = staged.get(k)
+                if sv is not None and sv != base_entry.get(k):
+                    entry[k] = sv
+        reg["workers"][name] = entry
+        if set_focus or entry.get("status") in TERMINAL:
+            reg["focus"] = name
+        return entry, None
 
 
 def worker_dir(name):
@@ -4998,7 +5152,7 @@ def watch_session():
     """The agy session `agentsec watch` is running for: ("worker", name) inside a worker's agent
     (it sets AGENTSEC_WORKER), else ("secretary", None)."""
     name = resolve(os.environ.get("AGENTSEC_WORKER", "") or "")
-    if name and name in read_registry()[1]:
+    if name and _lookup_worker(name, include_spawning=True) is not None:
         return "worker", name
     return "secretary", None
 
@@ -5007,9 +5161,10 @@ def watch_owner():
     """The `who` its queue is under, and an error to exit with when no agy session should watch."""
     role, name = watch_session()
     if role == "worker":
-        if not agent_of(read_registry()[1][name]).protocol == "agy":
+        w = _lookup_worker(name, include_spawning=True)
+        if not agent_of(w).protocol == "agy":
             sys.exit(f"agentsec watch is for an agy session; {name} runs "
-                     f"{agent_of(read_registry()[1][name]).label}, which is woken by its own tmux window.")
+                     f"{agent_of(w).label}, which is woken by its own tmux window.")
         return name, None
     if secretary_agent() != "agy":
         return None, ("agentsec watch is for an agy session: an agy secretary (config \"secretary_agent\": "
@@ -6305,6 +6460,17 @@ def cmd_spawn(args):
     task = getattr(args, "task", None) or stdin_text()
     if not task:
         sys.exit("empty task: pass the user's words on stdin")
+    with _spawn_lock(name):
+        _, workers = read_registry()
+        old = workers.get(name)
+        if old and old["status"] == "SHELVED":
+            sys.exit(f"{name} is a shelved worker: `agentsec wake {name}` it, or `agentsec close {name}` to forget it")
+        if old and _worker_alive(old):
+            sys.exit(f"worker {name} is already running in window {old['window']}")
+        _cmd_spawn_locked(args, cfg, name, workers, task)
+
+
+def _cmd_spawn_locked(args, cfg, name, workers, task):
     raw_host = getattr(args, "host", None)
     try:
         hcfg = resolve_host_config(raw_host, cfg) if raw_host else None
@@ -6410,21 +6576,47 @@ def cmd_spawn(args):
     if effort and agent.external:
         sys.exit(f"--effort: only for Claude Code workers, not {agent.label}")
 
-    remote_ctx = None
-    if remote_host is not None:
-        bridge_token = ensure_bridge_token(HOME, name, rotate=True)
-        rpaths_preview = remote_worker_paths(remote_host.remote_home(), name)
-        sl_script, remote_agy_settings = _remote_agy_deploy_payload(cfg, rpaths_preview, agent)
-        deploy_kw = {"install_agy_hooks": (agent.protocol == "agy")}
-        if sl_script is not None:
-            deploy_kw["statusline_script"] = sl_script
-        if remote_agy_settings is not None:
-            deploy_kw["agy_settings"] = remote_agy_settings
-        rpaths = deploy_remote_worker_files(
-            remote_host, name, initial, bridge_token, **deploy_kw
-        )
-        start_remote_bridge(HOME, SELF, remote_host, name, rpaths["bridge_sock"], bridge_token)
-        try:
+    no_wait = bool(getattr(args, "no_wait", False))
+    worker_entry = {
+        "window": None, "dir": project, "model": model, "task": task, "agent": agent.name,
+        **({"runtime": agent.runtime_name} if agent.runtime_name else {}),
+        **({"host": remote_target, "remote_session": remote_sess} if remote_target else {}),
+        **({"host_alias": raw_host} if raw_host and raw_host != remote_target else {}),
+        **({"host_env": host_env} if host_env else {}),
+        "delegated_by": args.for_worker, "memory": memory,
+        "mode": "discuss" if args.discuss else "task",
+        "status": "STARTING", "started_at": now(), "last_report_at": None,
+        "last_summary": "", "pending_ask": None, "session": None, "archived": None,
+        **({"budget_usd": budget_usd} if budget_usd else {}),
+        **({"model_pinned": True} if args.model and not agent.external else {}),
+        **({"effort": effort} if effort else {}),
+        **({"route_profile": route_decision.profile, "route_reason": route_decision.reason}
+           if route_decision.profile else {}),
+    }
+
+    host = None
+    window = None
+    remote_files_deployed = False
+    remote_bridge_started = False
+    staged = False
+    budget_marked = False
+    committed = False
+    try:
+        if remote_host is not None:
+            bridge_token = ensure_bridge_token(HOME, name, rotate=True)
+            rpaths_preview = remote_worker_paths(remote_host.remote_home(), name)
+            sl_script, remote_agy_settings = _remote_agy_deploy_payload(cfg, rpaths_preview, agent)
+            deploy_kw = {"install_agy_hooks": (agent.protocol == "agy")}
+            if sl_script is not None:
+                deploy_kw["statusline_script"] = sl_script
+            if remote_agy_settings is not None:
+                deploy_kw["agy_settings"] = remote_agy_settings
+            rpaths = deploy_remote_worker_files(
+                remote_host, name, initial, bridge_token, **deploy_kw
+            )
+            remote_files_deployed = True
+            start_remote_bridge(HOME, SELF, remote_host, name, rpaths["bridge_sock"], bridge_token)
+            remote_bridge_started = True
             remote_ctx = {
                 "initial_md": rpaths["initial_md"],
                 "agentsec_bin": rpaths["agentsec_bin"],
@@ -6439,53 +6631,80 @@ def cmd_spawn(args):
             (d / "task.md").write_text(task + "\n")
             set_effort(d, effort)
             host = remote_host
-            target = None
             cmd = agent.spawn_command(name, model, d, cfg, remote=remote_ctx)
             spawn_env = _merge_remote_worker_env(
                 host_env, name, rpaths["bridge_sock"], extra_env=_remote_agy_extra_env(cfg, agent)
             )
+            if not no_wait:
+                _stage_spawning_worker(name, worker_entry)
+                staged = True
             window = host.spawn(name, project, cmd, env=spawn_env).id
-        except BaseException:
-            stop_remote_bridge(HOME, name)
-            cleanup_remote_worker_files(remote_host, name)
-            raise
-    else:
-        d = prepare_worker(name, cfg, initial, project, agent=agent, memory=memory,
-                           mode="discuss" if args.discuss else "task",
-                           delegated=bool(args.for_worker) or not claude_model(model))
-        (d / "task.md").write_text(task + "\n")
-        set_effort(d, effort)
-        host = session_host(cfg)
-        wt_fn = getattr(host, "window_target", None)
-        target = wt_fn(cfg["tmux_session"]) if callable(wt_fn) else None
-        cmd = agent.spawn_command(name, model, d, cfg)
-        window = host.spawn(name, project, cmd, target=target).id
-        if target:
-            keep_fn = getattr(host, "keep_secretary_first", None)
-            if callable(keep_fn):
-                keep_fn(cfg["tmux_session"])
+            worker_entry["window"] = window
+            if staged:
+                with registry():
+                    _update_spawning_worker_locked(name, window=window)
+        else:
+            d = prepare_worker(name, cfg, initial, project, agent=agent, memory=memory,
+                               mode="discuss" if args.discuss else "task",
+                               delegated=bool(args.for_worker) or not claude_model(model))
+            (d / "task.md").write_text(task + "\n")
+            set_effort(d, effort)
+            host = session_host(cfg)
+            wt_fn = getattr(host, "window_target", None)
+            target = wt_fn(cfg["tmux_session"]) if callable(wt_fn) else None
+            cmd = agent.spawn_command(name, model, d, cfg)
+            if not no_wait:
+                _stage_spawning_worker(name, worker_entry)
+                staged = True
+            window = host.spawn(name, project, cmd, target=target).id
+            worker_entry["window"] = window
+            if staged:
+                with registry():
+                    _update_spawning_worker_locked(name, window=window)
+            if target:
+                keep_fn = getattr(host, "keep_secretary_first", None)
+                if callable(keep_fn):
+                    keep_fn(cfg["tmux_session"])
 
-    with registry() as reg:
-        reg["workers"][name] = {
-            "window": window, "dir": project, "model": model, "task": task, "agent": agent.name,
-            **({"runtime": agent.runtime_name} if agent.runtime_name else {}),
-            **({"host": remote_target, "remote_session": remote_sess} if remote_target else {}),
-            **({"host_alias": raw_host} if raw_host and raw_host != remote_target else {}),
-            **({"host_env": host_env} if host_env else {}),
-            "delegated_by": args.for_worker, "memory": memory,
-            "mode": "discuss" if args.discuss else "task",
-            "status": "STARTING", "started_at": now(), "last_report_at": None,
-            "last_summary": "", "pending_ask": None, "session": None, "archived": None,
-            **({"budget_usd": budget_usd} if budget_usd else {}),
-            **({"model_pinned": True} if args.model and not agent.external else {}),
-            **({"effort": effort} if effort else {}),
-            **({"route_profile": route_decision.profile, "route_reason": route_decision.reason}
-               if route_decision.profile else {}),
-        }
-        if not args.for_worker:  # a delegated one is its delegator's business, not the user's focus
-            reg["focus"] = name
-    append_log(name, "task", task)
-    set_worker_budget_marker(name, budget_usd)
+        set_worker_budget_marker(name, budget_usd)
+        budget_marked = bool(budget_usd)
+        append_log(name, "task", task)
+
+        # In default wait mode, complete startup dialog auto-handling (e.g. own workspace trust)
+        # BEFORE atomically publishing the worker into registry.json so daemon/desktop/watchdog
+        # never observe transient startup dialogs or half-initialized workers.
+        if no_wait:
+            stuck = False
+        else:
+            stuck = stuck_on_dialog(name, window, agent, wait=agent.start_wait, host=remote_host)
+
+        committed_entry, conflict = _commit_spawning_worker(
+            name, worker_entry, set_focus=not args.for_worker, use_staged=staged,
+        )
+        if conflict is not None:
+            sys.exit(f"worker {name} was registered concurrently while starting")
+        committed = True
+        staged = False
+    except BaseException:
+        if not committed:
+            if window is not None and host is not None:
+                kill_fn = getattr(host, "kill", None)
+                if callable(kill_fn):
+                    with contextlib.suppress(Exception):
+                        kill_fn(window)
+            if remote_bridge_started:
+                with contextlib.suppress(Exception):
+                    stop_remote_bridge(HOME, name)
+            if remote_files_deployed:
+                with contextlib.suppress(Exception):
+                    cleanup_remote_worker_files(remote_host, name)
+            if staged:
+                _clear_spawning_worker(name)
+            if budget_marked:
+                with contextlib.suppress(Exception):
+                    set_worker_budget_marker(name, None)
+        raise
+
     if remote_host is None:
         arrange_worker_sidebar(window, name)
         if args.discuss:
@@ -6493,9 +6712,8 @@ def cmd_spawn(args):
             tmux("select-window", "-t", window, check=False)
             tmux("select-pane", "-t", resolve_worker_pane(window), check=False)
     else:
-        open_remote_view_tab(name, read_registry()[1].get(name) or {}, cfg, select=bool(args.discuss))
-    no_wait = bool(getattr(args, "no_wait", False))
-    if no_wait or not stuck_on_dialog(name, window, agent, wait=agent.start_wait, host=remote_host):
+        open_remote_view_tab(name, committed_entry or {}, cfg, select=bool(args.discuss))
+    if no_wait or not stuck:
         verb = "discussion window opened and switched to" if args.discuss else "spawned"
         host_tag = f" on [{remote_target}]" if remote_target else ""
         print(f"{verb} {name} ({model}){host_tag} in window {window}, dir {project}")
@@ -7406,7 +7624,7 @@ def stuck_on_dialog(name, target, agent, wait=8, host=None):
     poll if an auto-answer fired right at the deadline)."""
     if wait <= 0:
         return False
-    init_w = read_registry()[1].get(name) or {}
+    init_w = _lookup_worker(name, include_spawning=True) or {}
     init_session = init_w.get("session")
     init_status = init_w.get("status")
     started = time.monotonic()
@@ -7439,7 +7657,7 @@ def stuck_on_dialog(name, target, agent, wait=8, host=None):
             pane = pane_text(pane_target, suggestion="drop")
             alive = bool(pane) or (target in alive_windows())
         if not alive:
-            w = read_registry()[1].get(name)
+            w = _lookup_worker(name, include_spawning=True)
             if w is None or w["status"] in TERMINAL:  # a quick job: done already, archived and closed
                 return False
             sys.exit(f"worker {name}: {target} exited right away")
@@ -7490,7 +7708,7 @@ def stuck_on_dialog(name, target, agent, wait=8, host=None):
                   f"switch to window '{name}' and answer it:\n{tail}" + (f"\n{hint}" if hint else ""))
             return True
         if not dlg:
-            w = read_registry()[1].get(name)
+            w = _lookup_worker(name, include_spawning=True)
             if w is not None:
                 cur_session = w.get("session")
                 cur_status = w.get("status")
@@ -11126,7 +11344,7 @@ def worker_budget_state(name, w):
 def hook_worker_budget(name):
     """PreToolUse for a Claude Code worker while a budget is set: tell it to wrap up, or refuse."""
     data = hook_input()
-    w = read_registry()[1].get(name)
+    w = _lookup_worker(name, include_spawning=True)
     if w is None:
         return
     b = read_budget()
@@ -12372,7 +12590,11 @@ def cmd_review(args):
 def hook_worker_session_start(name):
     data = hook_input()
     with registry() as reg:
-        if name in reg["workers"]:
+        staged = _read_spawning_worker(name)
+        if staged is not None:
+            staged["session"] = data.get("session_id")
+            _write_spawning_worker_locked(name, staged)
+        elif name in reg["workers"]:
             reg["workers"][name]["session"] = data.get("session_id")
     if data.get("source") == "compact" and name in read_registry()[1]:
         print(after_compact(name))
@@ -12432,7 +12654,7 @@ def hook_worker_send(name):
     text = str(inp.get("message", ""))
     r = parse_report(text)
     typ = report_type(r)
-    boss = (read_registry()[1].get(name) or {}).get("delegated_by")
+    boss = (_lookup_worker(name, include_spawning=True) or {}).get("delegated_by")
     how = f"{hook_cmd()} report {shlex.quote(name)} <<'EOF'"
     if boss and typ:
         record_report(name, text)
@@ -12479,7 +12701,9 @@ def record_report(name, text):
     r = parse_report(text)
     typ = report_type(r)
     with registry() as reg:
-        w = reg["workers"].get(name)
+        staged = _read_spawning_worker(name)
+        in_registry = staged is None
+        w = staged if staged is not None else reg["workers"].get(name)
         if w is not None:
             w["status"] = typ
             w["last_report_at"] = now()
@@ -12487,7 +12711,9 @@ def record_report(name, text):
             w["pending_ask"] = r.get("ASK") if typ == "NEED_DECISION" else None
             w.pop("permission_source", None)
             w.pop("status_before", None)
-        if typ in TERMINAL:
+            if not in_registry:
+                _write_spawning_worker_locked(name, w)
+        if typ in TERMINAL and in_registry:
             reg["focus"] = name
         discussion_over = w is not None and w.get("mode") == "discuss" and typ in ("DONE", "FAILED")
     (worker_dir(name) / "waiting-permission").unlink(missing_ok=True)
@@ -12566,10 +12792,10 @@ def cmd_report(args):
     worker's goes to its delegator instead (see cmd_wait). A PROGRESS, from either kind, is only
     recorded: the secretary reads it at its next turn (hook_secretary_prompt)."""
     args.name = resolve(args.name)
-    if args.name not in read_registry()[1]:
+    w = _lookup_worker(args.name, include_spawning=True)
+    if w is None:
         sys.exit(f"no worker {args.name}")
     text = sys.stdin.read().strip() or sys.exit("empty report: pass it on stdin")
-    w = read_registry()[1][args.name]
     if secretary_is_claude_code() and not is_external(w) and not w.get("delegated_by") \
             and claude_model(w.get("model")) and report_type(parse_report(text)) not in ("PROGRESS", "WAITING"):
         sys.exit(f"NOT REPORTED: `report` takes only a PROGRESS or WAITING from a Claude Code worker. Send a "
@@ -12580,7 +12806,7 @@ def cmd_report(args):
     # shell's environment; a subagent is a conversation of its own, the worker's is the session
     # SessionStart recorded.
     conv = os.environ.get("CURSOR_CONVERSATION_ID") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
-    session = read_registry()[1][args.name].get("session")
+    session = (_lookup_worker(args.name, include_spawning=True) or w).get("session")
     if conv and session and conv != session:
         append_log(args.name, "subagent-report-refused", text)
         sys.exit(f"NOT REPORTED: you are a subagent of {args.name} (conversation {conv}, the worker's is "
@@ -12594,7 +12820,8 @@ def cmd_report(args):
     repeat_done = no_new_done(args.name, text, typ)  # before recording: the log's last is the previous report
     record_report(args.name, text)
     notify_msg = report_notify_text(r)
-    boss = read_registry()[1][args.name].get("delegated_by")
+    cur_w = _lookup_worker(args.name, include_spawning=True) or w
+    boss = cur_w.get("delegated_by")
     if boss:
         # Straight back to the delegator, whose `agentsec wait` reads it off the log. The
         # secretary sees the status; it is woken only for what may need it or the user.
@@ -12617,7 +12844,7 @@ def cmd_report(args):
         print("recorded; a 'no new changes' DONE after an earlier final report, so the secretary is not woken "
               f"(full text in `agentsec log {args.name}`).")
     elif secretary_alive():
-        kind = agent_of(read_registry()[1][args.name]).label
+        kind = agent_of(cur_w).label
         body = report_digest(args.name, text, typ, r)
         raise_alert(tr(f"{CURSOR_REPORT.format(kind)}「{args.name}」：\n{body}",
                        f"{CURSOR_REPORT_EN.format(kind)} \"{args.name}\":\n{body}"))
@@ -13049,6 +13276,8 @@ def hook_agent_exit(name):
     why = next((l for l in lines if "Cannot use this model" in l), None)
     why = (why.split(". Available models")[0] if why else (lines[-1] if lines else f"exit {rc}"))[:200]
     with registry() as reg:
+        if _read_spawning_worker(name) is not None:
+            return
         w = reg["workers"].get(name)
         if w is None:
             return
@@ -13086,7 +13315,7 @@ def hook_agent_finish(name):
 def hooked_worker():
     """The worker an external agent's hook runs for, if any."""
     name = resolve(os.environ.get("AGENTSEC_WORKER", ""))
-    return name if name in read_registry()[1] else None
+    return name if _lookup_worker(name, include_spawning=True) is not None else None
 
 
 def hook_protocol(protocol):
@@ -13130,14 +13359,20 @@ def hook_agent_start(protocol):
         return reply({})
     sid = proto.session_id(data)
     with registry() as reg:
-        rw = reg["workers"][name]
-        rw["session"] = sid
-        if rw.get("status") == "WAITING_PERMISSION" and rw.get("permission_source") == "screen":
-            rw["status"] = settled(rw.pop("status_before", None))
-            rw["pending_ask"] = None
-            rw.pop("permission_source", None)
-            if str(rw.get("alerted_for") or "").startswith("screen|"):
-                rw.pop("alerted_for", None)
+        staged = _read_spawning_worker(name)
+        if staged is not None:
+            staged["session"] = sid
+            _write_spawning_worker_locked(name, staged)
+        else:
+            rw = reg["workers"].get(name)
+            if rw is not None:
+                rw["session"] = sid
+                if rw.get("status") == "WAITING_PERMISSION" and rw.get("permission_source") == "screen":
+                    rw["status"] = settled(rw.pop("status_before", None))
+                    rw["pending_ask"] = None
+                    rw.pop("permission_source", None)
+                    if str(rw.get("alerted_for") or "").startswith("screen|"):
+                        rw.pop("alerted_for", None)
     if proto.protocol == "agy":
         cp = agy_latest_checkpoint(sid)
         with contextlib.suppress(OSError):
@@ -13179,7 +13414,7 @@ def agy_worker_checkpoint_context(name, conv=None):
     """Detect a new agy CHECKPOINT compaction for worker `name` and return recovery context parts
     (worker rules + after_compact) to re-inject in PreInvocation, mirroring Claude Code's
     SessionStart(source="compact")."""
-    w = read_registry()[1].get(name) or {}
+    w = _lookup_worker(name, include_spawning=True) or {}
     if w.get("session") and str(conv or "") != str(w["session"]):
         return []  # subagent or missing conversationId: never touch the root worker's checkpoint marker
     sid = conv or w.get("session")
@@ -13213,7 +13448,7 @@ def agy_worker_checkpoint_context(name, conv=None):
 
 def agy_worker_watch_parts(name, first_turn=True, conv=None):
     """Return list of event/watch reminder text parts for an agy worker's PreInvocation."""
-    w = read_registry()[1].get(name) or {}
+    w = _lookup_worker(name, include_spawning=True) or {}
     if w.get("session") and str(conv or "") != str(w["session"]):
         return []  # an agy subagent (or hook missing conversationId): never touch the worker's own event queue
     leaked, armed = prepare_turn_events(who=name, conv=conv, first_in_turn=first_turn, take_new=True)
@@ -13255,7 +13490,9 @@ def hook_agent_stop(protocol):
         return reply({})
     d = worker_dir(name)
     (d / "last-stop.json").write_text(json.dumps(data, indent=2, ensure_ascii=False))
-    w = read_registry()[1][name]
+    w = _lookup_worker(name, include_spawning=True)
+    if w is None:
+        return reply(proto.stop_reply())
     agent = agent_of(w)
     status, nagged = proto.stop_event(data)
     if proto.protocol == "agy":
@@ -13301,10 +13538,15 @@ def hook_agent_stop(protocol):
         with contextlib.suppress(Exception):
             router_breaker().record_failure(agent.name, data.get("model") or w.get("model"), reason=why)
         with registry() as reg:
-            w = reg["workers"][name]
-            if w["status"] not in ("API_ERROR", "WAITING_PERMISSION"):
-                w["status_before"] = w["status"]
-            w.update(status="API_ERROR", pending_ask=why, last_report_at=now())
+            staged = _read_spawning_worker(name)
+            rw = staged if staged is not None else reg["workers"].get(name)
+            if rw is not None:
+                if rw["status"] not in ("API_ERROR", "WAITING_PERMISSION"):
+                    rw["status_before"] = rw["status"]
+                rw.update(status="API_ERROR", pending_ask=why, last_report_at=now())
+                if staged is not None:
+                    _write_spawning_worker_locked(name, rw)
+                w = dict(rw)
         append_log(name, "api-error", why)
         blocked = re.search(r"(?i)model.{0,20}(blocked|not available|cannot use)|(blocked|cannot use).{0,20}model", said or "")
         if not w.get("delegated_by") and w.get("mode") != "discuss":  # a delegator's wait reports it
@@ -13319,10 +13561,14 @@ def hook_agent_stop(protocol):
         return reply(proto.stop_reply())
     if w["status"] == "API_ERROR":
         with registry() as reg:
-            w = reg["workers"][name]
-            w["status"] = settled(w.pop("status_before", None))
-            w["pending_ask"] = None
-            w = dict(w)
+            staged = _read_spawning_worker(name)
+            rw = staged if staged is not None else reg["workers"].get(name)
+            if rw is not None:
+                rw["status"] = settled(rw.pop("status_before", None))
+                rw["pending_ask"] = None
+                if staged is not None:
+                    _write_spawning_worker_locked(name, rw)
+                w = dict(rw)
     marker = d / "reported"
     nobody = not w.get("delegated_by") and not secretary_alive()
     bg_tasks = []
@@ -13335,13 +13581,16 @@ def hook_agent_stop(protocol):
         # Active non-watch background task (e.g. `gh run watch` for CI): let the turn end without
         # forcing a fake BLOCKED report, and reflect WAITING in registry/status/dashboard.
         with registry() as reg:
-            rw = reg["workers"].get(name)
+            staged = _read_spawning_worker(name)
+            rw = staged if staged is not None else reg["workers"].get(name)
             if rw is not None and rw["status"] in ("STARTING", "PROGRESS"):
                 rw["status"] = "WAITING"
                 rw["last_report_at"] = now()
                 if not rw.get("last_summary"):
                     rw["last_summary"] = tr(f"等待后台任务：{bg_tasks[0][:120]}",
                                             f"waiting on background task: {bg_tasks[0][:120]}")
+                if staged is not None:
+                    _write_spawning_worker_locked(name, rw)
                 w = dict(rw)
         (d / AFTER_REPORT).write_text("idle")
     if status == "completed" and w.get("mode") != "discuss" and not nobody and not marker.exists() \
@@ -13395,13 +13644,16 @@ def hook_worker_stop(name):
         after.write_text("idle")  # the reporting turn is over; its next tool call means something new came
     permission_answered(name)
     with registry() as reg:  # a turn that ends normally is past any API error
-        w = reg["workers"].get(name)
+        staged = _read_spawning_worker(name)
+        w = staged if staged is not None else reg["workers"].get(name)
         if w is not None and w["status"] == "API_ERROR":
             w["status"] = settled(w.pop("status_before", None))
             w["pending_ask"] = None
+            if staged is not None:
+                _write_spawning_worker_locked(name, w)
     if data.get("background_tasks"):
         return  # waiting on its own background subagents; it will be woken and report then
-    w = read_registry()[1].get(name) or {}
+    w = _lookup_worker(name, include_spawning=True) or {}
     if w.get("mode") == "discuss":
         return  # every turn of a discussion ends waiting for the user, who is in the window
     if not w.get("delegated_by") and not secretary_alive():
@@ -14476,7 +14728,7 @@ def answer_credit_dialog(name, target, screen=None):
     same model. Returns a note for the secretary, or None when no such dialog is up, or when the
     worker's model was asked for by name (model_pinned): paying for it is the user's call, so the
     dialog stays up and is reported as stuck."""
-    if (read_registry()[1].get(name) or {}).get("model_pinned"):
+    if (_lookup_worker(name, include_spawning=True) or {}).get("model_pinned"):
         return None
     for _ in range(6):
         screen = screen if screen is not None else pane_text(target, suggestion="drop")
@@ -14498,10 +14750,13 @@ def answer_credit_dialog(name, target, screen=None):
     new = model_id(SWITCH.search(lines[to])[1])
     tmux("send-keys", "-t", target, "Enter")
     with registry() as reg:
-        w = reg["workers"].get(name) or {}
+        staged = _read_spawning_worker(name)
+        w = staged if staged is not None else (reg["workers"].get(name) or {})
         old = w.get("model")
         if w:
             w["model"] = new
+            if staged is not None:
+                _write_spawning_worker_locked(name, w)
         if old and old != new:
             reg.setdefault("credit_models", {})[old] = new
             for other in reg["workers"].values():
@@ -15738,7 +15993,8 @@ def hook_worker_stop_failure(name):
     data = hook_input()
     err = api_error_text(data)
     with registry() as reg:
-        w = reg["workers"].get(name)
+        staged = _read_spawning_worker(name)
+        w = staged if staged is not None else reg["workers"].get(name)
         if w is None:
             return
         if w["status"] not in ("API_ERROR", "WAITING_PERMISSION"):
@@ -15749,6 +16005,8 @@ def hook_worker_stop_failure(name):
         watching = user_watching(w.get("window"))  # then they see it; check_stuck speaks up if it stays
         if not watching:
             w["alerted_for"] = f"API_ERROR|{w['last_report_at']}"
+        if staged is not None:
+            _write_spawning_worker_locked(name, w)
     (worker_dir(name) / "ended-error").write_text(now())
     append_log(name, "api-error", err)
     with contextlib.suppress(Exception):
@@ -15773,11 +16031,14 @@ def permission_answered(name):
         return
     marker.unlink(missing_ok=True)
     with registry() as reg:
-        w = reg["workers"].get(name)
+        staged = _read_spawning_worker(name)
+        w = staged if staged is not None else reg["workers"].get(name)
         if w is not None and w["status"] == "WAITING_PERMISSION":
             w["status"] = settled(w.pop("status_before", None))
             w["pending_ask"] = None
             w.pop("permission_source", None)
+            if staged is not None:
+                _write_spawning_worker_locked(name, w)
             append_log(name, "permission", "answered")
 
 
@@ -15808,7 +16069,8 @@ def back_at_work(name, new_turn=False):
         return  # still in the turn that reported: it may wrap up, but nothing new came in
     marker.unlink(missing_ok=True)
     with registry() as reg:
-        w = reg["workers"].get(name)
+        staged = _read_spawning_worker(name)
+        w = staged if staged is not None else reg["workers"].get(name)
         if w is None or w["status"] not in TURN_ENDED:
             return
         was, old = w["status"], " ".join((w.get("last_summary") or "").split())
@@ -15821,6 +16083,8 @@ def back_at_work(name, new_turn=False):
         else:
             summary = tr(f"在做新的一轮（上次 {was}：{old}）", f"on a new turn (last {was}: {old})")
         w.update(status="PROGRESS", pending_ask=None, last_summary=summary[:200])
+        if staged is not None:
+            _write_spawning_worker_locked(name, w)
     append_log(name, "resumed", f"working again after its {was} report")
 
 
@@ -17005,10 +17269,464 @@ def cmd_remote_bridge(args):
     srv.start(background=False)
 
 
+INIT_STATE_FILE = "init-state.json"
+WORKSPACE_TRUST_CLIS = (
+    ("agy", "Antigravity CLI (agy)"),
+    ("claude", "Claude Code (claude)"),
+)
+
+
+def work_root():
+    """Parent workspace directory (`<state_home>/work`) for default `agentsec spawn` workers."""
+    return HOME / "work"
+
+
+def _init_state_path():
+    return HOME / INIT_STATE_FILE
+
+
+def _read_init_state():
+    path = _init_state_path()
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_init_state(data):
+    _write_atomic(_init_state_path(), json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+
+
+def _is_interactive_tty():
+    try:
+        return bool(sys.stdin.isatty() and sys.stdout.isatty())
+    except Exception:
+        return False
+
+
+def _prompt_yes_no(prompt_text, *, default=True):
+    try:
+        ans = input(prompt_text).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    if not ans:
+        return bool(default)
+    return ans in ("y", "yes", "1", "true", "是")
+
+
+def _detect_workspace_trust_clis(only=None):
+    allowed = {str(c).strip().lower() for c in only} if only else None
+    found = []
+    for cli_name, label in WORKSPACE_TRUST_CLIS:
+        if allowed is not None and cli_name not in allowed:
+            continue
+        binary = shutil.which(cli_name) or ""
+        found.append({
+            "name": cli_name,
+            "label": label,
+            "installed": bool(binary),
+            "path": binary,
+        })
+    return found
+
+
+def _manual_trust_command(cli_name, work_dir):
+    return f"cd {shlex.quote(str(work_dir))} && {cli_name}"
+
+
+def _run_interactive_cli_trust(cli_name, cli_path, work_dir):
+    """Launch an installed CLI interactively in `work_dir` so the user can approve parent
+    workspace trust through the CLI's own official UI. Never writes to third-party trust files."""
+    try:
+        res = subprocess.run([cli_path], cwd=str(work_dir))
+        return int(res.returncode)
+    except KeyboardInterrupt:
+        return 130
+
+
+def _trusted_cli_matches_work_dir(init_state, cli_name, work_dir):
+    trusted = (init_state or {}).get("trusted_clis")
+    if not isinstance(trusted, dict):
+        return False
+    rec = trusted.get(cli_name)
+    if not isinstance(rec, dict):
+        return False
+    rec_dir = str(rec.get("work_dir") or "")
+    if not rec_dir:
+        return False
+    try:
+        return str(Path(rec_dir).resolve()) == str(Path(work_dir).resolve())
+    except OSError:
+        return rec_dir == str(work_dir)
+
+
+def cmd_init(args):
+    """Initialize `<state_home>` and `<state_home>/work`, and guide the user through a one-time
+    parent workspace trust step via each installed CLI's official interactive interface.
+    Strictly never edits third-party CLI trust/security state files."""
+    HOME.mkdir(parents=True, exist_ok=True)
+    cfg_path = HOME / "config.json"
+    cfg_existed = cfg_path.exists()
+    config()
+
+    wdir_raw = work_root()
+    work_existed = wdir_raw.exists()
+    if work_existed and not wdir_raw.is_dir():
+        sys.exit(tr(
+            f"工作区父目录路径已被非目录文件占用：{wdir_raw}",
+            f"workspace parent path exists and is not a directory: {wdir_raw}",
+        ))
+    wdir_raw.mkdir(parents=True, exist_ok=True)
+    work_dir = wdir_raw.resolve()
+    if not os.access(work_dir, os.W_OK | os.X_OK):
+        sys.exit(tr(
+            f"工作区父目录不可写：{work_dir}",
+            f"workspace parent directory is not writable: {work_dir}",
+        ))
+
+    only_clis = getattr(args, "cli", None) or None
+    cli_infos = _detect_workspace_trust_clis(only=only_clis)
+    installed = [c for c in cli_infos if c["installed"]]
+    as_json = bool(getattr(args, "json", False))
+    non_interactive = bool(getattr(args, "non_interactive", False))
+    skip_trust = bool(getattr(args, "skip_trust", False))
+    interactive = (not non_interactive) and (not as_json) and _is_interactive_tty()
+
+    prev_state = _read_init_state()
+    prev_trusted = prev_state.get("trusted_clis") if isinstance(prev_state.get("trusted_clis"), dict) else {}
+    trusted_clis = dict(prev_trusted)
+    launched_clis = []
+    confirmed_clis = []
+    skipped_clis = []
+    manual_commands = {c["name"]: _manual_trust_command(c["name"], work_dir) for c in installed}
+
+    if not as_json:
+        print(tr(
+            f"已初始化 agentsec 状态目录：{HOME}",
+            f"Initialized agentsec state home: {HOME}",
+        ))
+        print(tr(
+            f"  [ok] 配置文件：{cfg_path}" + ("（已存在）" if cfg_existed else "（已创建）"),
+            f"  [ok] config: {cfg_path}" + (" (existing)" if cfg_existed else " (created)"),
+        ))
+        print(tr(
+            f"  [ok] 工作区父目录：{work_dir}" + ("（已存在）" if work_existed else "（已创建）"),
+            f"  [ok] workspace parent dir: {work_dir}" + (" (existing)" if work_existed else " (created)"),
+        ))
+
+    if skip_trust:
+        skipped_clis = [c["name"] for c in installed]
+        if not as_json and installed:
+            print(tr(
+                "\n已跳过工作区信任引导（--skip-trust）。后续可手动执行以下一次性命令，通过官方界面信任父目录：",
+                "\nSkipped workspace trust onboarding (--skip-trust). To avoid per-worker trust prompts later, "
+                "run each one-time command below and approve trust in the CLI's official UI:",
+            ))
+            for c in installed:
+                print(f"  {manual_commands[c['name']]}")
+    elif not installed:
+        if not as_json:
+            target_names = ", ".join(c["name"] for c in cli_infos) or "agy, claude"
+            print(tr(
+                f"\n未在 PATH 中检测到可引导信任的 CLI（{target_names}）；安装后可重新执行 `agentsec init`。",
+                f"\nNo supported workspace-trust CLI ({target_names}) found on PATH; "
+                "re-run `agentsec init` after installing one.",
+            ))
+    elif interactive:
+        print(tr(
+            f"\n一次性父目录信任引导（{work_dir}）：\n"
+            f"  默认 `agentsec spawn` 会在 `{work_dir}/<name>` 下创建 worker 目录。\n"
+            f"  通过 CLI 官方界面对父目录 `{work_dir}` 信任一次后，后续新建的子目录 worker 将不再反复弹出目录信任框。\n"
+            f"  说明：agentsec 不会暗改任何第三方 CLI 的信任配置文件，请由你亲自在官方界面中确认。",
+            f"\nOne-time parent workspace trust onboarding ({work_dir}):\n"
+            f"  Default `agentsec spawn` workers run in `{work_dir}/<name>`.\n"
+            f"  Trusting the parent `{work_dir}` once via the CLI's official prompt lets new worker "
+            f"subdirectories inherit trust without flashing startup trust dialogs.\n"
+            f"  Note: agentsec never modifies third-party CLI trust files on your behalf.",
+        ))
+        for c in installed:
+            cname = c["name"]
+            already = _trusted_cli_matches_work_dir(prev_state, cname, work_dir)
+            if already:
+                prompt_msg = tr(
+                    f"  {c['label']} 已记录完成过 `{work_dir}` 的信任引导，是否重新打开官方界面确认？[y/N]: ",
+                    f"  {c['label']} is already recorded as trusted for `{work_dir}`. Re-run interactive trust? [y/N]: ",
+                )
+                go = _prompt_yes_no(prompt_msg, default=False)
+            else:
+                prompt_msg = tr(
+                    f"  现在在 `{work_dir}` 中启动一次 {c['label']} 以完成一次性目录信任吗？[Y/n]: ",
+                    f"  Launch {c['label']} in `{work_dir}` now to complete one-time workspace trust? [Y/n]: ",
+                )
+                go = _prompt_yes_no(prompt_msg, default=True)
+            if not go:
+                skipped_clis.append(cname)
+                print(tr(
+                    f"  已跳过 {cname}。稍后可运行：{manual_commands[cname]}",
+                    f"  Skipped {cname}. You can run this later: {manual_commands[cname]}",
+                ))
+                continue
+            print(tr(
+                f"  正在启动 {c['label']}（目录：{work_dir}）——请在官方界面点选信任该目录，然后输入 /exit 或按 Ctrl+C 退出。",
+                f"  Starting {c['label']} in {work_dir} — approve workspace trust in the official UI, "
+                "then exit with /exit or Ctrl+C.",
+            ))
+            launched_clis.append(cname)
+            try:
+                rc = _run_interactive_cli_trust(cname, c["path"], work_dir)
+            except OSError as exc:
+                print(tr(
+                    f"  启动 {cname} 失败：{exc}。请手动运行：{manual_commands[cname]}",
+                    f"  Failed to launch {cname}: {exc}. Run manually: {manual_commands[cname]}",
+                ))
+                skipped_clis.append(cname)
+                continue
+            confirm_msg = tr(
+                f"  你是否已在 {c['label']} 官方界面完成了 `{work_dir}` 的目录信任？"
+                + ("[Y/n]: " if rc == 0 else "[y/N]: "),
+                f"  Did you complete workspace trust for `{work_dir}` in {c['label']}? "
+                + ("[Y/n]: " if rc == 0 else "[y/N]: "),
+            )
+            if _prompt_yes_no(confirm_msg, default=(rc == 0)):
+                trusted_clis[cname] = {"at": now(), "work_dir": str(work_dir)}
+                confirmed_clis.append(cname)
+            else:
+                skipped_clis.append(cname)
+                print(tr(
+                    f"  未标记完成。稍后可运行：{manual_commands[cname]}",
+                    f"  Not marked complete. Run manually later: {manual_commands[cname]}",
+                ))
+    else:
+        skipped_clis = [
+            c["name"] for c in installed
+            if not _trusted_cli_matches_work_dir(prev_state, c["name"], work_dir)
+        ]
+        if not as_json:
+            print(tr(
+                f"\n当前为非交互模式，不会启动交互式 CLI 或修改第三方信任文件。\n"
+                f"请在交互终端执行以下一次性命令，在 CLI 官方界面确认信任 `{work_dir}` 后退出即可（之后新建的 `work/<name>` 子目录均自动继承信任）：",
+                f"\nNon-interactive mode: not launching interactive CLIs or modifying third-party trust files.\n"
+                f"Run each one-time command below in an interactive terminal, approve trust for `{work_dir}` "
+                f"in the official CLI UI, then exit (subsequent `work/<name>` workers inherit parent trust):",
+            ))
+            for c in installed:
+                cname = c["name"]
+                tag = tr("（已通过 init 确认）", " (recorded via init)") if _trusted_cli_matches_work_dir(prev_state, cname, work_dir) else ""
+                print(f"  - {c['label']}{tag}: {manual_commands[cname]}")
+
+    init_record = {
+        "work_dir": str(work_dir),
+        "initialized_at": prev_state.get("initialized_at") or now(),
+        "updated_at": now(),
+        "trusted_clis": trusted_clis,
+    }
+    _write_init_state(init_record)
+
+    result = {
+        "ok": True,
+        "home": str(HOME),
+        "config_path": str(cfg_path),
+        "config_created": not cfg_existed,
+        "work_dir": str(work_dir),
+        "work_dir_created": not work_existed,
+        "interactive": interactive,
+        "installed_clis": [c["name"] for c in installed],
+        "launched_clis": launched_clis,
+        "confirmed_clis": confirmed_clis,
+        "trusted_clis": sorted(
+            cname for cname in (c["name"] for c in installed)
+            if _trusted_cli_matches_work_dir(init_record, cname, work_dir)
+        ),
+        "skipped_clis": skipped_clis,
+        "manual_commands": manual_commands,
+    }
+    if as_json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(tr(
+            "\n初始化完成，可运行 `agentsec doctor` 检查环境就绪状态。",
+            "\nInitialization complete. Run `agentsec doctor` to verify environment readiness.",
+        ))
+
+
+def _doctor_tr(zh, en, lang_code):
+    return en if lang_code == "en" else zh
+
+
+def cmd_doctor(args):
+    """Read-only environment & workspace readiness check (`<state_home>`, config, `<state_home>/work`,
+    core tools, and installed CLI workspace-trust onboarding status)."""
+    home_exists = HOME.exists()
+    home_is_dir = HOME.is_dir()
+    home_writable = bool(home_is_dir and os.access(HOME, os.W_OK | os.X_OK))
+    home_status = "ok" if home_writable else ("missing" if not home_exists else "error")
+
+    cfg_path = HOME / "config.json"
+    cfg_data = None
+    cfg_error = ""
+    if not cfg_path.exists():
+        cfg_status = "missing"
+    else:
+        try:
+            parsed = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if not isinstance(parsed, dict):
+                cfg_status = "error"
+                cfg_error = "config.json root must be a JSON object"
+            else:
+                cfg_data = parsed
+                cfg_status = "ok"
+        except (OSError, ValueError) as exc:
+            cfg_status = "error"
+            cfg_error = str(exc)
+
+    want_lang = str((cfg_data or {}).get("language") or "").lower()
+    if not want_lang:
+        with contextlib.suppress(OSError, ValueError, AttributeError):
+            want_lang = str(json.loads((claude_dir() / "settings.json").read_text()).get("language") or "").lower()
+    lang_code = "en" if want_lang.startswith("en") else "zh"
+
+    wdir = work_root()
+    work_exists = wdir.exists()
+    work_is_dir = wdir.is_dir()
+    work_writable = bool(work_is_dir and os.access(wdir, os.W_OK | os.X_OK))
+    if not work_exists:
+        work_status = "missing"
+    elif work_is_dir and work_writable:
+        work_status = "ok"
+    else:
+        work_status = "error"
+    work_resolved = str(wdir.resolve()) if work_exists else str(wdir)
+
+    tools = {}
+    for t in ("tmux", "python3", "git"):
+        p = shutil.which(t)
+        tools[t] = {"found": bool(p), "path": p or ""}
+
+    init_state = _read_init_state()
+    cli_infos = _detect_workspace_trust_clis()
+    trust_clis = {}
+    for c in cli_infos:
+        cname = c["name"]
+        recorded = bool(work_status == "ok" and _trusted_cli_matches_work_dir(init_state, cname, wdir))
+        trust_clis[cname] = {
+            "label": c["label"],
+            "installed": c["installed"],
+            "path": c["path"],
+            "trusted_via_init": recorded,
+            "manual_cmd": _manual_trust_command(cname, work_resolved),
+        }
+
+    ok = (home_status != "error") and (cfg_status != "error") and (work_status != "error")
+    ready = bool(ok and home_status == "ok" and work_status == "ok")
+    report = {
+        "ok": ok,
+        "ready": ready,
+        "home": {
+            "path": str(HOME),
+            "exists": home_exists,
+            "is_dir": home_is_dir,
+            "writable": home_writable,
+            "status": home_status,
+        },
+        "config": {
+            "path": str(cfg_path),
+            "exists": cfg_path.exists(),
+            "status": cfg_status,
+            **({"error": cfg_error} if cfg_error else {}),
+        },
+        "work_dir": {
+            "path": work_resolved,
+            "exists": work_exists,
+            "is_dir": work_is_dir,
+            "writable": work_writable,
+            "status": work_status,
+        },
+        "tools": tools,
+        "workspace_trust": {
+            "work_dir": work_resolved,
+            "init_state_exists": _init_state_path().is_file(),
+            "clis": trust_clis,
+        },
+    }
+
+    if getattr(args, "json", False):
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        if not ok:
+            sys.exit(1)
+        return
+
+    print(_doctor_tr(f"agentsec 环境检查（{HOME}）：", f"agentsec doctor ({HOME}):", lang_code))
+    h_mark = "ok" if home_status == "ok" else ("warn" if home_status == "missing" else "error")
+    print(f"  [{h_mark:5s}] state_home: {HOME} ({home_status})")
+    c_mark = "ok" if cfg_status == "ok" else ("warn" if cfg_status == "missing" else "error")
+    c_extra = f" — {cfg_error}" if cfg_error else ""
+    print(f"  [{c_mark:5s}] config.json: {cfg_path} ({cfg_status}{c_extra})")
+    w_mark = "ok" if work_status == "ok" else ("warn" if work_status == "missing" else "error")
+    w_hint = ""
+    if work_status == "missing":
+        w_hint = _doctor_tr(" — 请先运行 `agentsec init` 创建并完成父目录信任引导",
+                            " — run `agentsec init` to create it and complete parent trust onboarding", lang_code)
+    elif work_status == "error":
+        w_hint = _doctor_tr(" — 目录不存在或不可写", " — not a writable directory", lang_code)
+    print(f"  [{w_mark:5s}] work_dir: {work_resolved} ({work_status}){w_hint}")
+    for t, info in tools.items():
+        if info["found"]:
+            print(f"  [ok   ] {t}: {info['path']}")
+        else:
+            print(f"  [warn ] {t}: missing")
+    print(_doctor_tr("\n工作区父目录信任引导状态：", "\nWorkspace parent trust onboarding:", lang_code))
+    for cname, info in trust_clis.items():
+        if not info["installed"]:
+            print(f"  [skip ] {info['label']}: not installed")
+        elif info["trusted_via_init"]:
+            print(_doctor_tr(
+                f"  [ok   ] {info['label']}: 已通过 `agentsec init` 确认信任 `{work_resolved}`",
+                f"  [ok   ] {info['label']}: recorded as trusted for `{work_resolved}` via `agentsec init`",
+                lang_code,
+            ))
+        else:
+            print(_doctor_tr(
+                f"  [hint ] {info['label']}: 尚未通过 `agentsec init` 记录信任（建议运行 `agentsec init` 或 `{info['manual_cmd']}`）",
+                f"  [hint ] {info['label']}: not yet recorded via `agentsec init` (run `agentsec init` or `{info['manual_cmd']}`)",
+                lang_code,
+            ))
+    if not ok:
+        print(_doctor_tr("\n结果：存在阻塞错误，请先修复上述 [error] 项。", "\nResult: NOT OK — fix the [error] item(s) above.", lang_code))
+        sys.exit(1)
+    if not ready:
+        print(_doctor_tr("\n结果：基本可用，建议先执行 `agentsec init` 完成工作区初始化。", "\nResult: NEEDS INIT — run `agentsec init` to initialize workspace.", lang_code))
+    else:
+        print(_doctor_tr("\n结果：READY", "\nResult: READY", lang_code))
+
+
 def main():
     p = argparse.ArgumentParser(prog="agentsec", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd")
+
+    s_init = sub.add_parser(
+        "init",
+        aliases=["setup"],
+        help="initialize ~/.agentsec and ~/.agentsec/work, and guide one-time CLI parent workspace trust",
+    )
+    s_init.add_argument("--non-interactive", action="store_true",
+                        help="do not prompt or launch interactive CLIs; print copy-paste one-time trust commands")
+    s_init.add_argument("--skip-trust", action="store_true",
+                        help="create state/work directories and config without running the trust onboarding step")
+    s_init.add_argument("--cli", action="append", choices=[c for c, _ in WORKSPACE_TRUST_CLIS], default=[],
+                        help="limit workspace trust onboarding to specific CLI(s) (repeatable)")
+    s_init.add_argument("--json", action="store_true", help="output structured JSON (implies non-interactive)")
+    s_init.set_defaults(fn=cmd_init)
+
+    s_doctor = sub.add_parser(
+        "doctor",
+        help="check state dir, config, ~/.agentsec/work readiness, and CLI workspace-trust onboarding status",
+    )
+    s_doctor.add_argument("--json", action="store_true", help="output structured JSON")
+    s_doctor.set_defaults(fn=cmd_doctor)
 
     s_start = sub.add_parser(
         "start",
