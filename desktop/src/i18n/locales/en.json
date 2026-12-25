@@ -258,6 +258,11 @@
 
   "composer.draftConflictMessage": "Unsent draft detected in target terminal; injection paused to prevent mixing.",
   "composer.draftConflictToast": "Unsent draft found in terminal input; confirm force send if needed",
+  "composer.dialogActiveQuestionHint": "Please answer or skip the question dialog above before sending",
+  "composer.dialogActivePermissionHint": "Please resolve or skip the confirmation dialog above before sending",
+  "composer.dialogActiveConflictMessage": "The target terminal has an active prompt dialog. Sending was paused and your draft & attachments were preserved — please resolve or skip the dialog first.",
+  "composer.dialogActiveToast": "Active terminal dialog detected; send blocked with draft and attachments preserved",
+  "composer.dialogActiveSendTitle": "Resolve or skip the active dialog above before sending",
   "composer.forceSend": "Force Send",
   "composer.sendFailed": "Send failed: {error}",
   "composer.removeAttachmentAria": "Remove attachment {filename}",

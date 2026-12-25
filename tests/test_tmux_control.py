@@ -290,6 +290,35 @@ class TmuxBridgeSyntheticTests(unittest.TestCase):
             self.assertEqual(res, {"ok": False, "reason": "user_draft_present", "draft": "my unsent draft"})
             self.assertEqual(len(fake.sent_commands), before_count)
 
+            # inject_text aborts with dialog_active when check_draft_fn or check_dialog_fn reports active dialog
+            before_dlg = len(fake.sent_commands)
+            dlg_res = bridge.inject_text(
+                "%0",
+                "should never hit dialog",
+                submit=True,
+                check_draft_fn=lambda tgt: {
+                    "prompt_dialog": {"kind": "question", "title": "Choose option"},
+                    "status": "waiting_permission",
+                    "has_user_draft": True,
+                    "user_draft_text": "draft",
+                },
+            )
+            self.assertFalse(dlg_res["ok"])
+            self.assertEqual(dlg_res["reason"], "dialog_active")
+            self.assertIn("error", dlg_res)
+            self.assertEqual(len(fake.sent_commands), before_dlg)
+
+            dlg_only_res = bridge.inject_text(
+                "%0",
+                "force bypass attempt",
+                submit=True,
+                check_draft_fn=None,
+                check_dialog_fn=lambda tgt: {"status": "waiting_permission"},
+            )
+            self.assertFalse(dlg_only_res["ok"])
+            self.assertEqual(dlg_only_res["reason"], "dialog_active")
+            self.assertEqual(len(fake.sent_commands), before_dlg)
+
             # Without draft -> sets unique buffer, pastes with -p -d, sends Enter
             ok = bridge.inject_text(
                 "%0",

@@ -4354,6 +4354,82 @@ class AgentSecDaemon:
             return False
         return False
 
+    def _has_pending_transcript_ask_question(
+        self,
+        safe_name: str,
+        meta: Optional[Mapping[str, Any]] = None,
+    ) -> bool:
+        """Return True if the session's transcript tail has an unanswered `ask_question`
+        (agy) or `AskUserQuestion` (claude/ttadk) tool call, closing the race window before
+        the TUI dialog finishes rendering or if screen projection misses it."""
+        eff_meta = meta if meta is not None else self._session_meta(safe_name)
+        src, tpath = self._resolve_transcript_source(safe_name, eff_meta)
+        if src in ("agy", "claude") and isinstance(tpath, Path):
+            questions = _read_pending_ask_questions_from_transcript(src, tpath)
+            if questions:
+                return True
+        return False
+
+    def _pane_guard(
+        self,
+        safe_name: str,
+        screen: Optional[str],
+        *,
+        engine: str,
+        meta: Optional[Mapping[str, Any]] = None,
+        force: bool = False,
+        via: Optional[str] = None,
+        extra: Optional[Mapping[str, Any]] = None,
+        error_msg: Optional[str] = None,
+        proj_out: Optional[dict[str, Any]] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Shared pane safety guard before injecting text or Enter into any live terminal.
+
+        - Active prompt dialog (`prompt_dialog` or `status == "waiting_permission"`) OR
+          unanswered `ask_question` / `AskUserQuestion` at the transcript tail:
+          ALWAYS blocked (`reason="dialog_active"`), even when `force=True`.
+        - Unsent user draft (`has_user_draft`):
+          Blocked (`reason="user_draft_present"`) unless `force=True`.
+        """
+        base: dict[str, Any] = {"ok": False, "session": safe_name}
+        if via:
+            base["via"] = via
+        if extra:
+            base.update(extra)
+
+        proj: Optional[dict[str, Any]] = None
+        if screen is not None:
+            raw_proj = self.tui_projector.project(screen, engine=engine)
+            if isinstance(raw_proj, dict):
+                proj = raw_proj
+                if proj_out is not None:
+                    proj_out.update(raw_proj)
+
+        dialog_from_screen = bool(
+            proj is not None
+            and (proj.get("prompt_dialog") or proj.get("status") == "waiting_permission")
+        )
+        dialog_from_transcript = False
+        if not dialog_from_screen:
+            dialog_from_transcript = self._has_pending_transcript_ask_question(safe_name, meta=meta)
+
+        if dialog_from_screen or dialog_from_transcript:
+            return {
+                **base,
+                "reason": "dialog_active",
+                "error": error_msg
+                or "Target terminal has an active prompt dialog; resolve or skip it before sending input",
+            }
+
+        if not force and proj is not None and proj.get("has_user_draft"):
+            return {
+                **base,
+                "reason": "user_draft_present",
+                "draft": proj.get("user_draft_text", ""),
+            }
+
+        return None
+
     def _deliver_text(
         self,
         session_name: str,
@@ -4372,26 +4448,68 @@ class AgentSecDaemon:
             reply = self.secretary.handle_user_message(text)
             return {"ok": True, "via": "direct_secretary", "session": safe_name, "reply": reply}
 
-        sess = self.pty_host.get_session(safe_name)
-        if sess is not None and sess.is_alive():
-            sess.send_input(text, bracketed_paste=True, submit=submit)
-            return {"ok": True, "via": "pty", "session": safe_name}
-
         meta = self._session_meta(safe_name)
         engine = str(meta.get("engine") or meta.get("agent") or "claude").strip().lower()
+
+        sess = self.pty_host.get_session(safe_name)
+        if sess is not None and sess.is_alive():
+            pty_screen: Optional[str] = None
+            if hasattr(sess, "capture_screen"):
+                with contextlib.suppress(Exception):
+                    pty_screen = sess.capture_screen(lines=80)
+            blocked = self._pane_guard(
+                safe_name,
+                pty_screen,
+                engine=engine,
+                meta=meta,
+                force=force,
+                via="pty",
+            )
+            if blocked is not None:
+                return blocked
+            sess.send_input(text, bracketed_paste=True, submit=submit)
+            return {"ok": True, "via": "pty", "session": safe_name}
 
         if self._bridge_matches_meta(meta):
             pane_target, _ = self._resolve_tmux_target(safe_name)
             if pane_target:
-                def _check_draft(tgt: str) -> dict[str, Any]:
-                    screen = self.tmux_bridge.capture_pane(tgt, join_wrapped=True, keep_ansi=True)
-                    return self.tui_projector.project(screen, engine=engine)
+                screen = self.tmux_bridge.capture_pane(pane_target, join_wrapped=True, keep_ansi=True)
+                proj_snapshot: dict[str, Any] = {}
+                blocked = self._pane_guard(
+                    safe_name,
+                    screen,
+                    engine=engine,
+                    meta=meta,
+                    force=force,
+                    via="tmux_cc",
+                    proj_out=proj_snapshot,
+                )
+                if blocked is not None:
+                    if (
+                        blocked.get("reason") == "user_draft_present"
+                        and engine == "agy"
+                        and not force
+                        and self._has_active_agy_watch(safe_name, meta)
+                    ):
+                        ev = self._enqueue_watch_event(safe_name, text, source=source, kind=kind, meta=meta)
+                        return {"ok": True, "via": "watch_queue", "session": safe_name, "event": ev}
+                    return blocked
+
+                def _bridge_guard(_tgt: str) -> dict[str, Any]:
+                    if force:
+                        return {
+                            "prompt_dialog": proj_snapshot.get("prompt_dialog"),
+                            "status": proj_snapshot.get("status"),
+                            "has_user_draft": False,
+                            "user_draft_text": "",
+                        }
+                    return proj_snapshot
 
                 res = self.tmux_bridge.inject_text(
                     pane_target,
                     text,
                     submit=submit,
-                    check_draft_fn=None if force else _check_draft,
+                    check_draft_fn=_bridge_guard,
                 )
                 if not res.get("ok"):
                     if (
@@ -4402,32 +4520,41 @@ class AgentSecDaemon:
                     ):
                         ev = self._enqueue_watch_event(safe_name, text, source=source, kind=kind, meta=meta)
                         return {"ok": True, "via": "watch_queue", "session": safe_name, "event": ev}
-                    return {
+                    out_err: dict[str, Any] = {
                         "ok": False,
                         "via": "tmux_cc",
                         "session": safe_name,
                         "reason": res.get("reason", "inject_failed"),
-                        "draft": res.get("draft", ""),
                     }
+                    if res.get("draft"):
+                        out_err["draft"] = res.get("draft", "")
+                    if res.get("error"):
+                        out_err["error"] = res.get("error")
+                    return out_err
                 return {"ok": True, "via": "tmux_cc", "session": safe_name, "target": pane_target}
         elif shutil.which("tmux"):
             pane_target, _, eff_sock = self._resolve_cli_tmux_target(safe_name, meta)
             if pane_target:
-                if not force:
-                    cap = _tmux_cli_run(eff_sock, "capture-pane", "-p", "-J", "-e", "-t", pane_target, timeout=5.0)
-                    if cap.returncode == 0:
-                        proj = self.tui_projector.project(cap.stdout, engine=engine)
-                        if isinstance(proj, dict) and proj.get("has_user_draft"):
-                            if engine == "agy" and self._has_active_agy_watch(safe_name, meta):
-                                ev = self._enqueue_watch_event(safe_name, text, source=source, kind=kind, meta=meta)
-                                return {"ok": True, "via": "watch_queue", "session": safe_name, "event": ev}
-                            return {
-                                "ok": False,
-                                "via": "tmux_cli",
-                                "session": safe_name,
-                                "reason": "user_draft_present",
-                                "draft": proj.get("user_draft_text", ""),
-                            }
+                cap = _tmux_cli_run(eff_sock, "capture-pane", "-p", "-J", "-e", "-t", pane_target, timeout=5.0)
+                screen = cap.stdout if cap.returncode == 0 else None
+                blocked = self._pane_guard(
+                    safe_name,
+                    screen,
+                    engine=engine,
+                    meta=meta,
+                    force=force,
+                    via="tmux_cli",
+                )
+                if blocked is not None:
+                    if (
+                        blocked.get("reason") == "user_draft_present"
+                        and engine == "agy"
+                        and not force
+                        and self._has_active_agy_watch(safe_name, meta)
+                    ):
+                        ev = self._enqueue_watch_event(safe_name, text, source=source, kind=kind, meta=meta)
+                        return {"ok": True, "via": "watch_queue", "session": safe_name, "event": ev}
+                    return blocked
                 buf_name = f"agentsec-send-{secrets.token_hex(4)}"
                 load_r = _tmux_cli_run(eff_sock, "load-buffer", "-b", buf_name, "-", input_text=text, timeout=5.0)
                 if load_r.returncode == 0:
@@ -4448,17 +4575,17 @@ class AgentSecDaemon:
             rhost, rwin = rhost_pair
             with contextlib.suppress(Exception):
                 if rhost.is_alive(rwin):
-                    if not force:
-                        rscreen = rhost.capture_screen(rwin, lines=60, timeout=5.0)
-                        proj = self.tui_projector.project(rscreen, engine=engine)
-                        if isinstance(proj, dict) and proj.get("has_user_draft"):
-                            return {
-                                "ok": False,
-                                "via": "ssh_tmux",
-                                "session": safe_name,
-                                "reason": "user_draft_present",
-                                "draft": proj.get("user_draft_text", ""),
-                            }
+                    rscreen = rhost.capture_screen(rwin, lines=60, timeout=5.0)
+                    blocked = self._pane_guard(
+                        safe_name,
+                        rscreen,
+                        engine=engine,
+                        meta=meta,
+                        force=force,
+                        via="ssh_tmux",
+                    )
+                    if blocked is not None:
+                        return blocked
                     rhost.send_input(rwin, text, bracketed_paste=True, submit=submit, submit_delay=0.1)
                     return {"ok": True, "via": "ssh_tmux", "session": safe_name, "target": rwin}
 
@@ -4506,16 +4633,28 @@ class AgentSecDaemon:
                 kind="decision",
             )
             if not delivery.get("ok"):
-                # Draft was present in tmux; ensure decision still lands in UMB queue
-                ev = self.umb.publish(
+                # Active dialog or unsent draft in tmux: never inject Enter into the pane;
+                # safely queue via watch_queue (when active) + durable UMB.
+                meta_w = self._session_meta(worker_target)
+                ev = self._enqueue_watch_event(
+                    worker_target,
                     msg,
                     source="system:daemon",
-                    target=f"worker:{worker_target}",
                     kind="decision",
-                    wake_policy="immediate",
-                    enforce_acl=False,
+                    meta=meta_w,
                 )
-                delivery = {"ok": True, "via": "umb_fallback", "session": worker_target, "event": ev}
+                via = (
+                    "watch_queue"
+                    if self._has_active_agy_watch(worker_target, meta_w)
+                    else "umb_fallback"
+                )
+                delivery = {
+                    "ok": True,
+                    "via": via,
+                    "session": worker_target,
+                    "event": ev,
+                    "deferred_reason": delivery.get("reason"),
+                }
 
         self.umb.publish(
             f"[决策已拍板 #{num}] {msg}" + (f" (已转发给 {worker_target})" if worker_target else ""),
@@ -4606,8 +4745,15 @@ class AgentSecDaemon:
         if worker_target:
             sess = self.pty_host.get_session(worker_target)
             if sess is not None and sess.is_alive():
-                with contextlib.suppress(Exception):
-                    sess.send_input(msg, bracketed_paste=True, submit=True)
+                meta_w = self._session_meta(worker_target)
+                eng_w = str(meta_w.get("engine") or meta_w.get("agent") or "claude").strip().lower()
+                pty_screen: Optional[str] = None
+                if hasattr(sess, "capture_screen"):
+                    with contextlib.suppress(Exception):
+                        pty_screen = sess.capture_screen(lines=80)
+                if self._pane_guard(worker_target, pty_screen, engine=eng_w, meta=meta_w, force=False, via="pty") is None:
+                    with contextlib.suppress(Exception):
+                        sess.send_input(msg, bracketed_paste=True, submit=True)
             self.umb.publish(
                 msg,
                 source="system:cockpit",
@@ -5559,39 +5705,24 @@ class AgentSecDaemon:
                 "attachments": [],
             }
 
-        def _pane_guard(screen: str) -> Optional[dict[str, Any]]:
-            if force:
-                return None
-            proj = self.tui_projector.project(screen, engine=engine)
-            if not isinstance(proj, dict):
-                return None
-            if proj.get("prompt_dialog") or proj.get("status") == "waiting_permission":
-                return {
-                    "ok": False,
-                    "delivery": "tmux_slash",
-                    "slash_command": base_cmd,
-                    "session": safe_name,
-                    "reason": "dialog_active",
-                    "error": "Target terminal has an active prompt dialog; resolve it before running slash commands",
-                }
-            if proj.get("has_user_draft"):
-                return {
-                    "ok": False,
-                    "delivery": "tmux_slash",
-                    "slash_command": base_cmd,
-                    "session": safe_name,
-                    "reason": "user_draft_present",
-                    "draft": proj.get("user_draft_text", ""),
-                }
-            return None
+        def _slash_pane_guard(screen: Optional[str], via: str) -> Optional[dict[str, Any]]:
+            return self._pane_guard(
+                safe_name,
+                screen,
+                engine=engine,
+                meta=meta,
+                force=force,
+                via=via,
+                extra={"delivery": "tmux_slash", "slash_command": base_cmd},
+                error_msg="Target terminal has an active prompt dialog; resolve or skip it before running slash commands",
+            )
 
         # 1. Live managed PTY session
         sess = self.pty_host.get_session(safe_name)
         if sess is not None and sess.is_alive():
             pty_screen = sess.capture_screen(lines=80)
-            blocked = _pane_guard(pty_screen)
+            blocked = _slash_pane_guard(pty_screen, "pty")
             if blocked is not None:
-                blocked["via"] = "pty"
                 return blocked
             sess.send_input(command_line, bracketed_paste=False, submit=submit)
             if base_cmd == "/voice":
@@ -5611,9 +5742,8 @@ class AgentSecDaemon:
             pane_target, _ = self._resolve_tmux_target(safe_name)
             if pane_target:
                 screen = self.tmux_bridge.capture_pane(pane_target, join_wrapped=True, keep_ansi=True)
-                blocked = _pane_guard(screen)
+                blocked = _slash_pane_guard(screen, "tmux_cc")
                 if blocked is not None:
-                    blocked["via"] = "tmux_cc"
                     return blocked
                 self.tmux_bridge.send_literal(pane_target, command_line, submit=submit)
                 if base_cmd == "/voice":
@@ -5644,9 +5774,8 @@ class AgentSecDaemon:
                         "reason": "pane_unavailable",
                         "error": f"Target tmux pane {pane_target} is not healthy",
                     }
-                blocked = _pane_guard(cap.stdout)
+                blocked = _slash_pane_guard(cap.stdout, "tmux_cli")
                 if blocked is not None:
-                    blocked["via"] = "tmux_cli"
                     return blocked
                 lit = _tmux_cli_run(eff_sock, "send-keys", "-l", "-t", pane_target, "--", command_line, timeout=5.0)
                 if lit.returncode == 0:
@@ -5683,9 +5812,8 @@ class AgentSecDaemon:
                 with contextlib.suppress(Exception):
                     if rhost.is_alive(rwin):
                         rscreen = rhost.capture_screen(rwin, lines=60, timeout=5.0)
-                        blocked = _pane_guard(rscreen)
+                        blocked = _slash_pane_guard(rscreen, "ssh_tmux")
                         if blocked is not None:
-                            blocked["via"] = "ssh_tmux"
                             return blocked
                         rhost.send_input(rwin, command_line, bracketed_paste=False, submit=submit, submit_delay=0.1)
                         return {
@@ -6442,18 +6570,36 @@ class AgentSecDaemon:
             if engine in ("claude", "ttadk") and model_name != "default" and self._bridge_matches_meta(meta):
                 pane_target, _ = self._resolve_tmux_target("secretary")
                 if pane_target:
-                    def _check_draft(tgt: str) -> dict[str, Any]:
-                        screen = self.tmux_bridge.capture_pane(tgt, join_wrapped=True, keep_ansi=True)
-                        return self.tui_projector.project(screen, engine=engine)
-
-                    inj = self.tmux_bridge.inject_text(
-                        pane_target,
-                        f"/model {model_name}",
-                        submit=True,
-                        check_draft_fn=None if body.get("force") else _check_draft,
+                    screen = self.tmux_bridge.capture_pane(pane_target, join_wrapped=True, keep_ansi=True)
+                    proj_snapshot: dict[str, Any] = {}
+                    force_flag = bool(body.get("force"))
+                    blocked = self._pane_guard(
+                        "secretary",
+                        screen,
+                        engine=engine,
+                        meta=meta,
+                        force=force_flag,
+                        via="tmux_cc",
+                        proj_out=proj_snapshot,
                     )
-                    if inj.get("ok"):
-                        via = "config+tmux_cc"
+                    if blocked is None:
+                        inj = self.tmux_bridge.inject_text(
+                            pane_target,
+                            f"/model {model_name}",
+                            submit=True,
+                            check_draft_fn=lambda _tgt: (
+                                {
+                                    "prompt_dialog": proj_snapshot.get("prompt_dialog"),
+                                    "status": proj_snapshot.get("status"),
+                                    "has_user_draft": False,
+                                    "user_draft_text": "",
+                                }
+                                if force_flag
+                                else proj_snapshot
+                            ),
+                        )
+                        if inj.get("ok"):
+                            via = "config+tmux_cc"
 
             self.broadcast_event("state.updated", {"state": self.state_snapshot()})
             return {
@@ -7039,17 +7185,28 @@ class AgentSecDaemon:
                 kind="review_bundle",
             )
             if not res.get("ok"):
-                # Never lose a submitted review if target tmux has an unsent user draft; queue via UMB.
-                target_addr = "secretary" if effective_target == "secretary" else f"worker:{effective_target}"
-                ev = self.umb.publish(
+                # Never lose a submitted review or inject Enter into an active dialog / unsent draft;
+                # queue safely via watch_queue (when active) + durable UMB.
+                eff_meta = self._session_meta(effective_target)
+                ev = self._enqueue_watch_event(
+                    effective_target,
                     formatted_text,
                     source="user:review",
-                    target=target_addr,
                     kind="review_bundle",
-                    wake_policy="immediate",
-                    enforce_acl=False,
+                    meta=eff_meta,
                 )
-                return {"ok": True, "via": "umb_fallback", "session": effective_target, "event": ev}
+                via = (
+                    "watch_queue"
+                    if self._has_active_agy_watch(effective_target, eff_meta)
+                    else "umb_fallback"
+                )
+                return {
+                    "ok": True,
+                    "via": via,
+                    "session": effective_target,
+                    "event": ev,
+                    "deferred_reason": res.get("reason"),
+                }
             return res
 
         result = self.reviews.submit_review(
@@ -8543,10 +8700,15 @@ class AgentSecDaemon:
                             res = daemon._deliver_text(
                                 "secretary",
                                 text,
+                                force=bool(body.get("force", False)),
                                 source="user:cockpit",
                                 kind="user_message",
                             )
-                            self._send_json({"ok": bool(res.get("ok")), **res, "queued_event": res.get("event")})
+                            status_code = HTTPStatus.OK if res.get("ok") else HTTPStatus.CONFLICT
+                            self._send_json(
+                                {"ok": bool(res.get("ok")), **res, "queued_event": res.get("event")},
+                                status=status_code,
+                            )
                         return
 
                     if path == "/api/secretary/model":
@@ -8601,6 +8763,23 @@ class AgentSecDaemon:
                             text = str(body.get("text") or "")
                             sess = daemon.pty_host.get_session(name)
                             if sess is not None and sess.is_alive():
+                                meta_w = daemon._session_meta(name)
+                                eng_w = str(meta_w.get("engine") or meta_w.get("agent") or "claude").strip().lower()
+                                pty_screen: Optional[str] = None
+                                if hasattr(sess, "capture_screen"):
+                                    with contextlib.suppress(Exception):
+                                        pty_screen = sess.capture_screen(lines=80)
+                                blocked = daemon._pane_guard(
+                                    name,
+                                    pty_screen,
+                                    engine=eng_w,
+                                    meta=meta_w,
+                                    force=bool(body.get("force", False)),
+                                    via="pty",
+                                )
+                                if blocked is not None:
+                                    self._send_json(blocked, status=HTTPStatus.CONFLICT)
+                                    return
                                 sess.send_input(
                                     text,
                                     bracketed_paste=bool(body.get("bracketed_paste", True)),
