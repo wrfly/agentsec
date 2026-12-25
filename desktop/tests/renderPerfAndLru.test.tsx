@@ -18,6 +18,7 @@ import { useReviewStore } from '../src/review/reviewStore';
 import {
   MAX_CACHED_SESSIONS,
   clearAllPendingReplyTimers,
+  getDaemonClient,
   sessionCacheKey,
   upsertLruRecord,
   useWorkbenchStore,
@@ -645,5 +646,217 @@ describe('Frontend Render Performance, Zustand Selectors, GPU Pause & LRU Cache'
     });
     expect(container3.querySelectorAll('.turn-row').length).toBeGreaterThanOrEqual(totalTurns - 2);
     expect(screen.getAllByText('User prompt message #3').length).toBeGreaterThan(0);
+  });
+
+  it('auto-expands windowed long conversation when clicking a ReplyQuoteBubble targeting an earlier hidden turn', () => {
+    const totalTurns = 120;
+    const earlySourceText = 'Original early architecture decision #4';
+    const turns: Turn[] = Array.from({ length: totalTurns }, (_, idx) => {
+      const n = idx + 1;
+      if (n === 4) {
+        return makeTurn(n, {
+          role: 'assistant',
+          blocks: [
+            {
+              block_index: 0,
+              type: 'markdown',
+              section_heading: '',
+              raw_markdown: earlySourceText,
+            },
+          ],
+        });
+      }
+      if (n === totalTurns) {
+        return makeTurn(n, {
+          role: 'user',
+          blocks: [
+            {
+              block_index: 0,
+              type: 'markdown',
+              section_heading: '',
+              raw_markdown: `> ↩ 回复：${earlySourceText}\n\nPlease revisit this early decision.`,
+            },
+          ],
+        });
+      }
+      return makeTurn(n);
+    });
+
+    const scrollIntoViewMock = vi.spyOn(HTMLElement.prototype, 'scrollIntoView');
+
+    const { container } = render(
+      <StreamView serverId="srv-reply-win" sessionName="secretary" turns={turns} />,
+    );
+
+    // Initially windowed to STREAM_INITIAL_WINDOW (60); turn-4 is hidden
+    expect(container.querySelectorAll('.turn-row')).toHaveLength(STREAM_INITIAL_WINDOW);
+    expect(container.querySelector('[data-turn-id="turn-4"]')).toBeNull();
+
+    // Clicking the clickable quote ref on turn-120 expands the window, mounts turn-4, scrolls & highlights it
+    const quoteRef = screen.getByTestId('reply-quote-ref');
+    expect(quoteRef.tagName.toLowerCase()).toBe('button');
+    fireEvent.click(quoteRef);
+
+    const sourceRow = container.querySelector('[data-turn-id="turn-4"]');
+    expect(sourceRow).toBeTruthy();
+    expect(sourceRow?.classList.contains('is-reply-target-highlight')).toBe(true);
+    expect(scrollIntoViewMock).toHaveBeenCalled();
+  });
+
+  it('automatically re-fetches turns & inspector when switching back to an LRU-evicted session', async () => {
+    await useWorkbenchStore.getState().enterDemoMode();
+    const serverId = useWorkbenchStore.getState().selectedServerId;
+    const secKey = sessionCacheKey(serverId, 'secretary');
+    expect(useWorkbenchStore.getState().turnsCache[secKey]?.turns.length).toBeGreaterThan(0);
+
+    // Switch active session away and fill LRU cache past MAX_CACHED_SESSIONS so 'secretary' is evicted
+    const otherActiveKey = sessionCacheKey(serverId, 'worker-pinned');
+    let nextTurns = useWorkbenchStore.getState().turnsCache;
+    let nextInsp = useWorkbenchStore.getState().inspectorCache;
+    for (let i = 1; i <= MAX_CACHED_SESSIONS + 2; i += 1) {
+      const k = sessionCacheKey(serverId, `worker-fill-${i}`);
+      nextTurns = upsertLruRecord(
+        nextTurns,
+        k,
+        {
+          session: `worker-fill-${i}`,
+          engine: 'agy',
+          turns: [makeTurn(i)],
+          tui_state: { status: 'idle' },
+        },
+        MAX_CACHED_SESSIONS,
+        otherActiveKey,
+      );
+      nextInsp = upsertLruRecord(
+        nextInsp,
+        k,
+        makeInspector(`worker-fill-${i}`),
+        MAX_CACHED_SESSIONS,
+        otherActiveKey,
+      );
+    }
+    useWorkbenchStore.setState({
+      activeSessionName: 'worker-pinned',
+      turnsCache: nextTurns,
+      inspectorCache: nextInsp,
+    });
+
+    // Confirm 'secretary' was evicted from both caches
+    expect(useWorkbenchStore.getState().turnsCache[secKey]).toBeUndefined();
+    expect(useWorkbenchStore.getState().inspectorCache[secKey]).toBeUndefined();
+
+    const client = getDaemonClient(serverId);
+    expect(client).toBeTruthy();
+    const turnsSpy = vi.spyOn(client!, 'getSessionTurns');
+    const inspSpy = vi.spyOn(client!, 'getSessionInspector');
+
+    // Switching back to the evicted session must auto-refetch and restore non-blank data
+    await useWorkbenchStore.getState().selectSession(serverId, 'secretary');
+
+    expect(turnsSpy).toHaveBeenCalledWith('secretary');
+    expect(inspSpy).toHaveBeenCalledWith('secretary');
+    expect(useWorkbenchStore.getState().turnsCache[secKey]?.turns.length).toBeGreaterThan(0);
+    expect(useWorkbenchStore.getState().inspectorCache[secKey]).toBeDefined();
+    expect(Object.keys(useWorkbenchStore.getState().turnsCache).length).toBeLessThanOrEqual(
+      MAX_CACHED_SESSIONS,
+    );
+  });
+
+  it('refreshes UI state live across fine-grained selectors (theme, language, modals, reply quote, queue/todos/reminders)', async () => {
+    await useWorkbenchStore.getState().enterDemoMode();
+    const serverId = useWorkbenchStore.getState().selectedServerId;
+    const { container } = render(<App />);
+
+    // 1. Theme switch updates data-theme immediately
+    const frame = container.querySelector('.app-frame');
+    expect(frame?.getAttribute('data-theme')).toBe('dark');
+    act(() => {
+      useWorkbenchStore.getState().setThemePreference('light');
+    });
+    expect(frame?.getAttribute('data-theme')).toBe('light');
+    expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+
+    // 2. Language switch updates documentElement.lang immediately
+    act(() => {
+      useI18nStore.getState().setLocale('en');
+    });
+    expect(document.documentElement.lang).toBe('en');
+    act(() => {
+      useI18nStore.getState().setLocale('fr');
+    });
+    expect(document.documentElement.lang).toBe('fr');
+
+    // 3. Modals (Settings & CommandPalette) open and close cleanly
+    act(() => {
+      useWorkbenchStore.getState().openSettingsModal('appearance');
+    });
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    act(() => {
+      useWorkbenchStore.getState().setSettingsModalOpen(false);
+    });
+
+    act(() => {
+      useWorkbenchStore.getState().setCommandPaletteOpen(true);
+    });
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    act(() => {
+      useWorkbenchStore.getState().setCommandPaletteOpen(false);
+    });
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    // 4. Reply target renders ComposerBar reply bar immediately
+    act(() => {
+      useWorkbenchStore.getState().setReplyTarget(serverId, 'secretary', {
+        turnId: 'turn-live-reply',
+        role: 'assistant',
+        excerpt: 'Live selector reply excerpt check',
+      });
+    });
+    expect(screen.getByTestId('composer-reply-bar')).toBeTruthy();
+    expect(screen.getByTestId('composer-reply-excerpt').textContent).toContain(
+      'Live selector reply excerpt check',
+    );
+    act(() => {
+      useWorkbenchStore.getState().clearReplyTarget(serverId, 'secretary');
+    });
+    expect(screen.queryByTestId('composer-reply-bar')).toBeNull();
+
+    // 5. Secretary inspector queue/todos/reminders refresh live when servers[id].state updates
+    const currentEntry = useWorkbenchStore.getState().servers[serverId];
+    expect(currentEntry?.state).toBeTruthy();
+    act(() => {
+      useWorkbenchStore.getState().handleWsEvent(serverId, {
+        id: 9001,
+        type: 'state.updated',
+        payload: {
+          state: {
+            ...currentEntry.state!,
+            todos: [
+              ...(currentEntry.state!.todos ?? []),
+              {
+                id: 'todo-live-check',
+                text: 'Verify fine-grained selector live todo refresh',
+                status: 'pending',
+                priority: 'high',
+                created_at: '2026-12-25T06:50:00Z',
+              },
+            ],
+            reminders: [
+              ...(currentEntry.state!.reminders ?? []),
+              {
+                id: 'rem-live-check',
+                message: 'Live reminder selector check',
+                schedule_type: 'once',
+                trigger_at: '2026-12-25T08:00:00Z',
+                status: 'active',
+                created_at: '2026-12-25T06:50:00Z',
+              },
+            ],
+          },
+        },
+      });
+    });
+    expect(screen.getByText('Verify fine-grained selector live todo refresh')).toBeTruthy();
+    expect(screen.getByText('Live reminder selector check')).toBeTruthy();
   });
 });

@@ -183,6 +183,10 @@ describe('BottomStatusBar & Left ServerRail Removal UX', () => {
     expect(costGlance).toHaveTextContent(/\d+\.\d{2}/);
     expect(costGlance).toHaveTextContent(/5h \d+%/);
     expect(costGlance).toHaveTextContent(/7d \d+%/);
+    expect(screen.getByTestId('statusbar-quota-5h')).toHaveAttribute('data-remaining-pct', '62');
+    expect(screen.getByTestId('statusbar-quota-7d')).toHaveAttribute('data-remaining-pct', '76');
+    expect(screen.queryByTestId('statusbar-session-metrics')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('statusbar-today-cache')).not.toBeInTheDocument();
 
     // Live mode without cost data -> shows live connection status, hides demo badge & cost glance cleanly
     useWorkbenchStore.setState({

@@ -15,6 +15,7 @@ import {
   ChevronRight,
   ChevronUp,
   Clock,
+  CornerUpLeft,
   FileCode2,
   FileText,
   GitFork,
@@ -35,6 +36,15 @@ import {
   parseBatchReviewTurn,
   type ParsedBatchReviewMessage,
 } from '../review/batchReviewParser';
+import {
+  buildReplyTargetFromTurn,
+  findReplySourceTurnId,
+  isReplyQuoteHeading,
+  isReplyQuoteTurn,
+  parseReplyQuoteTurn,
+  type ParsedReplyQuoteMessage,
+  type ReplyTarget,
+} from '../review/replyQuote';
 import {
   applyCssReviewHighlights,
   clearCssReviewHighlights,
@@ -63,6 +73,18 @@ export const STREAM_LOAD_MORE_STEP = 60;
 
 const EMPTY_REVIEW_ITEMS: ReviewItem[] = [];
 const EMPTY_NUMBER_SET: ReadonlySet<number> = new Set<number>();
+const EMPTY_TOOL_CALLS: NonNullable<TurnBlock['tool_calls']> = [];
+const PARSED_REPLY_QUOTE_CACHE = new WeakMap<Turn, ParsedReplyQuoteMessage | null>();
+
+function getCachedParsedReplyQuote(turn: Turn): ParsedReplyQuoteMessage | null {
+  if (turn.role !== 'user') return null;
+  if (PARSED_REPLY_QUOTE_CACHE.has(turn)) {
+    return PARSED_REPLY_QUOTE_CACHE.get(turn) ?? null;
+  }
+  const parsed = parseReplyQuoteTurn(turn);
+  PARSED_REPLY_QUOTE_CACHE.set(turn, parsed);
+  return parsed;
+}
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif)$/i;
 const RASTER_DATA_IMAGE_RE = /^data:image\/(?:png|jpe?g|webp|gif);/i;
 const BARE_TIME_RE = /^\d{1,2}:\d{2}(?::\d{2})?$/;
@@ -242,13 +264,13 @@ export function extractMeaningfulOutlineHeadings(turns: Turn[]): OutlineHeadingI
   const items: OutlineHeadingItem[] = [];
   for (const t of turns) {
     if (t.role !== 'assistant') continue;
-    if (isBatchReviewTurn(t)) continue;
+    if (isBatchReviewTurn(t) || isReplyQuoteTurn(t)) continue;
     let lastHeadingInTurn = '';
     for (const b of t.blocks) {
       if (b.type === 'tool_group' || b.type === 'report') continue;
       const heading = (b.section_heading || '').trim();
       if (!heading || heading === lastHeadingInTurn) continue;
-      if (isBatchReviewHeading(heading)) continue;
+      if (isBatchReviewHeading(heading) || isReplyQuoteHeading(heading)) continue;
       lastHeadingInTurn = heading;
       items.push({
         id: `block-${t.turn_id}-${b.block_index}`,
@@ -402,7 +424,7 @@ function isSubtaskToolName(name: string): boolean {
 const ToolGroupBlock: React.FC<{ block: TurnBlock }> = React.memo(({ block }) => {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
-  const calls = block.tool_calls ?? [];
+  const calls = block.tool_calls ?? EMPTY_TOOL_CALLS;
   const subtaskCalls = useMemo(
     () => calls.filter((c) => isSubtaskToolName(c.name)),
     [calls],
@@ -805,7 +827,13 @@ interface TurnRowProps {
   serverId: string;
   turnAnnotations: ReviewItem[];
   focusedAnnotationId: string | null;
+  replySourceTurnId: string | null;
+  isReplyActive: boolean;
+  isHighlighted: boolean;
+  setTurnRef: (turnId: string, el: HTMLElement | null) => void;
   setBlockRef: (key: string, el: HTMLElement | null) => void;
+  onReplyToTurn: (target: ReplyTarget) => void;
+  onJumpToTurn: (turnId: string) => void;
   onPreviewImage: (src: string, filename: string, rawPath: string) => void;
   onFocusAnnotation: (itemId: string) => void;
 }
@@ -816,12 +844,25 @@ const TurnRow: React.FC<TurnRowProps> = React.memo(
     serverId,
     turnAnnotations,
     focusedAnnotationId,
+    replySourceTurnId,
+    isReplyActive,
+    isHighlighted,
+    setTurnRef,
     setBlockRef,
+    onReplyToTurn,
+    onJumpToTurn,
     onPreviewImage,
     onFocusAnnotation,
   }) => {
     const { t } = useI18n();
     const isSystem = turn.role === 'system';
+
+    const turnRowRef = useCallback(
+      (el: HTMLElement | null) => {
+        setTurnRef(turn.turn_id, el);
+      },
+      [setTurnRef, turn.turn_id],
+    );
 
     const localTime = useMemo(
       () => formatTurnLocalTime(turn.timestamp),
@@ -831,6 +872,14 @@ const TurnRow: React.FC<TurnRowProps> = React.memo(
     const parsedBatchReview = useMemo(
       () => (turn.role === 'user' ? parseBatchReviewTurn(turn) : null),
       [turn],
+    );
+
+    const parsedReplyQuote = useMemo(
+      () =>
+        turn.role === 'user' && !parsedBatchReview
+          ? getCachedParsedReplyQuote(turn)
+          : null,
+      [turn, parsedBatchReview],
     );
 
     const annotationsByBlock = useMemo(() => {
@@ -858,59 +907,108 @@ const TurnRow: React.FC<TurnRowProps> = React.memo(
       [turn, annotatedBlockIndices],
     );
 
-    return (
-      <div className={`turn-row ${turn.role}`}>
-        <article
-          className={`turn-card ${turn.role}${
-            isToolOnly ? ' turn-card-tool-only' : ''
-          }${parsedBatchReview ? ' turn-card-batch-review' : ''}`}
-        >
-          {isSystem && (
-            <div className="turn-header">
-              <span className="turn-author">{t('stream.authorSystem')}</span>
-              {localTime.display && (
-                <time
-                  className="mono turn-time"
-                  dateTime={turn.timestamp}
-                  title={localTime.full}
-                >
-                  {localTime.display}
-                </time>
-              )}
-            </div>
-          )}
-
-          {parsedBatchReview ? (
-            <BatchReviewBubble
-              parsed={parsedBatchReview}
-              serverId={serverId}
-              onPreviewImage={onPreviewImage}
-            />
-          ) : (
-            turn.blocks.map((block) => {
-              const blockAnns =
-                annotationsByBlock?.get(block.block_index) ?? EMPTY_REVIEW_ITEMS;
-              const blockFocusedId =
-                focusedAnnotationId &&
-                blockAnns.some((a) => a.id === focusedAnnotationId)
-                  ? focusedAnnotationId
-                  : null;
-              return (
-                <TurnBlockItem
-                  key={`${turn.turn_id}::${block.block_index}`}
-                  turnId={turn.turn_id}
-                  block={block}
-                  serverId={serverId}
-                  blockAnnotations={blockAnns}
-                  focusedAnnotationId={blockFocusedId}
-                  setBlockRef={setBlockRef}
-                  onPreviewImage={onPreviewImage}
-                  onFocusAnnotation={onFocusAnnotation}
-                />
-              );
+    const replyTarget = useMemo(
+      () =>
+        !isSystem && !isToolOnly
+          ? buildReplyTargetFromTurn(turn, {
+              parsedBatch: parsedBatchReview,
+              parsedReply: parsedReplyQuote,
             })
+          : null,
+      [turn, isSystem, isToolOnly, parsedBatchReview, parsedReplyQuote],
+    );
+
+    const handleClickReply = useCallback(() => {
+      if (replyTarget) {
+        onReplyToTurn(replyTarget);
+      }
+    }, [replyTarget, onReplyToTurn]);
+
+    return (
+      <div
+        ref={turnRowRef}
+        data-turn-id={turn.turn_id}
+        className={`turn-row ${turn.role}${
+          isHighlighted ? ' is-reply-target-highlight' : ''
+        }`}
+      >
+        <div className="turn-bubble-wrap">
+          <article
+            className={`turn-card ${turn.role}${
+              isToolOnly ? ' turn-card-tool-only' : ''
+            }${parsedBatchReview ? ' turn-card-batch-review' : ''}${
+              parsedReplyQuote ? ' turn-card-reply-quote' : ''
+            }`}
+          >
+            {isSystem && (
+              <div className="turn-header">
+                <span className="turn-author">{t('stream.authorSystem')}</span>
+                {localTime.display && (
+                  <time
+                    className="mono turn-time"
+                    dateTime={turn.timestamp}
+                    title={localTime.full}
+                  >
+                    {localTime.display}
+                  </time>
+                )}
+              </div>
+            )}
+
+            {parsedBatchReview ? (
+              <BatchReviewBubble
+                parsed={parsedBatchReview}
+                serverId={serverId}
+                onPreviewImage={onPreviewImage}
+              />
+            ) : parsedReplyQuote ? (
+              <ReplyQuoteBubble
+                parsed={parsedReplyQuote}
+                sourceTurnId={replySourceTurnId}
+                serverId={serverId}
+                onJumpToTurn={onJumpToTurn}
+                onPreviewImage={onPreviewImage}
+              />
+            ) : (
+              turn.blocks.map((block) => {
+                const blockAnns =
+                  annotationsByBlock?.get(block.block_index) ?? EMPTY_REVIEW_ITEMS;
+                const blockFocusedId =
+                  focusedAnnotationId &&
+                  blockAnns.some((a) => a.id === focusedAnnotationId)
+                    ? focusedAnnotationId
+                    : null;
+                return (
+                  <TurnBlockItem
+                    key={`${turn.turn_id}::${block.block_index}`}
+                    turnId={turn.turn_id}
+                    block={block}
+                    serverId={serverId}
+                    blockAnnotations={blockAnns}
+                    focusedAnnotationId={blockFocusedId}
+                    setBlockRef={setBlockRef}
+                    onPreviewImage={onPreviewImage}
+                    onFocusAnnotation={onFocusAnnotation}
+                  />
+                );
+              })
+            )}
+          </article>
+
+          {replyTarget && (
+            <button
+              type="button"
+              className={`turn-reply-btn${isReplyActive ? ' is-active' : ''}`}
+              data-testid="turn-reply-btn"
+              title={t('stream.replyTitle')}
+              aria-label={t('stream.replyAria')}
+              onClick={handleClickReply}
+            >
+              <CornerUpLeft size={12} aria-hidden="true" />
+              <span>{t('stream.reply')}</span>
+            </button>
           )}
-        </article>
+        </div>
         {!isSystem && localTime.display && (
           <time
             className="mono turn-time turn-time-outside"
@@ -977,6 +1075,63 @@ const ThinkingBubble: React.FC<{
 });
 ThinkingBubble.displayName = 'ThinkingBubble';
 
+const ReplyQuoteBubble: React.FC<{
+  parsed: ParsedReplyQuoteMessage;
+  sourceTurnId: string | null;
+  serverId: string;
+  onJumpToTurn: (turnId: string) => void;
+  onPreviewImage: (src: string, filename: string, rawPath: string) => void;
+}> = React.memo(({ parsed, sourceTurnId, serverId, onJumpToTurn, onPreviewImage }) => {
+  const { t } = useI18n();
+  const { cleanMarkdown, imagePaths } = useMemo(
+    () => extractBlockImages(parsed.body),
+    [parsed.body],
+  );
+
+  return (
+    <div className="reply-quote-bubble" data-testid="reply-quote-bubble">
+      {sourceTurnId ? (
+        <button
+          type="button"
+          className="reply-quote-ref is-clickable"
+          data-testid="reply-quote-ref"
+          title={t('stream.replyJumpTitle')}
+          aria-label={t('stream.replyJumpAria', { excerpt: parsed.quote })}
+          onClick={() => onJumpToTurn(sourceTurnId)}
+        >
+          <CornerUpLeft size={11} className="reply-quote-ref-icon" aria-hidden="true" />
+          <span className="reply-quote-ref-text">{parsed.quote}</span>
+        </button>
+      ) : (
+        <blockquote className="reply-quote-ref" data-testid="reply-quote-ref">
+          <CornerUpLeft size={11} className="reply-quote-ref-icon" aria-hidden="true" />
+          <span className="reply-quote-ref-text">{parsed.quote}</span>
+        </blockquote>
+      )}
+
+      {cleanMarkdown && (
+        <div className="reply-quote-body" data-testid="reply-quote-body">
+          <MarkdownRenderer markdown={cleanMarkdown} />
+        </div>
+      )}
+
+      {imagePaths.length > 0 && (
+        <div className="chat-image-gallery" data-testid="chat-image-gallery">
+          {imagePaths.map((imgPath) => (
+            <ChatImageThumb
+              key={imgPath}
+              serverId={serverId}
+              imagePath={imgPath}
+              onPreview={onPreviewImage}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+});
+ReplyQuoteBubble.displayName = 'ReplyQuoteBubble';
+
 interface StreamViewProps {
   serverId: string;
   sessionName: string;
@@ -989,16 +1144,25 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
   turns,
 }) => {
   const { t } = useI18n();
-  const { outlineOpen, toggleOutline, sendMessage, uploadAttachment } =
-    useWorkbenchStore(
-      useShallow((s) => ({
-        outlineOpen: s.outlineOpen,
-        toggleOutline: s.toggleOutline,
-        sendMessage: s.sendMessage,
-        uploadAttachment: s.uploadAttachment,
-      })),
-    );
+  const {
+    outlineOpen,
+    toggleOutline,
+    sendMessage,
+    uploadAttachment,
+    setReplyTarget,
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      outlineOpen: s.outlineOpen,
+      toggleOutline: s.toggleOutline,
+      sendMessage: s.sendMessage,
+      uploadAttachment: s.uploadAttachment,
+      setReplyTarget: s.setReplyTarget,
+    })),
+  );
   const sessionKey = sessionCacheKey(serverId, sessionName);
+  const activeReplyTargetTurnId = useWorkbenchStore(
+    (s) => s.replyTargetBySession[sessionKey]?.turnId ?? null,
+  );
   // Scalar boolean selector: avoids re-rendering StreamView on unrelated tui_state/server ticks
   const showThinking = useWorkbenchStore((s) => {
     const sessionMeta = s.servers[serverId]?.state?.sessions.find(
@@ -1055,9 +1219,13 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
     scrollTop: number;
   } | null>(null);
   const pendingScrollHeadingIdRef = useRef<string | null>(null);
+  const pendingScrollTurnIdRef = useRef<string | null>(null);
 
   const blockElsRef = useRef<Map<string, HTMLElement>>(new Map());
+  const turnElsRef = useRef<Map<string, HTMLElement>>(new Map());
   const resolvedRef = useRef<Map<string, ResolvedHighlightEntry>>(new Map());
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [highlightedTurnId, setHighlightedTurnId] = useState<string | null>(null);
   const [pendingSelection, setPendingSelection] = useState<PendingSelection | null>(null);
 
   const visibleTurns = useMemo(
@@ -1085,9 +1253,107 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
     return map;
   }, [visibleTurns]);
 
+  const replySourceByTurnId = useMemo(() => {
+    const map = new Map<string, string | null>();
+    for (let i = 0; i < visibleTurns.length; i += 1) {
+      const turn = visibleTurns[i];
+      if (turn.role !== 'user') continue;
+      const parsedReply = getCachedParsedReplyQuote(turn);
+      if (!parsedReply) continue;
+      map.set(
+        turn.turn_id,
+        findReplySourceTurnId(visibleTurns, i, parsedReply, sessionKey),
+      );
+    }
+    return map;
+  }, [visibleTurns, sessionKey]);
+
+  const prevVisibleCountRef = useRef<number>(visibleTurns.length);
+  const prevVisibleSessionRef = useRef<string>(sessionKey);
+
+  // Keep earlier rendered turns anchored when new turns arrive while user is scrolled up or selecting text
+  useLayoutEffect(() => {
+    const sessionChanged = prevVisibleSessionRef.current !== sessionKey;
+    const prevCount = prevVisibleCountRef.current;
+    prevVisibleSessionRef.current = sessionKey;
+    prevVisibleCountRef.current = visibleTurns.length;
+    if (sessionChanged) return;
+    const delta = visibleTurns.length - prevCount;
+    if (
+      delta > 0 &&
+      hiddenTurnsCount > 0 &&
+      (!isNearBottomRef.current || pendingSelection !== null)
+    ) {
+      setVisibleLimit((prev) => prev + delta);
+    }
+  }, [sessionKey, visibleTurns.length, hiddenTurnsCount, pendingSelection]);
+
+  const turnIndexMapRef = useRef(turnIndexMap);
+  turnIndexMapRef.current = turnIndexMap;
+  const hiddenTurnsCountRef = useRef(hiddenTurnsCount);
+  hiddenTurnsCountRef.current = hiddenTurnsCount;
+  const visibleTurnsLengthRef = useRef(visibleTurns.length);
+  visibleTurnsLengthRef.current = visibleTurns.length;
+
   const setBlockRef = useCallback((key: string, el: HTMLElement | null) => {
     if (el) blockElsRef.current.set(key, el);
     else blockElsRef.current.delete(key);
+  }, []);
+  const setTurnRef = useCallback((turnId: string, el: HTMLElement | null) => {
+    if (el) turnElsRef.current.set(turnId, el);
+    else turnElsRef.current.delete(turnId);
+  }, []);
+
+  const handleReplyToTurn = useCallback(
+    (target: ReplyTarget) => {
+      setReplyTarget(serverId, sessionName, target);
+    },
+    [serverId, sessionName, setReplyTarget],
+  );
+
+  const scrollAndHighlightTurn = useCallback((targetTurnId: string, el: HTMLElement) => {
+    if (typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({
+        behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+        block: 'center',
+      });
+    }
+    if (highlightTimerRef.current !== null) {
+      clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+    setHighlightedTurnId(targetTurnId);
+    highlightTimerRef.current = setTimeout(() => {
+      highlightTimerRef.current = null;
+      setHighlightedTurnId((cur) => (cur === targetTurnId ? null : cur));
+    }, 1800);
+  }, []);
+
+  const handleJumpToTurn = useCallback(
+    (targetTurnId: string) => {
+      const el = turnElsRef.current.get(targetTurnId);
+      if (el) {
+        pendingScrollTurnIdRef.current = null;
+        scrollAndHighlightTurn(targetTurnId, el);
+        return;
+      }
+      const idx = turnIndexMapRef.current.get(targetTurnId);
+      if (idx !== undefined && idx < hiddenTurnsCountRef.current) {
+        pendingScrollTurnIdRef.current = targetTurnId;
+        const needed = visibleTurnsLengthRef.current - idx;
+        setVisibleLimit((prev) => Math.max(prev, needed));
+      }
+    },
+    [scrollAndHighlightTurn],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) {
+        clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
+      }
+    };
   }, []);
 
   const handlePreviewImage = useCallback(
@@ -1175,6 +1441,12 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
     setShowAllTurns(false);
     pendingScrollAdjustRef.current = null;
     pendingScrollHeadingIdRef.current = null;
+    pendingScrollTurnIdRef.current = null;
+    setHighlightedTurnId(null);
+    if (highlightTimerRef.current !== null) {
+      clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
     prevTurnsRef.current = turns;
     prevShowThinkingRef.current = showThinking;
     if (turns.length === 0 && !showThinking) {
@@ -1274,16 +1546,30 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
     visibleTurns.length,
   ]);
 
-  // Complete deferred TOC scroll once an earlier turn has been expanded into the DOM
+  // Complete deferred TOC / reply-quote scroll once an earlier turn has been expanded into the DOM
   useEffect(() => {
-    const pendingId = pendingScrollHeadingIdRef.current;
-    if (!pendingId) return;
-    const el = document.getElementById(pendingId);
-    if (el) {
-      pendingScrollHeadingIdRef.current = null;
-      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    const pendingHeadingId = pendingScrollHeadingIdRef.current;
+    if (pendingHeadingId) {
+      const el = document.getElementById(pendingHeadingId);
+      if (el) {
+        pendingScrollHeadingIdRef.current = null;
+        if (typeof el.scrollIntoView === 'function') {
+          el.scrollIntoView({
+            behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+            block: 'start',
+          });
+        }
+      }
     }
-  }, [renderedTurns]);
+    const pendingTurnId = pendingScrollTurnIdRef.current;
+    if (pendingTurnId) {
+      const turnEl = turnElsRef.current.get(pendingTurnId);
+      if (turnEl) {
+        pendingScrollTurnIdRef.current = null;
+        scrollAndHighlightTurn(pendingTurnId, turnEl);
+      }
+    }
+  }, [renderedTurns, scrollAndHighlightTurn]);
 
   const outlineHeadings = useMemo(
     () => extractMeaningfulOutlineHeadings(turns),
@@ -1308,7 +1594,12 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
     (headingId: string) => {
       const existingEl = document.getElementById(headingId);
       if (existingEl) {
-        existingEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        if (typeof existingEl.scrollIntoView === 'function') {
+          existingEl.scrollIntoView({
+            behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+            block: 'start',
+          });
+        }
         return;
       }
       const turnId = headingToTurnId.get(headingId);
@@ -1451,6 +1742,8 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
                 focusedItemId && turnAnns.some((a) => a.id === focusedItemId)
                   ? focusedItemId
                   : null;
+              const replySourceTurnId =
+                replySourceByTurnId.get(turn.turn_id) ?? null;
               return (
                 <TurnRow
                   key={turn.turn_id}
@@ -1458,7 +1751,13 @@ const StreamViewImpl: React.FC<StreamViewProps> = ({
                   serverId={serverId}
                   turnAnnotations={turnAnns}
                   focusedAnnotationId={turnFocusedId}
+                  replySourceTurnId={replySourceTurnId}
+                  isReplyActive={activeReplyTargetTurnId === turn.turn_id}
+                  isHighlighted={highlightedTurnId === turn.turn_id}
+                  setTurnRef={setTurnRef}
                   setBlockRef={setBlockRef}
+                  onReplyToTurn={handleReplyToTurn}
+                  onJumpToTurn={handleJumpToTurn}
                   onPreviewImage={handlePreviewImage}
                   onFocusAnnotation={setFocusedItemId}
                 />

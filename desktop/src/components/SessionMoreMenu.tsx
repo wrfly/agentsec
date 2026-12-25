@@ -74,6 +74,8 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
           s.commandPaletteOpen ||
           s.addServerModalOpen ||
           s.simModalOpen ||
+          s.helpModalOpen ||
+          s.spawnModalOpen ||
           s.modelPickerOpen,
         sshAttachCmd:
           inspector?.worker_meta.ssh_attach_cmd ||
