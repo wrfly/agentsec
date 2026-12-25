@@ -2593,14 +2593,14 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         void get().refreshActiveSession();
         throw new DaemonHttpError(
           409,
-          `/api/sessions/${encodeURIComponent(activeSessionName)}/send`,
+          `/api/sessions/${encodeURIComponent(targetSessionName)}/send`,
           JSON.stringify(sendRes),
         );
       }
       if (sendRes.reason === 'user_draft_present') {
         throw new DaemonHttpError(
           409,
-          `/api/sessions/${encodeURIComponent(activeSessionName)}/send`,
+          `/api/sessions/${encodeURIComponent(targetSessionName)}/send`,
           JSON.stringify(sendRes),
         );
       }
