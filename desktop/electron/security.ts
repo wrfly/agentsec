@@ -1,6 +1,7 @@
+import { shouldSuppressOwnWorkspaceTrustNotification } from '../src/utils/dialogNotifications';
 import { isSafeExternalHttpUrl } from '../src/utils/url';
 
-export { isSafeExternalHttpUrl };
+export { isSafeExternalHttpUrl, shouldSuppressOwnWorkspaceTrustNotification };
 
 export function resolveDevServerOrigin(devUrl?: string): string | null {
   if (!devUrl) return null;
