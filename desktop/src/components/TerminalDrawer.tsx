@@ -20,6 +20,8 @@ const HEIGHT_STORAGE_KEY = 'agentsec.desktop.terminal_height';
 const DEFAULT_DRAWER_HEIGHT = 320;
 const MIN_DRAWER_HEIGHT = 180;
 const MAX_DRAWER_HEIGHT = 720;
+const MAX_IMMEDIATE_BATCH_CHARS = 65536;
+const RESIZE_SEND_DEBOUNCE_MS = 60;
 
 function readInitialDrawerHeight(): number {
   try {
@@ -53,7 +55,7 @@ interface TerminalDrawerProps {
   mode: Exclude<TerminalMode, 'closed'>;
 }
 
-export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
+export const TerminalDrawer: React.FC<TerminalDrawerProps> = React.memo(({
   serverId,
   sessionName,
   mode,
@@ -61,17 +63,31 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   const { t } = useI18n();
   const setTerminalMode = useWorkbenchStore((s) => s.setTerminalMode);
   const mountRef = useRef<HTMLDivElement>(null);
+  const termRef = useRef<import('@xterm/xterm').Terminal | null>(null);
+  const webglRef = useRef<{ dispose(): void } | null>(null);
   const fitRef = useRef<(() => void) | null>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
+  const connStateRef = useRef<'connecting' | 'connected' | 'disconnected'>('connecting');
   // Default to standard Canvas/DOM renderer to prevent Wayland/GPU WebGL2 black-screen quads;
-  // allow 1-click opt-in toggle to WebGL2 in header.
+  // allow 1-click opt-in toggle to WebGL2 in header (hot-swapped without reconnecting PTY).
   const [preferWebgl, setPreferWebgl] = useState(false);
   const [rendererKind, setRendererKind] = useState<'webgl2' | 'canvas'>('canvas');
   const [connState, setConnState] = useState<'connecting' | 'connected' | 'disconnected'>(
     'connecting',
   );
   const [reconnectNonce, setReconnectNonce] = useState(0);
+  const [termReadyNonce, setTermReadyNonce] = useState(0);
   const [drawerHeight, setDrawerHeight] = useState<number>(readInitialDrawerHeight);
+
+  const updateConnState = useCallback(
+    (next: 'connecting' | 'connected' | 'disconnected') => {
+      if (connStateRef.current !== next) {
+        connStateRef.current = next;
+        setConnState(next);
+      }
+    },
+    [],
+  );
 
   const triggerFit = useCallback(() => {
     fitRef.current?.();
@@ -84,7 +100,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
 
     let cancelled = false;
     let cleanupFn: (() => void) | null = null;
-    setConnState('connecting');
+    updateConnState('connecting');
 
     void (async () => {
       const [{ Terminal }, { FitAddon }, { WebLinksAddon }] = await Promise.all([
@@ -124,30 +140,11 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         }),
       );
       term.open(mountRef.current);
+      termRef.current = term;
+      setTermReadyNonce((n) => n + 1);
 
-      let webglDisposable: { dispose(): void } | null = null;
-      if (preferWebgl) {
-        try {
-          const { WebglAddon } = await import('@xterm/addon-webgl');
-          if (!cancelled) {
-            const webgl = new WebglAddon();
-            webgl.onContextLoss(() => {
-              webgl.dispose();
-              webglDisposable = null;
-              setRendererKind('canvas');
-            });
-            term.loadAddon(webgl);
-            webglDisposable = webgl;
-            setRendererKind('webgl2');
-          }
-        } catch {
-          setRendererKind('canvas');
-        }
-      } else {
-        setRendererKind('canvas');
-      }
-
-      const safeFit = () => {
+      let fitRafId = 0;
+      const runFitNow = () => {
         if (cancelled || !mountRef.current) return;
         try {
           fitAddon.fit();
@@ -155,8 +152,20 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
           // hidden container / jsdom guard
         }
       };
-      fitRef.current = safeFit;
-      safeFit();
+      const scheduleFit = () => {
+        if (cancelled || !mountRef.current) return;
+        if (typeof requestAnimationFrame !== 'function') {
+          runFitNow();
+          return;
+        }
+        if (fitRafId) return;
+        fitRafId = requestAnimationFrame(() => {
+          fitRafId = 0;
+          runFitNow();
+        });
+      };
+      fitRef.current = scheduleFit;
+      runFitNow();
 
       const cols = term.cols || 110;
       const rows = term.rows || 24;
@@ -202,24 +211,72 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         });
       }
 
+      // Leading-edge + rAF output coalescing:
+      // - When idle (interactive typing echo), write synchronously with 0ms added frame delay.
+      // - When a high-frequency burst arrives within the same animation frame, coalesce into
+      //   a single `term.write()` call to avoid DOM layout/paint thrashing and CPU spikes.
+      let writeBuf = '';
+      let writeRafId = 0;
+      let inBurstWindow = false;
+      const flushQueuedWrites = () => {
+        writeRafId = 0;
+        if (cancelled) {
+          writeBuf = '';
+          inBurstWindow = false;
+          return;
+        }
+        if (writeBuf) {
+          const batch = writeBuf;
+          writeBuf = '';
+          term.write(batch);
+          if (typeof requestAnimationFrame === 'function') {
+            writeRafId = requestAnimationFrame(flushQueuedWrites);
+          } else {
+            inBurstWindow = false;
+          }
+        } else {
+          inBurstWindow = false;
+        }
+      };
+
+      const enqueueWrite = (chunk: string) => {
+        if (cancelled || !chunk) return;
+        if (!inBurstWindow) {
+          term.write(chunk);
+          if (typeof requestAnimationFrame === 'function') {
+            inBurstWindow = true;
+            writeRafId = requestAnimationFrame(flushQueuedWrites);
+          }
+          return;
+        }
+        writeBuf += chunk;
+        if (writeBuf.length >= MAX_IMMEDIATE_BATCH_CHARS) {
+          if (writeRafId && typeof cancelAnimationFrame === 'function') {
+            cancelAnimationFrame(writeRafId);
+            writeRafId = 0;
+          }
+          flushQueuedWrites();
+        }
+      };
+
       const offOpen = pty.onOpen
         ? pty.onOpen(() => {
             if (!cancelled) {
-              setConnState('connected');
-              safeFit();
+              updateConnState('connected');
+              scheduleFit();
             }
           })
         : () => {};
 
       const offOut = pty.onOutput((chunk) => {
         if (cancelled) return;
-        setConnState('connected');
-        term.write(chunk);
+        updateConnState('connected');
+        enqueueWrite(chunk);
       });
 
       const offClose = pty.onClose(() => {
         if (!cancelled) {
-          setConnState('disconnected');
+          updateConnState('disconnected');
         }
       });
 
@@ -227,26 +284,41 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         pty.sendInput(data);
       });
 
+      let resizeSendTimer: ReturnType<typeof setTimeout> | null = null;
+      let pendingResizeCols = cols;
+      let pendingResizeRows = rows;
+      let sentInitialResize = false;
       const resizeDisposable = term.onResize(({ cols: c, rows: r }) => {
-        pty.sendResize(c, r);
+        pendingResizeCols = c;
+        pendingResizeRows = r;
+        if (!sentInitialResize) {
+          sentInitialResize = true;
+          pty.sendResize(c, r);
+          return;
+        }
+        if (resizeSendTimer !== null) {
+          clearTimeout(resizeSendTimer);
+        }
+        resizeSendTimer = setTimeout(() => {
+          resizeSendTimer = null;
+          if (!cancelled) {
+            pty.sendResize(pendingResizeCols, pendingResizeRows);
+          }
+        }, RESIZE_SEND_DEBOUNCE_MS);
       });
 
       // Second-pass layout fit after flex/grid geometry & fonts settle
-      const rafId =
-        typeof requestAnimationFrame === 'function'
-          ? requestAnimationFrame(() => safeFit())
-          : 0;
-      const settleTimer = setTimeout(() => safeFit(), 60);
+      const settleTimer = setTimeout(() => scheduleFit(), 60);
 
       let resizeObserver: ResizeObserver | null = null;
       if (typeof ResizeObserver !== 'undefined') {
         resizeObserver = new ResizeObserver(() => {
-          safeFit();
+          scheduleFit();
         });
         resizeObserver.observe(mountRef.current);
       }
 
-      const onWindowResize = () => safeFit();
+      const onWindowResize = () => scheduleFit();
       window.addEventListener('resize', onWindowResize);
 
       const onVisibilityChange = () => {
@@ -263,8 +335,22 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
 
       cleanupFn = () => {
         fitRef.current = null;
-        if (rafId && typeof cancelAnimationFrame === 'function') {
-          cancelAnimationFrame(rafId);
+        if (termRef.current === term) {
+          termRef.current = null;
+        }
+        if (fitRafId && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(fitRafId);
+          fitRafId = 0;
+        }
+        if (writeRafId && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(writeRafId);
+          writeRafId = 0;
+        }
+        writeBuf = '';
+        inBurstWindow = false;
+        if (resizeSendTimer !== null) {
+          clearTimeout(resizeSendTimer);
+          resizeSendTimer = null;
         }
         clearTimeout(settleTimer);
         window.removeEventListener('resize', onWindowResize);
@@ -278,7 +364,8 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         dataDisposable.dispose();
         resizeDisposable.dispose();
         pty.close();
-        webglDisposable?.dispose();
+        webglRef.current?.dispose();
+        webglRef.current = null;
         term.dispose();
       };
     })();
@@ -287,7 +374,48 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
       cancelled = true;
       cleanupFn?.();
     };
-  }, [serverId, sessionName, preferWebgl, reconnectNonce]);
+  }, [serverId, sessionName, reconnectNonce, updateConnState]);
+
+  // Hot-swap WebGL2 addon on the live Terminal without tearing down /ws/pty or scrollback
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) {
+      setRendererKind('canvas');
+      return;
+    }
+    if (!preferWebgl) {
+      webglRef.current?.dispose();
+      webglRef.current = null;
+      setRendererKind('canvas');
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const { WebglAddon } = await import('@xterm/addon-webgl');
+        if (cancelled || termRef.current !== term) return;
+        webglRef.current?.dispose();
+        const webgl = new WebglAddon();
+        webgl.onContextLoss(() => {
+          webgl.dispose();
+          if (webglRef.current === webgl) {
+            webglRef.current = null;
+          }
+          setRendererKind('canvas');
+        });
+        term.loadAddon(webgl);
+        webglRef.current = webgl;
+        setRendererKind('webgl2');
+      } catch {
+        if (!cancelled) {
+          setRendererKind('canvas');
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [preferWebgl, termReadyNonce]);
 
   // Refit terminal immediately whenever drawer switches between bottom & split or changes height
   useEffect(() => {
@@ -310,18 +438,28 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
     dragCleanupRef.current?.();
     const startY = e.clientY;
     const startH = drawerHeight;
+    let latestH = startH;
+    let dragRafId = 0;
 
     const onMouseMove = (ev: MouseEvent) => {
-      const nextH = clampDrawerHeight(startH + (startY - ev.clientY));
-      setDrawerHeight(nextH);
-      try {
-        localStorage.setItem(HEIGHT_STORAGE_KEY, String(nextH));
-      } catch {
-        // ignore
+      latestH = clampDrawerHeight(startH + (startY - ev.clientY));
+      if (typeof requestAnimationFrame !== 'function') {
+        setDrawerHeight(latestH);
+        return;
+      }
+      if (!dragRafId) {
+        dragRafId = requestAnimationFrame(() => {
+          dragRafId = 0;
+          setDrawerHeight(latestH);
+        });
       }
     };
 
     const cleanupDrag = () => {
+      if (dragRafId && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(dragRafId);
+        dragRafId = 0;
+      }
       window.removeEventListener('mousemove', onMouseMove);
       window.removeEventListener('mouseup', onMouseUp);
       if (dragCleanupRef.current === cleanupDrag) {
@@ -331,6 +469,12 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
 
     const onMouseUp = () => {
       cleanupDrag();
+      setDrawerHeight(latestH);
+      try {
+        localStorage.setItem(HEIGHT_STORAGE_KEY, String(latestH));
+      } catch {
+        // ignore
+      }
       triggerFit();
     };
 
@@ -436,4 +580,5 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
       <div ref={mountRef} className="terminal-mount" />
     </section>
   );
-};
+});
+TerminalDrawer.displayName = 'TerminalDrawer';

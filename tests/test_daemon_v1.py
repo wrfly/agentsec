@@ -3978,5 +3978,150 @@ class TestWorkerStatusMapping(unittest.TestCase):
         self.assertEqual(by_name["blocked-deploy"]["raw_state"], "BLOCKED")
 
 
+class TestWsPtyLowLatencyStreaming(unittest.TestCase):
+    def test_ws_pty_output_pump_preserves_split_utf8_and_snapshot_ordering(self) -> None:
+        from core.daemon import _WsPtyOutputPump
+
+        sent: list[dict[str, Any]] = []
+        sent_ev = threading.Event()
+
+        class _MockWs:
+            def send_json(self, obj: Any) -> None:
+                sent.append(obj)
+                if "中" in str(obj.get("data") or ""):
+                    sent_ev.set()
+
+        pump = _WsPtyOutputPump(_MockWs(), name="test-pump")  # type: ignore[arg-type]
+        try:
+            # Pre-snapshot noise discarded by clear_pending()
+            pump.push(b"STALE_PRE_SNAPSHOT")
+            pump.clear_pending()
+            # Split 3-byte UTF-8 "中" (e4 b8 ad) across two chunks while still pre-live
+            pump.push(b"ok:\xe4\xb8")
+            time.sleep(0.03)
+            self.assertEqual(sent, [], "must not emit output before start_live()")
+
+            pump.start_live()
+            pump.push(b"\xad!")
+            self.assertTrue(sent_ev.wait(timeout=2.0), f"expected decoded UTF-8 output; got={sent}")
+            combined = "".join(str(m.get("data") or "") for m in sent)
+            self.assertEqual(combined, "ok:中!")
+            self.assertNotIn("\ufffd", combined)
+            self.assertNotIn("STALE_PRE_SNAPSHOT", combined)
+        finally:
+            pump.close()
+
+    @unittest.skipUnless(shutil.which("tmux"), "tmux binary not installed")
+    def test_ws_pty_on_demand_local_tmux_bridge_realtime_echo_and_cleanup(self) -> None:
+        import secrets
+
+        sock_name = f"agentsec-pty-lat-{os.getpid()}-{secrets.token_hex(3)}"
+        tmp = tempfile.TemporaryDirectory(prefix="agentsec-pty-lat-")
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name)
+
+        def _kill_tmux() -> None:
+            subprocess.run(["tmux", "-L", sock_name, "kill-server"], stderr=subprocess.DEVNULL, check=False)
+
+        self.addCleanup(_kill_tmux)
+
+        # Spawn isolated tmux server with interactive `cat` secretary pane + noisy sibling worker pane
+        subprocess.run(
+            ["tmux", "-L", sock_name, "new-session", "-d", "-s", "agentsec", "-n", "secretary", "cat"],
+            check=True,
+        )
+        sec_pane = subprocess.check_output(
+            ["tmux", "-L", sock_name, "display-message", "-p", "-t", "agentsec:secretary", "#{pane_id}"],
+            text=True,
+        ).strip()
+        subprocess.run(
+            [
+                "tmux",
+                "-L",
+                sock_name,
+                "new-window",
+                "-t",
+                "agentsec",
+                "-n",
+                "noisy-worker",
+                "sh -c 'while true; do echo SIBLING_NOISE_999; sleep 0.04; done'",
+            ],
+            check=True,
+        )
+        (home / "config.json").write_text(json.dumps({"tmux_session": "agentsec"}), encoding="utf-8")
+        (home / "registry.json").write_text(
+            json.dumps({
+                "focus": None,
+                "secretary": None,
+                "workers": {
+                    "w-pty-lat": {
+                        "agent": "claude",
+                        "dir": str(home),
+                        "pane": sec_pane,
+                        "window": "secretary",
+                        "tmux_session": "agentsec",
+                        "tmux_socket": sock_name,
+                        "status": "RUNNING",
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+
+        # Production local daemon config: tmux_bridge=None!
+        daemon = AgentSecDaemon(
+            home,
+            host="127.0.0.1",
+            port=0,
+            tmux_bridge=None,
+            sim_tmux_socket=sock_name,
+            enable_event_poller=False,
+        )
+        daemon.start(background=True)
+        self.addCleanup(daemon.stop)
+
+        ws = _MiniWsClient(
+            "127.0.0.1",
+            daemon.port,
+            f"/ws/pty/w-pty-lat?token={daemon.token}&cols=100&rows=24",
+        )
+        try:
+            snap = ws.recv_json(timeout=3.0)
+            self.assertEqual(snap["type"], "snapshot")
+
+            # On-demand real-time Control Mode bridge is pooled while connected
+            self.assertEqual(len(daemon._pty_tmux_bridges), 1)
+            # Server WS socket enables TCP_NODELAY
+            with daemon._ws_lock:
+                srv_ws = daemon._pty_clients[-1]
+            self.assertEqual(srv_ws.sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY), 1)
+
+            # Interactive keystroke + Chinese IME echo arrives as incremental `output` (NOT full snapshot!)
+            # well below the old 250ms polling floor
+            t0 = time.monotonic()
+            ws.send_json({"type": "input", "data": "ping你好\r"})
+            collected = ""
+            saw_output_type = False
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and "ping你好" not in collected:
+                pkt = ws.recv_json(timeout=1.5)
+                self.assertEqual(pkt["type"], "output", f"expected incremental output frame, got {pkt}")
+                saw_output_type = True
+                collected += str(pkt.get("data") or "")
+            latency_ms = (time.monotonic() - t0) * 1000.0
+            self.assertTrue(saw_output_type)
+            self.assertIn("ping你好", collected)
+            self.assertNotIn("SIBLING_NOISE_999", collected)
+            self.assertLess(latency_ms, 500.0, f"expected low-latency echo, got {latency_ms:.1f}ms")
+        finally:
+            ws.close()
+
+        # After last client disconnects, on-demand bridge is cleanly detached and removed from pool
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and daemon._pty_tmux_bridges:
+            time.sleep(0.05)
+        self.assertEqual(len(daemon._pty_tmux_bridges), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

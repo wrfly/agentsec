@@ -681,4 +681,149 @@ describe('Secretary Chat Persistence, Local Time, Image Lightbox, 3-Role Bubbles
     expect(toolOnlyRule?.[0]).toMatch(/padding\s*:\s*0/);
     expect(toolOnlyRule?.[0]).toMatch(/box-shadow\s*:\s*none/);
   });
+
+  it('memoizes TerminalDrawer, hot-swaps WebGL2 without reconnecting /ws/pty, coalesces burst writes with 0ms leading edge, and deduplicates resize', async () => {
+    // 1. TerminalDrawer is wrapped in React.memo so parent workspace re-renders do not re-render xterm
+    expect((TerminalDrawer as unknown as { $$typeof?: symbol }).$$typeof).toBe(
+      Symbol.for('react.memo'),
+    );
+
+    // 2. Leading-edge immediate write (0ms frame delay on keystroke echo) + rAF burst coalescing,
+    //    plus hot-swapping WebGL2 without re-opening the PTY WebSocket
+    await useWorkbenchStore.getState().enterDemoMode();
+    const sid = useWorkbenchStore.getState().selectedServerId;
+    const { getDaemonClient } = await import('../src/store/workbenchStore');
+    const demoClient = getDaemonClient(sid)!;
+
+    let openCount = 0;
+    let outputListener: ((chunk: string) => void) | null = null;
+    let openListener: (() => void) | null = null;
+    const origOpenPty = demoClient.openPtyStream.bind(demoClient);
+    const spy = vi.spyOn(demoClient, 'openPtyStream').mockImplementation(() => {
+      openCount += 1;
+      return {
+        sendInput() {},
+        sendResize() {},
+        close() {},
+        onOutput(l) {
+          outputListener = l;
+          return () => {
+            if (outputListener === l) outputListener = null;
+          };
+        },
+        onClose() {
+          return () => {};
+        },
+        onOpen(l) {
+          openListener = l;
+          return () => {
+            if (openListener === l) openListener = null;
+          };
+        },
+      };
+    });
+
+    const rafQueue: FrameRequestCallback[] = [];
+    const origRaf = globalThis.requestAnimationFrame;
+    const origCaf = globalThis.cancelAnimationFrame;
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    }) as typeof requestAnimationFrame;
+    globalThis.cancelAnimationFrame = (() => {}) as typeof cancelAnimationFrame;
+
+    try {
+      render(<TerminalDrawer serverId={sid} sessionName="secretary" mode="bottom" />);
+      await waitFor(() => {
+        expect(openCount).toBe(1);
+        expect(outputListener).not.toBeNull();
+      });
+      act(() => {
+        openListener?.();
+      });
+
+      writtenChunks.length = 0;
+      // First chunk (interactive keystroke echo) writes synchronously with 0ms frame delay
+      act(() => {
+        outputListener?.('a');
+      });
+      expect(writtenChunks).toEqual(['a']);
+
+      // Subsequent burst chunks within the same frame coalesce into a single term.write() on rAF
+      act(() => {
+        outputListener?.('b');
+        outputListener?.('c');
+        outputListener?.('d');
+      });
+      expect(writtenChunks).toEqual(['a']);
+
+      // Flush scheduled rAF callbacks
+      act(() => {
+        while (rafQueue.length > 0) {
+          const cb = rafQueue.shift()!;
+          cb(performance.now());
+        }
+      });
+      expect(writtenChunks).toEqual(['a', 'bcd']);
+
+      // Clicking CANVAS -> WEBGL2 hot-swaps renderer WITHOUT reconnecting /ws/pty!
+      fireEvent.click(screen.getByRole('button', { name: 'CANVAS' }));
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: 'WEBGL2' })).toBeInTheDocument();
+      });
+      expect(openCount).toBe(1);
+
+      // Clicking WEBGL2 -> CANVAS switches back cleanly without reconnecting
+      fireEvent.click(screen.getByRole('button', { name: 'WEBGL2' }));
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: 'CANVAS' })).toBeInTheDocument();
+      });
+      expect(openCount).toBe(1);
+    } finally {
+      spy.mockRestore();
+      demoClient.openPtyStream = origOpenPty;
+      globalThis.requestAnimationFrame = origRaf;
+      globalThis.cancelAnimationFrame = origCaf;
+    }
+
+    // 3. HttpDaemonClient.openPtyStream deduplicates identical resize dimensions
+    const sentFrames: string[] = [];
+    class FakeDedupWs {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSED = 3;
+      readyState = FakeDedupWs.OPEN;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      send(data: string) {
+        sentFrames.push(data);
+      }
+      close() {
+        this.readyState = FakeDedupWs.CLOSED;
+        this.onclose?.();
+      }
+    }
+    const origWs = globalThis.WebSocket;
+    globalThis.WebSocket = FakeDedupWs as unknown as typeof WebSocket;
+    try {
+      const client = new HttpDaemonClient({
+        serverId: 'srv-dedup',
+        baseUrl: 'http://127.0.0.1:17830',
+        token: 'tok',
+      });
+      const handle = client.openPtyStream('secretary', 110, 24);
+      // Same as initial URL dims -> suppressed
+      handle.sendResize(110, 24);
+      expect(sentFrames).toHaveLength(0);
+      // Changed dims -> sent once; repeated identical dims -> suppressed
+      handle.sendResize(120, 30);
+      handle.sendResize(120, 30);
+      handle.sendResize(120, 30);
+      expect(sentFrames).toEqual([JSON.stringify({ type: 'resize', cols: 120, rows: 30 })]);
+      handle.close();
+    } finally {
+      globalThis.WebSocket = origWs;
+    }
+  });
 });
