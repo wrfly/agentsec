@@ -135,6 +135,14 @@ interface MdastNode {
   children?: MdastNode[];
 }
 
+function stripTrailingHorizontalWhitespace(value: string): string {
+  let end = value.length;
+  while (end > 0 && (value[end - 1] === ' ' || value[end - 1] === '\t')) {
+    end -= 1;
+  }
+  return end === value.length ? value : value.slice(0, end);
+}
+
 /**
  * Zero-dependency remark plugin equivalent to `remark-breaks`:
  * turns single newlines (`\n`) inside Markdown `text` nodes into `{ type: 'break' }`
@@ -158,7 +166,9 @@ function remarkSoftBreaks() {
           const parts = child.value.split(/\r?\n/);
           for (let i = 0; i < parts.length; i += 1) {
             const segment =
-              i < parts.length - 1 ? parts[i].replace(/[ \t]+$/, '') : parts[i];
+              i < parts.length - 1
+                ? stripTrailingHorizontalWhitespace(parts[i])
+                : parts[i];
             if (segment) {
               nextChildren.push({ type: 'text', value: segment });
             }

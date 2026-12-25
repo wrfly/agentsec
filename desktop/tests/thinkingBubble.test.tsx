@@ -634,7 +634,9 @@ describe('Dynamic Thinking Chat Bubble', () => {
         act(() => {
           useI18nStore.getState().setLocale(locale);
         });
-        expect(screen.getByTestId('thinking-bubble')).toHaveTextContent(expectedText);
+        const bubble = screen.getByTestId('thinking-bubble');
+        expect(bubble.textContent).toBe(expectedText);
+        expect(bubble.textContent).not.toContain('...');
       }
     });
 

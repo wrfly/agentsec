@@ -281,5 +281,86 @@ describe('Desktop message newlines, structured reports, and inline numbered step
         '1) 支持 (2) 种模式\n2) 支持 (3) 个选项',
       );
     });
+
+    it('never splits body text or bullet items mentioning report keys in multi-line structured reports', () => {
+      const report = [
+        'TYPE: DONE',
+        'DID: 修复了 ISSUE: #85 的渲染回归问题。',
+        'RESULT:',
+        '- TODO: 下个 PR 补充更多边界检查',
+        '- 保留 NEXT: 文案说明不被拆成顶级字段',
+        'DECISIONS: 无',
+      ].join('\n');
+
+      const { container } = render(<MarkdownRenderer markdown={report} />);
+      const labels = Array.from(container.querySelectorAll('.md-body strong')).map(
+        (el) => el.textContent,
+      );
+      expect(labels).toEqual(['TYPE:', 'DID:', 'RESULT:', 'DECISIONS:']);
+
+      const bullets = Array.from(container.querySelectorAll('.md-body ul > li')).map(
+        (li) => li.textContent?.trim(),
+      );
+      expect(bullets).toEqual([
+        'TODO: 下个 PR 补充更多边界检查',
+        '保留 NEXT: 文案说明不被拆成顶级字段',
+      ]);
+      expect(container.textContent).toContain('ISSUE: #85');
+    });
+
+    it('never corrupts parenthetical phrases, function calls, Markdown link text, bold spans, URLs with parens, unclosed backticks, indented code, or outer ordered lists', () => {
+      const untouchedCases = [
+        '参见 (图 1) 和 (图 2) 的对比',
+        'Compare (Option 1) vs (Option 2)',
+        '调用 foo(a, 1) 和 foo(b, 2)',
+        '请按 [步骤 1) 一; 2) 二](https://example.com)',
+        '**步骤：1) 拉代码; 2) 跑测试**',
+        '参考 https://example.com/foo(x)?a=1)foo;2)bar 详情',
+        '流式代码 `echo 1) a; 2) b',
+        '    const s = "1) indented; 2) code";',
+        '\tconst t = "1) tabbed; 2) code";',
+        '2. 外层步骤：1) 子项一; 2) 子项二',
+        '1. 外层步骤：1) 子项一; 2) 子项二',
+      ];
+
+      for (const sample of untouchedCases) {
+        expect(splitInlineNumberedItems(sample)).toBe(sample);
+      }
+
+      // Closed bold prefix before the list should still split cleanly
+      expect(
+        splitInlineNumberedItems('**步骤**：1) 拉代码; 2) 跑测试'),
+      ).toBe('**步骤**：\n\n1) 拉代码\n2) 跑测试');
+
+      // URL inside a real numbered list item still allows the outer list to split
+      expect(
+        splitInlineNumberedItems(
+          '1) 查看 https://example.com/foo(x)?a=1; 2) 跑测试',
+        ),
+      ).toBe('1) 查看 https://example.com/foo(x)?a=1\n2) 跑测试');
+    });
+
+    it('handles 50KB whitespace inputs in linear time without ReDoS backtracking', () => {
+      const spaces50k = ' '.repeat(50_000);
+      const inputs = [
+        `TYPE: PROGRESS ${spaces50k}x`,
+        `1) ${spaces50k}x; 2) ok`,
+        `${spaces50k}x\nsecond line`,
+        `${'['.repeat(50_000)}x`,
+        `${'`'.repeat(50_000)}x`,
+      ];
+
+      const t0 = performance.now();
+      for (const sample of inputs) {
+        formatMessageMarkdown(sample);
+      }
+      const { container } = render(
+        <MarkdownRenderer markdown={`prefix${spaces50k}x\nnext line`} />,
+      );
+      const elapsedMs = performance.now() - t0;
+
+      expect(container.querySelectorAll('.md-body br')).toHaveLength(1);
+      expect(elapsedMs).toBeLessThan(500);
+    });
   });
 });
