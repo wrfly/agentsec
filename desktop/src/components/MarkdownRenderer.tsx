@@ -5,6 +5,7 @@ import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { getDesktopBridge } from '../api/bridge';
 import { useI18n } from '../i18n';
+import { formatMessageMarkdown } from '../utils/messageFormatting';
 import { isSafeExternalHttpUrl } from '../utils/url';
 
 interface CodeBlockProps {
@@ -128,11 +129,64 @@ const HighlightedCodeBlockImpl: React.FC<CodeBlockProps> = ({ language, code }) 
 export const HighlightedCodeBlock = React.memo(HighlightedCodeBlockImpl);
 HighlightedCodeBlock.displayName = 'HighlightedCodeBlock';
 
+interface MdastNode {
+  type: string;
+  value?: string;
+  children?: MdastNode[];
+}
+
+/**
+ * Zero-dependency remark plugin equivalent to `remark-breaks`:
+ * turns single newlines (`\n`) inside Markdown `text` nodes into `{ type: 'break' }`
+ * (`<br />`) so multi-line chat messages and reports never collapse into one line,
+ * while leaving `code`, `inlineCode`, URLs, and tables completely untouched.
+ */
+function remarkSoftBreaks() {
+  return (tree: MdastNode) => {
+    const walk = (node: MdastNode): void => {
+      if (!Array.isArray(node.children) || node.children.length === 0) return;
+
+      const nextChildren: MdastNode[] = [];
+      let changed = false;
+
+      for (const child of node.children) {
+        if (
+          child.type === 'text' &&
+          typeof child.value === 'string' &&
+          child.value.includes('\n')
+        ) {
+          const parts = child.value.split(/\r?\n/);
+          for (let i = 0; i < parts.length; i += 1) {
+            const segment =
+              i < parts.length - 1 ? parts[i].replace(/[ \t]+$/, '') : parts[i];
+            if (segment) {
+              nextChildren.push({ type: 'text', value: segment });
+            }
+            if (i < parts.length - 1) {
+              nextChildren.push({ type: 'break' });
+            }
+          }
+          changed = true;
+        } else {
+          walk(child);
+          nextChildren.push(child);
+        }
+      }
+
+      if (changed) {
+        node.children = nextChildren;
+      }
+    };
+
+    walk(tree);
+  };
+}
+
 /**
  * Module-level stable plugin & component registries so `react-markdown`
  * never invalidates its pipeline or rebuilds the AST on unrelated re-renders.
  */
-const REMARK_PLUGINS = [remarkGfm];
+const REMARK_PLUGINS = [remarkGfm, remarkSoftBreaks];
 
 const MARKDOWN_COMPONENTS: Components = {
   code(props) {
@@ -194,13 +248,18 @@ interface MarkdownRendererProps {
 }
 
 const MarkdownRendererImpl: React.FC<MarkdownRendererProps> = ({ markdown }) => {
+  const formattedMarkdown = useMemo(
+    () => formatMessageMarkdown(markdown),
+    [markdown],
+  );
+
   return (
     <div className="md-body">
       <ReactMarkdown
         remarkPlugins={REMARK_PLUGINS}
         components={MARKDOWN_COMPONENTS}
       >
-        {markdown}
+        {formattedMarkdown}
       </ReactMarkdown>
     </div>
   );

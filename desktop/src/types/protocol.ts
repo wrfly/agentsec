@@ -219,6 +219,9 @@ export interface TurnBlock {
   raw_markdown: string;
   tool_calls?: ToolCallItem[];
   report_path?: string;
+  direction?: string;
+  report_type?: string;
+  report_fields?: Record<string, string>;
 }
 
 export interface Turn {

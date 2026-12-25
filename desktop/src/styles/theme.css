@@ -2427,6 +2427,10 @@ button {
 .md-body p {
   margin: 0 0 10px;
 }
+.md-body p:has(+ ol),
+.md-body p:has(+ ul) {
+  margin-bottom: 5px;
+}
 .md-body ul,
 .md-body ol {
   margin: 0 0 10px;

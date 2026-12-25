@@ -247,7 +247,7 @@
   "stream.lightboxCloseAria": "Закрыть просмотр изображения",
   "stream.lightboxClose": "Закрыть (Esc)",
   "stream.askImmediatelyPrompt": "По поводу фрагмента «{quote}», уточните пожалуйста:",
-  "stream.thinkingBubble": "Думаю...",
+  "stream.thinkingBubble": "Думаю",
   "stream.outgoingSending": "Отправка…",
   "stream.outgoingQueued": "В очереди, ожидание обработки…",
   "stream.batchReviewFrom": "Из {session}",
