@@ -45,6 +45,7 @@ import {
   getCacheHitSeverity,
 } from '../utils/metrics';
 import { isSafeExternalHttpUrl } from '../utils/url';
+import { extractDecisionCardChoices } from '../utils/choiceExtractor';
 import { SessionMoreMenu } from './SessionMoreMenu';
 import type {
   ParseReminderResponse,
@@ -244,6 +245,8 @@ export const RightInspector: React.FC = () => {
   );
 
   const [customAnswers, setCustomAnswers] = useState<Record<string, string>>({});
+  const [decidingCardKeys, setDecidingCardKeys] = useState<Record<string, string>>({});
+  const decidingCardsRef = useRef<Set<string>>(new Set());
   const [reminderFormOpen, setReminderFormOpen] = useState(false);
   const [remInput, setRemInput] = useState('');
   const [remShowOverride, setRemShowOverride] = useState(false);
@@ -708,6 +711,29 @@ export const RightInspector: React.FC = () => {
     }
   };
 
+  const handleQuickDecide = async (
+    serverId: string,
+    num: number,
+    key: string,
+    choiceKey: string,
+  ) => {
+    if (decidingCardsRef.current.has(key)) return;
+    decidingCardsRef.current.add(key);
+    setDecidingCardKeys((prev) => ({ ...prev, [key]: choiceKey }));
+    try {
+      await decideQueueItem(serverId, num, choiceKey);
+    } catch {
+      // toast already handled by store; swallow to avoid unhandled rejection
+    } finally {
+      decidingCardsRef.current.delete(key);
+      setDecidingCardKeys((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }
+  };
+
   if (!isSecretaryWindow && !hasWorkerDetails) {
     return null;
   }
@@ -760,6 +786,11 @@ export const RightInspector: React.FC = () => {
           ) : (
             decisions.map(({ serverId, serverName, item }) => {
               const key = `${serverId}::${item.number}`;
+              const hasStructuredOptions = (item.options?.length ?? 0) > 0;
+              const extractedChoices = !hasStructuredOptions
+                ? extractDecisionCardChoices(item.question, item.details)
+                : null;
+              const decidingOptKey = decidingCardKeys[key] || '';
               return (
                 <div key={key} className="decision-card">
                   <div className="sidebar-title-row" style={{ fontSize: 11.5 }}>
@@ -774,7 +805,7 @@ export const RightInspector: React.FC = () => {
 
                   <div style={{ fontSize: 12.5, fontWeight: 600 }}>{item.question}</div>
 
-                  {item.options.length > 0 && (
+                  {hasStructuredOptions && (
                     <div className="decision-options">
                       {item.options.map((opt) => (
                         <button
@@ -794,6 +825,73 @@ export const RightInspector: React.FC = () => {
                       ))}
                     </div>
                   )}
+
+                  {!hasStructuredOptions &&
+                    extractedChoices &&
+                    extractedChoices.choices.length > 0 && (
+                      <div
+                        className="decision-quick-choices"
+                        role="group"
+                        aria-label={t('quickChoice.decisionGroupAria')}
+                        data-testid={`decision-quick-choices-${item.number}`}
+                      >
+                        {extractedChoices.choices.map((opt) => {
+                          const isThisSubmitting = decidingOptKey === opt.key;
+                          const isCardBusy = Boolean(decidingOptKey);
+                          return (
+                            <button
+                              key={opt.key}
+                              type="button"
+                              className={`decision-quick-btn${
+                                opt.recommended ? ' recommended' : ''
+                              }`}
+                              disabled={isCardBusy}
+                              title={opt.fullText}
+                              data-choice-key={opt.key}
+                              data-recommended={
+                                opt.recommended ? 'true' : undefined
+                              }
+                              aria-label={
+                                opt.recommended
+                                  ? t('quickChoice.decisionBtnRecommendedAria', {
+                                      key: opt.key,
+                                      label: opt.label,
+                                    })
+                                  : t('quickChoice.decisionBtnAria', {
+                                      key: opt.key,
+                                      label: opt.label,
+                                    })
+                              }
+                              onClick={() =>
+                                void handleQuickDecide(
+                                  serverId,
+                                  item.number,
+                                  key,
+                                  opt.key,
+                                )
+                              }
+                            >
+                              {isThisSubmitting ? (
+                                <Loader2
+                                  size={11}
+                                  className="spin"
+                                  aria-hidden="true"
+                                />
+                              ) : (
+                                <span className="decision-quick-key mono">
+                                  {opt.key}
+                                </span>
+                              )}
+                              {opt.recommended && (
+                                <span className="decision-quick-rec-badge">
+                                  {t('quickChoice.recommended')}
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
 
                   <div className="decision-custom-row">
                     <input

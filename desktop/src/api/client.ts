@@ -61,13 +61,186 @@ export interface PtyStreamHandle {
   onOpen?(listener: () => void): () => void;
 }
 
-export function formatPtySnapshotChunk(raw: string): string {
-  const trimmed = String(raw ?? '').replace(/(?:\r?\n[ \t]*)+$/, '');
-  if (!trimmed) {
-    return '\x1b[2J\x1b[3J\x1b[H';
+export interface PtyCursorState {
+  visible?: boolean;
+  cursor_flag?: number;
+  x?: number;
+  y?: number;
+  alternate_on?: boolean;
+  pane_width?: number;
+  pane_height?: number;
+}
+
+export interface FormatPtySnapshotOptions {
+  cursor?: PtyCursorState | null;
+  cols?: number;
+  rows?: number;
+}
+
+const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const ANSI_CSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
+const ANSI_SINGLE_RE = /\x1b[@-Z\\-_]/g;
+const LEADING_ALT_SCREEN_RE = /^\x1b\[\?1049([hl])/;
+const TRAILING_CURSOR_SYNC_RE = /(?:\x1b\[\d+;\d+H)?\x1b\[\?25[hl]$/;
+
+function isWideCodePoint(cp: number): boolean {
+  return (
+    cp >= 0x1100 &&
+    (cp <= 0x115f ||
+      cp === 0x2329 ||
+      cp === 0x232a ||
+      (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) ||
+      (cp >= 0xac00 && cp <= 0xd7a3) ||
+      (cp >= 0xf900 && cp <= 0xfaff) ||
+      (cp >= 0xfe10 && cp <= 0xfe19) ||
+      (cp >= 0xfe30 && cp <= 0xfe6f) ||
+      (cp >= 0xff00 && cp <= 0xff60) ||
+      (cp >= 0xffe0 && cp <= 0xffe6) ||
+      (cp >= 0x1f300 && cp <= 0x1f64f) ||
+      (cp >= 0x1f900 && cp <= 0x1f9ff) ||
+      (cp >= 0x20000 && cp <= 0x3fffd))
+  );
+}
+
+function visibleCellWidth(line: string): number {
+  const plain = line
+    .replace(ANSI_OSC_RE, '')
+    .replace(ANSI_CSI_RE, '')
+    .replace(ANSI_SINGLE_RE, '');
+  let width = 0;
+  for (const ch of plain) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (cp < 0x20 || cp === 0x7f) continue;
+    width += isWideCodePoint(cp) ? 2 : 1;
   }
-  const normalized = trimmed.replace(/\r?\n/g, '\r\n');
-  return `\x1b[2J\x1b[3J\x1b[H${normalized}`;
+  return width;
+}
+
+export function formatPtySnapshotChunk(
+  raw: string,
+  opts?: FormatPtySnapshotOptions,
+): string {
+  const rawStr = String(raw ?? '');
+  const cursor = opts?.cursor ?? null;
+
+  if (!cursor) {
+    const altMatch = LEADING_ALT_SCREEN_RE.exec(rawStr);
+    const bodyRaw = altMatch ? rawStr.slice(altMatch[0].length) : rawStr;
+    const prefix = altMatch
+      ? altMatch[1] === 'h'
+        ? '\x1b[?1049h\x1b[2J\x1b[H'
+        : '\x1b[?1049l\x1b[2J\x1b[3J\x1b[H'
+      : '\x1b[2J\x1b[3J\x1b[H';
+    const trimmed = bodyRaw.replace(/(?:\r?\n[ \t]*)+$/, '');
+    if (!trimmed) {
+      return prefix;
+    }
+    const normalized = trimmed.replace(/\r?\n/g, '\r\n');
+    return `${prefix}${normalized}`;
+  }
+
+  const hasVisible =
+    typeof cursor.visible === 'boolean' || typeof cursor.cursor_flag === 'number';
+  const isVisible =
+    typeof cursor.visible === 'boolean'
+      ? cursor.visible
+      : cursor.cursor_flag !== 0;
+  const hasCoords =
+    typeof cursor.x === 'number' &&
+    Number.isFinite(cursor.x) &&
+    typeof cursor.y === 'number' &&
+    Number.isFinite(cursor.y);
+
+  // Native PtyDaemonHost raw ring buffer snapshots (no explicit tmux x/y coordinates):
+  // preserve raw stream positioning and only enforce DECTCEM cursor visibility.
+  if (!hasCoords) {
+    const trimmed = rawStr.replace(/(?:\r?\n[ \t]*)+$/, '');
+    const normalized = trimmed ? trimmed.replace(/\r?\n/g, '\r\n') : '';
+    let result = `\x1b[2J\x1b[3J\x1b[H${normalized}`;
+    if (hasVisible) {
+      const visSeq = isVisible ? '\x1b[?25h' : '\x1b[?25l';
+      if (!result.endsWith(visSeq)) {
+        result += visSeq;
+      }
+    }
+    return result;
+  }
+
+  const cols =
+    typeof opts?.cols === 'number' && Number.isFinite(opts.cols) && opts.cols > 0
+      ? Math.floor(opts.cols)
+      : 0;
+  const rows =
+    typeof opts?.rows === 'number' && Number.isFinite(opts.rows) && opts.rows > 0
+      ? Math.floor(opts.rows)
+      : 0;
+
+  let cleanBody = rawStr.replace(LEADING_ALT_SCREEN_RE, '');
+  cleanBody = cleanBody.replace(TRAILING_CURSOR_SYNC_RE, '');
+
+  const rawLines = cleanBody ? cleanBody.split(/\r?\n/) : [];
+  const cursorLineIdx = Math.max(0, Math.floor(cursor.y!));
+  const cursorCol0 = Math.max(0, Math.floor(cursor.x!));
+
+  let lastNonEmpty = -1;
+  for (let i = rawLines.length - 1; i >= 0; i--) {
+    if (rawLines[i].trim()) {
+      lastNonEmpty = i;
+      break;
+    }
+  }
+  const keepCount = isVisible
+    ? Math.max(lastNonEmpty + 1, Math.min(rawLines.length, cursorLineIdx + 1))
+    : lastNonEmpty + 1;
+  const lines = keepCount > 0 ? rawLines.slice(0, keepCount) : [];
+
+  const visualRowsPerLine = lines.map((ln) => {
+    if (cols <= 0) return 1;
+    const w = visibleCellWidth(ln);
+    return w > cols ? Math.ceil(w / cols) : 1;
+  });
+  const totalVisualRows = visualRowsPerLine.reduce((acc, n) => acc + n, 0);
+
+  let cursorVisualRow0 = 0;
+  const limit = Math.min(cursorLineIdx, lines.length);
+  for (let i = 0; i < limit; i++) {
+    cursorVisualRow0 += visualRowsPerLine[i];
+  }
+  if (cursorLineIdx > lines.length) {
+    cursorVisualRow0 += cursorLineIdx - lines.length;
+  }
+
+  let targetCol = cursorCol0 + 1;
+  if (cols > 0 && cursorCol0 >= cols) {
+    cursorVisualRow0 += Math.floor(cursorCol0 / cols);
+    targetCol = (cursorCol0 % cols) + 1;
+  }
+  if (cols > 0) {
+    targetCol = Math.max(1, Math.min(cols, targetCol));
+  }
+
+  const scrolled = rows > 0 && totalVisualRows > rows ? totalVisualRows - rows : 0;
+  const cursorAboveViewport = rows > 0 && cursorVisualRow0 < scrolled;
+  let targetRow = cursorVisualRow0 - scrolled + 1;
+  if (rows > 0) {
+    targetRow = Math.max(1, Math.min(rows, targetRow));
+  } else {
+    targetRow = Math.max(1, targetRow);
+  }
+
+  const useAltScreen =
+    cursor.alternate_on === true && (rows <= 0 || totalVisualRows <= rows);
+  const prefix = useAltScreen
+    ? '\x1b[?1049h\x1b[2J\x1b[H'
+    : typeof cursor.alternate_on === 'boolean'
+      ? '\x1b[?1049l\x1b[2J\x1b[3J\x1b[H'
+      : '\x1b[2J\x1b[3J\x1b[H';
+
+  const normalizedBody = lines.join('\r\n');
+  const effectiveVisible = isVisible && !cursorAboveViewport;
+  const visSeq = hasVisible || cursorAboveViewport ? (effectiveVisible ? '\x1b[?25h' : '\x1b[?25l') : '';
+  const suffix = `\x1b[${targetRow};${targetCol}H${visSeq}`;
+  return `${prefix}${normalizedBody}${suffix}`;
 }
 
 export interface DaemonClient {
@@ -134,7 +307,13 @@ export interface DaemonClient {
   cancelReminder(rid: string): Promise<{ ok: boolean; id?: string }>;
   getReviewDraft(target: string): Promise<ReviewDraft | null>;
   saveReviewDraft(target: string, draft: ReviewDraft): Promise<{ ok: boolean }>;
-  submitReview(payload: ReviewSubmitPayload): Promise<{ ok: boolean; routed_to?: string }>;
+  submitReview(payload: ReviewSubmitPayload): Promise<{
+    ok: boolean;
+    routed_to?: string;
+    review_id?: string;
+    formatted_text?: string;
+    full_markdown?: string;
+  }>;
   uploadAttachment(req: AttachmentUploadRequest): Promise<UploadedAttachment>;
   getMemory(params?: MemoryQueryParams): Promise<MemoryListResponse>;
   getMemoryItem(file: string): Promise<MemoryItemContentResponse>;
@@ -586,10 +765,20 @@ export class HttpDaemonClient implements DaemonClient {
     );
   }
 
-  async submitReview(
-    payload: ReviewSubmitPayload,
-  ): Promise<{ ok: boolean; routed_to?: string }> {
-    return this.request<{ ok: boolean; routed_to?: string }>(
+  async submitReview(payload: ReviewSubmitPayload): Promise<{
+    ok: boolean;
+    routed_to?: string;
+    review_id?: string;
+    formatted_text?: string;
+    full_markdown?: string;
+  }> {
+    return this.request<{
+      ok: boolean;
+      routed_to?: string;
+      review_id?: string;
+      formatted_text?: string;
+      full_markdown?: string;
+    }>(
       'POST',
       '/api/reviews/submit',
       payload,
@@ -733,9 +922,13 @@ export class HttpDaemonClient implements DaemonClient {
   }
 
   openPtyStream(sessionName: string, cols: number, rows: number): PtyStreamHandle {
+    let currentCols = Number.isFinite(cols) && cols > 0 ? Math.floor(cols) : 110;
+    let currentRows = Number.isFinite(rows) && rows > 0 ? Math.floor(rows) : 24;
+    let pendingResize = false;
+
     const qs = new URLSearchParams({
-      cols: String(cols),
-      rows: String(rows),
+      cols: String(currentCols),
+      rows: String(currentRows),
     });
     if (this.token) qs.set('token', this.token);
     const url = `${this.wsBaseUrl}/ws/pty/${encodeURIComponent(sessionName)}?${qs.toString()}`;
@@ -746,16 +939,28 @@ export class HttpDaemonClient implements DaemonClient {
     const ws = new WebSocket(url);
 
     ws.onopen = () => {
+      if (pendingResize && ws.readyState === WebSocket.OPEN) {
+        pendingResize = false;
+        ws.send(JSON.stringify({ type: 'resize', cols: currentCols, rows: currentRows }));
+      }
       for (const l of openListeners) l();
     };
 
     ws.onmessage = (ev) => {
       if (typeof ev.data === 'string') {
         try {
-          const parsed = JSON.parse(ev.data) as { type?: string; data?: string };
+          const parsed = JSON.parse(ev.data) as {
+            type?: string;
+            data?: string;
+            cursor?: PtyCursorState | null;
+          };
           if (parsed && typeof parsed.data === 'string') {
             if (parsed.type === 'snapshot') {
-              const formatted = formatPtySnapshotChunk(parsed.data);
+              const formatted = formatPtySnapshotChunk(parsed.data, {
+                cursor: parsed.cursor ?? null,
+                cols: currentCols,
+                rows: currentRows,
+              });
               for (const l of outListeners) l(formatted);
               return;
             }
@@ -772,7 +977,15 @@ export class HttpDaemonClient implements DaemonClient {
     };
 
     ws.onclose = () => {
-      for (const l of closeListeners) l();
+      pendingResize = false;
+      const toNotify = Array.from(closeListeners);
+      outListeners.clear();
+      openListeners.clear();
+      closeListeners.clear();
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onclose = null;
+      for (const l of toNotify) l();
     };
 
     return {
@@ -782,11 +995,27 @@ export class HttpDaemonClient implements DaemonClient {
         }
       },
       sendResize(nextCols: number, nextRows: number) {
+        if (
+          !Number.isFinite(nextCols) ||
+          !Number.isFinite(nextRows) ||
+          nextCols <= 0 ||
+          nextRows <= 0
+        ) {
+          return;
+        }
+        const safeCols = Math.floor(nextCols);
+        const safeRows = Math.floor(nextRows);
+        currentCols = safeCols;
+        currentRows = safeRows;
         if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'resize', cols: nextCols, rows: nextRows }));
+          pendingResize = false;
+          ws.send(JSON.stringify({ type: 'resize', cols: safeCols, rows: safeRows }));
+        } else if (ws.readyState === WebSocket.CONNECTING) {
+          pendingResize = true;
         }
       },
       close() {
+        pendingResize = false;
         ws.close();
       },
       onOutput(listener) {

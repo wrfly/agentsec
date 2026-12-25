@@ -821,7 +821,34 @@ describe('Frontend Render Performance, Zustand Selectors, GPU Pause & LRU Cache'
     });
     expect(screen.queryByTestId('composer-reply-bar')).toBeNull();
 
-    // 5. Secretary inspector queue/todos/reminders refresh live when servers[id].state updates
+    // 5. Pending outgoing bubble refreshes live in StreamView
+    const secKey = sessionCacheKey(serverId, 'secretary');
+    act(() => {
+      useWorkbenchStore.setState((s) => ({
+        pendingOutgoingBySession: {
+          ...s.pendingOutgoingBySession,
+          [secKey]: [
+            {
+              clientId: 'pending-live-selector-check',
+              text: 'Live pending outgoing bubble check',
+              attachments: [],
+              createdAt: Date.now(),
+              status: 'sending',
+              baselineTurnIds: [],
+              baselineTurnCount: 0,
+            },
+          ],
+        },
+      }));
+    });
+    expect(screen.getByTestId('pending-outgoing-bubble')).toBeTruthy();
+    expect(screen.getByText('Live pending outgoing bubble check')).toBeTruthy();
+    act(() => {
+      useWorkbenchStore.setState({ pendingOutgoingBySession: {} });
+    });
+    expect(screen.queryByTestId('pending-outgoing-bubble')).toBeNull();
+
+    // 6. Secretary inspector queue/todos/reminders refresh live when servers[id].state updates
     const currentEntry = useWorkbenchStore.getState().servers[serverId];
     expect(currentEntry?.state).toBeTruthy();
     act(() => {
@@ -831,32 +858,42 @@ describe('Frontend Render Performance, Zustand Selectors, GPU Pause & LRU Cache'
         payload: {
           state: {
             ...currentEntry.state!,
+            decisions: [
+              ...(currentEntry.state!.decisions ?? []),
+              {
+                id: 'dec-live-check',
+                number: 77,
+                status: 'pending',
+                question: 'Live decision queue selector check?',
+                details: [],
+                options: [],
+              },
+            ],
             todos: [
               ...(currentEntry.state!.todos ?? []),
               {
                 id: 'todo-live-check',
+                number: 88,
                 text: 'Verify fine-grained selector live todo refresh',
-                status: 'pending',
-                priority: 'high',
-                created_at: '2026-12-25T06:50:00Z',
+                status: 'open',
               },
             ],
             reminders: [
               ...(currentEntry.state!.reminders ?? []),
               {
                 id: 'rem-live-check',
-                message: 'Live reminder selector check',
-                schedule_type: 'once',
-                trigger_at: '2026-12-25T08:00:00Z',
+                when: '2026-12-25T08:00:00Z',
+                target: 'secretary',
+                text: 'Live reminder selector check',
                 status: 'active',
-                created_at: '2026-12-25T06:50:00Z',
               },
             ],
           },
         },
       });
     });
-    expect(screen.getByText('Verify fine-grained selector live todo refresh')).toBeTruthy();
+    expect(screen.getByText('Live decision queue selector check?')).toBeTruthy();
+    expect(screen.getByText(/Verify fine-grained selector live todo refresh/)).toBeTruthy();
     expect(screen.getByText('Live reminder selector check')).toBeTruthy();
   });
 });

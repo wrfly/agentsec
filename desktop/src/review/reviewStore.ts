@@ -234,7 +234,13 @@ interface ReviewStoreState {
     client: DaemonClient,
     serverId: string,
     targetSession: string,
-  ) => Promise<{ ok: boolean; routed_to?: string }>;
+  ) => Promise<{
+    ok: boolean;
+    routed_to?: string;
+    review_id?: string;
+    formatted_text?: string;
+    full_markdown?: string;
+  }>;
   resetAll: () => void;
 }
 
