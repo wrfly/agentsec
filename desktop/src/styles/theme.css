@@ -1702,6 +1702,7 @@ button {
   align-items: flex-end;
   gap: 6px;
   width: 100%;
+  max-width: 100%;
   min-width: 0;
 }
 
@@ -1725,7 +1726,7 @@ button {
   border-radius: 999px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-elevated);
-  color: var(--text-muted);
+  color: var(--text-secondary);
   font-size: 11px;
   font-weight: 500;
   line-height: 1;
@@ -1757,9 +1758,9 @@ button {
 }
 
 [data-theme='light'] .turn-reply-btn {
-  background: rgba(255, 255, 255, 0.92);
-  border-color: rgba(15, 23, 42, 0.1);
-  color: var(--text-muted);
+  background: rgba(255, 255, 255, 0.94);
+  border-color: rgba(15, 23, 42, 0.14);
+  color: var(--text-secondary);
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
 }
 
@@ -1803,7 +1804,16 @@ button {
   }
 }
 
+@media (max-width: 1120px) {
+  .turn-reply-btn {
+    padding: 0 6px;
+    gap: 3px;
+    font-size: 10.5px;
+  }
+}
+
 .turn-card {
+  flex: 0 1 auto;
   max-width: min(86%, 840px);
   min-width: 0;
   border-radius: 14px;
@@ -2066,6 +2076,8 @@ button {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .reply-quote-ref {
@@ -2073,6 +2085,8 @@ button {
   align-items: flex-start;
   gap: 6px;
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
   margin: 0;
   padding: 5px 9px;
   border: none;
@@ -2113,6 +2127,8 @@ button {
 }
 
 .reply-quote-body {
+  min-width: 0;
+  max-width: 100%;
   color: var(--text-primary);
   font-size: 13.5px;
   line-height: 1.55;
@@ -3268,6 +3284,7 @@ button {
   background: rgba(255, 255, 255, 0.04);
   border: 1px solid var(--border-subtle);
   min-width: 0;
+  max-width: 100%;
 }
 
 [data-theme='light'] .composer-reply-bar {
@@ -3300,7 +3317,7 @@ button {
   font-size: 11px;
   font-weight: 600;
   line-height: 1.25;
-  color: var(--text-muted);
+  color: var(--text-secondary);
 }
 
 .composer-reply-bar-excerpt {

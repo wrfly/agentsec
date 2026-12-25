@@ -21,7 +21,7 @@ const REPLY_HEADER_SELF_RE =
 const REPLY_HEADER_GENERIC_RE =
   /^\s*>\s*↩\s*(?:回复(?:消息|引用)?|引用(?:消息)?|Reply(?:\s+to)?)\s*[:：]\s*(.*)$/i;
 const REPLY_HEADING_NOISE_RE =
-  /^↩\s*(?:回复|引用|Reply)\b/i;
+  /^>?\s*↩\s*(?:回复|引用|Reply\b)/i;
 
 const ATT_HEADER_RE = /^\s*(?:附图[：:]|\[Attachments\])\s*$/i;
 const ATT_BULLET_RE = /^\s*[-*]\s+(?:`([^`\n]+)`|(\S+))\s*$/;

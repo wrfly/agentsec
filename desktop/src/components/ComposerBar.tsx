@@ -19,6 +19,7 @@ import { useI18n } from '../i18n';
 import {
   formatReplyQuoteMessage,
   rememberReplySourceHint,
+  summarizeReplyText,
 } from '../review/replyQuote';
 import {
   getSessionPromptDialog,
@@ -364,6 +365,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
       modelPickerOpen ||
       slashMenuOpen ||
       voiceRecording ||
+      cliVoiceActive ||
       Boolean(activeDialog)
     ) {
       return true;
@@ -371,7 +373,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
     if (
       typeof document !== 'undefined' &&
       document.querySelector(
-        '[aria-modal="true"], [data-testid="selection-annotation-popover"], .selection-annotation-popover, .ask-question-dialog',
+        '[aria-modal="true"], [role="dialog"], [role="alertdialog"], [role="menu"], .selection-popover, .selection-annotation-popover, [data-testid="selection-annotation-popover"], .statusbar-server-popover, .chrome-more-popover, .ask-question-dialog, .permission-banner',
       )
     ) {
       return true;
@@ -382,6 +384,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
     modelPickerOpen,
     slashMenuOpen,
     voiceRecording,
+    cliVoiceActive,
     activeDialog,
   ]);
 
@@ -414,6 +417,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
         target !== textareaRef.current &&
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
           target.isContentEditable)
       ) {
         return;
@@ -422,8 +426,8 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
       e.stopPropagation();
       clearReplyTarget(selectedServerId, sessionName);
     };
-    window.addEventListener('keydown', onWindowKeyDown);
-    return () => window.removeEventListener('keydown', onWindowKeyDown);
+    window.addEventListener('keydown', onWindowKeyDown, true);
+    return () => window.removeEventListener('keydown', onWindowKeyDown, true);
   }, [
     replyTarget,
     text,
@@ -637,7 +641,11 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({ sessionName }) => {
     setSending(true);
     try {
       if (activeReply) {
-        rememberReplySourceHint(cacheKey, activeReply.excerpt, activeReply.turnId);
+        rememberReplySourceHint(
+          cacheKey,
+          summarizeReplyText(activeReply.excerpt),
+          activeReply.turnId,
+        );
       }
       await sendMessage(payloadText, attachments, force ? { force: true } : undefined);
       setText('');

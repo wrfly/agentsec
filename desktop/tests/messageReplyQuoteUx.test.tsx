@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { DaemonHttpError } from '../src/api/client';
 import { ComposerBar } from '../src/components/ComposerBar';
 import {
   StreamView,
@@ -13,6 +14,7 @@ import {
   buildReplyTargetFromTurn,
   clearReplySourceHints,
   formatReplyQuoteMessage,
+  isReplyQuoteHeading,
   parseReplyQuoteText,
   parseReplyQuoteTurn,
   summarizeReplyText,
@@ -655,5 +657,239 @@ describe('Message-level reply quote parser, formatter, and UI UX', () => {
     expect(themeCss).toContain("[data-theme='light'] .composer-reply-bar");
     expect(themeCss).toContain('.reply-quote-ref');
     expect(themeCss).toContain('.is-reply-target-highlight');
+    expect(themeCss).toMatch(/\.turn-bubble-wrap\s*\{[^}]*max-width:\s*100%;[^}]*min-width:\s*0;/s);
+    expect(themeCss).toMatch(/\.turn-card\s*\{[^}]*flex:\s*0 1 auto;[^}]*min-width:\s*0;/s);
+    expect(themeCss).toMatch(/\.reply-quote-bubble\s*\{[^}]*min-width:\s*0;[^}]*max-width:\s*100%;/s);
+    expect(themeCss).toMatch(/@media\s*\(max-width:\s*1120px\)\s*\{[^}]*\.turn-reply-btn/s);
+
+    // Full 4-locale key parity check (zero orphan keys across all built-in locales)
+    const zhKeys = Object.keys(BUILTIN_MESSAGES['zh-CN']).sort();
+    for (const locale of locales) {
+      expect(Object.keys(BUILTIN_MESSAGES[locale]).sort()).toEqual(zhKeys);
+    }
+  });
+
+  it('filters Chinese and English reply-quote headings from Outline TOC and resists XSS / selector injection on jump', () => {
+    expect(isReplyQuoteHeading('↩ 回复：这是一条引用标题')).toBe(true);
+    expect(isReplyQuoteHeading('↩ 回复（我的消息）：旧内容')).toBe(true);
+    expect(isReplyQuoteHeading('> ↩ 引用：摘要')).toBe(true);
+    expect(isReplyQuoteHeading('↩ Reply: previous text')).toBe(true);
+    expect(isReplyQuoteHeading('Architecture Overview')).toBe(false);
+
+    const hostileTurnId = 'turn-"] > *, img[src=x]';
+    const xssText = '<img src=x onerror=alert(1)> 安全转义验证';
+
+    const originalTurn = makeTurn({
+      turn_id: hostileTurnId,
+      role: 'assistant',
+      blocks: [
+        {
+          block_index: 0,
+          type: 'markdown',
+          section_heading: '↩ 回复：不应进入大纲的噪声标题',
+          raw_markdown: xssText,
+        },
+        {
+          block_index: 1,
+          type: 'markdown',
+          section_heading: 'Design Summary',
+          raw_markdown: '## Design Summary\n\n细节说明',
+        },
+        {
+          block_index: 2,
+          type: 'markdown',
+          section_heading: 'Next Steps',
+          raw_markdown: '## Next Steps\n\n继续验证',
+        },
+      ],
+    });
+    const replyTurn = makeTurn({
+      turn_id: 'u-xss-reply',
+      role: 'user',
+      blocks: [
+        {
+          block_index: 0,
+          type: 'markdown',
+          raw_markdown: formatReplyQuoteMessage(
+            {
+              turnId: hostileTurnId,
+              role: 'assistant',
+              excerpt: xssText,
+            },
+            '确认无 XSS 注入',
+          ),
+        },
+      ],
+    });
+
+    const headings = extractMeaningfulOutlineHeadings([originalTurn, replyTurn]);
+    expect(headings.map((h) => h.label)).toEqual(['Design Summary', 'Next Steps']);
+
+    const { container } = render(
+      <StreamView
+        serverId={SERVER_ID}
+        sessionName="secretary"
+        turns={[originalTurn, replyTurn]}
+      />,
+    );
+
+    // No raw <img onerror=...> element injected into DOM
+    expect(container.querySelector('img[onerror]')).toBeNull();
+    const refBtn = screen.getByTestId('reply-quote-ref');
+    expect(refBtn.tagName).toBe('BUTTON');
+    expect(refBtn.textContent).toContain('<img src=x onerror=alert(1)>');
+
+    const turnRows = container.querySelectorAll('.turn-row');
+    const origRow = turnRows[0] as HTMLElement;
+    const scrollMock = vi.fn();
+    origRow.scrollIntoView = scrollMock;
+
+    fireEvent.click(refBtn);
+    expect(scrollMock).toHaveBeenCalledTimes(1);
+    expect(origRow).toHaveClass('is-reply-target-highlight');
+  });
+
+  it('preserves reply target and draft text when sendMessage fails (generic error or 409 draft conflict)', async () => {
+    const failingSend = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new DaemonHttpError(409, '/api/sessions/secretary/send', 'draft conflict'),
+      )
+      .mockRejectedValueOnce(new Error('network down'));
+    useWorkbenchStore.setState({ sendMessage: failingSend });
+
+    useWorkbenchStore.getState().setReplyTarget(SERVER_ID, 'secretary', {
+      turnId: 'agy-step-err-1',
+      role: 'assistant',
+      excerpt: '请确认发布版本号',
+    });
+
+    render(<ComposerBar sessionName="secretary" />);
+    const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: '发 v1.4.2' } });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+
+    await waitFor(() => {
+      expect(failingSend).toHaveBeenCalledTimes(1);
+    });
+    expect(screen.getByTestId('composer-reply-bar')).toBeInTheDocument();
+    expect(textarea.value).toBe('发 v1.4.2');
+    expect(
+      useWorkbenchStore.getState().replyTargetBySession[
+        sessionCacheKey(SERVER_ID, 'secretary')
+      ]?.turnId,
+    ).toBe('agy-step-err-1');
+
+    // Second failure (generic network error) still keeps reply target & draft intact
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    await waitFor(() => {
+      expect(failingSend).toHaveBeenCalledTimes(2);
+    });
+    expect(screen.getByTestId('composer-reply-bar')).toBeInTheDocument();
+    expect(textarea.value).toBe('发 v1.4.2');
+  });
+
+  it('isolates reply targets across different servers with the same sessionName and enforces full Esc priority', () => {
+    const OTHER_SERVER = 'srv-other-host';
+    useWorkbenchStore.getState().setReplyTarget(SERVER_ID, 'secretary', {
+      turnId: 'agy-s1',
+      role: 'assistant',
+      excerpt: '来自 srv-reply-test 的引用',
+    });
+    useWorkbenchStore.getState().setReplyTarget(OTHER_SERVER, 'secretary', {
+      turnId: 'agy-s2',
+      role: 'assistant',
+      excerpt: '来自 srv-other-host 的引用',
+    });
+
+    const { rerender } = render(
+      <div>
+        <select data-testid="external-select">
+          <option value="a">A</option>
+        </select>
+        <ComposerBar sessionName="secretary" />
+      </div>,
+    );
+
+    expect(screen.getByTestId('composer-reply-excerpt')).toHaveTextContent(
+      '来自 srv-reply-test 的引用',
+    );
+
+    // Switching serverId with identical sessionName shows the other server's isolated target
+    act(() => {
+      useWorkbenchStore.setState({ selectedServerId: OTHER_SERVER });
+    });
+    rerender(
+      <div>
+        <select data-testid="external-select">
+          <option value="a">A</option>
+        </select>
+        <ComposerBar sessionName="secretary" />
+      </div>,
+    );
+    expect(screen.getByTestId('composer-reply-excerpt')).toHaveTextContent(
+      '来自 srv-other-host 的引用',
+    );
+
+    // Switch back to SERVER_ID to verify Esc priority against overlays, popovers, recording, and <select>
+    act(() => {
+      useWorkbenchStore.setState({ selectedServerId: SERVER_ID });
+    });
+    rerender(
+      <div>
+        <select data-testid="external-select">
+          <option value="a">A</option>
+        </select>
+        <ComposerBar sessionName="secretary" />
+      </div>,
+    );
+
+    const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+
+    // 1. Memory drawer open -> Esc must yield
+    act(() => {
+      useWorkbenchStore.setState({ memoryInsightsOpen: true });
+    });
+    fireEvent.keyDown(textarea, { key: 'Escape' });
+    expect(screen.getByTestId('composer-reply-bar')).toBeInTheDocument();
+
+    // 2. CLI voice active -> Esc must yield
+    act(() => {
+      useWorkbenchStore.setState({
+        memoryInsightsOpen: false,
+        voiceActiveBySession: { [sessionCacheKey(SERVER_ID, 'secretary')]: true },
+      });
+    });
+    fireEvent.keyDown(textarea, { key: 'Escape' });
+    expect(screen.getByTestId('composer-reply-bar')).toBeInTheDocument();
+
+    // 3. Selection annotation popover (.selection-popover) open -> Esc must yield
+    act(() => {
+      useWorkbenchStore.setState({ voiceActiveBySession: {} });
+    });
+    const fakePopover = document.createElement('div');
+    fakePopover.className = 'selection-popover selection-popover-composer';
+    fakePopover.setAttribute('role', 'dialog');
+    document.body.appendChild(fakePopover);
+    fireEvent.keyDown(textarea, { key: 'Escape' });
+    expect(screen.getByTestId('composer-reply-bar')).toBeInTheDocument();
+    fakePopover.remove();
+
+    // 4. Esc pressed while focused on a native <select> -> must yield
+    const externalSelect = screen.getByTestId('external-select');
+    fireEvent.keyDown(externalSelect, { key: 'Escape' });
+    expect(screen.getByTestId('composer-reply-bar')).toBeInTheDocument();
+
+    // 5. When no upper overlay is active and Esc is pressed outside textarea, reply bar cancels
+    //    AND stops propagation so a bubble-phase window listener (like App.tsx popBreadcrumb) does NOT fire
+    const bubbleEscapeSpy = vi.fn();
+    window.addEventListener('keydown', bubbleEscapeSpy);
+    try {
+      fireEvent.keyDown(document.body, { key: 'Escape' });
+      expect(screen.queryByTestId('composer-reply-bar')).not.toBeInTheDocument();
+      expect(bubbleEscapeSpy).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener('keydown', bubbleEscapeSpy);
+    }
   });
 });
