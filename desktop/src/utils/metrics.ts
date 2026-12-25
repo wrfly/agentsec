@@ -2,6 +2,7 @@ import type { TokenBreakdown } from '../types/protocol';
 
 export type ContextSeverity = 'normal' | 'warn' | 'danger';
 export type CacheHitSeverity = 'good' | 'warn' | 'low';
+export type QuotaRemainingSeverity = 'good' | 'warn' | 'low';
 
 /** Compact token count formatter aligned with CLI `short_count` / statusline (`116K`, `1.2M`). */
 export function formatTokenCount(n: number | null | undefined): string {
@@ -45,7 +46,59 @@ export function getCacheHitSeverity(pct: number): CacheHitSeverity {
   return 'low';
 }
 
+/**
+ * Convert backend `agy_*_used_pct` (0–100 used percentage from `core/daemon.py`)
+ * into remaining percentage (0–100, 1-decimal precision) matching `agy` CLI & `agentsec status`.
+ */
+export function computeQuotaRemainingPct(usedPct: number | null | undefined): number | null {
+  if (typeof usedPct !== 'number' || !Number.isFinite(usedPct)) return null;
+  const clampedUsed = Math.max(0, Math.min(100, usedPct));
+  return Math.round((100 - clampedUsed) * 10) / 10;
+}
+
+/** Quota remaining battery tier: >30% green (good), 15%–30% amber (warn), <15% red (low). */
+export function getQuotaRemainingSeverity(remainingPct: number): QuotaRemainingSeverity {
+  if (remainingPct > 30) return 'good';
+  if (remainingPct >= 15) return 'warn';
+  return 'low';
+}
+
+/** Exact percentage string with at most 1 decimal place (`2.6%`, `97.4%`, `68%`). */
+export function formatExactPct(pct: number): string {
+  if (!Number.isFinite(pct)) return '0%';
+  const clamped = Math.max(0, Math.min(100, pct));
+  return `${(Math.round(clamped * 10) / 10).toFixed(1).replace(/\.0$/, '')}%`;
+}
+
 type TranslateFn = (key: string, params?: Record<string, string | number>) => string;
+
+export function buildQuotaTooltip(
+  t: TranslateFn,
+  opts: {
+    windowLabel: string;
+    usedPct: number;
+    resetTime?: string;
+  },
+): string {
+  const remaining = computeQuotaRemainingPct(opts.usedPct);
+  if (remaining === null) return '';
+  const remainingStr = formatExactPct(remaining);
+  const usedStr = formatExactPct(opts.usedPct);
+  const reset = opts.resetTime?.trim() ?? '';
+  if (reset) {
+    return t('metrics.quotaTooltip', {
+      window: opts.windowLabel,
+      remaining: remainingStr,
+      used: usedStr,
+      reset,
+    });
+  }
+  return t('metrics.quotaTooltipNoReset', {
+    window: opts.windowLabel,
+    remaining: remainingStr,
+    used: usedStr,
+  });
+}
 
 export function buildContextTooltip(
   t: TranslateFn,

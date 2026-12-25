@@ -83,13 +83,21 @@ describe('Desktop Overnight QA Polish Regression Suite (15 fixes)', () => {
     expect(THEME_CSS).toMatch(/::-webkit-scrollbar-track\s*\{[^}]*background:\s*transparent;/s);
     expect(getCssRule('.terminal-mount')).toContain('color-scheme: dark');
 
-    // P1-5: Narrow workspace hides redundant topbar metrics via .topbar-left container query
+    // P1-5: Topbar is the sole slot for session ctx/cache metrics: keep session name prioritized,
+    // compact metrics & hide server/parent prefix on narrow containers, and hide metrics before
+    // pills can clip or squeeze the session name below 56px.
     // (.topbar itself MUST NOT declare container-type, so Web-mode SessionMoreMenu in .topbar-right
     // is never trapped in a lower stacking context).
     expect(getCssRule('.topbar')).not.toContain('container-type');
     expect(getCssRule('.topbar-left')).toContain('container-type: inline-size');
-    expect(THEME_CSS).toMatch(/@container\s+topbar-left\s*\(max-width:\s*340px\)\s*\{[\s\S]*?\.topbar-session-metrics\s*\{[^}]*display:\s*none;/);
-    expect(THEME_CSS).toMatch(/@media\s*\(max-width:\s*1120px\)\s*\{[\s\S]*?\.topbar-session-metrics\s*\{[^}]*display:\s*none;/);
+    expect(getCssRule('.breadcrumbs')).toContain('min-width: 56px');
+    const baseMetricPillIdx = THEME_CSS.indexOf('\n.topbar-metric-pill {');
+    const compactContainerIdx = THEME_CSS.indexOf('@container topbar-left (max-width: 380px)');
+    expect(baseMetricPillIdx).toBeGreaterThan(-1);
+    expect(compactContainerIdx).toBeGreaterThan(baseMetricPillIdx);
+    expect(THEME_CSS).toMatch(/@container\s+topbar-left\s*\(max-width:\s*380px\)\s*\{[\s\S]*?\.topbar-metric-pill\s*\{/);
+    expect(THEME_CSS).toMatch(/@container\s+topbar-left\s*\(max-width:\s*300px\)\s*\{[\s\S]*?\.topbar-session-metrics\s*\{[^}]*display:\s*none;/);
+    expect(THEME_CSS).toMatch(/@media\s*\(max-width:\s*720px\)\s*\{[\s\S]*?\.topbar-session-metrics\s*\{[^}]*display:\s*none;/);
     expect(getCssRule('.scroll-pane')).toContain('overflow-x: hidden');
     expect(getCssRule('.md-table-wrap')).toContain('overflow-x: auto');
 
