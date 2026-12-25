@@ -13,9 +13,12 @@ import contextlib
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
+import stat
 import threading
+import time
 from typing import Any, Callable, Mapping, Optional, Sequence, Union
 
 from core.umb import (
@@ -82,7 +85,13 @@ class UmbSqliteStore:
         self.blob_limit_bytes = int(blob_limit_bytes)
         self._lock = threading.RLock()
         self._subscribers: list[tuple[Optional[str], EventCallback]] = []
+        self._legacy_sync_state: dict[tuple[str, str], dict[str, Any]] = {}
         self._init_db()
+
+    def reset_legacy_sync_cache(self) -> None:
+        """Clear incremental legacy-events sync cursors (forces a full rescan on next sync)."""
+        with self._lock:
+            self._legacy_sync_state.clear()
 
     def _connect(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -366,6 +375,30 @@ class UmbSqliteStore:
             finally:
                 conn.close()
 
+    def list_recent_events(
+        self,
+        *,
+        target: Optional[str] = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """Return the most recent `limit` events ordered chronologically (`id ASC`)."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if target is not None:
+            clauses.append("target = ?")
+            params.append(target)
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        sql = f"SELECT * FROM events {where}ORDER BY id DESC LIMIT ?"
+        params.append(max(1, int(limit)))
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(sql, params).fetchall()
+                rows.reverse()
+                return [self._row_to_envelope(r) for r in rows]
+            finally:
+                conn.close()
+
     def mark_delivered(self, event_ids: Sequence[int], *, conv_id: str = "") -> int:
         ids = [int(i) for i in event_ids]
         if not ids:
@@ -425,99 +458,299 @@ class UmbSqliteStore:
 
     # ---------- Compatibility with legacy `events/NNNNNN.json` ----------
 
-    def sync_from_legacy_events(self, event_home: Optional[Path] = None, *, target: str = "secretary") -> int:
-        """Import any legacy `events/NNNNNN.json` files not yet present in SQLite WAL.
+    @staticmethod
+    def _sync_one_legacy_file(
+        conn: sqlite3.Connection,
+        path: Path,
+        legacy_id: int,
+        target: str,
+        existing_cache: Optional[dict[tuple[str, int], sqlite3.Row]] = None,
+    ) -> tuple[bool, bool, Optional[str]]:
+        """Sync one `events/NNNNNN.json` file into SQLite.
 
+        Returns `(imported, updated, synced_status)`.
+        """
+        try:
+            rec = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False, False, None
+        if not isinstance(rec, dict):
+            return False, False, None
+        ev_target = str(rec.get("to") or target)
+        rec_status = str(rec.get("status") or "new")
+        rec_delivered_at = rec.get("delivered_at")
+        rec_acked_at = rec.get("acked_at")
+        rec_conv = str(rec.get("conv") or rec.get("conv_id") or "")
+        rec_retry = int(rec.get("retry_count") or 0)
+        if existing_cache is not None:
+            exists = existing_cache.get((ev_target, legacy_id))
+        else:
+            exists = conn.execute(
+                "SELECT id, status, delivered_at, acked_at, conv_id, retry_count "
+                "FROM events WHERE target = ? AND legacy_file_id = ?",
+                (ev_target, legacy_id),
+            ).fetchone()
+        if exists is not None:
+            eff_conv = rec_conv or str(exists["conv_id"] or "")
+            if (
+                exists["status"] != rec_status
+                or exists["delivered_at"] != rec_delivered_at
+                or exists["acked_at"] != rec_acked_at
+                or exists["conv_id"] != eff_conv
+                or int(exists["retry_count"] or 0) != rec_retry
+            ):
+                conn.execute(
+                    "UPDATE events SET status = ?, delivered_at = ?, acked_at = ?, "
+                    "conv_id = ?, retry_count = ? WHERE id = ?",
+                    (
+                        rec_status,
+                        rec_delivered_at,
+                        rec_acked_at,
+                        eff_conv,
+                        rec_retry,
+                        int(exists["id"]),
+                    ),
+                )
+                return False, True, rec_status
+            return False, False, rec_status
+        text = str(rec.get("text") or "")
+        first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+        cur = conn.execute(
+            """
+            INSERT OR IGNORE INTO events (
+                target, source, kind, subtype, priority, wake_policy, fp,
+                status, summary, text, payload_ref, conv_id, retry_count,
+                created_at, delivered_at, acked_at, legacy_file_id, meta_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}')
+            """,
+            (
+                ev_target,
+                str(rec.get("from") or "system"),
+                str(rec.get("kind") or "report"),
+                str(rec.get("subtype") or ""),
+                str(rec.get("priority") or "normal"),
+                str(rec.get("wake_policy") or "coalesce"),
+                str(rec.get("fp") or _fingerprint(text)),
+                rec_status,
+                str(rec.get("summary") or first_line[:200]),
+                text,
+                rec.get("payload_ref"),
+                rec_conv,
+                rec_retry,
+                str(rec.get("at") or _utc_now_iso()),
+                rec_delivered_at,
+                rec_acked_at,
+                legacy_id,
+            ),
+        )
+        return (cur.rowcount > 0), False, rec_status
+
+    def sync_from_legacy_events(self, event_home: Optional[Path] = None, *, target: str = "secretary") -> int:
+        """Incrementally import any legacy `events/NNNNNN.json` files not yet present or updated in SQLite WAL.
+
+        Uses `<home>/events/` directory `mtime_ns` + per-file cursor tracking so steady-state calls
+        with an unchanged directory return in O(1) without scanning historical files or opening SQLite.
         Safe to call repeatedly (idempotent via `(target, legacy_file_id)` unique index).
         """
         root = Path(event_home) if event_home else self.home
         ev_dir = root / "events"
-        if not ev_dir.is_dir():
+        try:
+            dir_st = os.stat(ev_dir)
+            if not stat.S_ISDIR(dir_st.st_mode):
+                return 0
+        except OSError:
             return 0
+
+        dir_sig = (dir_st.st_dev, dir_st.st_ino, dir_st.st_mtime_ns, dir_st.st_ctime_ns, dir_st.st_size)
+        try:
+            real_ev_dir = os.path.realpath(str(ev_dir))
+        except OSError:
+            real_ev_dir = str(ev_dir)
+        dir_key = (real_ev_dir, target)
+        # Racy-timestamp guard (50ms) so rapid back-to-back writes within a coarse filesystem mtime tick
+        # are never missed AND never poison the cached dir/file signatures after the 50ms window settles.
+        racy_ns = 50_000_000
+        is_racy = abs(time.time_ns() - dir_st.st_mtime_ns) < racy_ns
+
         imported = 0
         updated = 0
-        files = sorted(p for p in ev_dir.glob("*.json") if p.stem.isdigit())
-        if not files:
-            return 0
         with self._lock:
+            state = self._legacy_sync_state.get(dir_key)
+
+            # Fast O(1) path: directory signature settled & unchanged, and outside coarse-mtime race window.
+            # Only stat tracked non-acked / unsettled files (usually 0-5) to detect in-place status transitions.
+            if state is not None and state["dir_sig"] is not None and state["dir_sig"] == dir_sig and not is_racy:
+                pending_files: dict[int, tuple[Path, Optional[tuple[int, int, int, int]]]] = state["pending_files"]
+                if not pending_files:
+                    return 0
+                dirty_pending: list[tuple[int, Path, tuple[int, int, int, int], int]] = []
+                gone_ids: list[int] = []
+                now_ns = time.time_ns()
+                for lid, (fpath, prev_fsig) in pending_files.items():
+                    try:
+                        fst = fpath.stat()
+                        fsig = (fst.st_dev, fst.st_ino, fst.st_mtime_ns, fst.st_size)
+                    except OSError:
+                        gone_ids.append(lid)
+                        continue
+                    file_racy = abs(now_ns - fst.st_mtime_ns) < racy_ns
+                    if prev_fsig is None or fsig != prev_fsig or file_racy:
+                        dirty_pending.append((lid, fpath, fsig, fst.st_mtime_ns))
+                for lid in gone_ids:
+                    pending_files.pop(lid, None)
+                if not dirty_pending:
+                    return 0
+                conn = self._connect()
+                try:
+                    for lid, fpath, fsig, fmtime_ns in sorted(dirty_pending, key=lambda x: x[0]):
+                        imp, upd, synced_st = self._sync_one_legacy_file(conn, fpath, lid, target)
+                        if imp:
+                            imported += 1
+                        if upd:
+                            updated += 1
+                        settled_fsig = None if abs(time.time_ns() - fmtime_ns) < racy_ns else fsig
+                        if synced_st == "acked" and settled_fsig is not None:
+                            pending_files.pop(lid, None)
+                            state["acked_sigs"][lid] = settled_fsig
+                        else:
+                            state["acked_sigs"].pop(lid, None)
+                            pending_files[lid] = (fpath, settled_fsig)
+                    if imported or updated:
+                        conn.commit()
+                finally:
+                    conn.close()
+                return imported
+
+            # Incremental directory scan (cold start, dir_sig changed/unsettled, or within 50ms racy window)
+            scanned: list[tuple[int, Path, tuple[int, int, int, int], int]] = []
+            with contextlib.suppress(OSError):
+                with os.scandir(ev_dir) as it:
+                    for entry in it:
+                        name = entry.name
+                        if not name.endswith(".json"):
+                            continue
+                        stem = name[:-5]
+                        if not stem.isdigit():
+                            continue
+                        try:
+                            fst = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if not stat.S_ISREG(fst.st_mode):
+                            continue
+                        scanned.append(
+                            (int(stem), Path(entry.path), (fst.st_dev, fst.st_ino, fst.st_mtime_ns, fst.st_size), fst.st_mtime_ns)
+                        )
+
+            settled_dir_sig = None if abs(time.time_ns() - dir_st.st_mtime_ns) < racy_ns else dir_sig
+
+            if not scanned:
+                self._legacy_sync_state[dir_key] = {
+                    "dir_sig": settled_dir_sig,
+                    "max_seen_id": 0,
+                    "acked_sigs": {},
+                    "pending_files": {},
+                }
+                return 0
+
+            scanned.sort(key=lambda x: x[0])
+            max_disk_id = scanned[-1][0]
+
+            if state is not None:
+                acked_sigs: dict[int, tuple[int, int, int, int]] = state["acked_sigs"]
+                pending_files = state["pending_files"]
+                max_seen_id = int(state["max_seen_id"])
+                to_process: list[tuple[int, Path, tuple[int, int, int, int], int]] = []
+                present_ids: set[int] = set()
+                now_ns = time.time_ns()
+                for lid, fpath, fsig, fmtime_ns in scanned:
+                    present_ids.add(lid)
+                    file_racy = abs(now_ns - fmtime_ns) < racy_ns
+                    if lid <= max_seen_id and not file_racy:
+                        if acked_sigs.get(lid) == fsig:
+                            continue
+                        prev_pend = pending_files.get(lid)
+                        if prev_pend is not None and prev_pend[1] is not None and prev_pend[1] == fsig:
+                            continue
+                    to_process.append((lid, fpath, fsig, fmtime_ns))
+                for old_lid in [k for k in pending_files if k not in present_ids]:
+                    pending_files.pop(old_lid, None)
+                if not to_process:
+                    state["dir_sig"] = settled_dir_sig
+                    state["max_seen_id"] = max(max_seen_id, max_disk_id)
+                    return 0
+                conn = self._connect()
+                try:
+                    for lid, fpath, fsig, fmtime_ns in to_process:
+                        imp, upd, synced_st = self._sync_one_legacy_file(conn, fpath, lid, target)
+                        if imp:
+                            imported += 1
+                        if upd:
+                            updated += 1
+                        settled_fsig = None if abs(time.time_ns() - fmtime_ns) < racy_ns else fsig
+                        if synced_st == "acked" and settled_fsig is not None:
+                            pending_files.pop(lid, None)
+                            acked_sigs[lid] = settled_fsig
+                        else:
+                            acked_sigs.pop(lid, None)
+                            pending_files[lid] = (fpath, settled_fsig)
+                    if imported or updated:
+                        conn.commit()
+                finally:
+                    conn.close()
+                state["dir_sig"] = None if abs(time.time_ns() - dir_st.st_mtime_ns) < racy_ns else dir_sig
+                state["max_seen_id"] = max(max_seen_id, max_disk_id)
+                return imported
+
+            # Cold start for this directory: batch-load existing legacy rows in 1 SQLite query
+            acked_sigs = {}
+            pending_files = {}
             conn = self._connect()
             try:
-                for path in files:
-                    legacy_id = int(path.stem)
-                    try:
-                        rec = json.loads(path.read_text(encoding="utf-8"))
-                    except (OSError, ValueError):
+                rows = conn.execute(
+                    "SELECT id, target, status, delivered_at, acked_at, conv_id, retry_count, legacy_file_id "
+                    "FROM events WHERE legacy_file_id IS NOT NULL"
+                ).fetchall()
+                existing_by_key: dict[tuple[str, int], sqlite3.Row] = {}
+                existing_by_lid: dict[int, list[sqlite3.Row]] = {}
+                for r in rows:
+                    rlid = int(r["legacy_file_id"])
+                    existing_by_key[(str(r["target"]), rlid)] = r
+                    existing_by_lid.setdefault(rlid, []).append(r)
+
+                for lid, fpath, fsig, fmtime_ns in scanned:
+                    target_row = existing_by_key.get((target, lid))
+                    lid_rows = existing_by_lid.get(lid)
+                    settled_fsig = None if abs(time.time_ns() - fmtime_ns) < racy_ns else fsig
+                    if (
+                        target_row is not None
+                        and lid_rows
+                        and all(r["status"] == "acked" for r in lid_rows)
+                        and settled_fsig is not None
+                    ):
+                        acked_sigs[lid] = settled_fsig
                         continue
-                    if not isinstance(rec, dict):
-                        continue
-                    ev_target = str(rec.get("to") or target)
-                    rec_status = str(rec.get("status") or "new")
-                    rec_delivered_at = rec.get("delivered_at")
-                    rec_acked_at = rec.get("acked_at")
-                    rec_conv = str(rec.get("conv") or rec.get("conv_id") or "")
-                    rec_retry = int(rec.get("retry_count") or 0)
-                    exists = conn.execute(
-                        "SELECT id, status, delivered_at, acked_at, conv_id, retry_count "
-                        "FROM events WHERE target = ? AND legacy_file_id = ?",
-                        (ev_target, legacy_id),
-                    ).fetchone()
-                    if exists is not None:
-                        eff_conv = rec_conv or str(exists["conv_id"] or "")
-                        if (
-                            exists["status"] != rec_status
-                            or exists["delivered_at"] != rec_delivered_at
-                            or exists["acked_at"] != rec_acked_at
-                            or exists["conv_id"] != eff_conv
-                            or int(exists["retry_count"] or 0) != rec_retry
-                        ):
-                            conn.execute(
-                                "UPDATE events SET status = ?, delivered_at = ?, acked_at = ?, "
-                                "conv_id = ?, retry_count = ? WHERE id = ?",
-                                (
-                                    rec_status,
-                                    rec_delivered_at,
-                                    rec_acked_at,
-                                    eff_conv,
-                                    rec_retry,
-                                    int(exists["id"]),
-                                ),
-                            )
-                            updated += 1
-                        continue
-                    text = str(rec.get("text") or "")
-                    first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
-                    cur = conn.execute(
-                        """
-                        INSERT OR IGNORE INTO events (
-                            target, source, kind, subtype, priority, wake_policy, fp,
-                            status, summary, text, payload_ref, conv_id, retry_count,
-                            created_at, delivered_at, acked_at, legacy_file_id, meta_json
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}')
-                        """,
-                        (
-                            ev_target,
-                            str(rec.get("from") or "system"),
-                            str(rec.get("kind") or "report"),
-                            str(rec.get("subtype") or ""),
-                            str(rec.get("priority") or "normal"),
-                            str(rec.get("wake_policy") or "coalesce"),
-                            str(rec.get("fp") or _fingerprint(text)),
-                            rec_status,
-                            str(rec.get("summary") or first_line[:200]),
-                            text,
-                            rec.get("payload_ref"),
-                            rec_conv,
-                            rec_retry,
-                            str(rec.get("at") or _utc_now_iso()),
-                            rec_delivered_at,
-                            rec_acked_at,
-                            legacy_id,
-                        ),
+                    imp, upd, synced_st = self._sync_one_legacy_file(
+                        conn, fpath, lid, target, existing_cache=existing_by_key
                     )
-                    if cur.rowcount > 0:
+                    if imp:
                         imported += 1
+                    if upd:
+                        updated += 1
+                    settled_fsig = None if abs(time.time_ns() - fmtime_ns) < racy_ns else fsig
+                    if synced_st == "acked" and settled_fsig is not None:
+                        acked_sigs[lid] = settled_fsig
+                    else:
+                        pending_files[lid] = (fpath, settled_fsig)
                 if imported or updated:
                     conn.commit()
             finally:
                 conn.close()
+
+            self._legacy_sync_state[dir_key] = {
+                "dir_sig": None if abs(time.time_ns() - dir_st.st_mtime_ns) < racy_ns else dir_sig,
+                "max_seen_id": max_disk_id,
+                "acked_sigs": acked_sigs,
+                "pending_files": pending_files,
+            }
         return imported
