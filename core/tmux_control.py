@@ -59,6 +59,91 @@ _OCTAL_ESCAPE_RE = re.compile(rb"\\([0-7]{3}|\\)")
 
 _BUF_CHUNK_SIZE = 4096
 
+PANE_CURSOR_FORMAT = "#{cursor_flag}\t#{cursor_x}\t#{cursor_y}\t#{alternate_on}\t#{pane_width}\t#{pane_height}"
+
+
+def parse_pane_cursor_state(raw: str) -> Optional[dict[str, Any]]:
+    """Parse tmux `display-message -p` cursor/screen state (`PANE_CURSOR_FORMAT`).
+
+    Returns `None` if `raw` is empty or cannot be parsed (e.g. legacy mocks or
+    disconnected panes), allowing graceful fallback.
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    first = text.splitlines()[0].strip()
+    parts = first.split("\t")
+    if len(parts) < 3:
+        parts = first.split()
+    if len(parts) < 3:
+        return None
+    try:
+        cursor_flag = int(parts[0])
+        cursor_x = max(0, int(parts[1]))
+        cursor_y = max(0, int(parts[2]))
+    except ValueError:
+        return None
+
+    alternate_on = False
+    if len(parts) >= 4:
+        with contextlib.suppress(ValueError):
+            alternate_on = int(parts[3]) != 0
+
+    state: dict[str, Any] = {
+        "visible": cursor_flag != 0,
+        "cursor_flag": 1 if cursor_flag != 0 else 0,
+        "x": cursor_x,
+        "y": cursor_y,
+        "alternate_on": alternate_on,
+    }
+    if len(parts) >= 5:
+        with contextlib.suppress(ValueError):
+            pw = int(parts[4])
+            if pw > 0:
+                state["pane_width"] = pw
+    if len(parts) >= 6:
+        with contextlib.suppress(ValueError):
+            ph = int(parts[5])
+            if ph > 0:
+                state["pane_height"] = ph
+    return state
+
+
+def compose_tmux_pty_snapshot(
+    raw_screen: str,
+    cursor_state: Optional[Mapping[str, Any]],
+) -> str:
+    """Attach tmux cursor positioning (CUP), DECTCEM visibility (`\\x1b[?25l`/`h`),
+    and alternate-screen sync (`\\x1b[?1049h`) to a `capture-pane -p -e` snapshot."""
+    if not cursor_state:
+        return raw_screen
+
+    visible = bool(
+        cursor_state["visible"]
+        if "visible" in cursor_state
+        else int(cursor_state.get("cursor_flag", 1)) != 0
+    )
+    cur_x = max(0, int(cursor_state.get("x", 0) or 0))
+    cur_y = max(0, int(cursor_state.get("y", 0) or 0))
+    alt_on = bool(cursor_state.get("alternate_on", False))
+
+    lines = raw_screen.splitlines()
+    last_non_empty = -1
+    for idx in range(len(lines) - 1, -1, -1):
+        if lines[idx].strip():
+            last_non_empty = idx
+            break
+    if visible:
+        keep = max(last_non_empty + 1, min(len(lines), cur_y + 1))
+    else:
+        keep = last_non_empty + 1
+    body = "\n".join(lines[:keep]) if keep > 0 else ""
+
+    prefix = "\x1b[?1049h" if alt_on else ""
+    vis_seq = "\x1b[?25h" if visible else "\x1b[?25l"
+    suffix = f"\x1b[{cur_y + 1};{cur_x + 1}H{vis_seq}"
+    return f"{prefix}{body}{suffix}"
+
 
 def decode_tmux_octal(raw: Union[bytes, bytearray, str]) -> bytes:
     """Decode tmux `%output` / `%extended-output` octal-escaped payload to raw bytes.
@@ -942,6 +1027,23 @@ class TmuxControlBridge:
             if join_wrapped:
                 return self.send_command(_build(False), timeout=timeout)
             raise
+
+    def get_pane_cursor_state(
+        self,
+        target: str,
+        *,
+        timeout: float = 5.0,
+    ) -> Optional[dict[str, Any]]:
+        """Query pane cursor visibility (`#{cursor_flag}`), position (`#{cursor_x}`/`#{cursor_y}`),
+        `#{alternate_on}`, and pane dimensions."""
+        tgt = str(target or "").strip()
+        if not tgt:
+            raise ValueError("get_pane_cursor_state target must not be empty")
+        raw = self.send_command(
+            f"display-message -p -t {tmux_quote(tgt)} {tmux_quote(PANE_CURSOR_FORMAT)}",
+            timeout=timeout,
+        )
+        return parse_pane_cursor_state(raw)
 
     def send_keys(self, target: str, *keys: str, timeout: float = 5.0) -> None:
         """Send key names (e.g. `'1'`, `'2'`, `'Escape'`, `'Enter'`) to `target`."""

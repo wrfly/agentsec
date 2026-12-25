@@ -429,6 +429,149 @@ describe('Secretary Chat Persistence, Local Time, Image Lightbox, 3-Role Bubbles
     expect(dummyClient).toBeDefined();
   });
 
+  it('syncs tmux cursor visibility (DECTCEM), viewport-adjusted cursor position, and alt-screen in PTY snapshots', async () => {
+    // 1. TUI hides hardware cursor (cursor_flag=0) while bottom status bar ends with `$17.21`:
+    //    must emit \x1b[?25l so xterm.js does not draw a phantom block cursor after `$17.21`.
+    const hiddenChunk = formatPtySnapshotChunk(
+      '\x1b[?1049h● Ran check\n> \nGemini Neon (High)\nstatus $17.21\x1b[4;14H\x1b[?25l',
+      {
+        cursor: {
+          visible: false,
+          cursor_flag: 0,
+          x: 13,
+          y: 3,
+          alternate_on: true,
+          pane_width: 110,
+          pane_height: 24,
+        },
+        cols: 110,
+        rows: 24,
+      },
+    );
+    expect(hiddenChunk.startsWith('\x1b[?1049h\x1b[2J\x1b[H')).toBe(true);
+    expect(hiddenChunk.endsWith('\x1b[4;14H\x1b[?25l')).toBe(true);
+    expect(hiddenChunk).not.toContain('\x1b[?25h');
+
+    // 2. Visible hardware cursor (cursor_flag=1) on `> ` at row 33 of a 37-line pane inside a
+    //    16-row bottom drawer: 21 lines scroll off top -> viewport row = 33 - 21 + 1 = 13, col = 3!
+    const tallLines = Array.from({ length: 37 }, (_, i) => {
+      if (i === 33) return '> ';
+      if (i === 36) return 'Gemini Neon (High) │ $17.21';
+      return `line-${i}`;
+    });
+    const tallChunk = formatPtySnapshotChunk(
+      `\x1b[?1049h${tallLines.join('\n')}\x1b[34;3H\x1b[?25h`,
+      {
+        cursor: {
+          visible: true,
+          cursor_flag: 1,
+          x: 2,
+          y: 33,
+          alternate_on: true,
+          pane_width: 96,
+          pane_height: 37,
+        },
+        cols: 110,
+        rows: 16,
+      },
+    );
+    // Overflowing alt-screen pane stays in normal buffer so user can scroll up to lines 0..20
+    expect(tallChunk.startsWith('\x1b[?1049l\x1b[2J\x1b[3J\x1b[H')).toBe(true);
+    expect(tallChunk.endsWith('\x1b[13;3H\x1b[?25h')).toBe(true);
+
+    // 3. Normal bash/zsh shell (cursor_flag=1, alternate_on=0): cursor stays visible at exact prompt position
+    const shellChunk = formatPtySnapshotChunk('dev@host:~/repo$ \x1b[1;18H\x1b[?25h', {
+      cursor: {
+        visible: true,
+        cursor_flag: 1,
+        x: 17,
+        y: 0,
+        alternate_on: false,
+        pane_width: 110,
+        pane_height: 24,
+      },
+      cols: 110,
+      rows: 24,
+    });
+    expect(shellChunk).toBe('\x1b[?1049l\x1b[2J\x1b[3J\x1b[Hdev@host:~/repo$ \x1b[1;18H\x1b[?25h');
+
+    // 4. Native PtyDaemonHost snapshot (no tmux x/y coordinates) with cursor_flag=0 enforces \x1b[?25l
+    const nativeHidden = formatPtySnapshotChunk('raw pty output', {
+      cursor: { visible: false, cursor_flag: 0, alternate_on: true },
+      cols: 110,
+      rows: 24,
+    });
+    expect(nativeHidden).toBe('\x1b[2J\x1b[3J\x1b[Hraw pty output\x1b[?25l');
+
+    // 5. HttpDaemonClient.openPtyStream passes snapshot `cursor` & tracks pre-open/live resize
+    const sentFrames: string[] = [];
+    let latestWs: FakeWs | null = null;
+    class FakeWs {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSED = 3;
+      readyState = FakeWs.CONNECTING;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      constructor(public readonly url: string) {
+        latestWs = this;
+      }
+      send(data: string) {
+        sentFrames.push(data);
+      }
+      close() {
+        this.readyState = FakeWs.CLOSED;
+        this.onclose?.();
+      }
+    }
+    const origWs = globalThis.WebSocket;
+    globalThis.WebSocket = FakeWs as unknown as typeof WebSocket;
+    try {
+      const client = new HttpDaemonClient({
+        serverId: 'srv-cur',
+        baseUrl: 'http://127.0.0.1:17830',
+        token: 'tok',
+      });
+      const handle = client.openPtyStream('secretary', 110, 24);
+      const chunks: string[] = [];
+      handle.onOutput((c) => chunks.push(c));
+
+      // Resize before WS opens -> queued and flushed on open, updating currentRows=16
+      handle.sendResize(110, 16);
+      expect(sentFrames).toHaveLength(0);
+
+      expect(latestWs).not.toBeNull();
+      latestWs!.readyState = FakeWs.OPEN;
+      latestWs!.onopen?.();
+      expect(sentFrames).toEqual([JSON.stringify({ type: 'resize', cols: 110, rows: 16 })]);
+
+      // Snapshot with cursor_flag=0 hides hardware cursor
+      latestWs!.onmessage?.({
+        data: JSON.stringify({
+          type: 'snapshot',
+          data: '\x1b[?1049h> \nstatus $17.21\x1b[2;14H\x1b[?25l',
+          cursor: { visible: false, cursor_flag: 0, x: 13, y: 1, alternate_on: true },
+        }),
+      });
+      expect(chunks[0].endsWith('\x1b[2;14H\x1b[?25l')).toBe(true);
+
+      // Snapshot with cursor_flag=1 in 37-line pane uses updated rows=16 -> viewport row 13, col 3
+      latestWs!.onmessage?.({
+        data: JSON.stringify({
+          type: 'snapshot',
+          data: `\x1b[?1049h${tallLines.join('\n')}\x1b[34;3H\x1b[?25h`,
+          cursor: { visible: true, cursor_flag: 1, x: 2, y: 33, alternate_on: true },
+        }),
+      });
+      expect(chunks[1].endsWith('\x1b[13;3H\x1b[?25h')).toBe(true);
+
+      handle.close();
+    } finally {
+      globalThis.WebSocket = origWs;
+    }
+  });
+
   it('omits outer green assistant bubble for tool-only turns while keeping green bubble when reply content exists', async () => {
     await useWorkbenchStore.getState().enterDemoMode();
     const serverId = useWorkbenchStore.getState().selectedServerId;

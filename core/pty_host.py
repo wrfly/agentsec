@@ -72,6 +72,8 @@ KEY_SEQUENCES: dict[str, bytes] = {
 _ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _ANSI_SINGLE_RE = re.compile(r"\x1b[@-Z\\-_]")
+_TERMINAL_MODE_RE = re.compile(rb"\x1b(?:\[\?([0-9;]+)([hl])|(\[!p)|c)")
+_TRAILING_INCOMPLETE_ESC_RE = re.compile(rb"\x1b(?:\[[\?!0-9;]*)?$")
 
 PtyStreamCallback = Callable[[str, bytes], None]
 
@@ -121,15 +123,67 @@ class RingTerminalBuffer:
         self._chunks: deque[bytes] = deque()
         self._total = 0
         self._lock = threading.Lock()
+        self._cursor_visible = True
+        self._alternate_screen = False
+        self._mode_tail = b""
+
+    def _scan_modes_locked(self, data: bytes) -> None:
+        buf = self._mode_tail + data
+        tail_m = _TRAILING_INCOMPLETE_ESC_RE.search(buf[-32:])
+        if tail_m is not None:
+            split_at = len(buf) - len(tail_m.group(0))
+            processable = buf[:split_at]
+            self._mode_tail = buf[split_at:]
+        else:
+            processable = buf
+            self._mode_tail = b""
+
+        for m in _TERMINAL_MODE_RE.finditer(processable):
+            params = m.group(1)
+            action = m.group(2)
+            if params is not None and action is not None:
+                is_set = action == b"h"
+                for tok in params.split(b";"):
+                    if tok == b"25":
+                        self._cursor_visible = is_set
+                    elif tok in (b"1049", b"1047", b"47"):
+                        self._alternate_screen = is_set
+            elif m.group(3) is not None:
+                # DECSTR soft reset restores cursor visibility
+                self._cursor_visible = True
+            else:
+                # RIS full reset restores cursor visibility & normal screen
+                self._cursor_visible = True
+                self._alternate_screen = False
+
+    @property
+    def cursor_visible(self) -> bool:
+        with self._lock:
+            return self._cursor_visible
+
+    @property
+    def alternate_screen(self) -> bool:
+        with self._lock:
+            return self._alternate_screen
+
+    def cursor_state(self) -> dict[str, Any]:
+        with self._lock:
+            vis = self._cursor_visible
+            alt = self._alternate_screen
+        return {
+            "visible": vis,
+            "cursor_flag": 1 if vis else 0,
+            "alternate_on": alt,
+        }
 
     def append(self, data: bytes) -> None:
         if not data:
             return
-        if len(data) > self.max_bytes:
-            data = data[-self.max_bytes:]
         with self._lock:
-            self._chunks.append(data)
-            self._total += len(data)
+            self._scan_modes_locked(data)
+            chunk = data[-self.max_bytes:] if len(data) > self.max_bytes else data
+            self._chunks.append(chunk)
+            self._total += len(chunk)
             while self._total > self.max_bytes and self._chunks:
                 dropped = self._chunks.popleft()
                 self._total -= len(dropped)
@@ -151,6 +205,9 @@ class RingTerminalBuffer:
         with self._lock:
             self._chunks.clear()
             self._total = 0
+            self._cursor_visible = True
+            self._alternate_screen = False
+            self._mode_tail = b""
 
 
 # ---------- Cross-Platform PTY Backend Abstraction ----------
@@ -515,6 +572,17 @@ class PtySession:
 
     def snapshot_text(self) -> str:
         return self._buffer.snapshot_text()
+
+    @property
+    def cursor_visible(self) -> bool:
+        return self._buffer.cursor_visible
+
+    @property
+    def alternate_screen(self) -> bool:
+        return self._buffer.alternate_screen
+
+    def cursor_state(self) -> dict[str, Any]:
+        return self._buffer.cursor_state()
 
     def capture_screen(self, lines: int = 80) -> str:
         return self._buffer.capture_lines(lines=lines)

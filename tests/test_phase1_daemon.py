@@ -197,6 +197,39 @@ class TestPtyDaemonHost(unittest.TestCase):
         self.assertLessEqual(len(buf.snapshot_bytes()), 4096)
         self.assertTrue(buf.snapshot_text().endswith("B" * 100))
 
+    def test_ring_buffer_tracks_dectcem_and_alt_screen_across_chunks_and_wrap(self) -> None:
+        buf = RingTerminalBuffer(max_bytes=4096)
+        self.assertTrue(buf.cursor_visible)
+        self.assertFalse(buf.alternate_screen)
+
+        # Escape sequence split across chunk boundaries: \x1b[?1049h + \x1b[?25l
+        buf.append(b"\x1b[?1049")
+        buf.append(b"h\x1b[?2")
+        buf.append(b"5l> prompt\r\n$17.21")
+        self.assertFalse(buf.cursor_visible)
+        self.assertTrue(buf.alternate_screen)
+        self.assertEqual(
+            buf.cursor_state(),
+            {"visible": False, "cursor_flag": 0, "alternate_on": True},
+        )
+
+        # Even after ring buffer evicts the original \x1b[?25l, mode state persists
+        buf.append(b"X" * 5000)
+        self.assertNotIn("\x1b[?25l", buf.snapshot_text())
+        self.assertFalse(buf.cursor_visible)
+        self.assertTrue(buf.alternate_screen)
+
+        # Showing cursor & leaving alternate screen restores state
+        buf.append(b"\x1b[?25h\x1b[?1049l")
+        self.assertTrue(buf.cursor_visible)
+        self.assertFalse(buf.alternate_screen)
+
+        # Multi-param DEC private mode + soft reset
+        buf.append(b"\x1b[?1000;25l")
+        self.assertFalse(buf.cursor_visible)
+        buf.append(b"\x1b[!p")
+        self.assertTrue(buf.cursor_visible)
+
     @unittest.skipIf(sys.platform == "win32", "POSIX PTY test")
     def test_real_pty_spawn_io_resize_attach_and_kill(self) -> None:
         chunks: list[bytes] = []
@@ -619,6 +652,7 @@ class TestAgentSecDaemonApi(unittest.TestCase):
         try:
             snap = ws_pty.recv_json(timeout=3.0)
             self.assertEqual(snap["type"], "snapshot")
+            self.assertTrue(snap["cursor"]["visible"])
             ws_pty.send_text(json.dumps({"type": "input", "data": "echo WS_PTY_STREAM_OK\r"}))
             collected = ""
             deadline = time.monotonic() + 4.0
@@ -627,6 +661,25 @@ class TestAgentSecDaemonApi(unittest.TestCase):
                 if pkt.get("type") == "output":
                     collected += pkt.get("data", "")
             self.assertIn("WS_PTY_STREAM_OK", collected)
+
+            # Hide cursor inside PTY child, then reconnect -> snapshot must sync cursor_flag=0 & \x1b[?25l
+            ws_pty.send_text(json.dumps({"type": "input", "data": "printf '\\033[?25lHIDDEN_CUR\\n'\r"}))
+            deadline = time.monotonic() + 4.0
+            sess_obj = self.daemon.pty_host.get_session(sid)
+            assert sess_obj is not None
+            while time.monotonic() < deadline and sess_obj.cursor_visible:
+                time.sleep(0.05)
+            self.assertFalse(sess_obj.cursor_visible)
+
+            ws_pty2 = _MiniWsClient("127.0.0.1", self.daemon.port, f"/ws/pty/{sid}?token={self.token}")
+            try:
+                snap2 = ws_pty2.recv_json(timeout=3.0)
+                self.assertEqual(snap2["type"], "snapshot")
+                self.assertEqual(snap2["cursor"]["cursor_flag"], 0)
+                self.assertFalse(snap2["cursor"]["visible"])
+                self.assertTrue(snap2["data"].endswith("\x1b[?25l"))
+            finally:
+                ws_pty2.close()
         finally:
             ws_pty.close()
             _http_json(f"{self.base}/api/workers/ws-shell/kill", method="POST", token=self.token, body={})
