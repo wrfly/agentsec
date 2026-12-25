@@ -99,7 +99,12 @@ from core.transcript_streamer import (
     validate_safe_file_path,
 )
 from core.usage_metrics import UsageMetricsCollector
-from core.tui_projector import TuiStateProjector, extract_clean_body_blocks, strip_ansi
+from core.tui_projector import (
+    TuiStateProjector,
+    classify_workspace_trust_dialog,
+    extract_clean_body_blocks,
+    strip_ansi,
+)
 from core.umb import BLOB_OFFLOAD_BYTES, build_envelope, ring_doorbell
 from core.umb_store import UmbSqliteStore
 from core.user_insights import UserInsightsAnalyzer
@@ -607,6 +612,17 @@ def _infer_worktree_name(directory: str) -> str:
     return m.group(1) if m else ""
 
 
+def _dialog_requires_user_attention(dialog: Any) -> bool:
+    """Return True when an active prompt_dialog should escalate to user attention / OS notifications.
+
+    Auto-handled workspace trust prompts for a session's own directory are excluded so startup
+    trust flashes never spam notifications or flip a worker to `needs_attention`.
+    """
+    if not isinstance(dialog, Mapping):
+        return False
+    return not bool(dialog.get("auto_handled"))
+
+
 def _map_worker_status(meta: Mapping[str, Any], *, alive: bool, has_dialog: bool = False) -> str:
     if has_dialog:
         return "needs_attention"
@@ -947,11 +963,15 @@ def _normalize_tui_state(raw: Mapping[str, Any]) -> dict[str, Any]:
             "can_back",
             "can_next",
             "can_review",
+            "auto_handled",
+            "workspace_trust",
         ):
             if bool_key in dialog:
                 norm_dialog[bool_key] = bool(dialog[bool_key])
         if dialog.get("write_in_draft"):
             norm_dialog["write_in_draft"] = str(dialog["write_in_draft"])
+        if dialog.get("trust_path"):
+            norm_dialog["trust_path"] = str(dialog["trust_path"])
 
     out: dict[str, Any] = {
         "status": status,
@@ -3838,7 +3858,7 @@ class AgentSecDaemon:
         sec_metrics = self._collect_session_metrics(sec_meta, cfg, model_override=sec_model)
         sec_tui = self._last_tui_states.get("secretary") or {}
         sec_dialog = sec_tui.get("prompt_dialog")
-        sec_has_dialog = bool(sec_dialog)
+        sec_has_dialog = _dialog_requires_user_attention(sec_dialog)
         sec_entry: dict[str, Any] = {
             "name": "secretary",
             "role": "secretary",
@@ -3870,7 +3890,7 @@ class AgentSecDaemon:
             alive = ps["alive"] if ps else (raw_st not in ("shelved", "closed", "archived", "exited"))
             cached_tui = self._last_tui_states.get(name) or {}
             w_dialog = cached_tui.get("prompt_dialog")
-            has_dialog = bool(w_dialog)
+            has_dialog = _dialog_requires_user_attention(w_dialog)
             status = _map_worker_status(meta, alive=alive, has_dialog=has_dialog)
             wdir = str(meta.get("dir") or (ps["cwd"] if ps else ""))
             host = str(meta.get("host") or "")
@@ -3943,7 +3963,7 @@ class AgentSecDaemon:
             wdir = str(ps.get("cwd") or "")
             pty_tui = self._last_tui_states.get(name) or {}
             pty_dialog = pty_tui.get("prompt_dialog")
-            pty_has_dialog = bool(pty_dialog)
+            pty_has_dialog = _dialog_requires_user_attention(pty_dialog)
             pty_entry: dict[str, Any] = {
                 "name": name,
                 "role": "worker",
@@ -5617,13 +5637,33 @@ class AgentSecDaemon:
         engine = str(eff_meta.get("engine") or eff_meta.get("agent") or "claude").lower()
         raw_tui = self.tui_projector.project(screen, engine=engine)
         dlg = raw_tui.get("prompt_dialog")
-        if isinstance(dlg, dict) and dlg.get("kind") == "question":
-            src, tpath = self._resolve_transcript_source(safe_name, eff_meta)
-            if src in ("agy", "claude") and isinstance(tpath, Path):
-                questions = _read_pending_ask_questions_from_transcript(src, tpath)
-                if questions:
+        if isinstance(dlg, dict):
+            if dlg.get("kind") == "question":
+                src, tpath = self._resolve_transcript_source(safe_name, eff_meta)
+                if src in ("agy", "claude") and isinstance(tpath, Path):
+                    questions = _read_pending_ask_questions_from_transcript(src, tpath)
+                    if questions:
+                        raw_tui = dict(raw_tui)
+                        raw_tui["prompt_dialog"] = _enrich_prompt_dialog_with_questions(dlg, questions)
+            else:
+                classified = classify_workspace_trust_dialog(
+                    dlg,
+                    session_name=safe_name,
+                    registered_dir=str(eff_meta.get("dir") or ""),
+                    state_home=self.home,
+                    raw_status=str(eff_meta.get("status") or eff_meta.get("state") or ""),
+                    is_secretary=(
+                        safe_name == "secretary"
+                        or str(eff_meta.get("role") or "").strip().lower() == "secretary"
+                    ),
+                    simulated_trust_scenario=bool(
+                        eff_meta.get("simulated")
+                        and str(eff_meta.get("sim_scenario") or "") == "agy_trust_dialog"
+                    ),
+                )
+                if classified != dlg:
                     raw_tui = dict(raw_tui)
-                    raw_tui["prompt_dialog"] = _enrich_prompt_dialog_with_questions(dlg, questions)
+                    raw_tui["prompt_dialog"] = classified
         return _normalize_tui_state(raw_tui)
 
     @staticmethod
@@ -5810,13 +5850,16 @@ class AgentSecDaemon:
         self._last_tui_states[safe_name] = tui_state
         self.broadcast_event("tui.state", {"session": safe_name, "tui_state": tui_state}, session=safe_name)
         cur_dialog = tui_state.get("prompt_dialog")
-        if cur_dialog and (not prev_cached or prev_cached.get("prompt_dialog") != cur_dialog):
+        prev_attn_dialog = prev_cached.get("prompt_dialog") if prev_cached else prev_dialog
+        cur_needs_attn = _dialog_requires_user_attention(cur_dialog)
+        prev_needs_attn = _dialog_requires_user_attention(prev_attn_dialog)
+        if cur_dialog and cur_needs_attn and (not prev_cached or prev_cached.get("prompt_dialog") != cur_dialog):
             self.broadcast_event(
                 "tui.dialog",
                 {"session": safe_name, "dialog": cur_dialog, "tui_state": tui_state},
                 session=safe_name,
             )
-        if bool(prev_cached.get("prompt_dialog") if prev_cached else prev_dialog) != bool(cur_dialog):
+        if prev_needs_attn != cur_needs_attn:
             self.broadcast_event("state.updated", {"state": self.state_snapshot()})
         return tui_state
 
@@ -7101,9 +7144,11 @@ class AgentSecDaemon:
                         self.broadcast_event("tui.state", {"session": sname, "tui_state": tui}, session=sname)
                         prev_dlg = prev_tui.get("prompt_dialog") if prev_tui else None
                         cur_dlg = tui.get("prompt_dialog")
-                        if prev_dlg != cur_dlg:
+                        prev_needs_attn = _dialog_requires_user_attention(prev_dlg)
+                        cur_needs_attn = _dialog_requires_user_attention(cur_dlg)
+                        if prev_dlg != cur_dlg and (prev_needs_attn or cur_needs_attn):
                             dialog_changed = True
-                        if cur_dlg and prev_dlg != cur_dlg:
+                        if cur_dlg and cur_needs_attn and prev_dlg != cur_dlg:
                             self.broadcast_event(
                                 "tui.dialog",
                                 {"session": sname, "dialog": cur_dlg, "tui_state": tui},

@@ -38,6 +38,7 @@ import type {
   WorkerControlAction,
   WsEventMessage,
 } from '../types/protocol';
+import { isAutoHandledWorkspaceTrustDialog } from '../utils/dialogNotifications';
 
 export class DaemonHttpError extends Error {
   readonly status: number;
@@ -342,8 +343,37 @@ function inferRepoName(dir: string): string {
 export function normalizeSessionStatus(session: SessionSummary): SessionSummary {
   const statusStr = String(session.status || '').trim().toLowerCase();
   const rawUpper = String(session.raw_state || '').trim().toUpperCase();
-  const hasDialog = Boolean(session.pending_dialog || session.prompt_dialog);
-  const needsUser = Boolean(session.needs_user);
+  const isAutoHandledDialog = Boolean(
+    session.prompt_dialog && isAutoHandledWorkspaceTrustDialog(session.prompt_dialog, session),
+  );
+  const hasDialog = isAutoHandledDialog
+    ? false
+    : Boolean(session.pending_dialog || session.prompt_dialog);
+  const needsUser = isAutoHandledDialog ? false : Boolean(session.needs_user);
+
+  if (isAutoHandledDialog) {
+    const isTerminal = statusStr === 'shelved' || statusStr === 'exited';
+    const nextStatus: SessionSummary['status'] = isTerminal
+      ? session.status
+      : statusStr === 'waiting_permission' ||
+          (statusStr === 'needs_attention' &&
+            (rawUpper === '' ||
+              rawUpper === 'STARTING' ||
+              rawUpper === 'WORKING' ||
+              rawUpper === 'RUNNING' ||
+              rawUpper === 'WAITING' ||
+              rawUpper === 'PROGRESS'))
+        ? session.discuss
+          ? 'discussing'
+          : 'running'
+        : session.status;
+    return {
+      ...session,
+      pending_dialog: false,
+      needs_user: false,
+      status: nextStatus,
+    };
+  }
 
   if (
     (statusStr === 'waiting' ||
