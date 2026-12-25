@@ -11,14 +11,15 @@ describe('workbenchStore', () => {
     await useWorkbenchStore.getState().enterDemoMode();
   });
 
-  it('boots multi-server demo workbench including --host remote nodes', () => {
+  it('boots single-secretary demo workbench including --host remote worker nodes', () => {
     const s = useWorkbenchStore.getState();
     expect(s.mode).toBe('demo');
-    expect(s.serverOrder).toEqual(['demo-syd', 'demo-local']);
-    expect(s.activeServerId).toBe('all');
+    expect(s.serverOrder).toEqual(['demo-syd']);
+    expect(s.activeServerId).toBe('demo-syd');
+    expect(s.selectedServerId).toBe('demo-syd');
 
-    const allSessions = getAllVisibleSessions(s.servers, s.serverOrder, 'all');
-    expect(allSessions.length).toBeGreaterThanOrEqual(7);
+    const allSessions = getAllVisibleSessions(s.servers, s.serverOrder, s.activeServerId);
+    expect(allSessions.length).toBeGreaterThanOrEqual(5);
     expect(allSessions.some((x) => x.session.host === 'tokyo-build-02')).toBe(true);
   });
 

@@ -5,12 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../src/App';
 import { useI18nStore } from '../src/i18n';
 import { useReviewStore } from '../src/review/reviewStore';
-import {
-  SERVER_ALIASES_STORAGE_KEY,
-  useWorkbenchStore,
-} from '../src/store/workbenchStore';
+import { useWorkbenchStore } from '../src/store/workbenchStore';
 
-describe('BottomStatusBar & Left ServerRail Removal UX', () => {
+describe('BottomStatusBar Single-Secretary Minimalist UX', () => {
   beforeEach(() => {
     localStorage.clear();
     useI18nStore.getState().resetI18nState();
@@ -38,28 +35,27 @@ describe('BottomStatusBar & Left ServerRail Removal UX', () => {
     delete window.desktopBridge;
   });
 
-  it('removes far-left vertical ServerRail and renders full-width BottomStatusBar fixed at the bottom of app-frame', async () => {
+  it('removes ServerRail and statusbar multi-server popover, keeping full-width BottomStatusBar fixed at the bottom of app-frame', async () => {
     const { container } = render(<App />);
 
     await screen.findByRole('heading', { name: '并行战线总览' });
 
-    // No left vertical ServerRail anywhere in the DOM
+    // Neither ServerRail nor multi-server switcher popover exists anywhere in the DOM
     expect(container.querySelector('.server-rail')).toBeNull();
+    expect(screen.queryByTestId('statusbar-server-trigger')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('statusbar-server-popover')).not.toBeInTheDocument();
     expect(screen.queryByLabelText('显示极左服务器图标栏 (Server Rail)')).not.toBeInTheDocument();
 
-    // workbench-shell has no 56px ServerRail column
     const shell = container.querySelector('.workbench-shell') as HTMLElement;
     expect(shell).not.toBeNull();
-    expect(shell.style.gridTemplateColumns).not.toContain('56px');
     expect(shell.style.gridTemplateColumns).toBe('264px minmax(0, 1fr) 316px');
 
-    // BottomStatusBar sits directly at the bottom of .app-frame after .workbench-shell
     const appFrame = container.querySelector('.app-frame') as HTMLElement;
     const statusbar = screen.getByTestId('bottom-statusbar');
     expect(statusbar.tagName).toBe('FOOTER');
     expect(appFrame.lastElementChild).toBe(statusbar);
 
-    // Verify CSS layout & stacking invariants for both dark and light modes
+    // Verify CSS layout & stacking invariants
     const cssPath = path.resolve(__dirname, '../src/styles/theme.css');
     const css = fs.readFileSync(cssPath, 'utf8');
     const getRuleBody = (selector: string): string => {
@@ -69,6 +65,7 @@ describe('BottomStatusBar & Left ServerRail Removal UX', () => {
     };
 
     expect(getRuleBody('.server-rail')).toBe('');
+    expect(getRuleBody('.statusbar-server-popover')).toBe('');
     const barRule = getRuleBody('.bottom-statusbar');
     expect(barRule).toContain('height: 24px');
     expect(barRule).toContain('flex-shrink: 0');
@@ -79,100 +76,13 @@ describe('BottomStatusBar & Left ServerRail Removal UX', () => {
     const drawerRule = getRuleBody('.drawer-backdrop');
     expect(drawerRule).toContain('top: var(--titlebar-height, 36px)');
     expect(drawerRule).toContain('bottom: 24px');
-    const popoverRule = getRuleBody('.statusbar-server-popover');
-    expect(popoverRule).toContain('overflow: hidden');
-    expect(popoverRule).toContain('max-width: calc(100vw - 16px)');
-    const popoverListRule = getRuleBody('.statusbar-popover-list');
-    expect(popoverListRule).toContain('flex: 1 1 auto');
-    expect(popoverListRule).toContain('overscroll-behavior: contain');
     const toastRule = getRuleBody('.toast');
     expect(toastRule).toContain('top: calc(var(--titlebar-height, 36px) + 56px)');
     expect(toastRule).toContain('max-width: min(520px, calc(100vw - 32px))');
     expect(toastRule).toContain('overflow-wrap: anywhere');
   });
 
-  it('opens upward server switcher popover with all-servers/single-server switch, inline rename, add remote server, and outside/Esc close', async () => {
-    render(<App />);
-
-    await screen.findByRole('heading', { name: '并行战线总览' });
-
-    const trigger = screen.getByTestId('statusbar-server-trigger');
-    expect(trigger).toHaveTextContent(/全部 \(2\)/);
-    expect(trigger).toHaveAttribute('aria-expanded', 'false');
-
-    // Open upward server popover
-    fireEvent.click(trigger);
-    expect(trigger).toHaveAttribute('aria-expanded', 'true');
-    const popover = screen.getByTestId('statusbar-server-popover');
-    expect(popover).toBeInTheDocument();
-
-    // Lists All Servers (localized) + individual demo servers with connection statuses
-    expect(within(popover).getByRole('button', { name: '全部服务器' })).toBeInTheDocument();
-    expect(within(popover).getAllByText('已连接').length).toBeGreaterThanOrEqual(2);
-
-    const firstServerId = useWorkbenchStore.getState().serverOrder[0];
-    const firstServerName = useWorkbenchStore.getState().servers[firstServerId].profile.name;
-
-    // Inline rename inside popover: Esc cancels rename without closing popover
-    fireEvent.click(
-      within(popover).getByRole('button', { name: `重命名服务器 ${firstServerName}` }),
-    );
-    const renameInput = within(popover).getByLabelText('编辑服务器名称');
-    fireEvent.change(renameInput, { target: { value: '临时取消名' } });
-    fireEvent.keyDown(renameInput, { key: 'Escape' });
-    expect(screen.getByTestId('statusbar-server-popover')).toBeInTheDocument();
-    expect(useWorkbenchStore.getState().servers[firstServerId].profile.name).toBe(firstServerName);
-
-    // Inline rename inside popover: Enter saves new name immediately
-    fireEvent.click(
-      within(popover).getByRole('button', { name: `重命名服务器 ${firstServerName}` }),
-    );
-    const renameInput2 = within(popover).getByLabelText('编辑服务器名称');
-    fireEvent.change(renameInput2, { target: { value: '悉尼主力机' } });
-    fireEvent.keyDown(renameInput2, { key: 'Enter' });
-
-    await waitFor(() => {
-      expect(useWorkbenchStore.getState().servers[firstServerId].profile.name).toBe('悉尼主力机');
-    });
-    expect(
-      JSON.parse(localStorage.getItem(SERVER_ALIASES_STORAGE_KEY) || '{}'),
-    ).toMatchObject({ [firstServerId]: '悉尼主力机' });
-
-    // Select renamed server -> closes popover and updates bottom capsule
-    fireEvent.click(within(popover).getByRole('button', { name: '服务器 悉尼主力机' }));
-    expect(screen.queryByTestId('statusbar-server-popover')).not.toBeInTheDocument();
-    expect(useWorkbenchStore.getState().activeServerId).toBe(firstServerId);
-    expect(screen.getByTestId('statusbar-server-trigger')).toHaveTextContent('悉尼主力机');
-
-    // Reopen popover and switch back to All Servers
-    fireEvent.click(screen.getByTestId('statusbar-server-trigger'));
-    const popover2 = screen.getByTestId('statusbar-server-popover');
-    fireEvent.click(within(popover2).getByRole('button', { name: '全部服务器' }));
-    expect(useWorkbenchStore.getState().activeServerId).toBe('all');
-    expect(screen.getByTestId('statusbar-server-trigger')).toHaveTextContent(/全部 \(2\)/);
-
-    // Reopen and close with Escape key
-    fireEvent.click(screen.getByTestId('statusbar-server-trigger'));
-    expect(screen.getByTestId('statusbar-server-popover')).toBeInTheDocument();
-    fireEvent.keyDown(window, { key: 'Escape' });
-    expect(screen.queryByTestId('statusbar-server-popover')).not.toBeInTheDocument();
-
-    // Reopen and close via outside click
-    fireEvent.click(screen.getByTestId('statusbar-server-trigger'));
-    expect(screen.getByTestId('statusbar-server-popover')).toBeInTheDocument();
-    fireEvent.mouseDown(document.body);
-    expect(screen.queryByTestId('statusbar-server-popover')).not.toBeInTheDocument();
-
-    // Reopen and click "+ 连接远程服务器" -> opens AddServerModal
-    fireEvent.click(screen.getByTestId('statusbar-server-trigger'));
-    const popover3 = screen.getByTestId('statusbar-server-popover');
-    fireEvent.click(within(popover3).getByRole('button', { name: '连接远程服务器' }));
-    expect(screen.queryByTestId('statusbar-server-popover')).not.toBeInTheDocument();
-    expect(useWorkbenchStore.getState().addServerModalOpen).toBe(true);
-    expect(await screen.findByRole('dialog', { name: /添加|SSH/i })).toBeInTheDocument();
-  });
-
-  it('shows demo badge, running worker count, and cost/quota glance when present, and stays clean without cost in live mode', async () => {
+  it('hides server chrome for local daemon and shows minimal remote indicator for remote SSH secretary that opens Connection settings', async () => {
     render(<App />);
     await screen.findByRole('heading', { name: '并行战线总览' });
 
@@ -185,14 +95,12 @@ describe('BottomStatusBar & Left ServerRail Removal UX', () => {
     expect(costGlance).toHaveTextContent(/7d \d+%/);
     expect(screen.getByTestId('statusbar-quota-5h')).toHaveAttribute('data-remaining-pct', '62');
     expect(screen.getByTestId('statusbar-quota-7d')).toHaveAttribute('data-remaining-pct', '76');
-    expect(screen.queryByTestId('statusbar-session-metrics')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('statusbar-today-cache')).not.toBeInTheDocument();
 
-    // Live mode without cost data -> shows live connection status, hides demo badge & cost glance cleanly
+    // Local Daemon mode: NO remote badge, NO server switcher, clean single connection status
     useWorkbenchStore.setState({
       mode: 'live',
-      serverOrder: ['local', 'ssh-prod'],
-      activeServerId: 'all',
+      serverOrder: ['local'],
+      activeServerId: 'local',
       selectedServerId: 'local',
       servers: {
         local: {
@@ -234,26 +142,71 @@ describe('BottomStatusBar & Left ServerRail Removal UX', () => {
             updated_at: '2026-12-24T00:00:00Z',
           },
         },
-        'ssh-prod': {
-          profile: {
-            id: 'ssh-prod',
-            name: 'prod-box',
-            kind: 'ssh',
-            color: '#4f8cff',
-          },
-          connectionStatus: 'disconnected',
-          error: 'SSH timeout',
-          state: undefined,
-        },
       },
     });
 
     await waitFor(() => {
       expect(screen.queryByTestId('statusbar-demo-badge')).not.toBeInTheDocument();
     });
-    expect(screen.getByTestId('statusbar-conn-status')).toHaveTextContent('1/2 已连接');
+    expect(screen.queryByTestId('statusbar-remote-badge')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('topbar-remote-badge')).not.toBeInTheDocument();
+    expect(screen.getByTestId('statusbar-conn-status')).toHaveTextContent('已连接');
     expect(screen.getByTestId('statusbar-workers-status')).toHaveTextContent('1 运行中');
     expect(screen.queryByTestId('statusbar-cost-glance')).not.toBeInTheDocument();
+
+    // Remote SSH mode: shows compact remote badge in statusbar & topbar; clicking opens Settings -> Connection
+    useWorkbenchStore.setState({
+      mode: 'live',
+      serverOrder: ['ssh-prod'],
+      activeServerId: 'ssh-prod',
+      selectedServerId: 'ssh-prod',
+      servers: {
+        'ssh-prod': {
+          profile: {
+            id: 'ssh-prod',
+            name: 'prod-gpu-01',
+            kind: 'ssh',
+            ssh: { alias: 'prod-gpu-01', hostName: '10.0.0.9' },
+            color: '#3b82f6',
+          },
+          connectionStatus: 'connected',
+          state: {
+            server: {
+              server_id: 'ssh-prod',
+              hostname: 'prod-gpu-01',
+              platform: 'linux',
+              version: 'v1',
+              home: '/home/dev',
+            },
+            sessions: [
+              {
+                name: 'secretary',
+                role: 'secretary',
+                engine: 'agy',
+                status: 'idle',
+                dir: '/repo',
+              },
+            ],
+            decisions: [],
+            todos: [],
+            reminders: [],
+            updated_at: '2026-12-24T00:00:00Z',
+          },
+        },
+      },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('statusbar-remote-badge')).toHaveTextContent('prod-gpu-01');
+      expect(screen.getByTestId('topbar-remote-badge')).toHaveTextContent('prod-gpu-01');
+    });
+
+    fireEvent.click(screen.getByTestId('statusbar-remote-badge'));
+    const dialog = await screen.findByRole('dialog', { name: '设置中心' });
+    expect(within(dialog).getByRole('tab', { name: '连接' })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
   });
 
   it('triggers Memory, Theme toggle, and Settings from bottom-right buttons and keeps bottom TerminalDrawer above BottomStatusBar', async () => {
@@ -301,112 +254,63 @@ describe('BottomStatusBar & Left ServerRail Removal UX', () => {
     ).toBeTruthy();
   });
 
-  it('prevents multi-overlay stacking conflicts between modals, drawers, and the statusbar server popover', async () => {
+  it('prevents multi-overlay stacking conflicts between modals, drawers, and command palette', async () => {
     render(<App />);
     await screen.findByRole('heading', { name: '并行战线总览' });
 
     const statusbar = screen.getByTestId('bottom-statusbar');
-    const serverTrigger = screen.getByTestId('statusbar-server-trigger');
     const settingsBtn = within(statusbar).getByRole('button', { name: '设置' });
     const memoryBtn = within(statusbar).getByRole('button', { name: '记忆与洞察' });
 
-    // 1. Settings open -> clicking server switcher closes Settings before opening popover (no stacked modal + popover)
+    // Settings open -> clicking Memory closes Settings cleanly
     fireEvent.click(settingsBtn);
     expect(await screen.findByRole('dialog', { name: '设置中心' })).toBeInTheDocument();
 
-    fireEvent.click(serverTrigger);
-    expect(screen.queryByRole('dialog', { name: '设置中心' })).not.toBeInTheDocument();
-    expect(screen.getByTestId('statusbar-server-popover')).toBeInTheDocument();
-
-    // 2. Clicking "+ 连接远程服务器" opens AddServerModal cleanly with no competing modal behind it
-    fireEvent.click(
-      within(screen.getByTestId('statusbar-server-popover')).getByRole('button', {
-        name: '连接远程服务器',
-      }),
-    );
-    expect(screen.queryByTestId('statusbar-server-popover')).not.toBeInTheDocument();
-    expect(await screen.findByRole('dialog', { name: /添加|SSH/i })).toBeInTheDocument();
-    expect(useWorkbenchStore.getState().settingsModalOpen).toBe(false);
-
-    // 3. AddServerModal open -> clicking Memory closes AddServerModal cleanly (no double backdrop)
     fireEvent.click(memoryBtn);
-    expect(screen.queryByRole('dialog', { name: /添加|SSH/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: '设置中心' })).not.toBeInTheDocument();
     expect(await screen.findByRole('dialog', { name: '记忆与洞察中心' })).toBeInTheDocument();
-    expect(useWorkbenchStore.getState().addServerModalOpen).toBe(false);
 
-    // 4. Memory drawer open -> clicking server switcher closes Memory drawer before opening popover
-    fireEvent.click(serverTrigger);
-    expect(screen.queryByRole('dialog', { name: '记忆与洞察中心' })).not.toBeInTheDocument();
-    expect(screen.getByTestId('statusbar-server-popover')).toBeInTheDocument();
-
-    // 5. Server popover open -> keyboard Ctrl+, closes popover and opens SettingsModal
+    // Memory open -> keyboard Ctrl+, closes Memory and opens SettingsModal
     fireEvent.keyDown(window, { key: ',', ctrlKey: true });
-    expect(screen.queryByTestId('statusbar-server-popover')).not.toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: '记忆与洞察中心' })).not.toBeInTheDocument();
     expect(await screen.findByRole('dialog', { name: '设置中心' })).toBeInTheDocument();
 
-    // 6. SettingsModal open -> keyboard Ctrl+K closes SettingsModal and opens CommandPalette
+    // SettingsModal open -> keyboard Ctrl+K closes SettingsModal and opens CommandPalette
     fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
     expect(screen.queryByRole('dialog', { name: '设置中心' })).not.toBeInTheDocument();
     const paletteDialog = await screen.findByRole('dialog', { name: '全局快速跳转' });
     fireEvent.keyDown(within(paletteDialog).getByRole('textbox'), { key: 'Escape' });
     expect(screen.queryByRole('dialog', { name: '全局快速跳转' })).not.toBeInTheDocument();
 
-    // 7. AddServerModal closes on Escape
+    // AddServerModal closes on Escape
     useWorkbenchStore.getState().setAddServerModalOpen(true);
     expect(await screen.findByRole('dialog', { name: /添加|SSH/i })).toBeInTheDocument();
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(screen.queryByRole('dialog', { name: /添加|SSH/i })).not.toBeInTheDocument();
   });
 
-  it('handles zero-server, single-server, reconnecting, multi-server error tooltip, and empty-name rename restore cleanly', async () => {
+  it('handles zero-server, connecting, and error tooltip states cleanly without multi-server noise', async () => {
     render(<App />);
     await screen.findByRole('heading', { name: '并行战线总览' });
 
-    // Empty inline rename restores default server name & Esc returns focus to trigger
-    const firstId = useWorkbenchStore.getState().serverOrder[0];
-    const defaultName = useWorkbenchStore.getState().servers[firstId].profile.name;
-    const trigger = screen.getByTestId('statusbar-server-trigger');
-
-    fireEvent.click(trigger);
-    const pop = screen.getByTestId('statusbar-server-popover');
-    fireEvent.click(within(pop).getByRole('button', { name: `重命名服务器 ${defaultName}` }));
-    const input = within(pop).getByLabelText('编辑服务器名称');
-    fireEvent.change(input, { target: { value: '自定义别名' } });
-    fireEvent.keyDown(input, { key: 'Enter' });
-    await waitFor(() => {
-      expect(useWorkbenchStore.getState().servers[firstId].profile.name).toBe('自定义别名');
-    });
-
-    fireEvent.click(within(pop).getByRole('button', { name: '重命名服务器 自定义别名' }));
-    const inputEmpty = within(pop).getByLabelText('编辑服务器名称');
-    fireEvent.change(inputEmpty, { target: { value: '   ' } });
-    fireEvent.keyDown(inputEmpty, { key: 'Enter' });
-    await waitFor(() => {
-      expect(useWorkbenchStore.getState().servers[firstId].profile.name).toBe(defaultName);
-    });
-
-    fireEvent.keyDown(window, { key: 'Escape' });
-    expect(screen.queryByTestId('statusbar-server-popover')).not.toBeInTheDocument();
-    expect(document.activeElement).toBe(trigger);
-
-    // Zero servers -> displays "未连接服务器" instead of "全部 (0)"
+    // Zero servers -> shows clean clickable "未连接服务器" status
     useWorkbenchStore.setState({
       mode: 'live',
       serverOrder: [],
-      activeServerId: 'all',
+      activeServerId: '',
       selectedServerId: '',
       servers: {},
     });
     await waitFor(() => {
-      expect(screen.getByTestId('statusbar-server-trigger')).toHaveTextContent('未连接服务器');
+      expect(screen.getByTestId('statusbar-conn-status')).toHaveTextContent('未连接服务器');
     });
-    expect(screen.queryByTestId('statusbar-conn-status')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('statusbar-remote-badge')).not.toBeInTheDocument();
 
-    // Single server in default activeServerId='all' -> displays short server name & single status
+    // Single local server connecting -> amber conn-connecting + "连接中"
     useWorkbenchStore.setState({
       mode: 'live',
       serverOrder: ['local'],
-      activeServerId: 'all',
+      activeServerId: 'local',
       selectedServerId: 'local',
       servers: {
         local: {
@@ -423,48 +327,38 @@ describe('BottomStatusBar & Left ServerRail Removal UX', () => {
       },
     });
     await waitFor(() => {
-      expect(screen.getByTestId('statusbar-server-trigger')).toHaveTextContent('Local');
+      expect(screen.getByTestId('statusbar-conn-status')).toHaveTextContent('连接中');
     });
-    expect(screen.getByTestId('statusbar-conn-status')).toHaveTextContent('连接中');
     expect(screen.getByTestId('statusbar-conn-status').className).toContain('conn-connecting');
+    expect(screen.queryByTestId('statusbar-remote-badge')).not.toBeInTheDocument();
 
-    // Multi-server all-reconnecting -> amber conn-connecting + "连接中" (not red 0/2)
+    // Single remote server error -> shows remote badge + error tooltip on status
     useWorkbenchStore.setState({
       mode: 'live',
-      serverOrder: ['local', 'ssh-prod'],
-      activeServerId: 'all',
-      selectedServerId: 'local',
+      serverOrder: ['ssh-prod'],
+      activeServerId: 'ssh-prod',
+      selectedServerId: 'ssh-prod',
       servers: {
-        local: {
-          profile: {
-            id: 'local',
-            name: 'Local Daemon',
-            kind: 'local',
-            url: 'http://127.0.0.1:17830',
-            color: '#22c55e',
-          },
-          connectionStatus: 'connecting',
-          state: undefined,
-        },
         'ssh-prod': {
           profile: {
             id: 'ssh-prod',
             name: 'prod-box',
             kind: 'ssh',
+            ssh: { hostName: '10.0.0.9' },
             color: '#4f8cff',
           },
-          connectionStatus: 'connecting',
-          error: 'Reconnecting tunnel',
+          connectionStatus: 'error',
+          error: 'SSH handshake timeout',
           state: undefined,
         },
       },
     });
     await waitFor(() => {
-      expect(screen.getByTestId('statusbar-server-trigger')).toHaveTextContent(/全部 \(2\)/);
+      expect(screen.getByTestId('statusbar-remote-badge')).toHaveTextContent('prod-box');
     });
     const connStatus = screen.getByTestId('statusbar-conn-status');
-    expect(connStatus).toHaveTextContent('连接中');
-    expect(connStatus.className).toContain('conn-connecting');
-    expect(connStatus).toHaveAttribute('title', 'prod-box: Reconnecting tunnel');
+    expect(connStatus).toHaveTextContent('连接异常');
+    expect(connStatus.className).toContain('conn-error');
+    expect(connStatus).toHaveAttribute('title', 'SSH handshake timeout');
   });
 });

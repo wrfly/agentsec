@@ -275,8 +275,6 @@ export const MemoryInsightsDrawer: React.FC = () => {
     })),
   );
 
-  const [targetServerId, setTargetServerId] = useState<string>('');
-
   // Memory state
   const [queryText, setQueryText] = useState('');
   const [typeFilter, setTypeFilter] = useState('');
@@ -302,16 +300,12 @@ export const MemoryInsightsDrawer: React.FC = () => {
   const [insightsError, setInsightsError] = useState<string | null>(null);
   const [insightsUnsupported, setInsightsUnsupported] = useState(false);
 
-  const effectiveServerId =
-    targetServerId && servers[targetServerId]
-      ? targetServerId
-      : selectedServerId || serverOrder[0] || '';
+  const effectiveServerId = selectedServerId || serverOrder[0] || '';
 
   // Sync default project_dir when drawer opens
   useEffect(() => {
     if (!memoryInsightsOpen) return;
     const sid = selectedServerId || serverOrder[0] || '';
-    setTargetServerId(sid);
     const activeSess = servers[sid]?.state?.sessions.find(
       (s) => s.name === activeSessionName,
     );
@@ -595,22 +589,6 @@ export const MemoryInsightsDrawer: React.FC = () => {
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            {serverOrder.length > 1 && (
-              <select
-                className="input"
-                aria-label={t('memory.serverSelectAria')}
-                style={{ width: 'auto', padding: '4px 8px', fontSize: 12 }}
-                value={effectiveServerId}
-                onChange={(e) => setTargetServerId(e.target.value)}
-              >
-                {serverOrder.map((sid) => (
-                  <option key={sid} value={sid}>
-                    {servers[sid]?.profile.name || sid}
-                  </option>
-                ))}
-              </select>
-            )}
-
             <button
               type="button"
               className="btn btn-sm btn-ghost"
@@ -656,11 +634,7 @@ export const MemoryInsightsDrawer: React.FC = () => {
                         type="button"
                         className="btn btn-sm btn-primary"
                         onClick={() => {
-                          void enterDemoMode()
-                            .then(() => {
-                              setTargetServerId('demo-syd');
-                            })
-                            .catch(() => {});
+                          void enterDemoMode().catch(() => {});
                         }}
                       >
                         <Sparkles size={12} />

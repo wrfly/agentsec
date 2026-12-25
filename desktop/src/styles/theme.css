@@ -339,13 +339,7 @@ button {
   white-space: nowrap;
 }
 
-.statusbar-server-wrap {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-}
-
-.statusbar-server-trigger {
+.statusbar-remote-badge {
   height: 18px;
   padding: 0 7px;
   border-radius: 4px;
@@ -357,32 +351,43 @@ button {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  max-width: 210px;
+  max-width: 190px;
   white-space: nowrap;
+  cursor: pointer;
   transition: background 100ms ease, border-color 100ms ease, color 100ms ease;
 }
 
-.statusbar-server-trigger:hover {
+.statusbar-remote-badge:hover {
   background: var(--bg-hover);
-  border-color: var(--border-strong);
-}
-
-.statusbar-server-trigger.active {
-  background: var(--accent-soft);
   border-color: var(--accent);
   color: var(--accent);
 }
 
-.statusbar-server-trigger:focus-visible,
-.statusbar-btn:focus-visible {
+.statusbar-remote-badge:focus-visible,
+.statusbar-btn:focus-visible,
+.statusbar-clickable:focus-visible {
   outline: 1.5px solid var(--accent);
   outline-offset: -1px;
 }
 
-.statusbar-server-label {
+.statusbar-remote-label {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.statusbar-clickable {
+  border: none;
+  background: transparent;
+  padding: 0 4px;
+  height: 18px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: background 100ms ease;
+}
+
+.statusbar-clickable:hover {
+  background: var(--bg-hover);
 }
 
 .statusbar-dot {
@@ -392,238 +397,107 @@ button {
   flex-shrink: 0;
 }
 
-.statusbar-badge {
-  min-width: 14px;
-  height: 14px;
-  padding: 0 4px;
-  border-radius: 99px;
-  background: var(--amber);
-  color: #111;
-  font-size: 10px;
-  font-weight: 700;
+/* Minimal Remote Secretary Badge in WindowTitleBar & Topbar */
+.window-titlebar-remote-badge {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-
-.statusbar-chevron {
-  opacity: 0.7;
-  flex-shrink: 0;
-  transition: transform 120ms ease;
-}
-
-.statusbar-chevron.open {
-  transform: rotate(180deg);
-}
-
-/* Upward Server Switcher Popover */
-.statusbar-server-popover {
-  position: absolute;
-  bottom: calc(100% + 6px);
-  left: 0;
-  z-index: 125;
-  width: 308px;
-  max-width: calc(100vw - 16px);
-  max-height: min(400px, calc(100vh - 92px));
-  padding: 6px;
-  border-radius: 10px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-strong);
-  box-shadow: var(--shadow-popover);
-  display: flex;
-  flex-direction: column;
   gap: 4px;
-  overflow: hidden;
-  color: var(--text-primary);
-}
-
-.statusbar-popover-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 2px 6px 4px;
-  flex-shrink: 0;
-}
-
-.statusbar-popover-title {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--text-muted);
-  letter-spacing: 0.02em;
-}
-
-.statusbar-popover-refresh {
-  padding: 2px 4px;
-}
-
-.statusbar-popover-divider {
-  height: 1px;
-  background: var(--border-subtle);
-  margin: 2px 4px;
-  flex-shrink: 0;
-}
-
-.statusbar-popover-list {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  flex: 1 1 auto;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  min-height: 0;
-  max-height: 240px;
-}
-
-.statusbar-server-popover > .statusbar-server-row {
-  flex-shrink: 0;
-}
-
-.statusbar-server-row {
-  width: 100%;
-  border: 1px solid transparent;
-  background: transparent;
-  border-radius: 6px;
-  padding: 5px 7px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  font-size: 12px;
-  color: var(--text-primary);
-  text-align: left;
-  transition: background 100ms ease, border-color 100ms ease;
-}
-
-.statusbar-server-row.interactive:hover {
-  background: var(--bg-hover);
-}
-
-.statusbar-server-row.active {
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 99px;
+  border: 1px solid var(--border-strong);
   background: var(--accent-soft);
-  border-color: var(--accent);
-}
-
-.statusbar-server-row.editing {
-  padding: 4px 6px;
-  border-color: var(--accent);
-  background: var(--bg-elevated);
-}
-
-.statusbar-server-select-btn {
-  flex: 1;
-  min-width: 0;
-  border: none;
-  background: transparent;
-  padding: 0;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  text-align: left;
-  color: inherit;
-  font-size: inherit;
-}
-
-.statusbar-server-row-left {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-}
-
-.statusbar-server-row-name {
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 500;
+  max-width: 160px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-weight: 500;
 }
 
-.statusbar-server-row-right {
+.topbar-remote-badge {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 99px;
+  border: 1px solid var(--border-strong);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 500;
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   flex-shrink: 0;
+  cursor: pointer;
+  transition: background 100ms ease, border-color 100ms ease;
 }
 
-.statusbar-conn-pill {
-  font-size: 10.5px;
-  padding: 1px 5px;
-  border-radius: 99px;
+.topbar-remote-badge:hover {
+  border-color: var(--accent);
+}
+
+/* Settings Connection Tab - Active Connection Summary */
+.settings-active-conn-card {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-elevated);
-  color: var(--text-muted);
-  white-space: nowrap;
-}
-
-.statusbar-conn-pill.connected {
-  border-color: var(--green);
-  background: var(--green-soft);
-  color: var(--green);
-}
-
-.statusbar-conn-pill.connecting {
-  border-color: var(--amber);
-  background: var(--amber-soft);
-  color: var(--amber);
-}
-
-.statusbar-conn-pill.error,
-.statusbar-conn-pill.disconnected {
-  border-color: var(--red);
-  background: var(--red-soft);
-  color: var(--red);
-}
-
-.statusbar-rename-btn {
-  flex-shrink: 0;
-  padding: 3px 4px;
-  color: var(--text-muted);
-}
-
-.statusbar-rename-btn:hover {
-  color: var(--text-primary);
-}
-
-.statusbar-rename-form {
-  flex: 1;
   display: flex;
   align-items: center;
-  gap: 4px;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.settings-active-conn-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
   min-width: 0;
 }
 
-.statusbar-rename-input {
-  flex: 1;
-  min-width: 0;
-  font-size: 12px;
-  padding: 3px 6px;
-}
-
-.statusbar-rename-action {
-  padding: 3px 5px;
-  flex-shrink: 0;
-}
-
-.statusbar-add-server-btn {
-  width: 100%;
-  flex-shrink: 0;
-  border: none;
-  background: transparent;
-  color: var(--accent);
-  border-radius: 6px;
-  padding: 6px 8px;
-  font-size: 12px;
-  font-weight: 500;
+.settings-active-conn-name {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  text-align: left;
-  transition: background 100ms ease;
+  flex-wrap: wrap;
+  font-size: 13px;
 }
 
-.statusbar-add-server-btn:hover {
-  background: var(--accent-soft);
+.settings-active-conn-detail {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-active-conn-error {
+  font-size: 11.5px;
+  color: var(--red);
+  word-break: break-word;
+}
+
+.settings-server-target {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-server-delete-btn {
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.settings-server-delete-btn:hover {
+  color: var(--red);
 }
 
 /* Center Status Items */

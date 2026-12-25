@@ -407,7 +407,7 @@ export const ComposerBar: React.FC<ComposerBarProps> = ({
     if (
       typeof document !== 'undefined' &&
       document.querySelector(
-        '[aria-modal="true"], [role="dialog"], [role="alertdialog"], [role="menu"], .selection-popover, .selection-annotation-popover, [data-testid="selection-annotation-popover"], .statusbar-server-popover, .chrome-more-popover, .ask-question-dialog, .permission-banner',
+        '[aria-modal="true"], [role="dialog"], [role="alertdialog"], [role="menu"], .selection-popover, .selection-annotation-popover, [data-testid="selection-annotation-popover"], .chrome-more-popover, .ask-question-dialog, .permission-banner',
       )
     ) {
       return true;

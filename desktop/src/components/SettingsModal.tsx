@@ -7,6 +7,7 @@ import {
   Info,
   Keyboard,
   Languages,
+  Link2,
   Mic,
   Monitor,
   Moon,
@@ -32,14 +33,17 @@ import {
 } from '../i18n';
 import type {
   LocalVoiceDetection,
+  ServerProfile,
   ServerRuntimeEntry,
   VoiceEngineMode,
 } from '../types/protocol';
 
 const EMPTY_SERVERS: Record<string, ServerRuntimeEntry> = {};
 const EMPTY_SERVER_ORDER: string[] = [];
+const EMPTY_PROFILES: ServerProfile[] = [];
 import {
   getDaemonClient,
+  isRemoteServerProfile,
   useWorkbenchStore,
   type SendShortcutMode,
   type SettingsTab,
@@ -99,6 +103,7 @@ export const SettingsModal: React.FC = () => {
     preferredTerminalMode,
     sendShortcut,
     voiceSettings,
+    savedProfiles,
     servers,
     serverOrder,
     activeServerId,
@@ -114,10 +119,11 @@ export const SettingsModal: React.FC = () => {
     setSendShortcut,
     loadVoiceSettings,
     updateVoiceSettings,
-    selectServer,
+    switchServer,
     renameServer,
+    removeServer,
     setAddServerModalOpen,
-    refreshAllServers,
+    refreshActiveServer,
     toggleDemoMode,
     showToast,
   } = useWorkbenchStore(
@@ -133,6 +139,7 @@ export const SettingsModal: React.FC = () => {
       preferredTerminalMode: s.preferredTerminalMode,
       sendShortcut: s.sendShortcut,
       voiceSettings: s.voiceSettings,
+      savedProfiles: s.settingsModalOpen ? s.savedProfiles : EMPTY_PROFILES,
       servers: s.settingsModalOpen ? s.servers : EMPTY_SERVERS,
       serverOrder: s.settingsModalOpen ? s.serverOrder : EMPTY_SERVER_ORDER,
       activeServerId: s.activeServerId,
@@ -148,10 +155,11 @@ export const SettingsModal: React.FC = () => {
       setSendShortcut: s.setSendShortcut,
       loadVoiceSettings: s.loadVoiceSettings,
       updateVoiceSettings: s.updateVoiceSettings,
-      selectServer: s.selectServer,
+      switchServer: s.switchServer,
       renameServer: s.renameServer,
+      removeServer: s.removeServer,
       setAddServerModalOpen: s.setAddServerModalOpen,
-      refreshAllServers: s.refreshAllServers,
+      refreshActiveServer: s.refreshActiveServer,
       toggleDemoMode: s.toggleDemoMode,
       showToast: s.showToast,
     })),
@@ -512,9 +520,51 @@ export const SettingsModal: React.FC = () => {
   const mainNavTabs: Array<[SettingsTab, string, typeof Sliders]> = [
     ['appearance', t('settings.tabAppearance'), Sliders],
     ['voice', t('settings.tabVoice'), Mic],
-    ['servers', t('settings.tabServers'), Server],
+    ['servers', t('settings.tabServers'), Link2],
     ['shortcuts', t('settings.tabShortcuts'), Keyboard],
   ];
+
+  // Build unified saved connection profile list (includes active entry if test/demo seeded it directly)
+  const connectionProfiles: ServerProfile[] = (() => {
+    const seen = new Set<string>();
+    const out: ServerProfile[] = [];
+    for (const p of savedProfiles) {
+      if (!seen.has(p.id)) {
+        seen.add(p.id);
+        out.push(p);
+      }
+    }
+    for (const sid of serverOrder) {
+      const entry = servers[sid];
+      if (entry && !seen.has(sid)) {
+        seen.add(sid);
+        out.push(entry.profile);
+      }
+    }
+    if (activeServer && !seen.has(activeServer.profile.id)) {
+      seen.add(activeServer.profile.id);
+      out.push(activeServer.profile);
+    }
+    return out;
+  })();
+
+  const formatProfileTarget = (p: ServerProfile): string => {
+    if (p.kind === 'ssh' && p.ssh) {
+      const host = p.ssh.alias || p.ssh.hostName;
+      const userPrefix = p.ssh.user ? `${p.ssh.user}@` : '';
+      return `${userPrefix}${host}`;
+    }
+    if (p.url) return p.url;
+    return p.kind === 'local' ? '127.0.0.1:17830' : '';
+  };
+
+  const handleSwitchProfile = (profile: ServerProfile) => {
+    const isAlreadyConnected =
+      activeServerId === profile.id &&
+      servers[profile.id]?.connectionStatus === 'connected';
+    if (isAlreadyConnected) return;
+    void switchServer(profile).catch(() => {});
+  };
 
   return (
     <div
@@ -1278,56 +1328,110 @@ export const SettingsModal: React.FC = () => {
 
             {settingsTab === 'servers' && (
               <div className="settings-pane-stack">
-                <section className="settings-section">
+                {/* Active Single Secretary Connection Card */}
+                <section
+                  className="settings-section"
+                  data-testid="settings-active-connection"
+                >
                   <div className="sidebar-title-row">
                     <span className="settings-section-title" style={{ marginBottom: 0 }}>
-                      {t('settings.serversConnected', { count: serverOrder.length })}
+                      {t('settings.connectionActiveTitle')}
                     </span>
-                    <div style={{ display: 'inline-flex', gap: 6 }}>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => void refreshAllServers()}
-                      >
-                        <RefreshCw size={12} />
-                        <span>{t('settings.serversRefresh')}</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-primary"
-                        onClick={() => {
-                          setSettingsModalOpen(false);
-                          setAddServerModalOpen(true);
-                        }}
-                      >
-                        <Plus size={12} />
-                        <span>{t('settings.serversAddSsh')}</span>
-                      </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={!activeServer}
+                      onClick={() => void refreshActiveServer()}
+                    >
+                      <RefreshCw size={12} />
+                      <span>{t('settings.serversRefresh')}</span>
+                    </button>
+                  </div>
+
+                  {activeServer ? (
+                    <div className="settings-active-conn-card">
+                      <div className="settings-active-conn-main">
+                        <div className="settings-active-conn-name">
+                          {isRemoteServerProfile(activeServer.profile) ? (
+                            <Globe size={14} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                          ) : (
+                            <Server size={14} style={{ color: 'var(--green)', flexShrink: 0 }} />
+                          )}
+                          <strong>{activeServer.profile.name}</strong>
+                          <span className="tag mono">{activeServer.profile.kind}</span>
+                          <span
+                            className={`tag ${
+                              activeServer.connectionStatus === 'connected'
+                                ? 'ok'
+                                : activeServer.connectionStatus === 'error'
+                                  ? 'warn'
+                                  : ''
+                            }`}
+                          >
+                            {t(`conn.${activeServer.connectionStatus}`)}
+                          </span>
+                        </div>
+                        {formatProfileTarget(activeServer.profile) && (
+                          <div className="settings-active-conn-detail mono">
+                            {formatProfileTarget(activeServer.profile)}
+                          </div>
+                        )}
+                        {activeServer.error && (
+                          <div className="settings-active-conn-error">
+                            {activeServer.error}
+                          </div>
+                        )}
+                      </div>
+                      {activeServer.connectionStatus === 'error' && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          onClick={() => void switchServer(activeServer.profile).catch(() => {})}
+                        >
+                          {t('settings.connectionRetry')}
+                        </button>
+                      )}
                     </div>
+                  ) : (
+                    <div className="settings-lang-hint">
+                      {t('settings.connectionNoneActive')}
+                    </div>
+                  )}
+                </section>
+
+                {/* Saved Connection Profiles (switch switches the single active secretary) */}
+                <section className="settings-section" data-testid="settings-profile-list">
+                  <div className="sidebar-title-row">
+                    <span className="settings-section-title" style={{ marginBottom: 0 }}>
+                      {t('settings.serversConnected', { count: connectionProfiles.length })}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      onClick={() => {
+                        setSettingsModalOpen(false);
+                        setAddServerModalOpen(true);
+                      }}
+                    >
+                      <Plus size={12} />
+                      <span>{t('settings.serversAddSsh')}</span>
+                    </button>
+                  </div>
+
+                  <div className="settings-lang-hint" style={{ marginTop: 2, marginBottom: 8 }}>
+                    {t('settings.connectionSingleHint')}
                   </div>
 
                   <div className="settings-server-list">
-                    <button
-                      type="button"
-                      className={`settings-server-row interactive ${
-                        activeServerId === 'all' ? 'active' : ''
-                      }`}
-                      onClick={() => selectServer('all')}
-                    >
-                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                        <Globe size={13} style={{ color: 'var(--accent)' }} />
-                        <strong>{t('settings.serversAllLabel')}</strong>
-                      </span>
-                      {activeServerId === 'all' && (
-                        <span className="tag ok">{t('settings.serversCurrentView')}</span>
-                      )}
-                    </button>
-
-                    {serverOrder.map((sid) => {
-                      const entry = servers[sid];
-                      if (!entry) return null;
-                      const isCurrent = activeServerId === sid;
+                    {connectionProfiles.map((profile) => {
+                      const sid = profile.id;
+                      const runtimeEntry = servers[sid];
+                      const isCurrent =
+                        activeServerId === sid ||
+                        (!activeServerId && selectedServerId === sid);
                       const isEditing = renamingServerId === sid;
+                      const targetDesc = formatProfileTarget(profile);
+                      const canRemove = profile.kind !== 'local' && profile.kind !== 'demo';
 
                       if (isEditing) {
                         return (
@@ -1394,7 +1498,7 @@ export const SettingsModal: React.FC = () => {
                           <button
                             type="button"
                             className="settings-server-select-btn"
-                            onClick={() => selectServer(sid)}
+                            onClick={() => handleSwitchProfile(profile)}
                           >
                             <span
                               style={{
@@ -1404,14 +1508,29 @@ export const SettingsModal: React.FC = () => {
                                 minWidth: 0,
                               }}
                             >
-                              <Server
-                                size={13}
-                                style={{ color: 'var(--text-muted)', flexShrink: 0 }}
-                              />
+                              {isRemoteServerProfile(profile) ? (
+                                <Globe
+                                  size={13}
+                                  style={{ color: 'var(--accent)', flexShrink: 0 }}
+                                />
+                              ) : (
+                                <Server
+                                  size={13}
+                                  style={{ color: 'var(--text-muted)', flexShrink: 0 }}
+                                />
+                              )}
                               <strong className="settings-server-name">
-                                {entry.profile.name}
+                                {profile.name}
                               </strong>
-                              <span className="tag mono">{entry.profile.kind}</span>
+                              <span className="tag mono">{profile.kind}</span>
+                              {targetDesc && (
+                                <span
+                                  className="mono settings-server-target"
+                                  title={targetDesc}
+                                >
+                                  {targetDesc}
+                                </span>
+                              )}
                             </span>
                             <span
                               style={{
@@ -1421,22 +1540,30 @@ export const SettingsModal: React.FC = () => {
                                 flexShrink: 0,
                               }}
                             >
-                              {isCurrent && (
-                                <span className="tag ok">
-                                  {t('settings.serversCurrentView')}
+                              {isCurrent ? (
+                                <>
+                                  <span className="tag ok">
+                                    {t('settings.serversCurrentView')}
+                                  </span>
+                                  {runtimeEntry && (
+                                    <span
+                                      className={`tag ${
+                                        runtimeEntry.connectionStatus === 'connected'
+                                          ? 'ok'
+                                          : runtimeEntry.connectionStatus === 'error'
+                                            ? 'warn'
+                                            : ''
+                                      }`}
+                                    >
+                                      {t(`conn.${runtimeEntry.connectionStatus}`)}
+                                    </span>
+                                  )}
+                                </>
+                              ) : (
+                                <span className="tag">
+                                  {t('settings.connectionSwitchAction')}
                                 </span>
                               )}
-                              <span
-                                className={`tag ${
-                                  entry.connectionStatus === 'connected'
-                                    ? 'ok'
-                                    : entry.connectionStatus === 'error'
-                                      ? 'warn'
-                                      : ''
-                                }`}
-                              >
-                                {t(`conn.${entry.connectionStatus}`)}
-                              </span>
                             </span>
                           </button>
 
@@ -1444,16 +1571,33 @@ export const SettingsModal: React.FC = () => {
                             type="button"
                             className="btn btn-ghost btn-sm settings-server-rename-btn"
                             aria-label={t('settings.serversRenameBtnAria', {
-                              name: entry.profile.name,
+                              name: profile.name,
                             })}
                             title={t('settings.serversRenameBtnTitle')}
                             onClick={(e) => {
                               e.stopPropagation();
-                              startRenameServer(sid, entry.profile.name);
+                              startRenameServer(sid, profile.name);
                             }}
                           >
                             <Pencil size={12} />
                           </button>
+
+                          {canRemove && (
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm settings-server-delete-btn"
+                              aria-label={t('settings.serversRemoveBtnAria', {
+                                name: profile.name,
+                              })}
+                              title={t('settings.serversRemoveBtnTitle')}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void removeServer(sid);
+                              }}
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          )}
                         </div>
                       );
                     })}

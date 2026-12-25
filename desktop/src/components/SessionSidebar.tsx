@@ -11,15 +11,14 @@ import {
   GitFork,
   PanelLeftClose,
   Search,
-  Server,
   ShieldAlert,
   X,
 } from 'lucide-react';
 import { useI18n } from '../i18n';
 import {
-  formatShortServerName,
   getAllVisibleSessions,
   isClosableDoneWorker,
+  isRemoteServerProfile,
   isSessionNeedsFocus,
   resolveEffectiveSessionStatus,
   sessionCacheKey,
@@ -255,32 +254,38 @@ export const SessionSidebar: React.FC = () => {
     });
   }, []);
 
+  const activeSid =
+    (activeServerId && activeServerId !== 'all' ? activeServerId : '') ||
+    selectedServerId ||
+    serverOrder[0] ||
+    '';
+  const activeEntry = activeSid ? servers[activeSid] : undefined;
+  const isRemote = isRemoteServerProfile(activeEntry?.profile);
+  const normalizedGroupBy: GroupByMode = groupBy === 'status' ? 'status' : 'project';
+
   const allFlatSessions = useMemo(
-    () => getAllVisibleSessions(servers, serverOrder, activeServerId),
-    [servers, serverOrder, activeServerId],
+    () => getAllVisibleSessions(servers, serverOrder, activeSid),
+    [servers, serverOrder, activeSid],
   );
 
   const closableDoneCount = useMemo(() => {
     let count = 0;
-    const ids = activeServerId === 'all' ? serverOrder : [activeServerId];
-    for (const sid of ids) {
-      const state = servers[sid]?.state;
-      const serverSessions = state?.sessions ?? [];
-      const decisions = state?.decisions ?? [];
-      for (const s of serverSessions) {
-        if (
-          isClosableDoneWorker(s, serverSessions, {
-            serverId: sid,
-            turnsCache,
-            decisions,
-          })
-        ) {
-          count += 1;
-        }
+    const state = activeEntry?.state;
+    const serverSessions = state?.sessions ?? [];
+    const decisions = state?.decisions ?? [];
+    for (const s of serverSessions) {
+      if (
+        isClosableDoneWorker(s, serverSessions, {
+          serverId: activeSid,
+          turnsCache,
+          decisions,
+        })
+      ) {
+        count += 1;
       }
     }
     return count;
-  }, [servers, serverOrder, activeServerId, turnsCache]);
+  }, [activeEntry?.state, activeSid, turnsCache]);
 
   const flatSessions = useMemo(() => {
     let list = allFlatSessions;
@@ -333,12 +338,8 @@ export const SessionSidebar: React.FC = () => {
     const map = new Map<string, GroupedItem[]>();
     for (const item of workerSessions) {
       let key = 'workspace';
-      if (groupBy === 'project') {
+      if (normalizedGroupBy === 'project') {
         key = item.session.repo_name || 'workspace';
-      } else if (groupBy === 'server') {
-        key = item.session.host
-          ? `${item.serverName} ▸ --host ${item.session.host}`
-          : item.serverName;
       } else {
         const cacheKey = sessionCacheKey(item.serverId, item.session.name);
         key = resolveEffectiveSessionStatus(item.session, turnsCache[cacheKey]);
@@ -348,7 +349,7 @@ export const SessionSidebar: React.FC = () => {
       map.set(key, list);
     }
 
-    if (groupBy !== 'status') {
+    if (normalizedGroupBy !== 'status') {
       return Array.from(map.entries()).map(([label, items]) => ({
         id: label,
         label,
@@ -380,16 +381,16 @@ export const SessionSidebar: React.FC = () => {
     const expanded = statusGroups.filter((g) => !g.collapsed);
     const collapsed = statusGroups.filter((g) => g.collapsed);
     return [...expanded, ...collapsed];
-  }, [workerSessions, groupBy, collapsedStatusGroups, hasActiveSearch, turnsCache, t]);
+  }, [workerSessions, normalizedGroupBy, collapsedStatusGroups, hasActiveSearch, turnsCache, t]);
 
   const expandedGroups = useMemo(
-    () => (groupBy === 'status' ? groups.filter((g) => !g.collapsed) : groups),
-    [groups, groupBy],
+    () => (normalizedGroupBy === 'status' ? groups.filter((g) => !g.collapsed) : groups),
+    [groups, normalizedGroupBy],
   );
 
   const collapsedGroups = useMemo(
-    () => (groupBy === 'status' ? groups.filter((g) => g.collapsed) : []),
-    [groups, groupBy],
+    () => (normalizedGroupBy === 'status' ? groups.filter((g) => g.collapsed) : []),
+    [groups, normalizedGroupBy],
   );
 
   const orderedFlat = useMemo(
@@ -535,9 +536,6 @@ export const SessionSidebar: React.FC = () => {
           {item.session.host && (
             <span className="tag host">--host {item.session.host}</span>
           )}
-          {activeServerId === 'all' && (
-            <span className="tag">{formatShortServerName(item.serverName)}</span>
-          )}
         </div>
 
         {item.session.summary && (
@@ -548,7 +546,7 @@ export const SessionSidebar: React.FC = () => {
   };
 
   const renderGroup = (group: RenderedSessionGroup) => {
-    if (groupBy === 'status') {
+    if (normalizedGroupBy === 'status') {
       return (
         <div
           key={group.id}
@@ -605,11 +603,7 @@ export const SessionSidebar: React.FC = () => {
       <div key={group.id} className="sidebar-group">
         <div className="group-heading">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-            {groupBy === 'project' ? (
-              <FolderGit2 size={12} />
-            ) : (
-              <Server size={12} />
-            )}
+            <FolderGit2 size={12} />
             <span>{group.label}</span>
           </span>
           <span>{group.items.length}</span>
@@ -626,9 +620,9 @@ export const SessionSidebar: React.FC = () => {
         <div className="sidebar-title-row">
           <div className="sidebar-title">
             <span>
-              {activeServerId === 'all'
-                ? t('common.allServers')
-                : servers[activeServerId]?.profile.name || t('common.workspace')}
+              {isRemote && activeEntry?.profile.name
+                ? activeEntry.profile.name
+                : t('common.workspace')}
             </span>
             {mode === 'demo' && <span className="demo-chip">{t('common.demo')}</span>}
           </div>
@@ -682,11 +676,15 @@ export const SessionSidebar: React.FC = () => {
           )}
         </div>
 
-        <div className="segmented" role="tablist" aria-label={t('sidebar.groupByAria')}>
+        <div
+          className="segmented"
+          style={{ gridTemplateColumns: 'repeat(2, 1fr)' }}
+          role="tablist"
+          aria-label={t('sidebar.groupByAria')}
+        >
           {(
             [
               ['project', t('sidebar.groupProject')],
-              ['server', t('sidebar.groupServer')],
               ['status', t('sidebar.groupStatus')],
             ] as Array<[GroupByMode, string]>
           ).map(([val, label]) => (
@@ -694,8 +692,8 @@ export const SessionSidebar: React.FC = () => {
               key={val}
               type="button"
               role="tab"
-              aria-selected={groupBy === val}
-              className={groupBy === val ? 'active' : ''}
+              aria-selected={normalizedGroupBy === val}
+              className={normalizedGroupBy === val ? 'active' : ''}
               onClick={() => setGroupBy(val)}
             >
               {label}

@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   FileCode2,
   FileText,
+  Globe,
   MessageSquare,
   PanelLeftOpen,
   PanelRightOpen,
@@ -14,6 +15,7 @@ import { useI18n } from '../i18n';
 import {
   formatShortServerName,
   getSessionPromptDialog,
+  isRemoteServerProfile,
   sessionCacheKey,
   useWorkbenchStore,
   type ViewTab,
@@ -72,6 +74,7 @@ export const MainWorkspace: React.FC = () => {
     toggleTerminalDrawer,
     toggleLeftSidebar,
     toggleRightInspector,
+    openSettingsModal,
     sendTuiAction,
     answerDialog,
   } = useWorkbenchStore(
@@ -96,6 +99,7 @@ export const MainWorkspace: React.FC = () => {
         toggleTerminalDrawer: s.toggleTerminalDrawer,
         toggleLeftSidebar: s.toggleLeftSidebar,
         toggleRightInspector: s.toggleRightInspector,
+        openSettingsModal: s.openSettingsModal,
         sendTuiAction: s.sendTuiAction,
         answerDialog: s.answerDialog,
       };
@@ -120,10 +124,14 @@ export const MainWorkspace: React.FC = () => {
       serverSessions,
     });
   const rightInspectorShown = rightInspectorOpen && canShowRightInspector;
-  const serverLabel =
-    formatShortServerName(serverEntry?.profile.name) ||
-    serverEntry?.state?.server.ssh_host_label ||
-    selectedServerId;
+  const isRemote = isRemoteServerProfile(serverEntry?.profile);
+  const remoteLabel = isRemote
+    ? formatShortServerName(serverEntry?.profile.name) ||
+      serverEntry?.state?.server.ssh_host_label ||
+      serverEntry?.profile.ssh?.alias ||
+      serverEntry?.profile.ssh?.hostName ||
+      selectedServerId
+    : '';
 
   const tuiStatusLabel = (() => {
     if (!tui) return t('topbar.tuiIdle');
@@ -151,7 +159,7 @@ export const MainWorkspace: React.FC = () => {
   const activeModel = turnsResp?.live_model || sessionMeta?.model || '';
 
   const sessionDetailsTooltip = [
-    serverLabel,
+    remoteLabel,
     sessionMeta?.repo_name,
     activeSessionName,
     activeModel ? `${activeEngine} · ${activeModel}` : activeEngine,
@@ -215,6 +223,20 @@ export const MainWorkspace: React.FC = () => {
             </button>
           )}
 
+          {isRemote && remoteLabel && (
+            <button
+              type="button"
+              className="topbar-remote-badge mono"
+              data-testid="topbar-remote-badge"
+              title={t('topbar.remoteBadgeTitle', { name: remoteLabel })}
+              aria-label={t('topbar.remoteBadgeAria', { name: remoteLabel })}
+              onClick={() => openSettingsModal('servers')}
+            >
+              <Globe size={11} aria-hidden="true" />
+              <span>{remoteLabel}</span>
+            </button>
+          )}
+
           <nav
             className="breadcrumbs"
             aria-label={t('topbar.breadcrumbsAria')}
@@ -241,23 +263,17 @@ export const MainWorkspace: React.FC = () => {
                 </button>
               </>
             ) : (
-              <>
-                <span className="crumb-text">{serverLabel}</span>
-                <span className="crumb-sep" aria-hidden="true">
-                  /
-                </span>
-                <button
-                  type="button"
-                  className="crumb-btn current"
-                  onClick={() => {
-                    if (currentCrumbIdx >= 0) {
-                      void jumpBreadcrumb(currentCrumbIdx);
-                    }
-                  }}
-                >
-                  {currentCrumb?.sessionName || activeSessionName}
-                </button>
-              </>
+              <button
+                type="button"
+                className="crumb-btn current"
+                onClick={() => {
+                  if (currentCrumbIdx >= 0) {
+                    void jumpBreadcrumb(currentCrumbIdx);
+                  }
+                }}
+              >
+                {currentCrumb?.sessionName || activeSessionName}
+              </button>
             )}
           </nav>
 

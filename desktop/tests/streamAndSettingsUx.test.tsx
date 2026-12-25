@@ -250,7 +250,7 @@ describe('StreamView Auto-Scroll, Smart Outline & Modern Chrome-Style Settings U
     expect(tabs.map((t) => t.textContent?.trim())).toEqual([
       '外观与显示',
       '语音听写',
-      '服务器管理',
+      '连接',
       '快捷键',
       '关于',
     ]);
@@ -265,9 +265,9 @@ describe('StreamView Auto-Scroll, Smart Outline & Modern Chrome-Style Settings U
     fireEvent.click(leftSidebarCheckbox);
     expect(screen.getByLabelText('项目与会话列表')).toBeInTheDocument();
 
-    // Navigate Settings tabs: 服务器管理 -> 快捷键 -> 关于
-    fireEvent.click(within(dialog).getByRole('tab', { name: '服务器管理' }));
-    expect(within(dialog).getByText(/已连接服务器/)).toBeInTheDocument();
+    // Navigate Settings tabs: 连接 -> 快捷键 -> 关于
+    fireEvent.click(within(dialog).getByRole('tab', { name: '连接' }));
+    expect(within(dialog).getByText(/已保存连接配置/)).toBeInTheDocument();
 
     fireEvent.click(within(dialog).getByRole('tab', { name: '快捷键' }));
     expect(within(dialog).getByText('全局与界面控制')).toBeInTheDocument();
@@ -420,10 +420,10 @@ describe('StreamView Auto-Scroll, Smart Outline & Modern Chrome-Style Settings U
     // Demo Mode toggle lives inside Settings -> 服务器管理 (not as a button in BottomStatusBar)
     expect(within(statusbar).queryByRole('button', { name: /离线演示模式/ })).not.toBeInTheDocument();
 
-    // Open Settings -> 服务器管理 -> toggle Demo Mode switch ON and OFF back to live Local Daemon!
+    // Open Settings -> 连接 -> toggle Demo Mode switch ON and OFF back to live Local Daemon!
     fireEvent.click(settingsBtn);
     const settingsDialog = await screen.findByRole('dialog', { name: '设置中心' });
-    fireEvent.click(within(settingsDialog).getByRole('tab', { name: '服务器管理' }));
+    fireEvent.click(within(settingsDialog).getByRole('tab', { name: '连接' }));
 
     const demoSwitch = within(settingsDialog).getByRole('switch', {
       name: /离线演示模式/,

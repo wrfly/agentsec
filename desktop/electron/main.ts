@@ -18,7 +18,11 @@ import {
   resolveDevServerOrigin,
   shouldSuppressOwnWorkspaceTrustNotification,
 } from './security';
-import { detectLocalDaemon, ServerConfigStore } from './serverStore';
+import {
+  detectLocalDaemon,
+  resolveInitialProfile,
+  ServerConfigStore,
+} from './serverStore';
 import { SshTunnelManager } from './sshTunnelManager';
 import type {
   ClipboardImageResult,
@@ -198,7 +202,6 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('servers:save', (_event, profile: ServerProfile) => {
     if (!serverStore) return [];
-    if (profile.url) registerLoopbackOrigin(profile.url, profile.id);
     return serverStore.save(profile);
   });
 
@@ -231,16 +234,22 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     'servers:connect',
     async (_event, profile: ServerProfile): Promise<ServerConnectionResult> => {
+      // Single active secretary invariant: release previous server's loopback ports
+      // and tear down any previous SSH tunnel when switching targets.
+      allowedLoopbackPorts.clearServers();
       if (profile.kind === 'ssh') {
         const result = await tunnelManager.connect(profile);
         registerLoopbackOrigin(result.localUrl, profile.id);
+        serverStore?.setActiveServerId(profile.id);
         return result;
       }
+      tunnelManager.disconnectAll();
       if (profile.kind === 'local') {
         const local = detectLocalDaemon();
         const url = ((local.found ? local.url : '') || profile.url || local.url).replace(/\/+$/, '');
         const token = local.token || profile.token || '';
         registerLoopbackOrigin(url, profile.id);
+        serverStore?.setActiveServerId(profile.id);
         const wsBaseUrl = url.replace(/^http/i, 'ws');
         return {
           serverId: profile.id,
@@ -254,6 +263,7 @@ function registerIpcHandlers(): void {
       if (profile.kind === 'direct_url' && profile.url) {
         const cleanUrl = profile.url.replace(/\/+$/, '');
         registerLoopbackOrigin(cleanUrl, profile.id);
+        serverStore?.setActiveServerId(profile.id);
         return {
           serverId: profile.id,
           connected: true,
@@ -274,8 +284,12 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle('servers:disconnect', (_event, serverId: string) => {
-    tunnelManager.disconnect(serverId);
-    allowedLoopbackPorts.unregisterServer(serverId);
+    tunnelManager.disconnect(serverId || undefined);
+    if (serverId) {
+      allowedLoopbackPorts.unregisterServer(serverId);
+    } else {
+      allowedLoopbackPorts.clearServers();
+    }
     return { ok: true };
   });
 
@@ -431,11 +445,15 @@ void app.whenReady().then(() => {
   registerIpcHandlers();
   mainWindow = createWindow();
   // Kick off idempotent local daemon + secretary bootstrap immediately in parallel with renderer load
-  // whenever local auto-connect is enabled (the default on fresh installs).
+  // only when the single startup target is the local daemon (or on a fresh install).
   const initialProfiles = serverStore.list();
+  const initialTarget = resolveInitialProfile(
+    initialProfiles,
+    serverStore.getActiveServerId(),
+  );
   const shouldAutoBootstrap =
     initialProfiles.length === 0 ||
-    initialProfiles.some((p) => p.kind === 'local' && p.autoConnect !== false);
+    (initialTarget?.kind === 'local' && initialTarget.autoConnect !== false);
   if (shouldAutoBootstrap) {
     void localBootstrap.ensureReady();
   }

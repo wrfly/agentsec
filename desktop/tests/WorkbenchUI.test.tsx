@@ -127,9 +127,9 @@ describe('AgentSec Desktop Workbench UI', () => {
       expect(screen.getByRole('heading', { name: '并行战线总览' })).toBeInTheDocument();
     });
 
-    // Switch sidebar grouping to 服务器 and 状态
-    fireEvent.click(screen.getByRole('tab', { name: '服务器' }));
-    expect(screen.getAllByText(/tokyo-build-02/).length).toBeGreaterThanOrEqual(2);
+    // Sidebar only exposes project & status grouping (no redundant multi-server grouping)
+    expect(screen.queryByRole('tab', { name: '服务器' })).not.toBeInTheDocument();
+    expect(screen.getAllByText(/tokyo-build-02/).length).toBeGreaterThanOrEqual(1);
 
     fireEvent.click(screen.getByRole('tab', { name: '状态' }));
     expect(screen.getByText('等你处理')).toBeInTheDocument();

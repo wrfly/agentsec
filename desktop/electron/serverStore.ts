@@ -125,11 +125,30 @@ export function detectLocalDaemon(
   return { found, url, port, token, pid };
 }
 
+export function resolveInitialProfile(
+  profiles: ServerProfile[],
+  preferredActiveId?: string | null,
+): ServerProfile | null {
+  if (profiles.length === 0) return null;
+  const cleanPreferred = (preferredActiveId || '').trim();
+  if (cleanPreferred && cleanPreferred !== 'all') {
+    const exact = profiles.find((p) => p.id === cleanPreferred);
+    if (exact) return exact;
+  }
+  const autoLocal = profiles.find((p) => p.kind === 'local' && p.autoConnect !== false);
+  if (autoLocal) return autoLocal;
+  const autoAny = profiles.find((p) => p.autoConnect !== false);
+  if (autoAny) return autoAny;
+  return profiles[0] ?? null;
+}
+
 export class ServerConfigStore {
   private filePath: string;
+  private activeFilePath: string;
 
   constructor(storageDir: string) {
     this.filePath = path.join(storageDir, 'servers.json');
+    this.activeFilePath = path.join(storageDir, 'active-server.json');
   }
 
   list(): ServerProfile[] {
@@ -138,10 +157,17 @@ export class ServerConfigStore {
         return this.defaultProfiles();
       }
       const raw = JSON.parse(fs.readFileSync(this.filePath, 'utf8')) as unknown;
-      if (!Array.isArray(raw)) {
+      const items = Array.isArray(raw)
+        ? raw
+        : raw &&
+            typeof raw === 'object' &&
+            Array.isArray((raw as { profiles?: unknown }).profiles)
+          ? (raw as { profiles: unknown[] }).profiles
+          : null;
+      if (!items) {
         return this.defaultProfiles();
       }
-      return raw.filter(
+      return items.filter(
         (item): item is ServerProfile =>
           Boolean(item) &&
           typeof item === 'object' &&
@@ -151,6 +177,50 @@ export class ServerConfigStore {
     } catch {
       return this.defaultProfiles();
     }
+  }
+
+  getActiveServerId(): string | null {
+    try {
+      if (!fs.existsSync(this.activeFilePath)) {
+        return null;
+      }
+      const parsed = JSON.parse(fs.readFileSync(this.activeFilePath, 'utf8')) as {
+        activeServerId?: unknown;
+      };
+      if (
+        typeof parsed?.activeServerId === 'string' &&
+        parsed.activeServerId.trim() &&
+        parsed.activeServerId.trim() !== 'all'
+      ) {
+        return parsed.activeServerId.trim();
+      }
+    } catch {
+      // Ignore malformed active-server.json
+    }
+    return null;
+  }
+
+  setActiveServerId(serverId: string | null): void {
+    const clean = (serverId || '').trim();
+    if (!clean || clean === 'all') {
+      try {
+        if (fs.existsSync(this.activeFilePath)) {
+          fs.unlinkSync(this.activeFilePath);
+        }
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    const dir = path.dirname(this.activeFilePath);
+    fs.mkdirSync(dir, { recursive: true });
+    const tmpPath = `${this.activeFilePath}.${process.pid}.tmp`;
+    fs.writeFileSync(
+      tmpPath,
+      JSON.stringify({ activeServerId: clean }, null, 2),
+      { encoding: 'utf8', mode: 0o600 },
+    );
+    fs.renameSync(tmpPath, this.activeFilePath);
   }
 
   save(profile: ServerProfile): ServerProfile[] {
@@ -168,6 +238,9 @@ export class ServerConfigStore {
   remove(serverId: string): ServerProfile[] {
     const next = this.list().filter((s) => s.id !== serverId);
     this.write(next);
+    if (this.getActiveServerId() === serverId) {
+      this.setActiveServerId(null);
+    }
     return next;
   }
 

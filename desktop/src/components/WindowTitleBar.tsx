@@ -1,9 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
-import { Minus, Square, X } from 'lucide-react';
+import { Globe, Minus, Square, X } from 'lucide-react';
 import { getDesktopBridge } from '../api/bridge';
 import { useI18n } from '../i18n';
-import { formatShortServerName, useWorkbenchStore } from '../store/workbenchStore';
+import {
+  formatShortServerName,
+  isRemoteServerProfile,
+  useWorkbenchStore,
+} from '../store/workbenchStore';
 import { handleTitlebarDoubleClick } from '../utils/windowTitlebar';
 import { SessionMoreMenu } from './SessionMoreMenu';
 
@@ -32,14 +36,18 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
   const bridge = getDesktopBridge();
   const isElectron = bridge.isElectron;
   const { t } = useI18n();
-  const { serverLabel, activeSessionName } = useWorkbenchStore(
+  const { remoteLabel, activeSessionName } = useWorkbenchStore(
     useShallow((s) => {
       const entry = s.servers[s.selectedServerId];
+      const isRemote = isRemoteServerProfile(entry?.profile);
       return {
-        serverLabel:
-          formatShortServerName(entry?.profile.name) ||
-          entry?.state?.server.ssh_host_label ||
-          '',
+        remoteLabel: isRemote
+          ? formatShortServerName(entry?.profile.name) ||
+            entry?.state?.server.ssh_host_label ||
+            entry?.profile.ssh?.alias ||
+            entry?.profile.ssh?.hostName ||
+            ''
+          : '',
         activeSessionName: s.activeSessionName,
       };
     }),
@@ -140,10 +148,18 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
       >
         <span className="window-titlebar-dot" aria-hidden="true" />
         <span className="window-titlebar-title">{t('titlebar.brand')}</span>
-        {serverLabel && (
+        {remoteLabel && (
+          <span
+            className="window-titlebar-remote-badge mono"
+            data-testid="titlebar-remote-badge"
+          >
+            <Globe size={10} aria-hidden="true" />
+            <span>{remoteLabel}</span>
+          </span>
+        )}
+        {activeSessionName && (
           <span className="window-titlebar-context mono">
-            {serverLabel}
-            {activeSessionName ? ` / ${activeSessionName}` : ''}
+            {activeSessionName}
           </span>
         )}
       </div>
