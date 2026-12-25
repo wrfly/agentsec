@@ -147,6 +147,7 @@ from core.remote_bridge import (  # noqa: E402
     deploy_remote_worker_files,
     ensure_bridge_token,
     remote_host_check,
+    remote_shim_bin,
     remote_sidebar_probe,
     remote_worker_paths,
     start_remote_bridge,
@@ -1207,6 +1208,43 @@ def alive_windows():
 
 def hook_cmd():
     return f"AGENTSEC_HOME={shlex.quote(str(HOME))} {shlex.quote(str(SELF))}"
+
+
+def _is_remote_worker(w=None):
+    """True when worker `w` targets a remote host or the current process runs under RemoteBridgeServer."""
+    if isinstance(w, dict) and (w.get("host") or w.get("remote") or w.get("remote_agentsec_bin")):
+        return True
+    return bool(os.environ.get("AGENTSEC_REMOTE_BRIDGE"))
+
+
+def _shell_bin(path):
+    """Format an executable path for shell hints without quoting a leading `~/`."""
+    s = str(path)
+    if s.startswith("~/"):
+        return "~/" + shlex.quote(s[2:])
+    return shlex.quote(s)
+
+
+def worker_agentsec_cmd(name=None, w=None, *, include_home=False):
+    """CLI command a worker should run in shell hints (`report`, `watch`, etc.).
+
+    Remote workers (or hooks invoked through the remote bridge) never receive the host's
+    `SELF` or `AGENTSEC_HOME`: they get their remote shim path (recorded in registry,
+    derived from `remote_home`, or `remote_shim_bin("~")` -> `~/.agentsec-remote/bin/agentsec`).
+    Local workers keep existing behavior (`hook_cmd()` when `include_home=True`, else `str(SELF)`).
+    """
+    if w is None and name:
+        w = _lookup_worker(name, include_spawning=True)
+    if _is_remote_worker(w):
+        if isinstance(w, dict):
+            rec = str(w.get("remote_agentsec_bin") or "").strip()
+            if rec:
+                return _shell_bin(rec)
+            rhome = str(w.get("remote_home") or "").strip()
+            if rhome:
+                return _shell_bin(remote_shim_bin(rhome))
+        return _shell_bin(remote_shim_bin("~"))
+    return hook_cmd() if include_home else str(SELF)
 
 
 def hook_input():
@@ -6615,6 +6653,8 @@ def _cmd_spawn_locked(args, cfg, name, workers, task):
                 remote_host, name, initial, bridge_token, **deploy_kw
             )
             remote_files_deployed = True
+            if rpaths.get("agentsec_bin"):
+                worker_entry["remote_agentsec_bin"] = rpaths["agentsec_bin"]
             start_remote_bridge(HOME, SELF, remote_host, name, rpaths["bridge_sock"], bridge_token)
             remote_bridge_started = True
             remote_ctx = {
@@ -6627,7 +6667,7 @@ def _cmd_spawn_locked(args, cfg, name, workers, task):
             d = prepare_worker(name, cfg, initial, project, agent=agent, memory=memory,
                                mode="discuss" if args.discuss else "task",
                                delegated=bool(args.for_worker) or not claude_model(model),
-                               agentsec_cmd=shlex.quote(rpaths["agentsec_bin"]), remote=True)
+                               agentsec_cmd=_shell_bin(rpaths["agentsec_bin"]), remote=True)
             (d / "task.md").write_text(task + "\n")
             set_effort(d, effort)
             host = remote_host
@@ -9184,7 +9224,7 @@ def write_handoff(name, w):
         "",
         f"- dir: {w.get('dir')}",
         f"- status when shelved: {w.get('status')}",
-        f"- rules: {d / 'prompt.md'}; full history: `{hook_cmd()} log {name}`",
+        *([] if _is_remote_worker(w) else [f"- rules: {d / 'prompt.md'}; full history: `{hook_cmd()} log {name}`"]),
         "",
         tr("## 它原来的任务", "## Its original task"),
         task[:1500] or tr("（没有记录）", "(none)"),
@@ -9374,12 +9414,20 @@ def cmd_wake(args):
         new = tr(f"\n\n## 新指令（这次唤醒要做的事，以这里为准；上面的摘要只是背景）\n{intro}\n\n{instruction}",
                  f"\n\n## New instruction (what this wake is for; it wins over the summary above, which is only "
                  f"background)\n{intro}\n\n{instruction}") if instruction else ""
-        initial = tr(
-            f"（这是从交接摘要重新开始的新会话，不是原对话的续；原对话全文可用 `{hook_cmd()} log {name}` 查。）\n\n"
-            f"{fresh_text}{new}\n\n按系统提示里的 worker 规则汇报（DONE / FAILED / BLOCKED / NEED_DECISION）。",
-            f"(A fresh session restarted from a handoff summary, not the original conversation; its full text is at "
-            f"`{hook_cmd()} log {name}`.)\n\n{fresh_text}{new}\n\nReport by the worker rules in your system prompt "
-            "(DONE / FAILED / BLOCKED / NEED_DECISION).")
+        if is_remote:
+            initial = tr(
+                f"（这是从交接摘要重新开始的新会话，不是原对话的续。）\n\n"
+                f"{fresh_text}{new}\n\n按系统提示里的 worker 规则汇报（DONE / FAILED / BLOCKED / NEED_DECISION）。",
+                f"(A fresh session restarted from a handoff summary, not the original conversation.)\n\n"
+                f"{fresh_text}{new}\n\nReport by the worker rules in your system prompt "
+                "(DONE / FAILED / BLOCKED / NEED_DECISION).")
+        else:
+            initial = tr(
+                f"（这是从交接摘要重新开始的新会话，不是原对话的续；原对话全文可用 `{hook_cmd()} log {name}` 查。）\n\n"
+                f"{fresh_text}{new}\n\n按系统提示里的 worker 规则汇报（DONE / FAILED / BLOCKED / NEED_DECISION）。",
+                f"(A fresh session restarted from a handoff summary, not the original conversation; its full text is at "
+                f"`{hook_cmd()} log {name}`.)\n\n{fresh_text}{new}\n\nReport by the worker rules in your system prompt "
+                "(DONE / FAILED / BLOCKED / NEED_DECISION).")
     else:
         initial = tr(WAKE_PROMPT, WAKE_PROMPT_EN) + (f"\n{intro}\n\n{instruction}\n" if instruction else
                                                      "\n" + tr(WAKE_REPORT, WAKE_REPORT_EN))
@@ -9424,7 +9472,7 @@ def cmd_wake(args):
             }
             d = prepare_worker(name, cfg, initial, cwd, fresh_log=False, agent=agent, memory=w.get("memory"),
                                mode=w.get("mode") or "task", delegated=by_cmd,
-                               agentsec_cmd=shlex.quote(rpaths["agentsec_bin"]), remote=True)
+                               agentsec_cmd=_shell_bin(rpaths["agentsec_bin"]), remote=True)
             (d / "exit").unlink(missing_ok=True)
             set_effort(d, effort or w.get("effort"))
             cmd = agent.command(name, model, d, cfg, resume=None if fresh_text is not None else sid,
@@ -9440,6 +9488,8 @@ def cmd_wake(args):
         with registry() as reg:
             reg["workers"][name].update(window=window, model=model, status="STARTING",
                                         session=sid if agent.external else None)
+            if rpaths.get("agentsec_bin"):
+                reg["workers"][name]["remote_agentsec_bin"] = rpaths["agentsec_bin"]
             if host_env:
                 reg["workers"][name]["host_env"] = host_env
             else:
@@ -12612,11 +12662,28 @@ def after_compact(name):
     968k-token conversation came back as "(No earlier conversation.)"), and what it needs to pick
     up is all on disk: its task, its last exchanges with the secretary, what it delegated."""
     d = worker_dir(name)
+    cur = _lookup_worker(name, include_spawning=True) or {}
+    is_remote = _is_remote_worker(cur)
     out = [tr(f"[agentsec] 你（worker {name}）的上下文刚被压缩。摘要可能不全甚至是空的；下面是磁盘上的记录，以它为准。",
               f"[agentsec] Your context (worker {name}) was just compacted. The summary may be incomplete or even "
-              "empty; below is what is on disk, and it is authoritative."),
-           tr(f"- 你的任务书：{d / 'task.md'}；规则：{d / 'prompt.md'}；完整往来：`{hook_cmd()} log {name}`",
-              f"- Your task: {d / 'task.md'}; your rules: {d / 'prompt.md'}; all the messages: `{hook_cmd()} log {name}`")]
+              "empty; below is what is on disk, and it is authoritative.")]
+    if is_remote:
+        try:
+            rhome = str(cur.get("remote_home") or "").strip()
+            if not rhome:
+                rec = str(cur.get("remote_agentsec_bin") or "").strip()
+                suffix = "/.agentsec-remote/bin/agentsec"
+                if rec.endswith(suffix):
+                    rhome = rec[:-len(suffix)] or "/"
+            rinit = remote_worker_paths(rhome or "~", name)["initial_md"]
+        except ValueError:
+            rinit = None
+        if rinit:
+            out.append(tr(f"- 你的初始任务文件：{rinit}；汇报命令：`{worker_agentsec_cmd(name, cur)} report {name}`",
+                          f"- Your initial task file: {rinit}; report command: `{worker_agentsec_cmd(name, cur)} report {name}`"))
+    else:
+        out.append(tr(f"- 你的任务书：{d / 'task.md'}；规则：{d / 'prompt.md'}；完整往来：`{hook_cmd()} log {name}`",
+                      f"- Your task: {d / 'task.md'}; your rules: {d / 'prompt.md'}; all the messages: `{hook_cmd()} log {name}`"))
     workers = read_registry()[1]
     mine = [(n, m) for n, m in delegations_by(name) if n in workers or time.time() - (m.get("since") or 0) < 86400][:6]
     if mine:
@@ -12630,11 +12697,17 @@ def after_compact(name):
             out += [line + tr(f"，{got[0][5:16]} 的最终汇报：", f"; its final report of {got[0][5:16]}:"),
                     "  " + got[2].strip()[:1000].replace("\n", "\n  ")]
         elif w:
-            out += [line + tr(f"，还没交最终汇报；结果到了用 `{hook_cmd()} wait {n}` 取（后台跑）",
-                              f"; no final report yet; get it with `{hook_cmd()} wait {n}` (in the background)")]
+            if is_remote:
+                out += [line + tr("，还没交最终汇报", "; no final report yet")]
+            else:
+                out += [line + tr(f"，还没交最终汇报；结果到了用 `{hook_cmd()} wait {n}` 取（后台跑）",
+                                  f"; no final report yet; get it with `{hook_cmd()} wait {n}` (in the background)")]
         else:
-            out += [line + tr(f"，没有最终汇报；它说过的见 `{hook_cmd()} log {n}`",
-                              f"; no final report; what it said is in `{hook_cmd()} log {n}`")]
+            if is_remote:
+                out += [line + tr("，没有最终汇报", "; no final report")]
+            else:
+                out += [line + tr(f"，没有最终汇报；它说过的见 `{hook_cmd()} log {n}`",
+                                  f"; no final report; what it said is in `{hook_cmd()} log {n}`")]
     talk = [(h, b) for h, b in read_log(name) if h.endswith(("worker→secretary", "secretary→worker"))][-4:]
     if talk:
         out += ["", tr("最近的往来（最新在后）：", "The latest messages (newest last):")]
@@ -12654,8 +12727,9 @@ def hook_worker_send(name):
     text = str(inp.get("message", ""))
     r = parse_report(text)
     typ = report_type(r)
-    boss = (_lookup_worker(name, include_spawning=True) or {}).get("delegated_by")
-    how = f"{hook_cmd()} report {shlex.quote(name)} <<'EOF'"
+    w = _lookup_worker(name, include_spawning=True) or {}
+    boss = w.get("delegated_by")
+    how = f"{worker_agentsec_cmd(name, w, include_home=True)} report {shlex.quote(name)} <<'EOF'"
     if boss and typ:
         record_report(name, text)
         if typ in ("FAILED", "BLOCKED"):
@@ -13454,14 +13528,15 @@ def agy_worker_watch_parts(name, first_turn=True, conv=None):
     leaked, armed = prepare_turn_events(who=name, conv=conv, first_in_turn=first_turn, take_new=True)
     if armed:
         return []
+    watch_cmd = f"{worker_agentsec_cmd(name, w)} watch" if _is_remote_worker(w) else "agentsec watch"
     if leaked:
         return [format_events_for_turn(leaked, arm_hint=tr(
-            "处理完这一轮结束前用后台命令挂上 `agentsec watch`（不要等它），否则下一条消息没人送：",
-            "Arm `agentsec watch` in the background before this turn ends (don't wait on it), or the next "
+            f"处理完这一轮结束前用后台命令挂上 `{watch_cmd}`（不要等它），否则下一条消息没人送：",
+            f"Arm `{watch_cmd}` in the background before this turn ends (don't wait on it), or the next "
             "message reaches nobody:"))]
     if first_turn:
-        return [tr("[agentsec] 没有 `agentsec watch` 在等；本轮结束前用后台命令重挂 `agentsec watch`。",
-                   "[agentsec] No `agentsec watch` waiting; re-arm `agentsec watch` in background before ending this turn.")]
+        return [tr(f"[agentsec] 没有 `{watch_cmd}` 在等；本轮结束前用后台命令重挂 `{watch_cmd}`。",
+                   f"[agentsec] No `{watch_cmd}` waiting; re-arm `{watch_cmd}` in background before ending this turn.")]
     return []
 
 
@@ -13593,15 +13668,16 @@ def hook_agent_stop(protocol):
                     _write_spawning_worker_locked(name, rw)
                 w = dict(rw)
         (d / AFTER_REPORT).write_text("idle")
+    cli = worker_agentsec_cmd(name, w)
     if status == "completed" and w.get("mode") != "discuss" and not nobody and not marker.exists() \
             and not bg_waiting and nagged < proto.nags:
         return reply(proto.stop_reply(
-            tr(f"结束本轮前必须用 shell 执行 `{SELF} report {name}`（stdin 传入汇报正文）给秘书发一条汇报，"
+            tr(f"结束本轮前必须用 shell 执行 `{cli} report {name}`（stdin 传入汇报正文）给秘书发一条汇报，"
                "TYPE 为 DONE / FAILED / BLOCKED / NEED_DECISION 之一（PROGRESS 不算）；"
                "若只是挂了后台命令/在等外部 CI 等异步节点完成且无需秘书介入，发 TYPE: WAITING（不要发假的 BLOCKED），"
                "格式见规则里的「汇报」。"
                + ("" if w.get("delegated_by") else "若用户刚在你的窗口直接打字跟你说过话，汇报里注明。"),
-               f"Before ending this turn, run `{SELF} report {name}` in a shell (the report on stdin) to send the "
+               f"Before ending this turn, run `{cli} report {name}` in a shell (the report on stdin) to send the "
                "secretary a report whose TYPE is DONE / FAILED / BLOCKED / NEED_DECISION (PROGRESS doesn't count); "
                "if you are waiting on a background command or external async step (like CI) with no intervention "
                "needed, send TYPE: WAITING instead of a fake BLOCKED; the format is under \"Reporting\" in your rules."
@@ -13623,8 +13699,8 @@ def hook_agent_stop(protocol):
             and agy_worker_events() and agy_worker_watch_rules(name)
             and config().get("watch_stop_heal", True) and not _watcher_armed_for(name, conv=conv)):
         return reply(proto.stop_reply(
-            tr(f"结束前请先用后台命令挂起 `{SELF} watch`（不要等它退出），不用输出多余文字。",
-               f"Before ending this turn, arm `{SELF} watch` as a background command (do not wait for it); "
+            tr(f"结束前请先用后台命令挂起 `{cli} watch`（不要等它退出），不用输出多余文字。",
+               f"Before ending this turn, arm `{cli} watch` as a background command (do not wait for it); "
                "no extra text needed.")))
     after = d / AFTER_REPORT
     if after.exists():
@@ -13667,12 +13743,13 @@ def hook_worker_stop(name):
         if (d / "finish").exists():
             finish_later(name)
         return
+    cli = worker_agentsec_cmd(name, w)
     if w.get("delegated_by") or not claude_model(w.get("model")):
-        reason = tr(f"结束本轮前必须用 shell 执行 `{SELF} report {name}`（stdin 传入汇报正文）发一条汇报，"
+        reason = tr(f"结束本轮前必须用 shell 执行 `{cli} report {name}`（stdin 传入汇报正文）发一条汇报，"
                     "TYPE 为 DONE / FAILED / BLOCKED / NEED_DECISION 之一（PROGRESS 不算）；"
                     "若在等后台命令或外部 CI 等异步节点且无需秘书介入，发 TYPE: WAITING（不要发假的 BLOCKED），"
                     "格式见规则里的「汇报」。",
-                    f"Before ending this turn, run `{SELF} report {name}` in a shell (the report on stdin) to send "
+                    f"Before ending this turn, run `{cli} report {name}` in a shell (the report on stdin) to send "
                     "a report whose TYPE is DONE / FAILED / BLOCKED / NEED_DECISION (PROGRESS doesn't count); "
                     "if you are waiting on a background command or external async step (like CI) with no intervention "
                     "needed, send TYPE: WAITING instead of a fake BLOCKED; the format is under \"Reporting\" in your rules.")
@@ -13680,12 +13757,12 @@ def hook_worker_stop(name):
         sec = config()["secretary_name"]
         reason = tr(f"结束本轮前必须用 SendMessage(to: \"{sec}\") 发一条汇报，TYPE 为 "
                     "DONE / FAILED / BLOCKED / NEED_DECISION 之一（PROGRESS 不算）；"
-                    f"若在等外部 CI 等异步节点且无需秘书介入，在 Bash 里跑 `{SELF} report {name}` 发 TYPE: WAITING（不要发假的 BLOCKED）。"
+                    f"若在等外部 CI 等异步节点且无需秘书介入，在 Bash 里跑 `{cli} report {name}` 发 TYPE: WAITING（不要发假的 BLOCKED）。"
                     "若用户刚在你的窗口直接跟你说过话，汇报里注明。",
                     f"Before ending this turn, send a report with SendMessage(to: \"{sec}\") whose TYPE is "
                     "DONE / FAILED / BLOCKED / NEED_DECISION (PROGRESS doesn't count); "
                     f"if you are waiting on an external async step (like CI) with no intervention needed, "
-                    f"run `{SELF} report {name}` with TYPE: WAITING instead of a fake BLOCKED. "
+                    f"run `{cli} report {name}` with TYPE: WAITING instead of a fake BLOCKED. "
                     "If the user just talked to you in your window, say so in the report.")
     print(json.dumps({"decision": "block", "reason": reason}, ensure_ascii=False))
 
@@ -16711,9 +16788,10 @@ def rescue_agy_worker(name, w, dry_run=False, now_t=None, cooldown=None, screen=
     # the messages (requeuing any orphaned delivered events) before the model runs. Pasted, not
     # queued: a queued line would wait for the very watch that is missing.
     if pane_st == "interrupted":
+        watch_cmd = f"{worker_agentsec_cmd(name, w)} watch" if _is_remote_worker(w) else "agentsec watch"
         nudge_msg = tr(
-            "[agentsec] 你上一轮被中断停在提示符上，且有待处理消息；本轮已为你注入这些消息，请检查刚才中断的工作并继续处理（结束前记得挂上 agentsec watch）。不用单独回复这句话。",
-            "[agentsec] Your previous turn was interrupted at the prompt with messages waiting; this turn injects them — check where you left off, carry on, and re-arm `agentsec watch` before ending. No reply to this line is needed.",
+            f"[agentsec] 你上一轮被中断停在提示符上，且有待处理消息；本轮已为你注入这些消息，请检查刚才中断的工作并继续处理（结束前记得挂上 {watch_cmd}）。不用单独回复这句话。",
+            f"[agentsec] Your previous turn was interrupted at the prompt with messages waiting; this turn injects them — check where you left off, carry on, and re-arm `{watch_cmd}` before ending. No reply to this line is needed.",
         )
         log_msg = tr(
             "上一轮中断停在空提示符且有未读消息，已清理残留 busy 并拉起新一轮",

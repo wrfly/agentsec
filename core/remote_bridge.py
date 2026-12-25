@@ -115,6 +115,7 @@ def _subprocess_dispatch(
     env = dict(os.environ)
     env["AGENTSEC_HOME"] = str(home)
     env["AGENTSEC_WORKER"] = worker
+    env["AGENTSEC_REMOTE_BRIDGE"] = "1"
     # Strip host-local tmux & agy conversation vars so remote RPCs never inherit local session identity.
     env.pop("TMUX", None)
     env.pop("TMUX_PANE", None)
@@ -680,6 +681,12 @@ with open(lock_path, "a+", encoding="utf-8") as lock_f:
 '''
 
 
+def remote_shim_bin(remote_home: str = "~") -> str:
+    """Return the remote `agentsec` shim path under `<remote_home>/.agentsec-remote/bin/agentsec`."""
+    base = f"{(remote_home or '~').rstrip('/')}/.agentsec-remote"
+    return f"{base}/bin/agentsec"
+
+
 def remote_worker_paths(remote_home: str, worker: str) -> dict[str, str]:
     worker = validate_worker_name(worker)
     base = f"{remote_home.rstrip('/')}/.agentsec-remote"
@@ -687,7 +694,7 @@ def remote_worker_paths(remote_home: str, worker: str) -> dict[str, str]:
     return {
         "base_dir": base,
         "bin_dir": f"{base}/bin",
-        "agentsec_bin": f"{base}/bin/agentsec",
+        "agentsec_bin": remote_shim_bin(remote_home),
         "statusline_bin": f"{base}/bin/agentsec-agy-statusline",
         "worker_dir": wdir,
         "bridge_sock": f"{wdir}/bridge.sock",
