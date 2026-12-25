@@ -105,11 +105,11 @@ const ATT_BULLET_RE = /^\s*[-*]\s+(?:`([^`\n]+)`|(\S+))\s*$/;
 const STANDALONE_UPLOADED_IMG_RE =
   /^\s*(?:[-*]\s+)?`?((?:\/|~\/)[^`\n]*\/(?:\.user_uploaded|attachments)\/[^`\n]+\.(?:png|jpe?g|webp|gif))`?\s*$/i;
 const INTERNAL_BG_SYSTEM_RE =
-  /^\s*(?:\[后台事件\]|\[agentsec(?:\s+通知|\s+进度|\s+提醒)\]|The following system message was injected by a \w+ hook:)/i;
+  /^\s*(?:\[后台事件\]|\[(?:curia|agentsec)(?:\s+通知|\s+进度|\s+提醒)\]|The following system message was injected by a \w+ hook:)/i;
 
 /**
- * Filter out internal background wakeup system cards (`[后台事件]`, `[agentsec 通知]`,
- * `[agentsec 进度]`, `[agentsec 提醒]`, hook injections) so the chat stream only shows
+ * Filter out internal background wakeup system cards (`[后台事件]`, `[curia 通知]`,
+ * `[curia 进度]`, `[curia 提醒]`, hook injections) so the chat stream only shows
  * human/agent dialogue and genuinely actionable system notices.
  */
 export function isInternalBackgroundSystemTurn(turn: Turn): boolean {

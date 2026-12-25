@@ -1,5 +1,5 @@
 """A Cursor model string the agent doesn't take is refused before a worker starts on it (it used to
-fall back to GPT-5.6 Sol unnoticed), and `agentsec status` shows the model a Cursor worker's
+fall back to GPT-5.6 Sol unnoticed), and `curia status` shows the model a Cursor worker's
 window says it runs, flagged when it isn't the one asked for.
 
     python3 -m unittest discover -s tests
@@ -36,6 +36,7 @@ class CursorModelCheck(unittest.TestCase):
             return "refused", f"Cannot use this model: {model}"
 
         self.cs.cursor_probe = probe
+        self.addCleanup(setattr, self.cs.time, "sleep", self.cs.time.sleep)
         self.cs.time.sleep = lambda s: None
         quiet = contextlib.redirect_stdout(io.StringIO())
         quiet.__enter__()

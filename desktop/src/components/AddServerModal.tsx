@@ -70,7 +70,7 @@ export const AddServerModal: React.FC = () => {
         .replace(/[^a-z0-9-_]/g, '-')}-${Date.now().toString(36).slice(-4)}`;
       const profile: ServerProfile = {
         id,
-        name: name.trim() || hostName.trim() || 'AgentSec Server',
+        name: name.trim() || hostName.trim() || 'Curia Server',
         kind,
         token: token.trim() || undefined,
         autoConnect: true,

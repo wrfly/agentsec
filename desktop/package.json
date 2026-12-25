@@ -1,8 +1,8 @@
 {
-  "name": "agentsec-desktop",
+  "name": "curia-desktop",
   "version": "0.1.0",
   "private": true,
-  "description": "AgentSec cross-platform Electron desktop workbench",
+  "description": "Curia Workbench cross-platform Electron desktop app",
   "main": "out/electron/main.cjs",
   "scripts": {
     "dev": "vite",
@@ -51,8 +51,8 @@
     "vitest": "^3.0.5"
   },
   "build": {
-    "appId": "dev.agentsec.desktop",
-    "productName": "AgentSec",
+    "appId": "work.curia.desktop",
+    "productName": "Curia Workbench",
     "directories": {
       "output": "release"
     },
@@ -70,6 +70,11 @@
     },
     "linux": {
       "category": "Development",
+      "executableName": "curia-desktop",
+      "desktop": {
+        "Name": "Curia Workbench",
+        "StartupWMClass": "curia-desktop"
+      },
       "target": ["AppImage", "deb"]
     }
   }

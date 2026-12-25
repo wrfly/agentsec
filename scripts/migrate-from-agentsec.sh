@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Idempotent migration script: claudesec -> agentsec (Linux & macOS, local & --remote).
+# Idempotent migration script: agentsec -> curia (Linux & macOS, local & --remote).
 #
-# Migrates state directories, JSON/text configs, plugins, hooks, and ~/.local/bin symlinks
-# from legacy `claudesec` naming to `agentsec` without needing a compatibility layer in code.
+# Migrates state directories, JSON/text configs, plugins, hooks, desktop entries, and
+# ~/.local/bin symlinks from legacy `agentsec` naming to `curia` without needing a
+# runtime compatibility layer in code.
 set -euo pipefail
 
 DRY_RUN=0
 STOP_ACTIVE=0
 NO_SYMLINK=0
-KEEP_OLD_BIN=0
 REMOTE_TARGET=""
 REMOTE_MODE=0
 REPO_DIR=""
@@ -16,29 +16,29 @@ BACKUP_DIR=""
 
 usage() {
   cat <<'EOF'
-Usage: migrate-from-claudesec.sh [OPTIONS]
+Usage: migrate-from-agentsec.sh [OPTIONS]
 
-Idempotently migrate a local or remote host from `claudesec` to `agentsec`.
+Idempotently migrate a local or remote host from `agentsec` to `curia`.
 
 Options:
   --dry-run, -n         Preview every planned action without modifying anything
-  --stop                Gracefully stop active legacy `claudesec` tmux sessions and
+  --stop                Gracefully stop active legacy `agentsec` tmux sessions and
                         background daemons (e.g. `lifecycle reminders`, `daemon`, `watch`)
                         before migrating
-  --no-symlink          Skip creating compatibility symlinks (~/.claudesec -> ~/.agentsec
-                        and ~/.claudesec-remote -> ~/.agentsec-remote)
-  --keep-old-bin        Do not remove legacy ~/.local/bin/claudesec symlink
-  --repo <dir>          Path to the agentsec repository checkout (default: auto-detect)
-  --backup-dir <dir>    Directory for pre-migration backup (default: ~/.agentsec-migration-backup-<ts>)
-  --remote <ssh-target> Run remote migration over SSH (e.g. --remote dev@51.161.160.169)
+  --no-symlink          Skip creating compatibility symlinks (~/.agentsec -> ~/.curia,
+                        ~/.agentsec-remote -> ~/.curia-remote, agentsec -> curia,
+                        agentsec-desktop -> curia-desktop)
+  --repo <dir>          Path to the curia repository checkout (default: auto-detect)
+  --backup-dir <dir>    Directory for pre-migration backup (default: ~/.curia-migration-backup-<ts>)
+  --remote <ssh-target> Run remote migration over SSH (e.g. --remote user@host)
   --remote-mode         Run directly in remote-host mode (used internally by --remote)
   -h, --help            Show this help message
 
 Examples:
-  ./scripts/migrate-from-claudesec.sh --dry-run
-  ./scripts/migrate-from-claudesec.sh --stop
-  ./scripts/migrate-from-claudesec.sh --remote dev@51.161.160.169 --dry-run
-  ./scripts/migrate-from-claudesec.sh --remote dev@51.161.160.169 --stop
+  ./scripts/migrate-from-agentsec.sh --dry-run
+  ./scripts/migrate-from-agentsec.sh --stop
+  ./scripts/migrate-from-agentsec.sh --remote user@host --dry-run
+  ./scripts/migrate-from-agentsec.sh --remote user@host --stop
 EOF
 }
 
@@ -54,10 +54,6 @@ while [ "$#" -gt 0 ]; do
       ;;
     --no-symlink)
       NO_SYMLINK=1
-      shift
-      ;;
-    --keep-old-bin)
-      KEEP_OLD_BIN=1
       shift
       ;;
     --remote)
@@ -110,12 +106,11 @@ if [ -n "$REMOTE_TARGET" ]; then
     echo "[ERROR] Cannot stream script over SSH: script path '$0' is not a regular file" >&2
     exit 1
   fi
-  SSH_BIN="${AGENTSEC_MIGRATE_SSH:-ssh}"
+  SSH_BIN="${CURIA_MIGRATE_SSH:-ssh}"
   remote_args=("--remote-mode")
   [ "$DRY_RUN" -eq 1 ] && remote_args+=("--dry-run")
   [ "$STOP_ACTIVE" -eq 1 ] && remote_args+=("--stop")
   [ "$NO_SYMLINK" -eq 1 ] && remote_args+=("--no-symlink")
-  [ "$KEEP_OLD_BIN" -eq 1 ] && remote_args+=("--keep-old-bin")
   if [ -n "$REPO_DIR" ]; then
     remote_args+=("--repo" "$REPO_DIR")
   fi
@@ -141,19 +136,18 @@ fi
 if [ -z "$REPO_DIR" ] && [ "$REMOTE_MODE" -eq 0 ] && [ -f "$0" ]; then
   script_dir=$(cd "$(dirname "$0")" && pwd)
   candidate=$(cd "$script_dir/.." && pwd)
-  if [ -f "$candidate/bin/agentsec" ]; then
+  if [ -f "$candidate/bin/curia" ]; then
     REPO_DIR="$candidate"
   fi
 fi
 
-export AGENTSEC_MIGRATE_DRY_RUN="$DRY_RUN"
-export AGENTSEC_MIGRATE_STOP="$STOP_ACTIVE"
-export AGENTSEC_MIGRATE_NO_SYMLINK="$NO_SYMLINK"
-export AGENTSEC_MIGRATE_KEEP_OLD_BIN="$KEEP_OLD_BIN"
-export AGENTSEC_MIGRATE_REMOTE_MODE="$REMOTE_MODE"
-export AGENTSEC_MIGRATE_REPO_DIR="$REPO_DIR"
-export AGENTSEC_MIGRATE_BACKUP_DIR="$BACKUP_DIR"
-export AGENTSEC_MIGRATE_PARENT_PID="$$"
+export CURIA_MIGRATE_DRY_RUN="$DRY_RUN"
+export CURIA_MIGRATE_STOP="$STOP_ACTIVE"
+export CURIA_MIGRATE_NO_SYMLINK="$NO_SYMLINK"
+export CURIA_MIGRATE_REMOTE_MODE="$REMOTE_MODE"
+export CURIA_MIGRATE_REPO_DIR="$REPO_DIR"
+export CURIA_MIGRATE_BACKUP_DIR="$BACKUP_DIR"
+export CURIA_MIGRATE_PARENT_PID="$$"
 
 python3 - <<'PY'
 import datetime as dt
@@ -170,35 +164,38 @@ import tempfile
 import time
 from pathlib import Path
 
-DRY_RUN = os.environ.get("AGENTSEC_MIGRATE_DRY_RUN") == "1"
-STOP_ACTIVE = os.environ.get("AGENTSEC_MIGRATE_STOP") == "1"
-NO_SYMLINK = os.environ.get("AGENTSEC_MIGRATE_NO_SYMLINK") == "1"
-KEEP_OLD_BIN = os.environ.get("AGENTSEC_MIGRATE_KEEP_OLD_BIN") == "1"
-REMOTE_MODE = os.environ.get("AGENTSEC_MIGRATE_REMOTE_MODE") == "1"
-REPO_ARG = os.environ.get("AGENTSEC_MIGRATE_REPO_DIR") or ""
-BACKUP_ARG = os.environ.get("AGENTSEC_MIGRATE_BACKUP_DIR") or ""
-PARENT_PID = int(os.environ.get("AGENTSEC_MIGRATE_PARENT_PID") or 0)
+DRY_RUN = os.environ.get("CURIA_MIGRATE_DRY_RUN") == "1"
+STOP_ACTIVE = os.environ.get("CURIA_MIGRATE_STOP") == "1"
+NO_SYMLINK = os.environ.get("CURIA_MIGRATE_NO_SYMLINK") == "1"
+REMOTE_MODE = os.environ.get("CURIA_MIGRATE_REMOTE_MODE") == "1"
+REPO_ARG = os.environ.get("CURIA_MIGRATE_REPO_DIR") or ""
+BACKUP_ARG = os.environ.get("CURIA_MIGRATE_BACKUP_DIR") or ""
+PARENT_PID = int(os.environ.get("CURIA_MIGRATE_PARENT_PID") or 0)
 
 HOME = Path.home()
-OLD_HOME = HOME / ".claudesec"
-NEW_HOME = HOME / ".agentsec"
-OLD_REMOTE = HOME / ".claudesec-remote"
-NEW_REMOTE = HOME / ".agentsec-remote"
+OLD_HOME = HOME / ".agentsec"
+NEW_HOME = HOME / ".curia"
+LEGACY_CLAUDESEC_HOME = HOME / ".claudesec"
+OLD_REMOTE = HOME / ".agentsec-remote"
+NEW_REMOTE = HOME / ".curia-remote"
+LEGACY_CLAUDESEC_REMOTE = HOME / ".claudesec-remote"
 BIN_DIR = HOME / ".local" / "bin"
 
 SENSITIVE_FILES = {
     "telegram.json",
     "calendar.json",
     "daemon.token",
+    "desktop-voice.json",
     "config.json",
     "registry.json",
     "secretary.session",
     "settings.json",
     "hooks.json",
+    "servers.json",
 }
 
-changes = []
-warnings = []
+changes: list[str] = []
+warnings: list[str] = []
 
 
 def log(level: str, msg: str) -> None:
@@ -244,6 +241,7 @@ def ancestor_pids() -> set[int]:
 
 
 PYTHON_EXE_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
+ENV_VALUE_FLAGS = frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string", "-P"})
 LEGACY_SUBCMDS = (
     ("lifecycle", "reminders"),
     ("daemon",),
@@ -251,14 +249,18 @@ LEGACY_SUBCMDS = (
     ("run",),
     ("dashboard",),
     ("sidebar",),
+    ("remote-bridge",),
+    ("remote-view",),
+    ("wait",),
 )
 
 
-def is_legacy_claudesec_proc(args: str) -> bool:
-    """Strictly match actual legacy `claudesec` long-running processes by parsed argv.
+def is_legacy_agentsec_proc(args: str) -> bool:
+    """Strictly match actual legacy `agentsec` long-running processes and `agentsec-desktop`
+    Electron instances by parsed argv.
 
-    Never matches shell wrappers (`bash -c "... claudesec hook ..."`), editors,
-    grep, tmux commands, or AI agent prompts that merely mention `claudesec`.
+    Never matches shell wrappers (`bash -c "... agentsec hook ..."`), editors,
+    grep, tmux commands, or AI agent prompts that merely mention `agentsec`.
     """
     try:
         tokens = shlex.split(args)
@@ -270,12 +272,38 @@ def is_legacy_claudesec_proc(args: str) -> bool:
     idx = 0
     if os.path.basename(tokens[idx]) == "env":
         idx += 1
-        while idx < len(tokens) and (tokens[idx].startswith("-") or "=" in tokens[idx]):
-            idx += 1
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok == "--":
+                idx += 1
+                break
+            if tok in ENV_VALUE_FLAGS:
+                idx += 2
+                continue
+            if tok.startswith("-") or "=" in tok:
+                idx += 1
+                continue
+            break
         if idx >= len(tokens):
             return False
 
-    exe = os.path.basename(tokens[idx])
+    raw_exe = tokens[idx]
+    exe = os.path.basename(raw_exe)
+    exe_low = exe.lower()
+
+    # Packaged Electron desktop app (Linux agentsec-desktop / AppImage, macOS AgentSec.app)
+    if (
+        exe_low == "agentsec-desktop"
+        or (exe_low.endswith(".appimage") and "agentsec" in exe_low)
+        or "/agentsec.app/contents/macos/" in raw_exe.lower()
+    ):
+        return True
+    # Dev Electron launched directly against an agentsec-desktop profile/directory
+    if exe_low == "electron":
+        if any("agentsec-desktop" in tok.lower() for tok in tokens[idx + 1:]):
+            return True
+        return False
+
     if PYTHON_EXE_RE.match(exe):
         idx += 1
         while idx < len(tokens) and tokens[idx].startswith("-"):
@@ -289,7 +317,7 @@ def is_legacy_claudesec_proc(args: str) -> bool:
             return False
         exe = os.path.basename(tokens[idx])
 
-    if exe != "claudesec":
+    if exe != "agentsec":
         return False
 
     sub = tokens[idx + 1:]
@@ -349,15 +377,15 @@ def detect_legacy_tmux_sessions() -> list[str]:
     if proc.returncode != 0:
         return []
     names = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
-    targets = {"claudesec", "claudesec-remote"}
-    # Also include configured tmux_session / remote_tmux_session if still referencing claudesec
+    targets = {"agentsec", "agentsec-remote"}
+    # Also include configured tmux_session / remote_tmux_session if still referencing agentsec
     for cfg_path in (OLD_HOME / "config.json", NEW_HOME / "config.json"):
         if cfg_path.is_file():
             try:
                 cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
                 for key in ("tmux_session", "remote_tmux_session"):
                     ts = cfg.get(key)
-                    if isinstance(ts, str) and "claudesec" in ts.lower():
+                    if isinstance(ts, str) and "agentsec" in ts.lower():
                         targets.add(ts)
             except (OSError, ValueError):
                 pass
@@ -365,7 +393,7 @@ def detect_legacy_tmux_sessions() -> list[str]:
 
 
 def detect_legacy_processes() -> list[tuple[int, str]]:
-    if os.environ.get("AGENTSEC_MIGRATE_SKIP_PROCS") == "1":
+    if os.environ.get("CURIA_MIGRATE_SKIP_PROCS") == "1":
         return []
     skip = ancestor_pids()
     my_uid = os.getuid()
@@ -388,7 +416,7 @@ def detect_legacy_processes() -> list[tuple[int, str]]:
         args = parts[2]
         if uid != my_uid or pid in skip:
             continue
-        if is_legacy_claudesec_proc(args):
+        if is_legacy_agentsec_proc(args):
             found.append((pid, args))
     return found
 
@@ -397,7 +425,7 @@ def handle_active_runtime() -> None:
     sessions = detect_legacy_tmux_sessions()
     procs = detect_legacy_processes()
     if not sessions and not procs:
-        log("INFO", "No active legacy claudesec tmux sessions or background processes detected.")
+        log("INFO", "No active legacy agentsec tmux sessions or background processes detected.")
         return
 
     for s in sessions:
@@ -409,7 +437,7 @@ def handle_active_runtime() -> None:
         if DRY_RUN:
             log("INFO", "Would refuse hot migration without --stop. Re-run with --stop to stop active sessions/daemons first.")
             return
-        log("ERROR", "Refusing hot migration while legacy claudesec sessions/processes are running.")
+        log("ERROR", "Refusing hot migration while legacy agentsec sessions/processes are running.")
         log("ERROR", "Stop them manually first, or re-run this script with --stop:")
         for s in sessions:
             log("ERROR", f"  tmux kill-session -t '={s}'")
@@ -446,7 +474,7 @@ def handle_active_runtime() -> None:
 
     if remaining:
         try:
-            stop_timeout = max(0.05, float(os.environ.get("AGENTSEC_MIGRATE_STOP_TIMEOUT") or "5.0"))
+            stop_timeout = max(0.05, float(os.environ.get("CURIA_MIGRATE_STOP_TIMEOUT") or "5.0"))
         except ValueError:
             stop_timeout = 5.0
         deadline = time.monotonic() + stop_timeout
@@ -485,7 +513,7 @@ class BackupManager:
     def ensure_dir(self) -> None:
         if DRY_RUN or self.created:
             return
-        self.root.mkdir(parents=True, exist_ok=True)
+        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(self.root, 0o700)
         self.created = True
         log("INFO", f"Created backup directory {self.root} (mode 700)")
@@ -509,7 +537,7 @@ class BackupManager:
             return
         self.ensure_dir()
         dst = self.root / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         # Ensure all created intermediate backup dirs are mode 700
         cur = dst.parent
         while cur != self.root and self.root in cur.parents:
@@ -545,6 +573,7 @@ class BackupManager:
             "telegram.json",
             "calendar.json",
             "daemon.token",
+            "desktop-voice.json",
             "secretary.session",
         ]
         for name in key_names:
@@ -576,12 +605,22 @@ class BackupManager:
         self.ensure_dir()
         dst = self.root / "local-bin-symlinks.json"
         if not dst.exists():
-            dst.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-            os.chmod(dst, 0o600)
+            fd, tmp_name = tempfile.mkstemp(dir=str(self.root), prefix=".local-bin-symlinks.", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+                os.chmod(tmp_name, 0o600)
+                os.replace(tmp_name, dst)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
 
 
 ts = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-backup_path = Path(BACKUP_ARG).expanduser() if BACKUP_ARG else (HOME / f".agentsec-migration-backup-{ts}")
+backup_path = Path(BACKUP_ARG).expanduser() if BACKUP_ARG else (HOME / f".curia-migration-backup-{ts}")
 backup = BackupManager(backup_path)
 
 
@@ -609,23 +648,25 @@ def atomic_write_text(path: Path, content: str, mode: int | None = None) -> None
 
 
 def rewrite_state_paths(text: str) -> str:
-    """Rewrite ~/.claudesec[-remote] and /.claudesec[-remote] paths without touching git repo paths like /github/claudesec."""
+    """Rewrite ~/.agentsec[-remote] and /.agentsec[-remote] paths without touching git repo paths like /github/agentsec."""
     out = text
-    out = re.sub(r"(^|(?<=[/~\s'\"=:,(\[]))\.claudesec-remote(?=$|[/\s'\"=:,)\]}])", ".agentsec-remote", out)
-    out = re.sub(r"(^|(?<=[/~\s'\"=:,(\[]))\.claudesec(?=$|[/\s'\"=:,)\]}])", ".agentsec", out)
+    out = re.sub(r"(^|(?<=[/~\s'\"=:,(\[]))\.agentsec-remote(?=$|[/\s'\"=:,)\]}])", ".curia-remote", out)
+    out = re.sub(r"(^|(?<=[/~\s'\"=:,(\[]))\.agentsec(?=$|[/\s'\"=:,)\]}])", ".curia", out)
     return out
 
 
 def rewrite_bin_and_env(text: str) -> str:
-    """Rewrite CLI binary names, statusline binary names, and CLAUDESEC_* env vars."""
+    """Rewrite CLI binary names, statusline binary names, and AGENTSEC_* env vars."""
     out = rewrite_state_paths(text)
-    out = out.replace("claudesec-agy-statusline", "agentsec-agy-statusline")
-    out = re.sub(r"bin/claudesec(?=$|[\s'\"=:;,)\]}])", "bin/agentsec", out)
-    out = out.replace("CLAUDESEC_", "AGENTSEC_")
-    out = re.sub(r"\bclaudesec\s+hook\b", "agentsec hook", out)
-    out = re.sub(r"\bclaudesec\s+watch\b", "agentsec watch", out)
-    out = re.sub(r"\bclaudesec\s+report\b", "agentsec report", out)
-    out = re.sub(r"\bclaudesec\s+plugin\b", "agentsec plugin", out)
+    out = out.replace("agentsec-agy-statusline", "curia-agy-statusline")
+    out = out.replace("agentsec-desktop", "curia-desktop")
+    out = re.sub(r"bin/agentsec(?=$|[\s'\"=:;,)\]}])", "bin/curia", out)
+    out = out.replace("AGENTSEC_", "CURIA_")
+    out = re.sub(r"\bagentsec\s+hook\b", "curia hook", out)
+    out = re.sub(r"\bagentsec\s+watch\b", "curia watch", out)
+    out = re.sub(r"\bagentsec\s+report\b", "curia report", out)
+    out = re.sub(r"\bagentsec\s+plugin\b", "curia plugin", out)
+    out = re.sub(r"\bagentsec\s+daemon\b", "curia daemon", out)
     return out
 
 
@@ -689,20 +730,72 @@ def update_json_file(path: Path, transform_fn, label: str, strict: bool = True, 
 
 # ---------- Directory migration ----------
 
-def migrate_directory(old_dir: Path, new_dir: Path, label: str) -> bool:
-    """Move old_dir -> new_dir and optionally create fallback symlink old_dir -> new_dir.
+def _symlink_target_matches(link: Path, expected: Path) -> bool:
+    try:
+        raw = Path(os.readlink(link))
+    except OSError:
+        return False
+    resolved = (link.parent / raw).resolve() if not raw.is_absolute() else raw.resolve()
+    return resolved == expected.resolve()
+
+
+def update_legacy_claudesec_symlink(legacy_link: Path, new_dir: Path, old_dir: Path) -> None:
+    """If a legacy ~/.claudesec[-remote] symlink exists:
+    - default mode: repoint it directly to ~/.curia[-remote]
+    - --no-symlink mode: remove it if it would otherwise dangle pointing at moved old_dir
+    """
+    if not legacy_link.is_symlink():
+        return
+    raw_target = os.readlink(legacy_link)
+    target_path = Path(raw_target)
+    direct_path = (
+        Path(os.path.normpath(str(legacy_link.parent / target_path)))
+        if not target_path.is_absolute()
+        else Path(os.path.normpath(str(target_path)))
+    )
+    points_to_old = (
+        str(direct_path) == str(old_dir)
+        or raw_target in (old_dir.name, f"./{old_dir.name}", str(old_dir))
+    )
+    if NO_SYMLINK:
+        if points_to_old:
+            record_change(f"remove dangling legacy symlink: {legacy_link} (-> {raw_target})")
+            if not DRY_RUN:
+                legacy_link.unlink()
+        return
+    if str(direct_path) == str(new_dir) or raw_target in (new_dir.name, f"./{new_dir.name}"):
+        return
+    # Only repoint symlinks that pointed directly to the old agentsec dir
+    if points_to_old:
+        record_change(f"repoint legacy symlink: {legacy_link} -> {new_dir} (was {raw_target})")
+        if not DRY_RUN:
+            legacy_link.unlink()
+            os.symlink(str(new_dir), str(legacy_link))
+    else:
+        record_warn(f"Existing legacy symlink {legacy_link} points to {raw_target}; leaving untouched.")
+
+
+def migrate_directory(old_dir: Path, new_dir: Path, label: str, legacy_claudesec_link: Path | None = None) -> bool:
+    """Move old_dir -> new_dir, optionally create fallback symlink old_dir -> new_dir,
+    and update (or clean up under --no-symlink) any legacy ~/.claudesec[-remote] symlink.
     Returns True if new_dir is available after migration (or would be in dry-run).
     """
     old_is_link = old_dir.is_symlink()
     old_is_real_dir = old_dir.is_dir() and not old_is_link
-    new_is_real_dir = new_dir.is_dir() and not new_dir.is_symlink()
+    new_is_link = new_dir.is_symlink()
+    new_is_real_dir = new_dir.is_dir() and not new_is_link
 
     if old_is_real_dir and new_is_real_dir:
         log("ERROR", f"Conflict: both {old_dir} and {new_dir} exist as real directories.")
         log("ERROR", "Merge or move one aside manually before running this migration script.")
         sys.exit(1)
 
-    if old_is_real_dir and not new_dir.exists():
+    if old_is_real_dir and new_is_link:
+        log("ERROR", f"Conflict: destination {new_dir} is an existing symlink (-> {os.readlink(new_dir)}).")
+        log("ERROR", "Remove or resolve the symlink at the destination before migrating.")
+        sys.exit(1)
+
+    if old_is_real_dir and not new_dir.exists() and not new_is_link:
         backup.backup_tree_key_files(old_dir)
         record_change(f"move {label}: {old_dir} -> {new_dir}")
         if not DRY_RUN:
@@ -711,6 +804,8 @@ def migrate_directory(old_dir: Path, new_dir: Path, label: str) -> bool:
             record_change(f"create compatibility symlink: {old_dir} -> {new_dir}")
             if not DRY_RUN:
                 os.symlink(str(new_dir), str(old_dir))
+        if legacy_claudesec_link is not None:
+            update_legacy_claudesec_symlink(legacy_claudesec_link, new_dir, old_dir)
         return True
 
     if new_is_real_dir:
@@ -720,10 +815,11 @@ def migrate_directory(old_dir: Path, new_dir: Path, label: str) -> bool:
                 if not DRY_RUN:
                     os.symlink(str(new_dir), str(old_dir))
             elif old_is_link:
-                target = Path(os.readlink(old_dir))
-                resolved = (old_dir.parent / target).resolve() if not target.is_absolute() else target.resolve()
-                if resolved != new_dir.resolve():
+                if not _symlink_target_matches(old_dir, new_dir):
+                    target = os.readlink(old_dir)
                     record_warn(f"Existing symlink {old_dir} points to {target} (expected {new_dir}); leaving untouched.")
+        if legacy_claudesec_link is not None:
+            update_legacy_claudesec_symlink(legacy_claudesec_link, new_dir, old_dir)
         return True
 
     return False
@@ -735,10 +831,28 @@ def migrate_state_files(state_dir: Path) -> None:
     if not state_dir.is_dir():
         return
 
-    # 1. registry.json
+    # 1. registry.json (rewrite state paths + remote_agentsec_bin key/value)
+    def transform_registry(data):
+        out = walk_json_strings(data, rewrite_bin_and_env)
+        if isinstance(out, dict):
+            workers = out.get("workers")
+            if isinstance(workers, dict):
+                new_workers = {}
+                for wname, meta in workers.items():
+                    if isinstance(meta, dict) and "remote_agentsec_bin" in meta:
+                        m2 = dict(meta)
+                        val = m2.pop("remote_agentsec_bin")
+                        m2.setdefault("remote_curia_bin", val)
+                        new_workers[wname] = m2
+                    else:
+                        new_workers[wname] = meta
+                out = dict(out)
+                out["workers"] = new_workers
+        return out
+
     update_json_file(
         state_dir / "registry.json",
-        lambda data: walk_json_strings(data, rewrite_state_paths),
+        transform_registry,
         "registry.json",
         strict=True,
     )
@@ -748,20 +862,20 @@ def migrate_state_files(state_dir: Path) -> None:
         if not isinstance(cfg, dict):
             return cfg
         out = walk_json_strings(cfg, rewrite_state_paths)
-        if out.get("tmux_session") == "claudesec":
-            out["tmux_session"] = "agentsec"
-        if out.get("remote_tmux_session") == "claudesec-remote":
-            out["remote_tmux_session"] = "agentsec-remote"
-        elif out.get("remote_tmux_session") == "claudesec":
-            out["remote_tmux_session"] = "agentsec"
+        if out.get("tmux_session") == "agentsec":
+            out["tmux_session"] = "curia"
+        if out.get("remote_tmux_session") == "agentsec-remote":
+            out["remote_tmux_session"] = "curia-remote"
+        elif out.get("remote_tmux_session") == "agentsec":
+            out["remote_tmux_session"] = "curia"
         hosts = out.get("hosts")
         if isinstance(hosts, dict):
             for hcfg in hosts.values():
                 if isinstance(hcfg, dict):
-                    if hcfg.get("tmux_session") == "claudesec-remote":
-                        hcfg["tmux_session"] = "agentsec-remote"
-                    elif hcfg.get("tmux_session") == "claudesec":
-                        hcfg["tmux_session"] = "agentsec"
+                    if hcfg.get("tmux_session") == "agentsec-remote":
+                        hcfg["tmux_session"] = "curia-remote"
+                    elif hcfg.get("tmux_session") == "agentsec":
+                        hcfg["tmux_session"] = "curia"
         return out
 
     update_json_file(state_dir / "config.json", transform_config, "config.json", strict=True)
@@ -789,8 +903,8 @@ def migrate_state_files(state_dir: Path) -> None:
                     strict=False,
                 )
 
-    # 4. telegram.json & calendar.json (preserve/enforce 600)
-    for fname in ("telegram.json", "calendar.json"):
+    # 4. telegram.json, calendar.json & desktop-voice.json (preserve/enforce 600)
+    for fname in ("telegram.json", "calendar.json", "desktop-voice.json"):
         update_json_file(
             state_dir / fname,
             lambda data: walk_json_strings(data, rewrite_state_paths),
@@ -799,15 +913,22 @@ def migrate_state_files(state_dir: Path) -> None:
             enforce_600=True,
         )
 
-    # 5. GEMINI.md static pointer
+    # 5. GEMINI.md static pointer (preserve git repo paths like ~/github/agentsec)
     gemini_md = state_dir / "GEMINI.md"
     if gemini_md.is_file() and not gemini_md.is_symlink():
         raw = gemini_md.read_text(encoding="utf-8")
         new = raw
-        new = new.replace("ClaudeSec", "AgentSec")
-        new = new.replace("Claudesec", "AgentSec")
+        new = new.replace("AgentSec Desktop", "Curia Workbench")
+        new = new.replace("AgentSec Workbench", "Curia Workbench")
+        new = new.replace("AgentSec", "Curia")
+        new = new.replace("Agentsec", "Curia")
         new = rewrite_bin_and_env(new)
-        new = re.sub(r"\bclaudesec\b", "agentsec", new)
+        new = new.replace("[agentsec", "[curia")
+        new = re.sub(
+            r"(?<![/\\.\w-])agentsec(?=\s+(?:start|stop|run|status|daemon|watch|report|hook|plugin|spawn|wake|send|queue|notice|remind|budget|cost|dashboard|doctor|init|show|stale|leftovers|model|review|rename|shelve|close|discuss|lifecycle|watchdog|remote-bridge|remote-view|wait)\b)",
+            "curia",
+            new,
+        )
         if new != raw:
             backup.backup_file(gemini_md)
             record_change(f"update GEMINI.md ({gemini_md})")
@@ -851,7 +972,7 @@ def migrate_state_files(state_dir: Path) -> None:
                     raw = fpath.read_text(encoding="utf-8")
                 except (OSError, UnicodeDecodeError):
                     continue
-                if "claudesec" not in raw.lower():
+                if "agentsec" not in raw.lower():
                     continue
                 if fpath.suffix == ".json":
                     update_json_file(
@@ -862,13 +983,21 @@ def migrate_state_files(state_dir: Path) -> None:
                     )
                     continue
                 new = raw
-                new = new.replace("ClaudeSec", "AgentSec")
-                new = new.replace("Claudesec", "AgentSec")
+                new = new.replace("AgentSec Desktop", "Curia Workbench")
+                new = new.replace("AgentSec Workbench", "Curia Workbench")
+                new = new.replace("AgentSec", "Curia")
+                new = new.replace("Agentsec", "Curia")
                 new = rewrite_bin_and_env(new)
-                new = new.replace("claudesec.worker", "agentsec.worker")
-                new = new.replace("[claudesec", "[agentsec")
-                new = new.replace("claudesec_", "agentsec_")
-                new = re.sub(r"\bclaudesec\b", "agentsec", new)
+                new = new.replace("agentsec.worker", "curia.worker")
+                new = new.replace("[agentsec", "[curia")
+                new = new.replace("agentsec_", "curia_")
+                new = new.replace("@agentsec-", "@curia-")
+                new = new.replace("agentsec-remote", "curia-remote")
+                new = re.sub(
+                    r"(?<![/\\.\w-])agentsec(?=\s+(?:start|stop|run|status|daemon|watch|report|hook|plugin|spawn|wake|send|queue|notice|remind|budget|cost|dashboard|doctor|init|show|stale|leftovers|model|review|rename|shelve|close|discuss|lifecycle|watchdog|remote-bridge|remote-view|wait)\b)",
+                    "curia",
+                    new,
+                )
                 if new == raw:
                     continue
                 if fpath.suffix == ".py":
@@ -886,10 +1015,10 @@ def migrate_state_files(state_dir: Path) -> None:
 def migrate_remote_state_files(remote_dir: Path) -> None:
     if not remote_dir.is_dir():
         return
-    # Rename & update remote shims in ~/.agentsec-remote/bin/
+    # Rename & update remote shims in ~/.curia-remote/bin/
     rbin = remote_dir / "bin"
     if rbin.is_dir() and not rbin.is_symlink():
-        for old_name, new_name in (("claudesec", "agentsec"), ("claudesec-agy-statusline", "agentsec-agy-statusline")):
+        for old_name, new_name in (("agentsec", "curia"), ("agentsec-agy-statusline", "curia-agy-statusline")):
             src = rbin / old_name
             dst = rbin / new_name
             if src.is_file() and not src.is_symlink() and not dst.exists():
@@ -897,13 +1026,22 @@ def migrate_remote_state_files(remote_dir: Path) -> None:
                 record_change(f"rename remote shim {src} -> {dst}")
                 if not DRY_RUN:
                     shutil.move(str(src), str(dst))
+                if not NO_SYMLINK:
+                    record_change(f"create remote shim compatibility symlink: {src} -> {new_name}")
+                    if not DRY_RUN:
+                        os.symlink(new_name, str(src))
+            elif dst.is_file() and not dst.is_symlink() and not NO_SYMLINK:
+                if not src.exists() and not src.is_symlink():
+                    record_change(f"create remote shim compatibility symlink: {src} -> {new_name}")
+                    if not DRY_RUN:
+                        os.symlink(new_name, str(src))
             target = dst if dst.is_file() else (src if (DRY_RUN and src.is_file()) else None)
             if target and not target.is_symlink():
                 try:
                     raw = target.read_text(encoding="utf-8")
                 except (OSError, UnicodeDecodeError):
                     continue
-                new = rewrite_bin_and_env(raw).replace("claudesec-agy-sl-", "agentsec-agy-sl-")
+                new = rewrite_bin_and_env(raw).replace("agentsec-agy-sl-", "curia-agy-sl-")
                 if new != raw:
                     first_line = raw.splitlines()[0] if raw.splitlines() else ""
                     if target.suffix == ".py" or "python" in first_line:
@@ -915,7 +1053,7 @@ def migrate_remote_state_files(remote_dir: Path) -> None:
                     record_change(f"update remote shim content ({target})")
                     if not DRY_RUN:
                         atomic_write_text(target, new)
-    # Update per-worker agy-settings.json inside ~/.agentsec-remote/<worker>/
+    # Update per-worker agy-settings.json inside ~/.curia-remote/<worker>/
     for entry in sorted(remote_dir.iterdir()):
         if not entry.is_dir() or entry.is_symlink() or entry.name in ("bin", "work"):
             continue
@@ -931,9 +1069,9 @@ def migrate_external_agent_configs() -> None:
     # 1. ~/.gemini/antigravity-cli/settings.json
     def rewrite_agy_setting_str(s: str) -> str:
         out = rewrite_state_paths(s)
-        out = re.sub(r"\bcommand\(claudesec(?=[)\s:])", "command(agentsec", out)
-        out = out.replace("claudesec-agy-statusline", "agentsec-agy-statusline")
-        out = re.sub(r"bin/claudesec(?=$|[\s'\"=:;,)\]}])", "bin/agentsec", out)
+        out = re.sub(r"\bcommand\(agentsec(?=[)\s:])", "command(curia", out)
+        out = out.replace("agentsec-agy-statusline", "curia-agy-statusline")
+        out = re.sub(r"bin/agentsec(?=$|[\s'\"=:;,)\]}])", "bin/curia", out)
         return out
 
     agy_settings = HOME / ".gemini" / "antigravity-cli" / "settings.json"
@@ -950,14 +1088,14 @@ def migrate_external_agent_configs() -> None:
             return data
         out = {}
         for k, v in data.items():
-            if k in ("claudesec-secretary", "claudesec-worker"):
-                new_k = "agentsec-secretary" if k == "claudesec-secretary" else "agentsec-worker"
+            if k in ("agentsec-secretary", "agentsec-worker"):
+                new_k = "curia-secretary" if k == "agentsec-secretary" else "curia-worker"
                 if new_k in data:
                     # Already has the new hook group; drop the legacy duplicate group.
                     continue
                 out[new_k] = walk_json_strings(v, rewrite_bin_and_env)
             else:
-                out[k] = walk_json_strings(v, rewrite_bin_and_env) if k.startswith("agentsec-") else v
+                out[k] = walk_json_strings(v, rewrite_bin_and_env) if k.startswith("curia-") else v
         return out
 
     agy_hooks = HOME / ".gemini" / "config" / "hooks.json"
@@ -966,8 +1104,8 @@ def migrate_external_agent_configs() -> None:
     # 3. ~/.claude/settings.json
     def rewrite_claude_setting_str(s: str) -> str:
         out = rewrite_state_paths(s)
-        out = re.sub(r"\bBash\(claudesec(?=[)\s:])", "Bash(agentsec", out)
-        out = re.sub(r"bin/claudesec(?=$|[\s'\"=:;,)\]}])", "bin/agentsec", out)
+        out = re.sub(r"\bBash\(agentsec(?=[)\s:])", "Bash(curia", out)
+        out = re.sub(r"bin/agentsec(?=$|[\s'\"=:;,)\]}])", "bin/curia", out)
         return out
 
     claude_settings = HOME / ".claude" / "settings.json"
@@ -991,24 +1129,205 @@ def migrate_external_agent_configs() -> None:
         )
 
 
+def rewrite_desktop_entry_text(text: str) -> str:
+    """Rewrite desktop entry / launcher script references without corrupting git repo paths
+    such as `~/github/agentsec/...`."""
+    out = text
+    out = out.replace("dev.agentsec.desktop", "work.curia.desktop")
+    out = out.replace("AgentSec Desktop", "Curia Workbench")
+    out = out.replace("AgentSec Workbench", "Curia Workbench")
+    out = out.replace("AgentSec", "Curia")
+    out = out.replace("Agentsec", "Curia")
+    out = rewrite_bin_and_env(out)
+    # Bare command / desktop key values (never touch path segments like /github/agentsec/...)
+    out = re.sub(r"^((?:Exec|TryExec)\s*=\s*['\"]?)agentsec(?=$|[\s'\"])", r"\1curia", out, flags=re.M)
+    out = re.sub(r"^((?:Icon|StartupWMClass)\s*=\s*)agentsec(?=$|\s)", r"\1curia", out, flags=re.M)
+    out = re.sub(
+        r"(?<![/\\.\w-])agentsec(?=\s+(?:start|stop|run|status|daemon|watch|report|hook|plugin|spawn|wake|send|queue|notice|remind|budget|cost|dashboard|doctor|init|desktop)\b)",
+        "curia",
+        out,
+    )
+    return out
+
+
+def _patch_server_profile_list(items: list) -> list:
+    patched = []
+    for item in items:
+        if isinstance(item, dict) and isinstance(item.get("ssh"), dict):
+            item2 = dict(item)
+            ssh2 = dict(item["ssh"])
+            if "remoteAgentSecHome" in ssh2:
+                val = ssh2.pop("remoteAgentSecHome")
+                ssh2.setdefault("remoteCuriaHome", val)
+            item2["ssh"] = ssh2
+            patched.append(item2)
+        else:
+            patched.append(item)
+    return patched
+
+
+def migrate_desktop_entries_and_config() -> None:
+    """Update Linux .desktop entries (applications / autostart) and Electron desktop userData."""
+    for app_dir in (
+        HOME / ".local" / "share" / "applications",
+        HOME / ".config" / "autostart",
+    ):
+        if not app_dir.is_dir() or app_dir.is_symlink():
+            continue
+        for entry in sorted(app_dir.glob("*.desktop")):
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            try:
+                raw = entry.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            name_has_old = "agentsec" in entry.name.lower()
+            body_has_old = "agentsec" in raw.lower()
+            if not name_has_old and not body_has_old:
+                continue
+
+            new_body = rewrite_desktop_entry_text(raw)
+            new_name = entry.name
+            if name_has_old:
+                new_name = re.sub(r"dev\.agentsec\.desktop", "work.curia.desktop", new_name, flags=re.I)
+                new_name = re.sub(r"agentsec", "curia", new_name, flags=re.I)
+            dst = app_dir / new_name
+
+            if dst != entry:
+                backup.backup_file(entry)
+                if dst.exists():
+                    record_change(f"remove duplicate legacy desktop entry {entry} (superseded by {dst})")
+                    if not DRY_RUN:
+                        entry.unlink()
+                else:
+                    record_change(f"migrate desktop entry {entry} -> {dst}")
+                    if not DRY_RUN:
+                        atomic_write_text(dst, new_body, mode=stat.S_IMODE(entry.stat().st_mode))
+                        entry.unlink()
+            elif new_body != raw:
+                backup.backup_file(entry)
+                record_change(f"update desktop entry ({entry})")
+                if not DRY_RUN:
+                    atomic_write_text(entry, new_body)
+
+    # Electron userData directories:
+    # - Packaged app uses productName (`AgentSec` -> `Curia Workbench`)
+    # - Dev mode uses package.json name (`agentsec-desktop` -> `curia-desktop`)
+    for old_ud, new_ud in (
+        (HOME / ".config" / "AgentSec", HOME / ".config" / "Curia Workbench"),
+        (HOME / ".config" / "agentsec-desktop", HOME / ".config" / "curia-desktop"),
+        (
+            HOME / "Library" / "Application Support" / "AgentSec",
+            HOME / "Library" / "Application Support" / "Curia Workbench",
+        ),
+        (
+            HOME / "Library" / "Application Support" / "agentsec-desktop",
+            HOME / "Library" / "Application Support" / "curia-desktop",
+        ),
+    ):
+        old_real = old_ud.is_dir() and not old_ud.is_symlink()
+        new_is_link = new_ud.is_symlink()
+        new_real = new_ud.is_dir() and not new_is_link
+        if old_real and new_real:
+            record_warn(
+                f"Both desktop config directories exist ({old_ud} and {new_ud}); leaving {old_ud} untouched (merge manually if needed)."
+            )
+        elif old_real and new_is_link:
+            record_warn(
+                f"Destination desktop config path {new_ud} is an existing symlink; leaving {old_ud} untouched."
+            )
+        elif old_real and not new_ud.exists() and not new_is_link:
+            for fname in ("servers.json", "active-server.json"):
+                backup.backup_file(old_ud / fname)
+            record_change(f"move desktop config dir: {old_ud} -> {new_ud}")
+            if not DRY_RUN:
+                new_ud.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(old_ud), str(new_ud))
+        effective_ud = new_ud if new_real else (old_ud if (DRY_RUN and old_real) else None)
+        if not DRY_RUN and new_ud.is_dir() and not new_ud.is_symlink():
+            effective_ud = new_ud
+        if effective_ud:
+            def transform_servers(data):
+                out = walk_json_strings(data, rewrite_state_paths)
+                if isinstance(out, list):
+                    return _patch_server_profile_list(out)
+                if isinstance(out, dict) and isinstance(out.get("profiles"), list):
+                    patched = dict(out)
+                    patched["profiles"] = _patch_server_profile_list(out["profiles"])
+                    return patched
+                return out
+
+            update_json_file(
+                effective_ud / "servers.json",
+                transform_servers,
+                f"desktop servers.json ({effective_ud / 'servers.json'})",
+                strict=False,
+                enforce_600=True,
+            )
+
+
 def detect_repo_dir() -> Path | None:
     if REPO_ARG:
         p = Path(REPO_ARG).expanduser()
-        return p if (p / "bin" / "agentsec").is_file() else p
-    # Check existing ~/.local/bin/agentsec or ~/.local/bin/claudesec symlink target
-    for name in ("agentsec", "claudesec"):
+        return p if (p / "bin" / "curia").is_file() else p
+    # Check existing ~/.local/bin/curia or ~/.local/bin/agentsec symlink target
+    for name in ("curia", "agentsec"):
         link = BIN_DIR / name
         if link.is_symlink():
             raw = Path(os.readlink(link))
             resolved = (link.parent / raw).resolve() if not raw.is_absolute() else raw
             cand = resolved.parent.parent
-            if (cand / "bin" / "agentsec").is_file():
+            if (cand / "bin" / "curia").is_file():
                 return cand
     # Fallback common checkout paths
-    for cand in (HOME / "github" / "agentsec", HOME / "github" / "claudesec"):
-        if (cand / "bin" / "agentsec").is_file():
+    for cand in (HOME / "github" / "curia", HOME / "github" / "agentsec", HOME / "github" / "claudesec"):
+        if (cand / "bin" / "curia").is_file():
             return cand
     return None
+
+
+def _ensure_compat_bin_symlink(
+    old_link: Path,
+    target_name: str,
+    ensure_backup_fn,
+    *,
+    planned_unlink: bool = False,
+) -> None:
+    """Create/update compatibility symlink `old_link -> target_name` (relative in ~/.local/bin),
+    or remove legacy old_link if NO_SYMLINK is enabled.
+    """
+    if NO_SYMLINK:
+        if old_link.is_symlink():
+            raw_t = os.readlink(old_link)
+            if (
+                raw_t == target_name
+                or raw_t.endswith(f"/bin/{old_link.name}")
+                or raw_t == f"bin/{old_link.name}"
+                or not old_link.exists()
+            ):
+                ensure_backup_fn()
+                record_change(f"remove legacy symlink {old_link} (-> {raw_t})")
+                if not DRY_RUN:
+                    old_link.unlink()
+        return
+
+    if old_link.is_symlink():
+        cur = os.readlink(old_link)
+        if cur == target_name:
+            return
+        ensure_backup_fn()
+        record_change(f"update compatibility symlink {old_link}: {cur} -> {target_name}")
+        if not DRY_RUN:
+            old_link.unlink()
+            os.symlink(target_name, str(old_link))
+    elif not old_link.exists() or (DRY_RUN and planned_unlink):
+        ensure_backup_fn()
+        record_change(f"create compatibility symlink {old_link} -> {target_name}")
+        if not DRY_RUN:
+            BIN_DIR.mkdir(parents=True, exist_ok=True)
+            os.symlink(target_name, str(old_link))
+    else:
+        record_warn(f"{old_link} is a regular file (not a symlink); leaving it untouched.")
 
 
 def migrate_local_bin() -> None:
@@ -1021,49 +1340,100 @@ def migrate_local_bin() -> None:
             bin_backed_up = True
 
     repo = detect_repo_dir()
-    agentsec_src = (repo / "bin" / "agentsec") if repo else None
-    agentsec_link = BIN_DIR / "agentsec"
+    curia_src = (repo / "bin" / "curia") if repo else None
+    curia_link = BIN_DIR / "curia"
 
-    if agentsec_src and agentsec_src.is_file():
+    if curia_src and curia_src.is_file():
         need_link = True
-        if agentsec_link.is_symlink():
-            cur = Path(os.readlink(agentsec_link))
-            cur_resolved = (agentsec_link.parent / cur).resolve() if not cur.is_absolute() else cur.resolve()
-            if cur_resolved == agentsec_src.resolve():
-                need_link = False
+        if curia_link.is_symlink() and _symlink_target_matches(curia_link, curia_src):
+            need_link = False
         if need_link:
             ensure_bin_backup()
-            record_change(f"link {agentsec_link} -> {agentsec_src}")
+            record_change(f"link {curia_link} -> {curia_src}")
             if not DRY_RUN:
                 BIN_DIR.mkdir(parents=True, exist_ok=True)
-                os.chmod(agentsec_src, stat.S_IMODE(agentsec_src.stat().st_mode) | 0o111)
-                sl_src = repo / "bin" / "agentsec-agy-statusline"
+                os.chmod(curia_src, stat.S_IMODE(curia_src.stat().st_mode) | 0o111)
+                sl_src = repo / "bin" / "curia-agy-statusline"
                 if sl_src.is_file():
                     os.chmod(sl_src, stat.S_IMODE(sl_src.stat().st_mode) | 0o111)
-                if agentsec_link.is_symlink() or agentsec_link.exists():
-                    agentsec_link.unlink()
-                os.symlink(str(agentsec_src), str(agentsec_link))
-    elif not agentsec_link.exists():
-        record_warn("Could not find bin/agentsec in repository; pass --repo <dir> to link ~/.local/bin/agentsec.")
+                if curia_link.is_symlink() or curia_link.exists():
+                    curia_link.unlink()
+                os.symlink(str(curia_src), str(curia_link))
 
-    # Remove legacy ~/.local/bin/claudesec symlink unless --keep-old-bin (only once agentsec link is ready)
-    old_bin = BIN_DIR / "claudesec"
-    agentsec_ready = bool((agentsec_src and agentsec_src.is_file()) or agentsec_link.exists())
-    if not KEEP_OLD_BIN and agentsec_ready and old_bin.is_symlink():
-        raw_t = os.readlink(old_bin)
-        if raw_t.endswith("/bin/claudesec") or raw_t == "bin/claudesec" or not old_bin.exists():
+        # Statusline binary if present in repo or previously linked in ~/.local/bin
+        sl_src = repo / "bin" / "curia-agy-statusline"
+        old_sl = BIN_DIR / "agentsec-agy-statusline"
+        new_sl = BIN_DIR / "curia-agy-statusline"
+        if sl_src.is_file() and (old_sl.is_symlink() or old_sl.exists() or new_sl.is_symlink()):
+            if not (new_sl.is_symlink() and _symlink_target_matches(new_sl, sl_src)):
+                ensure_bin_backup()
+                record_change(f"link {new_sl} -> {sl_src}")
+                if not DRY_RUN:
+                    BIN_DIR.mkdir(parents=True, exist_ok=True)
+                    if new_sl.is_symlink() or new_sl.exists():
+                        new_sl.unlink()
+                    os.symlink(str(sl_src), str(new_sl))
+            _ensure_compat_bin_symlink(old_sl, "curia-agy-statusline", ensure_bin_backup)
+    elif not curia_link.exists():
+        record_warn("Could not find bin/curia in repository; pass --repo <dir> to link ~/.local/bin/curia.")
+
+    # Compatibility symlink: ~/.local/bin/agentsec -> curia (unless --no-symlink)
+    curia_ready = bool((curia_src and curia_src.is_file()) or curia_link.exists())
+    if curia_ready:
+        _ensure_compat_bin_symlink(BIN_DIR / "agentsec", "curia", ensure_bin_backup)
+
+    # Desktop CLI launcher: ~/.local/bin/agentsec-desktop -> ~/.local/bin/curia-desktop (+ compat symlink)
+    old_desk = BIN_DIR / "agentsec-desktop"
+    new_desk = BIN_DIR / "curia-desktop"
+    desk_migrated = False
+    if old_desk.is_symlink() and not new_desk.exists() and not new_desk.is_symlink():
+        raw_t = os.readlink(old_desk)
+        if raw_t != "curia-desktop":
+            rewritten_t = rewrite_bin_and_env(raw_t)
+            chosen_t = rewritten_t if (rewritten_t != raw_t and Path(rewritten_t).exists()) else raw_t
             ensure_bin_backup()
-            record_change(f"remove legacy symlink {old_bin} (-> {raw_t})")
+            record_change(f"link {new_desk} -> {chosen_t}")
             if not DRY_RUN:
-                old_bin.unlink()
-    elif not KEEP_OLD_BIN and old_bin.exists() and not old_bin.is_symlink():
-        record_warn(f"{old_bin} is a regular file (not a symlink); leaving it untouched.")
+                BIN_DIR.mkdir(parents=True, exist_ok=True)
+                os.symlink(chosen_t, str(new_desk))
+            desk_migrated = True
+    elif old_desk.is_file() and not old_desk.is_symlink() and not new_desk.exists() and not new_desk.is_symlink():
+        ensure_bin_backup()
+        backup.backup_file(old_desk)
+        try:
+            raw_script = old_desk.read_text(encoding="utf-8")
+            new_script = rewrite_desktop_entry_text(raw_script)
+            record_change(f"migrate desktop launcher script {old_desk} -> {new_desk}")
+            if not DRY_RUN:
+                atomic_write_text(new_desk, new_script, mode=stat.S_IMODE(old_desk.stat().st_mode))
+                old_desk.unlink()
+            desk_migrated = True
+        except UnicodeDecodeError:
+            record_change(f"move desktop binary {old_desk} -> {new_desk}")
+            if not DRY_RUN:
+                shutil.move(str(old_desk), str(new_desk))
+            desk_migrated = True
 
-    # Update any symlinks under ~/.local/bin/ pointing into ~/.claudesec/ or ~/.claudesec-remote/
-    # (e.g. iptv-token -> ~/.claudesec/...)
+    if desk_migrated or new_desk.exists() or new_desk.is_symlink():
+        _ensure_compat_bin_symlink(
+            old_desk,
+            "curia-desktop",
+            ensure_bin_backup,
+            planned_unlink=desk_migrated,
+        )
+
+    # Update any other symlinks under ~/.local/bin/ pointing into ~/.agentsec/ or ~/.agentsec-remote/
     if BIN_DIR.is_dir():
+        skip_names = {
+            "agentsec",
+            "curia",
+            "agentsec-agy-statusline",
+            "curia-agy-statusline",
+            "agentsec-desktop",
+            "curia-desktop",
+        }
         for entry in sorted(BIN_DIR.iterdir()):
-            if not entry.is_symlink() or entry.name in ("claudesec", "agentsec"):
+            if not entry.is_symlink() or entry.name in skip_names:
                 continue
             raw_target = os.readlink(entry)
             new_target = rewrite_state_paths(raw_target)
@@ -1079,14 +1449,14 @@ def migrate_local_bin() -> None:
 
 def main() -> None:
     mode_desc = "remote" if REMOTE_MODE else "local"
-    log("INFO", f"Starting claudesec -> agentsec migration (mode={mode_desc}, dry_run={DRY_RUN}, no_symlink={NO_SYMLINK})")
+    log("INFO", f"Starting agentsec -> curia migration (mode={mode_desc}, dry_run={DRY_RUN}, no_symlink={NO_SYMLINK})")
 
     # Step 1: Detect (and optionally stop) active legacy sessions & daemons
     handle_active_runtime()
 
     # Step 2: Directory migrations (in dry-run, inspect old dir if move hasn't happened yet)
-    has_state = migrate_directory(OLD_HOME, NEW_HOME, "state directory")
-    has_remote = migrate_directory(OLD_REMOTE, NEW_REMOTE, "remote state directory")
+    has_state = migrate_directory(OLD_HOME, NEW_HOME, "state directory", LEGACY_CLAUDESEC_HOME)
+    has_remote = migrate_directory(OLD_REMOTE, NEW_REMOTE, "remote state directory", LEGACY_CLAUDESEC_REMOTE)
 
     # Step 3: Safe JSON & text updates inside state directories
     effective_state = NEW_HOME if NEW_HOME.is_dir() else (OLD_HOME if (DRY_RUN and OLD_HOME.is_dir()) else None)
@@ -1100,7 +1470,10 @@ def main() -> None:
     # Step 4: External agent configs (~/.gemini, ~/.claude, ~/.cursor, ~/.codex)
     migrate_external_agent_configs()
 
-    # Step 5: ~/.local/bin symlinks
+    # Step 5: Linux .desktop files & desktop Electron userData config
+    migrate_desktop_entries_and_config()
+
+    # Step 6: ~/.local/bin symlinks (curia, curia-desktop, and compat symlinks)
     migrate_local_bin()
 
     # Summary

@@ -3,7 +3,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { App } from '../src/App';
 import { useReviewStore } from '../src/review/reviewStore';
 
-describe('AgentSec Desktop Workbench UI', () => {
+describe('Curia Workbench UI', () => {
   beforeEach(() => {
     localStorage.clear();
     useReviewStore.getState().resetAll();
@@ -138,7 +138,7 @@ describe('AgentSec Desktop Workbench UI', () => {
     fireEvent.click(screen.getByRole('tab', { name: /报告/ }));
     await waitFor(() => {
       expect(
-        screen.getByRole('heading', { name: /AgentSec 跨平台桌面端架构设计/ }),
+        screen.getByRole('heading', { name: /Curia 跨平台桌面端架构设计/ }),
       ).toBeInTheDocument();
     });
   });

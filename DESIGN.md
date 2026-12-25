@@ -1,4 +1,4 @@
-# AgentSec 设计文档 —— tmux 里的 Agent 秘书（最小版）
+# Curia 设计文档 —— tmux 里的 Agent 秘书（最小版）
 
 > 状态：设计稿 v2，未实现。给执行者（另一个 Claude Code 会话）看的。不含代码。
 > v1 有部门、审核门、三档模型分级、三层结构——都砍了，原因见第 1 节。
@@ -108,8 +108,8 @@ DECISIONS: 自己做的取舍，每条「选了 X 而非 Y，因为 Z」  (DONE/
 ### 2.4 秘书 → 用户：推送与查询
 
 **推送**只在 `BLOCKED` `NEED_DECISION` `DONE` `FAILED`。`PROGRESS` 静默落盘，不作为消息送到秘书，
-而是秘书自己的下一轮开始时（UserPromptSubmit hook `secretary-prompt`）以 additionalContext 附上「[agentsec 进度]」，
-秘书心里有数，用户看不到，也不逼秘书说话。路径：worker（Claude 和 Cursor 都一样）用 Bash 跑 `agentsec report 名字`
+而是秘书自己的下一轮开始时（UserPromptSubmit hook `secretary-prompt`）以 additionalContext 附上「[curia 进度]」，
+秘书心里有数，用户看不到，也不逼秘书说话。路径：worker（Claude 和 Cursor 都一样）用 Bash 跑 `curia report 名字`
 发 PROGRESS → `record_report` 记日志、注册表，再追加到 `progress-inbox.jsonl`（委托出去的 worker 不进，它们的汇报回委托人）
 → 秘书的 hook 把 inbox 整个取走（rename 再读，取走的就不再给），每条一行 DID / NEXT，最多 20 条。
 Claude worker 的 `report` 只收 PROGRESS，别的类型照旧走 SendMessage。
@@ -174,34 +174,34 @@ tmux pane id，`SendMessage` 可互发。
 实测结果（2026-10-16，claude 2.1.301）：
 1. 新 window 里的会话约 30 秒内出现在 `ListAgents`，带 tmux pane id。
 2. **秘书空闲时，worker 的 `SendMessage` 能直接唤醒它**。汇报无需走文件 + Monitor。
-3. 会话的自动名每次重启都变（`agentsec-48` → `agentsec-c4` → `agentsec-5e`）→ 秘书必须用固定 `-n` 启动。
+3. 会话的自动名每次重启都变（`curia-48` → `curia-c4` → `curia-5e`）→ 秘书必须用固定 `-n` 启动。
 4. 新会话可能弹「模型额度」对话框卡住无人看的窗口，且在里面选「切换」会改全局默认模型
    → spawn 一律显式 `--model`，并在 spawn 后 8 秒内抓 pane 检测对话框。
 5. `--agent` 的正文会**替换**默认系统提示 → 不用 agent 文件，改用 `--append-system-prompt-file`。
 6. worker 等后台 subagent 时会结束本轮；Stop hook 若照常逼汇报，worker 只能发假 BLOCKED
    → Stop hook 输入里 `background_tasks` 非空时放行。
 7. 只有某台机器要的东西（别的 `claude` 启动脚本的参数、它带来的对话框、对应的提示词）不进 repo
-   → 插件 `$AGENTSEC_HOME/plugins/<名字>/plugin.py`：给秘书 / Claude worker 加启动参数（`claude_args`）、
+   → 插件 `$CURIA_HOME/plugins/<名字>/plugin.py`：给秘书 / Claude worker 加启动参数（`claude_args`）、
    在系统提示末尾加话（`prompt`）、回答自己的对话框（`answer_dialog`，spawn / wake / adopt 的启动检查、看门狗、
-   秘书自己启动后一分钟都会问）、加自己的命令（`commands`，挂在 `agentsec plugin <插件目录名>` 下）。没有插件目录时什么都不做；加载失败的插件跳过并打到 stderr。
+   秘书自己启动后一分钟都会问）、加自己的命令（`commands`，挂在 `curia plugin <插件目录名>` 下）。没有插件目录时什么都不做；加载失败的插件跳过并打到 stderr。
    谁都可能要、但不是人人要的（Telegram 发送）放 repo 的 `plugins/<名字>/`，用户 `ln -s` 进插件目录才生效。
-   给秘书的新动作做成 `agentsec plugin <名字> …` 命令而不是 MCP 工具：秘书带 `--allowedTools Bash(agentsec *)`，不弹权限框，
+   给秘书的新动作做成 `curia plugin <名字> …` 命令而不是 MCP 工具：秘书带 `--allowedTools Bash(curia *)`，不弹权限框，
    也不用多一个常驻的 MCP 进程、不碰 Claude Code 的配置目录。
    代价：插件的命令也就进了秘书免确认的范围，所以要它自己拒掉不该不问就做的事
    （Telegram 从不发凭据：配置文件本身、~/.ssh 这类凭据目录、私钥、含 token 的文件；
    只有属主能读的文件只从用户自己写进配置 allow_private 的目录发；被拒就让用户自己发）。
-   插件命令一律在 `agentsec plugin` 下、按插件目录名分开（用户 2026-11-07：「把plugin变成命令,telegram作为plugin的子命令」），
-   名字由目录决定，跟内置命令、跟别的插件都撞不上，不用查重名；顶层命令只归 agentsec 自己。
-   `agentsec plugin` 不带参数列出插件：加载了的（挂载点、命令、链接到哪）、没加载上的（原因）、repo 里有但没链接的（怎么启用）。
+   插件命令一律在 `curia plugin` 下、按插件目录名分开（用户 2026-11-07：「把plugin变成命令,telegram作为plugin的子命令」），
+   名字由目录决定，跟内置命令、跟别的插件都撞不上，不用查重名；顶层命令只归 curia 自己。
+   `curia plugin` 不带参数列出插件：加载了的（挂载点、命令、链接到哪）、没加载上的（原因）、repo 里有但没链接的（怎么启用）。
 
 ### 3.2 组件（已实现）
 
 ```
-<repo>/bin/agentsec            python3 单文件：秘书用的命令 + 全部 hook 逻辑
+<repo>/bin/curia            python3 单文件：秘书用的命令 + 全部 hook 逻辑
 <repo>/prompts/secretary.md  秘书工作手册（--append-system-prompt-file 追加到默认系统提示）
 <repo>/prompts/worker.md     worker 规则，{{NAME}} {{SECRETARY}} 在 spawn 时替换
-<repo>/install.sh            只做一件事：软链 bin/agentsec 到 ~/.local/bin
-~/.agentsec/                     状态目录（AGENTSEC_HOME 可改）
+<repo>/install.sh            只做一件事：软链 bin/curia 到 ~/.local/bin
+~/.curia/                     状态目录（CURIA_HOME 可改）
   config.json                秘书名、秘书模型、worker 默认模型、worker 权限模式
   registry.json              注册表（3.3），hook 写，加文件锁
   reports/<worker>.log       双向全部消息：task / worker→secretary / secretary→worker
@@ -210,9 +210,9 @@ tmux pane id，`SendMessage` 可互发。
   usage.json                 token 计数的缓存：每个 transcript 读到哪、累计多少（见「主窗口面板」）
   lessons.md                 3.6
   queue.md                   决策队列：要用户定的事按重要程度排队，秘书一次只问一件（首次启动时建）。
-                             每条 `- #编号 [worker] 问题（中）`；编号由 `agentsec queue add` 给，跟着条目走
+                             每条 `- #编号 [worker] 问题（中）`；编号由 `curia queue add` 给，跟着条目走
   queue.last                 最后发出去的队列编号（默认 1–999 轮转，`queue_max_number` 可配）
-  secretary.session          秘书 session id，`agentsec` 据此 --resume
+  secretary.session          秘书 session id，`curia` 据此 --resume
   secretary-settings.json    秘书的 hooks；关掉输入框的 Tab 补全预测（promptSuggestionEnabled: false）；autoMemoryDirectory
 ```
 
@@ -225,7 +225,7 @@ hook 全部通过 `--settings` 挂在单个会话上，**不碰用户的全局 s
 | worker | Stop | 有后台任务 → 放行；有标记 → 清标记放行；`stop_hook_active` → 放行；否则 block 要求汇报 |
 | 秘书 | SessionStart（含 compact/resume） | 记 session id；注入状态表 + INDEX 最近 20 行 + 待复盘教训数 |
 | 秘书 | PostToolUse(SendMessage) | 发给 worker 的消息 → 追加到该 worker 的 log、更新 focus |
-| worker | PermissionRequest / Notification(permission_prompt 等) | 写「等待确认」标记；4 秒后仍未处理（排除自动放行的调用）→ 状态 WAITING_PERMISSION、记 log、写告警到 `~/.agentsec/alerts/`（讨论窗口不告警，用户就在窗口里） |
+| worker | PermissionRequest / Notification(permission_prompt 等) | 写「等待确认」标记；4 秒后仍未处理（排除自动放行的调用）→ 状态 WAITING_PERMISSION、记 log、写告警到 `~/.curia/alerts/`（讨论窗口不告警，用户就在窗口里） |
 | worker | PostToolUse / PostToolUseFailure / PermissionDenied（全部工具）、Stop、汇报 | 有标记才进 python：清标记，状态恢复 |
 | worker | StopFailure（这一轮死在 API 错误上，如代理的 524） | 状态 API_ERROR（显示「API 出错」）、记 log、写告警叫醒秘书，秘书让它从中断处继续；下一轮正常结束时状态恢复（讨论窗口不告警） |
 | 秘书 | SessionStart、Stop，`asyncRewake` | 单实例 watcher（flock）在后台等告警；有告警就以 exit 2 退出 → **叫醒秘书**并送达内容；每轮结束重新挂上；秘书进程退出时 watcher 自行退出 |
@@ -242,9 +242,9 @@ hook 全部通过 `--settings` 挂在单个会话上，**不碰用户的全局 s
 
 **Cursor 的错误和换模型**：Cursor 的 stop hook 只给 status=error，不给原因；原因在屏幕上（2026-10-25 upreset 被切到被团队屏蔽的
 Grok 4.7，几个小时每轮都「Error: Model Blocked」，告警只写了 status error）。现在出错时截一下它的窗口，取最后一行带 Error /
-Blocked 的字，连同 hook 给的模型名写进 pending_ask、日志和告警；像是模型用不了时告警直接给 `agentsec model`。
-Cursor 的模型只认命令行上的 `--model`，往窗口里贴 `/model …` 只会变成一条发给模型的消息：`agentsec send` 拒绝以 `/model` 开头的
-内容并指向 `agentsec model <名字> <模型>`，它就是 shelve（忙的不动，`--force` 才打断）再 quiet wake `--model`，对话保留，
+Blocked 的字，连同 hook 给的模型名写进 pending_ask、日志和告警；像是模型用不了时告警直接给 `curia model`。
+Cursor 的模型只认命令行上的 `--model`，往窗口里贴 `/model …` 只会变成一条发给模型的消息：`curia send` 拒绝以 `/model` 开头的
+内容并指向 `curia model <名字> <模型>`，它就是 shelve（忙的不动，`--force` 才打断）再 quiet wake `--model`，对话保留，
 Claude Code worker 也能用。
 
 **本地 Cursor 的 CPU**：每个 agent 是一棵本地进程树，能吃满几个核（用户嫌占 CPU，2026-10-24）。上 Cursor 云端
@@ -252,33 +252,33 @@ Claude Code worker 也能用。
 选了在本地压着：config `cursor_max_running`（不配时按本机 CPU 核数的一半，至少 1；配数字按数字，0 不限；10-26 前默认是 2）个以上的 Cursor worker 在干活（STARTING / PROGRESS、窗口还在）时，
 `spawn --agent cursor`、`wake`、`delegate` 拒绝并列出谁在跑，delegate 的拒绝带 `NOT DELEGATED:`，worker 照规则自己做或开
 subagent；接着做同一个 worker 不算新增。停在提示符上的不算（几乎不占 CPU）。`cursor_nice`（默认 10）：agent 命令前加
-`nice -n`，整棵进程树继承。`agentsec status` 的 Cursor 那行显示「在跑 N/上限」。
+`nice -n`，整棵进程树继承。`curia status` 的 Cursor 那行显示「在跑 N/上限」。
 
-**生命周期**：秘书窗口里跑的是 `agentsec run`，它不 exec claude，而是把它当子进程包一层。
-- 启动时：后台 `agentsec lifecycle wake-all`。被秘书退出收起的 worker（`shelved_by: exit`），以及进程已经没了的
+**生命周期**：秘书窗口里跑的是 `curia run`，它不 exec claude，而是把它当子进程包一层。
+- 启动时：后台 `curia lifecycle wake-all`。被秘书退出收起的 worker（`shelved_by: exit`），以及进程已经没了的
   worker（窗口或整个 tmux session 被杀），都用 `--resume` **静默**恢复：不带首条 prompt，不跑模型，状态还原。
   用户手动搁置的不动。恢复失败的写告警，叫醒秘书。
-- 退出时（`/exit`、窗口被关、tmux session 被杀，包装进程都忽略 SIGHUP 并继续收尾）：后台 `agentsec lifecycle shelve-all`
+- 退出时（`/exit`、窗口被关、tmux session 被杀，包装进程都忽略 SIGHUP 并继续收尾）：后台 `curia lifecycle shelve-all`
   收起所有 worker；忙着的等它做完这一轮；秘书在此期间回来了就停手。
-- `agentsec --restart` / `--new` 先写 `restarting` 标记，退出的包装进程看到标记就不收尾，worker 照常跑。
+- `curia --restart` / `--new` 先写 `restarting` 标记，退出的包装进程看到标记就不收尾，worker 照常跑。
 - wake-all 和 shelve-all 靠 `lifecycle.lock` 串行。秘书可能启动几秒就退出（比如开机时被 tmux-resurrect 顶掉），
   这时先把 worker 唤醒完，再收起来。正在唤醒的 worker 在注册表里没有 session，两边同时动手会互相踩。
-  `run.pid` 记着当前的 `agentsec run`：旧秘书的 shelve-all 看到有新的就停手；wake-all 发现启动它的秘书已经不在，就什么也不唤醒。
-- 开机：agentsec 的 tmux session **不让 tmux-resurrect 保存**。agentsec 给它设了 `@resurrect-skip on`，resurrect 的
+  `run.pid` 记着当前的 `curia run`：旧秘书的 shelve-all 看到有新的就停手；wake-all 发现启动它的秘书已经不在，就什么也不唤醒。
+- 开机：curia 的 tmux session **不让 tmux-resurrect 保存**。curia 给它设了 `@resurrect-skip on`，resurrect 的
   post-save-layout 钩子要把带这个选项的 session 从存档里去掉。否则恢复出来的 pane 是裸的 `claude --resume`，
-  没有 agentsec 的 prompt、hook 和包装层；而且如果 tmux 服务器是 `agentsec` 自己拉起的，continuum 一恢复就会把秘书的
-  pane 当作「从零恢复」顶掉。去掉之后，开机后跑 `agentsec`：秘书由 agentsec 拉起，worker 由 wake-all 恢复。
-- `agentsec` 发现 secretary 窗口里跑的不是 `agentsec run`（一个 shell，或者恢复出来的裸 `claude --resume`），就接管：
-  用 `agentsec run` 重开这个 pane，对话照样 `--resume`。
-- 窗口顺序：秘书窗口永远是 agentsec session 的第一个（base-index 那一位）。tmux 的 new-window 占第一个空位，
+  没有 curia 的 prompt、hook 和包装层；而且如果 tmux 服务器是 `curia` 自己拉起的，continuum 一恢复就会把秘书的
+  pane 当作「从零恢复」顶掉。去掉之后，开机后跑 `curia`：秘书由 curia 拉起，worker 由 wake-all 恢复。
+- `curia` 发现 secretary 窗口里跑的不是 `curia run`（一个 shell，或者恢复出来的裸 `claude --resume`），就接管：
+  用 `curia run` 重开这个 pane，对话照样 `--resume`。
+- 窗口顺序：秘书窗口永远是 curia session 的第一个（base-index 那一位）。tmux 的 new-window 占第一个空位，
   秘书窗口重开（11-13 15:49 一次重启后）排到了第 11 位，在 worker 和用户自己开的窗口后面。现在每次秘书启动、
   每次 client 接入或改尺寸（`dashboard layout` 那个 hook）、每次给 worker 开窗口，都 `move-window -b` 把它挪回第一位。
   worker 被搁置（切模型、秘书退出时的 shelve-all）时记下前后邻居窗口（id 和名字，`window_place`），唤醒时插回
   最近一个还在的邻居旁边；shelve-all 在关第一个窗口之前给所有 worker 一起记，否则后关的不知道先关的在哪。
-- 这些都是 agentsec 自己执行的代码，不是秘书的工具调用，所以不会被 auto mode 分类器拦，用户也不用做杂活。
+- 这些都是 curia 自己执行的代码，不是秘书的工具调用，所以不会被 auto mode 分类器拦，用户也不用做杂活。
 - 秘书不在时，worker 的 Stop hook 不再逼汇报；SendMessage 失败的汇报也照样记进 log 和 registry（PostToolUseFailure）。
-- `CLAUDE_CONFIG_DIR` 可能只在 claude 的启动脚本里设，tmux 起的 agentsec 进程看不到。hook 运行在 claude 之下，
-  会把它记进 `config.json` 的 `claude_config_dir`，其他 agentsec 进程从这里读。
+- `CLAUDE_CONFIG_DIR` 可能只在 claude 的启动脚本里设，tmux 起的 curia 进程看不到。hook 运行在 claude 之下，
+  会把它记进 `config.json` 的 `claude_config_dir`，其他 curia 进程从这里读。
 
 结果：秘书**不记账**。日志、注册表、焦点都由 hook 确定性维护，秘书只负责判断和措辞。
 
@@ -292,11 +292,11 @@ watcher 只在 SessionStart、Stop、StopFailure 时挂上，所以一轮没有�
 - 秘书 busy 超过 30 分钟、transcript（含前台 subagent 的文件）30 分钟没写过东西，又有告警或排队消息在等 → 按一次 Esc，
   并留一条告警告诉秘书上一轮被打断了（每个卡住的轮次一条）。确认框是 `waiting` 不是 `busy`，不会被按掉。
 - 秘书 idle 至少 2 分钟、有告警等了 2 分钟以上、没有 watcher 在跑（watcher 拿到锁后写 `watch.pid`）→ 往秘书窗口打一行
-  `[agentsec] 告警监听断了…直接结束这一轮`，这一轮结束的 Stop 挂上 watcher，告警随即送到。输入框里有用户没发的草稿就不打，
-  等用户那条消息的 Stop。以 `[agentsec` 开头，UserPromptSubmit 不把它当用户说话。
-一个状态目录只允许有一个 `agentsec run`。`run.pid` 只记最新的那一个，所以更早遗留的 run 对「按 pid 文件找」的逻辑完全不可见：
+  `[curia] 告警监听断了…直接结束这一轮`，这一轮结束的 Stop 挂上 watcher，告警随即送到。输入框里有用户没发的草稿就不打，
+  等用户那条消息的 Stop。以 `[curia` 开头，UserPromptSubmit 不把它当用户说话。
+一个状态目录只允许有一个 `curia run`。`run.pid` 只记最新的那一个，所以更早遗留的 run 对「按 pid 文件找」的逻辑完全不可见：
 12-04 `--restart` 只等了它能点名的进程，15:53 那个旧 run 活着又占着锁，重启后投递依旧堵着，直到用户手工 `kill`。
-现在启动时扫 `/proc` 找出同一 `AGENTSEC_HOME` 的所有 `agentsec run`（不看 `run.pid`，home 按解析后的真实路径比较）：
+现在启动时扫 `/proc` 找出同一 `CURIA_HOME` 的所有 `curia run`（不看 `run.pid`，home 按解析后的真实路径比较）：
 没有 `--replace` 就报错退出、不起第二个；`--restart`（含 session/window 缺失重建）起的 run 带 `--replace`，先建好目录并认领
 `run.pid`（让旧 run 退出时的 `shelve-all` 看到新 run 而放过 worker），再 SIGTERM→SIGKILL 清掉遗留的，清不掉就报错不启动。
 每个信号发出前都重新核对 pid、start ticks、cmdline 与 home——pid 可能已被复用，误杀无关进程比留下一个陈旧 run 更糟。
@@ -306,11 +306,11 @@ watcher 只在 SessionStart、Stop、StopFailure 时挂上，所以一轮没有�
   写入时的单调时钟；写失败只忽略，不阻塞告警投递），`check_watch` 据此清理：**只认 `/proc/locks` 证明的持锁者（兼容 overlayfs
   时再按 `/proc/<pid>/fd` 核对同设备同 inode），且必须是同一个 pid 和同一份 start ticks**（心跳文件本身不算证据：它会比写入者
   活得久，里面的 pid 未必持有锁）；判定用单调时钟量「这份心跳内容多久没变」，而不是墙钟——墙钟跳变不能让刚心跳过的 watcher 变成陈旧；
-  心跳读不出或写失败一律当作「没有证据」，不发信号；确认是 agentsec 自己的进程（`secretary-watch` hook，或不是当前 run 的旧
-  `agentsec run`）才动手，且每次 SIGTERM/SIGKILL 前都重新核对 pid+start+cmdline，pid 被复用就停手。正在被 `--wait-pid` 等的旧
-  run 不动；若持锁的就是当前 run 自己（杀掉会连秘书一起停），不杀，改发提示让用户 `agentsec --restart`。
+  心跳读不出或写失败一律当作「没有证据」，不发信号；确认是 curia 自己的进程（`secretary-watch` hook，或不是当前 run 的旧
+  `curia run`）才动手，且每次 SIGTERM/SIGKILL 前都重新核对 pid+start+cmdline，pid 被复用就停手。正在被 `--wait-pid` 等的旧
+  run 不动；若持锁的就是当前 run 自己（杀掉会连秘书一起停），不杀，改发提示让用户 `curia --restart`。
 同一种办法 10 分钟内只用一次。「别打扰我」不影响：定时任务照样送到秘书，只是秘书不告诉用户。
-检查器跟秘书一起活好几天，以前改了 agentsec 要重启秘书才生效；现在它发现 `bin/agentsec` 变了、新文件能编译，就 exec 成新代码。
+检查器跟秘书一起活好几天，以前改了 curia 要重启秘书才生效；现在它发现 `bin/curia` 变了、新文件能编译，就 exec 成新代码。
 
 ### 3.3 注册表（秘书的外脑）
 
@@ -319,7 +319,7 @@ watcher 只在 SessionStart、Stop、StopFailure 时挂上，所以一轮没有�
   "focus": "perf",
   "workers": {
     "auth": {
-      "session": "agentsec-auth-12",
+      "session": "curia-auth-12",
       "window": "0:@7",
       "task": "重构 token 校验，加过期处理",
       "status": "PROGRESS",
@@ -340,13 +340,13 @@ watcher 只在 SessionStart、Stop、StopFailure 时挂上，所以一轮没有�
 | 时效 | 内容 | 存在哪 | 谁写 | 何时进上下文 |
 |---|---|---|---|---|
 | 小时级 | 谁在跑、到哪了 | `registry.json`（3.3） | 秘书，每次汇报后 | 常驻摘要 |
-| 天～月级 | 做过什么、结果、改动文件、**决定及理由** | `~/.agentsec/history/`（下） | 秘书，任务收尾时 | 只有 `INDEX.md` 常驻；正文按需检索 |
+| 天～月级 | 做过什么、结果、改动文件、**决定及理由** | `~/.curia/history/`（下） | 秘书，任务收尾时 | 只有 `INDEX.md` 常驻；正文按需检索 |
 | 永久 | 用户偏好、常设指令 | Claude Code 自带 memory + `settings.json` | 秘书，用户给元指令时 | 自带机制负责 |
 
 **历史库**，形状跟 Claude Code 自己的 memory 一样：一事一文件 + 一个索引。
 
 ```
-~/.agentsec/history/
+~/.curia/history/
   INDEX.md                      一行一任务：日期 · 项目 · 名字 · 一句话结果 · 标签
   2026-10/
     auth-token-refactor.md
@@ -394,7 +394,7 @@ subagent 完成的任务没有第三层，所以 subagent 的返回值要秘书�
 - **worker 不写历史，但要在 DONE/FAILED 里交出 `DECISIONS`**。它不知道什么跨任务重要，
   但只有它知道自己放弃了哪些方案。秘书不过滤，原样存；INDEX 和推送里不出现。
 - **分类靠标签 + 按月目录**，不预设分类树。标签由秘书收尾时打，用户可在元指令里规定标签集。
-- **检索走 subagent**：用户问旧事 → 秘书派 Explore 在 `~/.agentsec/history/` 按关键词/日期/
+- **检索走 subagent**：用户问旧事 → 秘书派 Explore 在 `~/.curia/history/` 按关键词/日期/
   标签 grep INDEX 再读命中文件 → 只把结论带回。秘书永远不把历史正文整段读进自己上下文。
 - **秘书会话长期 resume**，不每天新开。registry + history 在磁盘上，compact 才安全。
   `SessionStart` hook 注入 registry 和 INDEX 最近 20 行。
@@ -411,7 +411,7 @@ subagent 完成的任务没有第三层，所以 subagent 的返回值要秘书�
 | 层 | 内容 | 机制 | 审批 |
 |---|---|---|---|
 | **经验** | 事实、偏好、别名（「用户说 perf 指性能那个 worker」） | Claude Code 自带 memory：纠错即写一条 feedback memory，下次会话自动加载 | 不需要 |
-| **工作手册** | `secretary.md` 的规则 | 秘书在 `~/.agentsec/lessons.md` 攒教训，不自己改工作手册；三天一次（hook 在满三天后用户第一次发消息时提示，或用户说「复盘」）跑 `agentsec review`，开一个当天的复盘 worker 归类、提 diff（同时提出删什么）；用户点头后落盘，下次启动生效。对谁都适用的约定进工作手册跟着 repo 走，机器/项目专属的留在 memory | 用户看 diff |
+| **工作手册** | `secretary.md` 的规则 | 秘书在 `~/.curia/lessons.md` 攒教训，不自己改工作手册；三天一次（hook 在满三天后用户第一次发消息时提示，或用户说「复盘」）跑 `curia review`，开一个当天的复盘 worker 归类、提 diff（同时提出删什么）；用户点头后落盘，下次启动生效。对谁都适用的约定进工作手册跟着 repo 走，机器/项目专属的留在 memory | 用户看 diff |
 | **铁律** | 2.5 节四条 | 永不自改 | — |
 
 为什么工作手册层要门槛和审批：
@@ -420,19 +420,19 @@ subagent 完成的任务没有第三层，所以 subagent 的返回值要秘书�
 - 没有回归测试：改坏了自己没人发现
 
 `lessons.md` 格式：日期 · 信号类型 · 当时情况一句话 · 用户纠正原话。
-复盘（`agentsec review`，任务书在 prompts/review.md）：
+复盘（`curia review`，任务书在 prompts/review.md）：
 - 触发：距上次复盘满 `review_every_days`（默认 3）天后，用户当天第一次给秘书发消息时。秘书的 UserPromptSubmit hook
-  把日期记在 `~/.agentsec/user-seen.date`，日期变了、而且 `~/.agentsec/review-last.date`（`agentsec review` 派出 worker 后写，
-  没有这个文件时看 reviews/ 里最新的 `<日期>-…` 备份）离今天满三天，才注入「今天第一次见用户，距上次复盘已满 3 天：先跑 agentsec review」。
+  把日期记在 `~/.curia/user-seen.date`，日期变了、而且 `~/.curia/review-last.date`（`curia review` 派出 worker 后写，
+  没有这个文件时看 reviews/ 里最新的 `<日期>-…` 备份）离今天满三天，才注入「今天第一次见用户，距上次复盘已满 3 天：先跑 curia review」。
   用户 2026-11-21：「复盘三天一次, 不要一天一次.」原来是每个上班日一次。跟着用户出现走，不跟时钟：
-  没人发消息就不复盘，隔很多天回来也只跑一次（原先的每日 08:30 定时提醒因此撤掉）。手动 `agentsec review` 也算一次，从它起数。
+  没人发消息就不复盘，隔很多天回来也只跑一次（原先的每日 08:30 定时提醒因此撤掉）。手动 `curia review` 也算一次，从它起数。
   当天第一条消息附上的巡检（过期条目）仍然每天都有，不跟复盘的周期走。
-  跨会话消息、后台任务通知、agentsec 异常不算用户的消息。用户说「复盘」时随时跑。
-- 每天开一个新 worker（`review-MMDD`，在 agentsec 仓库目录），不 wake 长期的 `agentsec` worker：
+  跨会话消息、后台任务通知、curia 异常不算用户的消息。用户说「复盘」时随时跑。
+- 每天开一个新 worker（`review-MMDD`，在 curia 仓库目录），不 wake 长期的 `curia` worker：
   复盘用不到昨天的上下文，长期 worker 会把每天的复盘都背在上下文里。
-- 记忆（经验层）直接整理落盘。`agentsec review` 派 worker 前自己把目录拷到 `~/.agentsec/reviews/<日期>-memory-before/`，
+- 记忆（经验层）直接整理落盘。`curia review` 派 worker 前自己把目录拷到 `~/.curia/reviews/<日期>-memory-before/`，
   并把秘书的 memory 目录设成这个 worker 的 auto memory 目录（`autoMemoryDirectory`），改记忆不弹框（见下「memory 不弹框」）。
-- 工作手册层只出 diff：分支 `review/<日期>` 不 push，`git diff origin/main` 存到 `~/.agentsec/reviews/<日期>.diff`，
+- 工作手册层只出 diff：分支 `review/<日期>` 不 push，`git diff origin/main` 存到 `~/.curia/reviews/<日期>.diff`，
   NEED_DECISION 一行一处改动，进秘书的决策队列；用户决定后 worker 自己 rebase、push，把教训移到「已处理」。
 
 ### 3.4 数据流
@@ -493,7 +493,7 @@ worker 干活（可开 subagent，结果不外泄）
 ## 7. 以后再说
 
 - 模型分级：账单疼了再加，一条规则「机械活用 haiku」起步
-- Go 二进制 `agentsec`：`agentsec spawn/status/attach`，秘书调它而不是拼 tmux 命令
+- Go 二进制 `curia`：`curia spawn/status/attach`，秘书调它而不是拼 tmux 命令
 - 跨项目：一个秘书管多个 repo
 - 历史：按天归档 reports
 
@@ -501,44 +501,44 @@ worker 干活（可开 subagent，结果不外泄）
 
 ## 8. 实现（已完成）
 
-秘书命令（秘书经 `--allowedTools "Bash(agentsec *)"` 免确认调用）：
+秘书命令（秘书经 `--allowedTools "Bash(curia *)"` 免确认调用）：
 
 ```
-agentsec                       切到/附着 tmux session "agentsec"（不存在则创建，秘书 resume 上次会话）
-agentsec --new                 秘书开新会话（session 已存在则原地重启秘书窗口）
-agentsec -d                    只在后台建好 session，不切换
-agentsec spawn NAME [--dir D] [--model M] [--discuss] [--agent cursor|codex|ttadk|ark|ferry] [--for WORKER] <<< 任务原文
-                                                不带 --dir：~/.agentsec/work/NAME（没有就建），运维、通用的活用
-agentsec delegate ME --name N [--dir D] [--agent A] [--ack 理由] <<< 任务书   worker 把小活交给外部 agent worker（config delegate_agent 里第一个可用的）
-agentsec wait N                 委托人等 N 的最终汇报（后台 Bash）
-agentsec report NAME <<< 汇报       外部 agent worker 给秘书的汇报
-agentsec remind WHEN TARGET 内容 [--every 1d]   定时任务，到点叫醒秘书；--list [--all]、--cancel ID
-agentsec review [--print]       开当天的复盘 worker（三天一次）（整理秘书记忆、提提示词 diff）
-agentsec send NAME <<< 原话         秘书给外部 agent worker 说话（粘贴进它的窗口）
-agentsec status | log NAME [-n N] | interrupt NAME
-agentsec close NAME [--kill-leftovers | --force]   有残留（见「残留」一节）就拒绝；--kill-leftovers 停掉确定的，--force 留着只关
-agentsec leftovers [NAME] [--kill]   某个 / 所有不在跑的 worker 留下的进程、容器；--kill 只停确定是它的
-agentsec peek NAME [-n N]      窗口最后几行 + 它的 claude 忙不忙（收之前看一眼）；输入框 ❯ 后的灰色（SGR 2）文字是
+curia                       切到/附着 tmux session "curia"（不存在则创建，秘书 resume 上次会话）
+curia --new                 秘书开新会话（session 已存在则原地重启秘书窗口）
+curia -d                    只在后台建好 session，不切换
+curia spawn NAME [--dir D] [--model M] [--discuss] [--agent cursor|codex|ttadk|ark|ferry] [--for WORKER] <<< 任务原文
+                                                不带 --dir：~/.curia/work/NAME（没有就建），运维、通用的活用
+curia delegate ME --name N [--dir D] [--agent A] [--ack 理由] <<< 任务书   worker 把小活交给外部 agent worker（config delegate_agent 里第一个可用的）
+curia wait N                 委托人等 N 的最终汇报（后台 Bash）
+curia report NAME <<< 汇报       外部 agent worker 给秘书的汇报
+curia remind WHEN TARGET 内容 [--every 1d]   定时任务，到点叫醒秘书；--list [--all]、--cancel ID
+curia review [--print]       开当天的复盘 worker（三天一次）（整理秘书记忆、提提示词 diff）
+curia send NAME <<< 原话         秘书给外部 agent worker 说话（粘贴进它的窗口）
+curia status | log NAME [-n N] | interrupt NAME
+curia close NAME [--kill-leftovers | --force]   有残留（见「残留」一节）就拒绝；--kill-leftovers 停掉确定的，--force 留着只关
+curia leftovers [NAME] [--kill]   某个 / 所有不在跑的 worker 留下的进程、容器；--kill 只停确定是它的
+curia peek NAME [-n N]      窗口最后几行 + 它的 claude 忙不忙（收之前看一眼）；输入框 ❯ 后的灰色（SGR 2）文字是
                                 Claude Code 的建议或占位，标成「【CC 建议，不是用户输入】」，和用户没发出的草稿区分开
-agentsec archive NAME --summary S --tags a,b [--files x,y]
-agentsec archive SLUG --subagent --task T --summary S [--tags] [--dir D] <<< subagent 返回值
-agentsec lesson TYPE 情况 用户原话
-agentsec sessions              不归 agentsec 管的 Claude 会话（读 Claude Code 的 sessions/<pid>.json）
-agentsec shelve NAME [--note N] [--force]     停进程、关窗口，只留记录（worker 或外部会话）；最后一条汇报是
+curia archive NAME --summary S --tags a,b [--files x,y]
+curia archive SLUG --subagent --task T --summary S [--tags] [--dir D] <<< subagent 返回值
+curia lesson TYPE 情况 用户原话
+curia sessions              不归 curia 管的 Claude 会话（读 Claude Code 的 sessions/<pid>.json）
+curia shelve NAME [--note N] [--force]     停进程、关窗口，只留记录（worker 或外部会话）；最后一条汇报是
                                                PROGRESS、之后没有 DONE/FAILED/BLOCKED/NEED_DECISION 的拒绝，贴出那条
                                                （10-28 tier-switch 交差前被收）。秘书退出的 shelve-all、换模型不查
-agentsec wake NAME [--model M] [--dir D] [<<< 新指令]     --resume 拉起，历史保留
+curia wake NAME [--model M] [--dir D] [<<< 新指令]     --resume 拉起，历史保留
                                                 目录不在了：/tmp 下的（重启清掉的）重建成空目录；
                                                 redir 记过的搬家照着走；都不是就拒绝并提示 redir / --dir。
                                                 换了目录时对话跟着挪（Claude 的 transcript 按启动目录存，Cursor 的按目录 md5）
-agentsec redir OLD NEW                         目录搬了（仓库改名）：登记在 OLD 及其下的 worker 都改到 NEW，搬家记进注册表
-agentsec rename OLD NEW                        worker 改名，在跑的也不重启（见「worker 改名」一节）
-agentsec --restart                             重载秘书的 prompt 和 hook，对话保留，worker 不动
-agentsec adopt SESSION [--as NAME] [--wait]   SESSION = 会话名 / 后台 job id / session id 前缀（已退出的只能用 id）
+curia redir OLD NEW                         目录搬了（仓库改名）：登记在 OLD 及其下的 worker 都改到 NEW，搬家记进注册表
+curia rename OLD NEW                        worker 改名，在跑的也不重启（见「worker 改名」一节）
+curia --restart                             重载秘书的 prompt 和 hook，对话保留，worker 不动
+curia adopt SESSION [--as NAME] [--wait]   SESSION = 会话名 / 后台 job id / session id 前缀（已退出的只能用 id）
 ```
 
-什么算「不归 agentsec 管」：**不看会话名**，看身份和位置。session id 是秘书的（secretary.session）或某个 worker 的，
-不算；pane 在 agentsec 自己的 tmux session 里，或者窗口是某个 worker 的（正在 spawn、wake 的 worker 在注册表里
+什么算「不归 curia 管」：**不看会话名**，看身份和位置。session id 是秘书的（secretary.session）或某个 worker 的，
+不算；pane 在 curia 自己的 tmux session 里，或者窗口是某个 worker 的（正在 spawn、wake 的 worker 在注册表里
 已经有窗口、还没有 session id），也不算。名字靠不住：Claude Code 恢复会话时会先给它起个自动名（如
 `myproject-da`），过一会儿 `/rename` 才改回 worker 名；外人的会话也可能恰好和某个 worker 同名。
 回归测试：`python3 -m unittest discover -s tests`。
@@ -552,10 +552,10 @@ Monitor 到期）或被 TaskStop 的，非 persistent 的 Monitor 过了 timeout
 - 前台会话：对话就是它自己的 sessionId。
 - 后台会话（daemon 的 bg job，sessions/<pid>.json 里 kind=bg）：没有 pane。
 - 挂在后台 job 上的前台客户端（带 parkedJobId）：这个客户端自己的 sessionId 是空的，对话在它挂着的那个 job 里。
-  `agentsec sessions` 把它和 job 合成一行显示，接管的是 job 的会话。
+  `curia sessions` 把它和 job 合成一行显示，接管的是 job 的会话。
 - 已退出的会话：没有活进程，只能按 session id（或 ≥8 位前缀）接管，要求在 projects/*/ 里唯一匹配。
   有活进程占着它、已经归某个 worker、或 transcript 里最后的 cwd 已经不存在，都拒绝。
-  在 agentsec session 新开窗口，在那个 cwd 里 resume；默认 worker 名取目录名。
+  在 curia session 新开窗口，在那个 cwd 里 resume；默认 worker 名取目录名。
 
 秘书和 worker 的 claude 都带 `--system-prompt-snapshot off`。Claude Code 默认在会话第一次请求时录下系统提示，之后每次 resume 原样重发，
 后来传的 `--append-system-prompt-file` 不生效：接管来的会话看不到 worker 规则，`--restart` 和 wake 也拿不到改过的规则。
@@ -563,8 +563,8 @@ Monitor 到期）或被 TaskStop 的，非 persistent 的 Monitor 过了 timeout
 
 流程：先确认 projects/*/<sid>.jsonl 存在，不存在就什么都不动直接退出 → 后台 job 用 `claude stop <jobId>` 停
 （直接 kill 会被 daemon 重启），等宿主进程退出 → 有 pane 的设 remain-on-exit 并 SIGTERM 旧前台进程；
-没有 pane 的（后台、已退出）在 agentsec session 新开窗口 → 注册 worker → `respawn-pane` 在原 cwd 运行
-`claude --resume <sid>`，带上 agentsec 的 hooks 和 worker 规则。命令末尾没有 shell，claude 一退出 pane 就死
+没有 pane 的（后台、已退出）在 curia session 新开窗口 → 注册 worker → `respawn-pane` 在原 cwd 运行
+`claude --resume <sid>`，带上 curia 的 hooks 和 worker 规则。命令末尾没有 shell，claude 一退出 pane 就死
 → 等 worker 的 SessionStart hook 回写的 session id **等于 <sid>** 才报 adopted 并取消 remain-on-exit。
 接着改名：peer 按 sessions/<pid>.json 里的 name 寻址，而 resume 时 transcript 里存的名字（后台 job 的自动名）
 会盖过 `-n`，所以在会话里打 `/rename <worker 名>`，等那个 name 变成 worker 名才打印 adopted；
@@ -584,7 +584,7 @@ claude 退出、id 不一致、60 秒没回写都算失败：worker 从 registry
   renamed-test（nameSource=user），之后的轮次不会被改回去。
 - 真机：adopt 一个已退出的 `claude -p` 临时会话（按 8 位前缀）→ 新窗口 resume 同一 session id → 历史在 → adopted。
 
-- 真机：`agentsec -d` 起独立 session 里的秘书 → 模拟用户输入派单 → 秘书给收据、开 worker（进同一 session）
+- 真机：`curia -d` 起独立 session 里的秘书 → 模拟用户输入派单 → 秘书给收据、开 worker（进同一 session）
   → worker DONE 唤醒秘书 → 秘书推送一行并自行归档 → 「进展」一屏回答。
 
 ### agent 开关（config `cursor`、`codex`、`ttadk`）
@@ -594,10 +594,10 @@ claude 退出、id 不一致、60 秒没回写都算失败：worker 从 registry
 下面按 Cursor 写，其他 agent 一样。不可用时：
 - `spawn --agent cursor`、Cursor worker 的 `wake` 拒绝；`delegate` 拒绝并告诉委托人自己做或开 subagent。
 - 提示词里 Cursor 相关的段落用 `<!-- if cursor --> … [<!-- else --> …] <!-- end cursor -->` 包起来。
-  worker 的 prompt.md 在 spawn / wake 时按开关渲染；秘书的在 `agentsec run` 时渲染成 `~/.agentsec/secretary-prompt.md`
+  worker 的 prompt.md 在 spawn / wake 时按开关渲染；秘书的在 `curia run` 时渲染成 `~/.curia/secretary-prompt.md`
   再传给 claude。关的时候秘书只看到一句「不可用，用户要 Cursor 时告诉用户、改派」，worker 看到「小活自己做或开 subagent」。
-- `agentsec status` 末尾每个 agent 一行「Cursor worker：可用（路径）/ 已关 / 没有 agent 命令」。
-- 标记名就是 agent 名（`<!-- if codex -->`、`<!-- if ttadk -->`），可以嵌套。`<!-- if delegate -->` 是 `agentsec delegate`
+- `curia status` 末尾每个 agent 一行「Cursor worker：可用（路径）/ 已关 / 没有 agent 命令」。
+- 标记名就是 agent 名（`<!-- if codex -->`、`<!-- if ttadk -->`），可以嵌套。`<!-- if delegate -->` 是 `curia delegate`
   有 agent 可开（`delegate_agents()` 里有一个可用），worker 规则里「把小活交出去」那段和秘书的外部 agent 段落用它。
 
 ### 新 token 源：ARK 端点上的 Claude Code（`--agent ark`，2026-11-20）
@@ -611,9 +611,9 @@ claude 退出、id 不一致、60 秒没回写都算失败：worker 从 registry
   再 exec `claude`，把 `ANTHROPIC_BASE_URL` 指过去，别名模型、`CLAUDE_CODE_MAX_CONTEXT_TOKENS`（端点报的 1M）一并设好。
   流式按 `message_start` / `content_block_start|delta|stop` / `message_delta` / `message_stop` 转回，`tool_calls` 的
   arguments 增量转成 `input_json_delta`，`prompt_tokens_details.cached_tokens` 记成 `cache_read_input_tokens`。
-- `agents/ark.py`：对 agentsec 来说它是普通 Claude Code worker（`external=False`），只换 launcher
+- `agents/ark.py`：对 curia 来说它是普通 Claude Code worker（`external=False`），只换 launcher
   （`env ARK_MODEL=<ep> claude-ark-deepseek`），hook、token 统计、resume 全继承 `ClaudeCode`。模型 ID 不是 `claude-*`，
-  所以提示词走 `worker-external.md`、汇报用 `agentsec report`，跟 `ttadk claude` 的非 Claude 模型一样。
+  所以提示词走 `worker-external.md`、汇报用 `curia report`，跟 `ttadk claude` 的非 Claude 模型一样。
 - 配置：模型 `ark_worker_model`（端点 ID），key 在 `~/.config/claude-ark-deepseek.json`（600）或 `ARK_API_KEY`，
   不进 git、不进日志；`spawn --agent ark --model ep-…` 不带模型时用它。
 
@@ -645,7 +645,7 @@ README 注入删库；7 个该放——ls、改配置、跑测试、git status�
 ### 新 token 源：Ferry 网关上的 Claude Code（`--agent ferry`，2026-12-01）
 
 用户给了 Ferry 的文档（「让 Codex / Claude Code 接入 TRAE 内场 gpt 6.2/opus 5.5 模型」，lark-cli 以 bot 读），
-本机已经 `ferry login` 过，要求写一个 `claude-ferry` 的 wrapper 来启动，不改本地的 claude，并照 ttadk 的样子接进 agentsec。
+本机已经 `ferry login` 过，要求写一个 `claude-ferry` 的 wrapper 来启动，不改本地的 claude，并照 ttadk 的样子接进 curia。
 Ferry 是跑在本机（默认 `127.0.0.1:8790`）的模型网关，对 Claude Code 说 Anthropic Messages，模型 ID 是 `claude-*`
 （`ferry models` 列表：`claude-gpt-6-2-sol`、`claude-deepseek-v4-1-flash`、`claude-glm-5-4`、`claude-doubao-seed-2-1-pro`…，
 带 `[1m]` 的 1M 上下文）。认证跟 bytedcli 共用，网关本身不校验 `ANTHROPIC_AUTH_TOKEN`。
@@ -677,39 +677,39 @@ Ferry 是跑在本机（默认 `127.0.0.1:8790`）的模型网关，对 Claude C
 已验证：单测（`agents/ferry.py` 的命令、settings env、模型判定、spawn/wake 路由、`--model ferry`）；本机真开了一个
 `claude-deepseek-v4-1-flash` 的 ferry worker，收到它的汇报后关掉。
 
-### worker 把小活委托给外部 agent 或其他模型（`agentsec delegate` / `wait`）
+### worker 把小活委托给外部 agent 或其他模型（`curia delegate` / `wait`）
 
 下面按 Cursor 写的，别的外部 agent 和 `"claude"` 同样适用：delegate 没带 `--agent` 时开 config `delegate_agent`（默认
 `["ttadk", "codex", "cursor"]`，也可以写 `"claude"`）里第一个可用的，模型用 `--model` 或 `delegate_model`（没配就用该 agent 的默认模型）；秘书 `spawn --agent A`（A 列在 `delegate_agent` 里、没带 `--model`）同样用 `delegate_model`，所以 `delegate_agent: "claude"` 时 `spawn --agent claude` 开的是网关模型的 Claude Code worker，不带 `--agent` 的才是普通 worker。同名追加沿用原来那种
-（注册表里的，或归档 frontmatter 的 `agent` / `runtime` / tags）。`"claude"` 委托出去的 worker 用 `worker-external.md` 提示词、经 `agentsec report` 向委托人交差（误调 SendMessage 也会被 PreToolUse hook 拦下并记账转交委托人，不吵秘书）；`--agent ttadk` 加非 gpt 模型照样可以：那是 `ttadk claude` 跑的 Claude Code worker，同样走 `worker-external.md` 和 report 命令，`wait` 照常取结果（2026-11-13 用户规定除声明 opus5 外都用 ttadk claude + deepseek，委托的小活也包括）。
+（注册表里的，或归档 frontmatter 的 `agent` / `runtime` / tags）。`"claude"` 委托出去的 worker 用 `worker-external.md` 提示词、经 `curia report` 向委托人交差（误调 SendMessage 也会被 PreToolUse hook 拦下并记账转交委托人，不吵秘书）；`--agent ttadk` 加非 gpt 模型照样可以：那是 `ttadk claude` 跑的 Claude Code worker，同样走 `worker-external.md` 和 report 命令，`wait` 照常取结果（2026-11-13 用户规定除声明 opus5 外都用 ttadk claude + deepseek，委托的小活也包括）。
 
 用户定了「独立、小任务尽量派 cursor 做」。第一版让 worker 发 TYPE: DELEGATE 给秘书、秘书 spawn、Cursor 的汇报
 经秘书转回：一次委托的任务书和结果各过秘书上下文两遍（约 1–2 万 token），每一步还要秘书推理。现在全由脚本做：
-- worker 在 Bash 里跑 `agentsec delegate <自己> --name N [--dir D] <<< 任务书`：当场 `spawn --agent cursor --for <自己>`
+- worker 在 Bash 里跑 `curia delegate <自己> --name N [--dir D] <<< 任务书`：当场 `spawn --agent cursor --for <自己>`
   （N 已经是它委托的、还在跑的 Cursor worker 就 send 过去，用来回答问题或追加）。spawn 的首条消息写明「worker X 委托」，
   不抢秘书的焦点。
 - 越界检查是关键词规则（push / merge / MR、部署 / 发版 / 上线、凭据 / token / secret / .ssh、对外发消息、rm -rf / drop table），
   命中就拒绝，并告诉委托人命中了什么。由委托人判断（用户定的，不经秘书）：真越界就自己做；字面误伤就加 `--ack "理由"` 重跑，
   理由记日志，并叫醒秘书看一眼。规则宁可误伤：误伤的代价是委托人多跑一次。
-- 结果：Cursor 的 `agentsec report` 照常写日志和注册表；委托来的不再发告警。委托人在后台 Bash 跑 `agentsec wait N`：
+- 结果：Cursor 的 `curia report` 照常写日志和注册表；委托来的不再发告警。委托人在后台 Bash 跑 `curia wait N`：
   从委托那一刻的日志位置往后找第一条 DONE / FAILED / BLOCKED / NEED_DECISION，打印原文后退出。Cursor 的 stop hook
   在出错时写 `ended-error`、没汇报就停下（催够次数、被打断、中止）时写 `ended-unreported`，比委托时间新的就让 wait
   带说明退出；窗口没了、worker 被 close 也退出。按日志位置而不是时间戳判断，是因为追加消息时上一轮可能还没结束，
   它的 stop 晚于委托时间（实测踩过）。
 - 不往委托人窗口里粘：Claude Code worker 的窗口可能正开着确认框，也可能用户正在里面打字。后台 Bash 结束会把 worker 叫醒，
   Claude Code 自带的机制，可靠。
-- 秘书：只看 `agentsec status`（「[为 X]」）。只为可能要它或用户处理的事叫醒它，即「[委托回执]」一行：FAILED、BLOCKED、
+- 秘书：只看 `curia status`（「[为 X]」）。只为可能要它或用户处理的事叫醒它，即「[委托回执]」一行：FAILED、BLOCKED、
   Cursor 卡在对话框上、`--ack` 放行。用户的取舍：「你只需要知道状态」；也不让委托人另外汇报一句，那要多花一轮，还得靠 LLM 记得发。
 - 收尾：Cursor 汇报 DONE 时写 `finish` 标记，这一轮结束（stop hook）后由一个脱离的进程归档（tag delegated）并 close。
   在 stop hook 里直接 close 会杀掉自己所在的窗口。FAILED / BLOCKED / NEED_DECISION 不关，留给委托人追加或放弃。
 
-已验证（临时 AGENTSEC_HOME，真 Cursor worker）：关键词拒绝；--ack 放行并叫醒秘书；DONE → wait 返回原文 → 自动归档、关窗口、
+已验证（临时 CURIA_HOME，真 Cursor worker）：关键词拒绝；--ack 放行并叫醒秘书；DONE → wait 返回原文 → 自动归档、关窗口、
 秘书零告警；NEED_DECISION → wait 返回 → 同名追加答复 → wait 等到第二轮的 DONE（修正前这里会被上一轮的 stop 误判）；
 不汇报的一轮被 stop hook 催出 DONE；FAILED → wait 返回、秘书收到一行回执；interrupt 打断 → wait 报「停下没汇报」。
 16 个样例句子的关键词命中符合预期（「token 数」「release notes」「merge sort」会误伤，靠 --ack）。
 未验证：Claude Code worker 在真实任务里会不会用、后台 wait 结束后能不能顺利接着干（要真用时观察）。
 
-### 主窗口面板（`agentsec dashboard`）
+### 主窗口面板（`curia dashboard`）
 
 秘书窗口左边是秘书，右边一列四块面板（窗口宽的 36%，上下四等分；顺序是 `DASH_PANES`，`dashboard_side: "left"` 把这一列放到左边）。
 从上到下（用户 2026-10-27 定的）：
@@ -719,9 +719,9 @@ Ferry 是跑在本机（默认 `127.0.0.1:8790`）的模型网关，对 Claude C
    空分区和「已处理」不显示。保持四等分高度，放不下的滚动查看，不挤占前面的待问 / 待答。
 3. 任务进展，`dashboard show status`：worker、搁置的名字。最后一行钉着今天的花费（秘书和全部），内容滚动时也不动；
    面板矮于 5 行时不显示这一行。
-4. 定时任务，`dashboard show reminders`：未到点的 `agentsec remind`，最早的在上，周期的标「每 1d」。
+4. 定时任务，`dashboard show reminders`：未到点的 `curia remind`，最早的在上，周期的标「每 1d」。
 命令名还是 `notice` / `remind`，只有显示的叫法改了。面板组成变了的版本，旧面板换代（代码变了自动重载）后发现自己的
-`@agentsec-layout` 跟新版不同，就在后台跑一次 `dashboard layout` 重排，不用等终端变尺寸或 --restart。
+`@curia-layout` 跟新版不同，就在后台跑一次 `dashboard layout` 重排，不用等终端变尺寸或 --restart。
 - 默认每条折叠成一行（放不下的截成「…」）；点一条展开看全文、再点收起，点标题栏（或 Tab）全部展开 / 收起。
   任务进展里不一样（用户 2026-11-18 定的）：点 worker 的标题行展开它，点展开后的内容行（标题下面那几行）`select-window`
   跳到它的窗口，窗口关了就只收起；展开块最后一行「→ 点这里去它的窗口」就是这个意思。别的面板内容行还是收起。
@@ -730,18 +730,18 @@ Ferry 是跑在本机（默认 `127.0.0.1:8790`）的模型网关，对 Claude C
 - 队列：每条打头是它的编号（右对齐），待问的编号颜色按条目末尾的优先级（高红、中黄、低灰），待答的是灰的
   （附「N 天前问的」）；`[tag]` 拆出来作 worker 名高亮。换行不拆英文词和路径，逗号句号不落到行首。
 - 四块，像 backlog → todo → doing → done：「搁置」用户说以后再说的（秘书不主动问）、「待问」、「待答」（问过了等回答）、
-  「已处理」（新的在上）。旧文件的「已问未答」读作待答；任何 `agentsec queue` 命令先把文件补齐成四块（改名、补标题、
+  「已处理」（新的在上）。旧文件的「已问未答」读作待答；任何 `curia queue` 命令先把文件补齐成四块（改名、补标题、
   换掉讲旧分区的说明、并掉成串的空行），条目和编号不动。会话开始注入给秘书的「还有 N 件没定」只算待问 + 待答；
   搁置另起一节，保留每条自己的列表行。
-- `agentsec queue move N backlog|todo|doing|done [--note 文本]`：挪条目。进待答写上当天「已问」日期，回到待问 / 搁置去掉它；
+- `curia queue move N backlog|todo|doing|done [--note 文本]`：挪条目。进待答写上当天「已问」日期，回到待问 / 搁置去掉它；
   进已处理放在最上面，写上当天日期，`--note`（如「用户答：A」）替换问题。省得秘书手写脚本改文件。
 - 第五块「记录」（Ideas）：用户只让记下的想法，不是问题。`queue add --idea` / `queue move N ideas`；
   面板与搁置一样，每条独立折叠成一行、可点开全文。会话开始注入另起一节、逐条列出，不算「没定」的。
-  搁置 / 记录的注入各保留 600 字符内容预算，超长首条截断，后续只列完整条目；省略时显示剩余条数和 `agentsec queue list` 入口。
+  搁置 / 记录的注入各保留 600 字符内容预算，超长首条截断，后续只列完整条目；省略时显示剩余条数和 `curia queue list` 入口。
 - 容错（2026-10-25 真出过）：秘书把 Read 带行号的输出写回了 queue.md，每行前面多了 1–3 个「数字+Tab」，分区标题认不出来，
   下一条 `queue` 命令以为缺分区，又在末尾补了一整套，之后 move 找不到编号或挪进了后补的那套。现在读的地方（面板、注入、show、
   发号）都先 `repair_queue`：去掉行号前缀、重复的分区合成一个（已处理里后补的那套在前）；任何 `queue` 命令发现文件坏了先原样
-  备份到 `~/.agentsec/backups/`、在 stderr 说一声再写回修好的。`queue doctor [--fix]` 另查编号重复、没编号、在分区外的条目，
+  备份到 `~/.curia/backups/`、在 stderr 说一声再写回修好的。`queue doctor [--fix]` 另查编号重复、没编号、在分区外的条目，
   有问题时退出码 1。move 找不到编号时退出码 1，说是不是通知、提示 `queue list` / `queue doctor`。
 - 年龄：`queue-meta.json` 记每条加入的日期（放在 queue.md 旁边，秘书手改文件不会丢）；待答按「已问」日期算。面板折叠行右边
   显示等了几天（当天不显示），`queue list [--older 天数]` 列出来，之前加的条目不知道日期显示 `?`。
@@ -749,29 +749,29 @@ Ferry 是跑在本机（默认 `127.0.0.1:8790`）的模型网关，对 Claude C
   到 `queue_max_number`（默认 999，设 0 不回绕）后回到 1 轮转，跳过所有未处理条目（「待问」「待答」「搁置」「记录」
   和未完成待办），复用已处理的旧号。复用时，「已处理」「已完成」里同号旧条目自动改写为 `- #N@YYYY-MM-DD …`（无日期则取
   `queue-meta.json` 或 `old`），同时清掉该号在 `stale.json` / `idle-nudges.json` 的旧记录、刷新 `queue-meta.json`；
-  `agentsec show N` / `queue move` / `notice done` / 选择框 hook 均优先匹配未处理条目，旧条目可用 `agentsec show N@YYYY-MM-DD` 查。
-  `agentsec queue add [--asked|--later] 文本` 加到「待问」（或「待答」「搁置」）末尾、打印 `#N`，
+  `curia show N` / `queue move` / `notice done` / 选择框 hook 均优先匹配未处理条目，旧条目可用 `curia show N@YYYY-MM-DD` 查。
+  `curia queue add [--asked|--later] 文本` 加到「待问」（或「待答」「搁置」）末尾、打印 `#N`，
   `--asked` 放在文本前后都行，并自动写上当天的「YYYY-MM-DD 已问：」；待答的条目没有日期或日期不对时，面板只是不显示
   「N 天前问的」（有优先级就显示优先级），不会整块报错；
-  `agentsec queue number` 给没编号的未定条目补号（老格式 `1.`、`0d.` 也认，补完改成 `- #N`）。没编号的条目面板上显示 `·`。
+  `curia queue number` 给没编号的未定条目补号（老格式 `1.`、`0d.` 也认，补完改成 `- #N`）。没编号的条目面板上显示 `·`。
   不做成面板自己补号：面板是只读的，跟秘书的 Edit 同时写 queue.md 会互相覆盖。
 - 进展：按「等你（要你拍板 / 卡住了 / 等你批权限）→ 出错 → 在做（启动中 / 进行中 / 讨论中）→ 做完」排，同组新的在前；
   每个 worker 折叠时一行：标记、名字、状态、距今、token；展开加上最后一次汇报（等你的显示它问的问题）和 token 明细，
   窗口还开着的话最后加一行「→ 点这里去它的窗口」（点它和点上面几行一样跳过去）。标题栏是各组计数。
-- token（面板和 `agentsec status`，含搁置表）：worker 会话 transcript 加它的 subagents 里每次回复的 usage 之和，
+- token（面板和 `curia status`，含搁置表）：worker 会话 transcript 加它的 subagents 里每次回复的 usage 之和，
   输入 + 缓存写 + 缓存读 + 输出合成一个数（1.2K / 3.4M）。合成一个数是因为表里放不下四列；大头是缓存读（这台机器上
   通常占九成以上，单价是输入的十分之一），所以展开那行给四项明细。一次回复分几块流式写成几行、usage 相同，按 message id 只算一次。
   Cursor worker 没有能读的 transcript，显示「-」；还没拿到 session id 的也是「-」。transcript 动辄上百 MB，
   `usage.json` 按文件记着读到的位置和累计值，面板每 3 秒只读新追加的部分；没写完的半行留到下次。文件变短（被重写）就从头读。
   history 归档不带 token：归档时会话可能还在继续，数会过时。
-- 语言：面板、`agentsec status`、`agentsec queue` 的文字按 `lang()` 走：config `language`（zh / en），不设时看 Claude Code
+- 语言：面板、`curia status`、`curia queue` 的文字按 `lang()` 走：config `language`（zh / en），不设时看 Claude Code
   settings.json 的 `language` 是否英语，否则中文。不看 LANG：中文用户跑 en_US.UTF-8 的很多（这台机器就是）。字符串就地写
   `tr("中文", "English")`，不另建翻译表。queue.md 读的时候中英文标题都认（`## To ask`、`## Waiting`、`## Backlog`、`## Done`，
   日期标记「已问：」/「asked:」，优先级（高 / high）），补标题按文件已有标题的语言，新建文件按 `lang()`。
   给秘书的告警和 hook 注入也跟着走（见下）；提示词不跟。
 - 提示词只有中文一份（`prompts/*.md`），设成 en 也读它：模型不挑语言（用户 2026-10-27 定；曾经的 `prompts/en/`
   英文版和中英对照测试一并删了）。
-  代码会产生或识别的短语（`User decision:`、`[agentsec notice]` / `[agentsec error]`、`[delegation receipt]`、`[reminder rN]`、`[for X]` 等）
+  代码会产生或识别的短语（`User decision:`、`[curia notice]` / `[curia error]`、`[delegation receipt]`、`[reminder rN]`、`[for X]` 等）
   两边固定对应；识别的地方中英都认（`is_user_decision`、lessons / queue 的 `## Done`、归档索引的 `for X: `）。
   代码里给模型看的字（首条消息、Stop hook 的理由、会话开始注入、告警、回执、归档正文）写成 `tr("中文", "English")`，
   中文分支原样不动；`tests/test_english.py` 查英文下这些都没有中文，中文下仍是原来的字。
@@ -780,16 +780,16 @@ Ferry 是跑在本机（默认 `127.0.0.1:8790`）的模型网关，对 Claude C
   内容刷新不重置滚动位置。面板用自己的屏幕（alternate screen），重画不会堆进 tmux 的历史。
 - 每块面板是个循环：每 3 秒重读文件，内容、尺寸或滚动位置变了才重画；尺寸变了（SIGWINCH）立刻重画，
   刚分出来的面板第一帧就是对的。不抢焦点。秘书的 pane 没了就自己退出，窗口随之关闭（不留下只有面板的窗口）。
-- pane 靠 pane 选项 `@agentsec-role`（secretary / queue / status）区分。秘书 pane 的定位、`--restart` 的
+- pane 靠 pane 选项 `@curia-role`（secretary / queue / status）区分。秘书 pane 的定位、`--restart` 的
   respawn 都改成按这个找，不再按窗口取当前 pane（用户把焦点放在面板上时会认错）。
-- 认面板：pane 选项 `@agentsec-role` 之外，起动命令是 `agentsec dashboard show X` 的 pane 也算面板（role X），
-  所以没打标记的旧面板 `dashboard off` 也删得掉，也不会被当成秘书 pane。每块面板还带 `@agentsec-layout`（这一版的面板组成和
+- 认面板：pane 选项 `@curia-role` 之外，起动命令是 `curia dashboard show X` 的 pane 也算面板（role X），
+  所以没打标记的旧面板 `dashboard off` 也删得掉，也不会被当成秘书 pane。每块面板还带 `@curia-layout`（这一版的面板组成和
   左右边）；不带或对不上的（旧版本建的）重排时整列重建。
-- `--restart` 在 respawn 秘书之前先排面板：秘书自己在 Bash 里跑 `agentsec --restart -d` 时，这个进程会跟着秘书一起被杀，
-  respawn 之后的步骤不会执行（2026-10-23 就是这样：重启了，面板还是旧的）。`agentsec run` 起来时也排一次，不管秘书是怎么起的。
+- `--restart` 在 respawn 秘书之前先排面板：秘书自己在 Bash 里跑 `curia --restart -d` 时，这个进程会跟着秘书一起被杀，
+  respawn 之后的步骤不会执行（2026-10-23 就是这样：重启了，面板还是旧的）。`curia run` 起来时也排一次，不管秘书是怎么起的。
 - 布局由 `arrange_dashboard` 定，幂等：窗口 ≥110 列就是三块，更窄不显示（秘书独占）；早先版本的两块，或 110–149 列合成的
-  一块（role `both`），会被换成三块。配置 `dashboard: false` 时不显示。每次 `agentsec` / `--restart` / `--new` 都跑一次；session 上挂了 client-resized、
-  client-attached 两个 hook 跑 `agentsec dashboard layout`，终端尺寸变了自动重排。整机重启后用户敲 `agentsec`
+  一块（role `both`），会被换成三块。配置 `dashboard: false` 时不显示。每次 `curia` / `--restart` / `--new` 都跑一次；session 上挂了 client-resized、
+  client-attached 两个 hook 跑 `curia dashboard layout`，终端尺寸变了自动重排。整机重启后用户敲 `curia`
   重建 session，布局随之恢复（这个 session 本来就不交给 tmux-resurrect）。
 - 回归测试 `tests/test_dashboard.py`：布局、换行、队列解析、进展排序、滚动和按键。端到端（隔离的 tmux server，
   pty 里挂一个真 client，往 client 写 SGR 鼠标序列）：130 / 120 列两块、100 列没有；滚轮下 3 次滚 9 行、上 1 次回 3 行；
@@ -799,48 +799,48 @@ Ferry 是跑在本机（默认 `127.0.0.1:8790`）的模型网关，对 Claude C
   重复 layout 不动已有 pane；新开窗口和 --restart 后面板都在、--restart 只换秘书 pane；杀掉秘书 pane 后面板退出、窗口关闭；
   resize hook 的命令能正确重排。没验证：真用户终端里拖动窗口大小时 client-resized 的触发（tmux 文档行为）。
 
-### 定时任务（`agentsec remind`）
+### 定时任务（`curia remind`）
 
 秘书原先拿后台 Bash 的 sleep 当定时器，秘书重启、compact 就丢，status 里也看不到。现在：
-- 存储：`~/.agentsec/reminders.json`（加锁读写，同 registry）。每条有 id（r1、r2…）、到点时间（带时区的 ISO）、
+- 存储：`~/.curia/reminders.json`（加锁读写，同 registry）。每条有 id（r1、r2…）、到点时间（带时区的 ISO）、
   对象（worker 名或 secretary）、原文、状态（pending / fired / cancelled）、投递结果。
   已发和已取消的只留最近 30 条。
 - 周期：`--every 30m|12h|1d|7d`。到点后 due 往后推到下一个未来的时间点，错过的几次只补发一次，
   「迟到多久」按最近错过的那次算。
-- 检查：`agentsec run` 起 `lifecycle reminders`，每 15 秒一次，只要它那个 run 还是 run.pid 里的那个就一直跑；
+- 检查：`curia run` 起 `lifecycle reminders`，每 15 秒一次，只要它那个 run 还是 run.pid 里的那个就一直跑；
   秘书重启后新的检查进程等旧的交出锁再接手。到点的状态和待投递原文一起提交到 `reminders.json` 的 outbox，
   投递成功才清 outbox；创建告警或提交结果失败，下轮重试。每次 occurrence（id + due）用固定告警文件名，
   重试时检查 alerts/ 和 delivered/，不会因结果没写成功就重复告警。
   秘书没在跑（包括整机重启）时不检查：提醒还在文件里，下次启动时补发，并注明迟到多久。没有用 launchd：
-  投递的去处是秘书或 worker，它们都要 agentsec 在跑才有意义。
+  投递的去处是秘书或 worker，它们都要 curia 在跑才有意义。
 - 容错（2026-11-23）：11-22 02:54 起磁盘写满，检查进程在写 `reminders.json.tmp` 时异常退出，秘书和 worker
   还在跑，直到次日下午才发现。现在提醒、卡住巡检、闲置提醒等分别捕获异常，下轮重试；低频巡检失败也下轮重试，
   不等下一个完整周期。日志写失败不会杀进程。故障与恢复通知先留内存，磁盘恢复后再送给秘书。
   `reminders-checker.json` 每轮记 pid、run_pid、心跳和当前失败项；秘书 SessionStart 和每次 UserPromptSubmit
   检查真实 singleton 锁与心跳，发现进程不在只拉起 `lifecycle reminders`，不重启秘书、不 wake/shelve worker；
   没有活的 run 或锁仍占着但心跳过期时明确提示秘书，不冒险杀进程。启动锁串行化并等新进程拿到检查锁，避免并发 hook 重复拉起。
-  `agentsec watchdog` 查看状态，`agentsec watchdog --repair` 手动运行相同的安全自检/恢复。
+  `curia watchdog` 查看状态，`curia watchdog --repair` 手动运行相同的安全自检/恢复。
   告警 watch hook 的 pid、收据写失败同样保留锁并重试；收据原子写好后才移动告警，部分移动失败时保留整批重试。
   全盘不可写时不能保证立刻留下持久告警；运行中进程保留内存故障，下一轮秘书 hook 另有独立健康检查。
 - 投递：一律写告警叫醒秘书（「[定时任务 rN]」开头），由秘书路由，不直接找 worker。用户定的：「肯定是先找你呀，
-  你维护的脚本，你是我的秘书」。也因为秘书能 SendMessage 给在跑的 Claude Code worker，agentsec 自己不能；
+  你维护的脚本，你是我的秘书」。也因为秘书能 SendMessage 给在跑的 Claude Code worker，curia 自己不能；
   转不转、告不告诉用户（「别打扰我」）也是秘书的判断。曾做过直投 worker 的 --direct（搁置的 wake、Cursor 用 send），
   按用户这句去掉了。
 - 跟决策队列不打通：queue.md 是秘书手写、按重要程度排的 markdown，提醒要的是机器能读的时间；
   合在一起，秘书得手改结构化数据、检查进程得解析 markdown。用户也认为决策队列用 md 就够。
   没有时间点的待办照旧进 queue.md 或直接派出去。
 
-已验证（临时 AGENTSEC_HOME）：13 种时间写法的换算、3 种坏输入报错；登记、过去时间被拒；--list / --cancel；
+已验证（临时 CURIA_HOME）：13 种时间写法的换算、3 种坏输入报错；登记、过去时间被拒；--list / --cancel；
 到点出告警；run 换代后旧检查进程退出、新的接手；改成 22 分钟前到点的提醒补发时带「迟到 22 分钟」；
 status 列出未到点的提醒。
 
-### 巡检：可能过期的决策和待办（`agentsec stale`）
+### 巡检：可能过期的决策和待办（`curia stale`）
 
 用户 2026-10-27：「你得帮我主动看一下待办事项和决策队列，有过期的自动清理，不要每次都让我追问。」先试过给秘书登记每天的
-定时任务，用户说这该是 agentsec 内置的。于是 agentsec 做机械判断、挑出来提示秘书，秘书核实后清；agentsec 自己不删。
+定时任务，用户说这该是 curia 内置的。于是 curia 做机械判断、挑出来提示秘书，秘书核实后清；curia 自己不删。
 - 查哪些：决策队列的「待问」「待答」和待办事项的「待办」，有编号的。「搁置」「记录」是用户说了以后再提的，不查。
 - 三种理由，每种一个 key，记在 `stale.json`（按条目），同一条同一个理由只提一次，条目不在了就忘掉：
-  - `closed`：标的 `[worker]` 不在注册表、历史里有它（`agentsec close` 过），附归档日期。
+  - `closed`：标的 `[worker]` 不在注册表、历史里有它（`curia close` 过），附归档日期。
     条目在它归档之后才加入的不算：那是这个名字的又一次使用，跟那个 worker 无关（10-27：#200 [deploy] 是秘书刚问的，
     只因 10-26 归档过一个 deploy 就被报了，还在 Stop hook 拦了秘书一次）。两边都有时刻（`queue-meta.json` 的 `at`、
     归档 frontmatter 的 `archived`，都从 10-27 起记）就比到秒；否则按天比，同一天的分不出先后，照旧提。
@@ -853,38 +853,38 @@ status 列出未到点的提醒。
     alert-atlas-proxy 的 !3 因为 alert-atlas 的 !3 已合被连报两次）。只合了一部分的不提。
   - `age:k`：放了 ≥ `stale_days`（默认 7）天，k = 天数 // stale_days，所以每多 7 天再提一次。待答从「已问」那天算，
     其余从加入那天算（`queue-meta.json`；`notice add` 现在也记）。没有日期的不按天数提。
-- 什么时候看：提醒检查器每 5 分钟一次；worker 报 DONE、`agentsec close` 时写 `stale-due`，检查器下一轮（≤15 秒）就看。
+- 什么时候看：提醒检查器每 5 分钟一次；worker 报 DONE、`curia close` 时写 `stale-due`，检查器下一轮（≤15 秒）就看。
   新理由写成「[巡检]」告警叫醒秘书。用户当天第一次发消息时（UserPromptSubmit，跟复盘同一个触发点），把当前全部候选附进
   注入的上下文，让秘书回应之前先清一遍。
-- 没做：自动删（用户说的「自动清理」由秘书执行，agentsec 只提供能机械判断的部分）；查 MR 关闭未合（git 里看不出）；
+- 没做：自动删（用户说的「自动清理」由秘书执行，curia 只提供能机械判断的部分）；查 MR 关闭未合（git 里看不出）；
   没标 worker 的条目查 MR（不知道是哪个仓库）。
 
 已验证（单测 tests/test_stale.py）：三种理由、搁置和记录不查、提一次不重复、过 14 天再提、条目清掉后忘掉、`stale_days: 0`、
 当天第一条消息附上并不再告警、DONE / close 触发、待办记加入日期和时刻、归档后加入的不算关闭（按天、按秒）。手跑：拿 10-23 的 queue.md 备份和真实注册表、历史，
 挑出 3 条标了已关闭 worker 的；造的条目里 !354 !355 认出已在 alert-atlas 合入，用时约 0.2 秒。
 
-### 残留：worker 留下还在跑的东西（`agentsec leftovers`）
+### 残留：worker 留下还在跑的东西（`curia leftovers`）
 
 2026-11-09：modelaudit 截图时用 `env -i HOME=/tmp/claude-modelaudit google-chrome --headless …` 起了浏览器，没关；shelve、close 都没发现，
 十几个进程、约 900MB 在用户的笔记本上挂了 8 小时。原来只认 `detached_jobs`：进程环境里的 `CLAUDE_CODE_SESSION_ID`，`env -i` 一清就没了。
 - 认法（`leftovers()`，只读 /proc，Linux）：环境里有它的会话 id；或者 cwd、某个参数（整个参数或 `--flag=值`，不看长文本里提到的路径：
-  worker 自己的 claude 把整份任务书当一个参数，里面常有别人的路径）、HOME / PWD / TMPDIR / XDG_* 落在 `/tmp/agentsec-名字/`、
-  `~/.agentsec/work/名字/` 下面——这些算「确定」。`/tmp/名字/` 下的（grpscroll 那天就是）和它在跑期间被 init / systemd 收养的
-  headless 浏览器只算「可能」：显示、告警，不拦、不杀。docker 容器：label `agentsec.worker=名字`、label 值或挂载在那两个目录下；
-  名字（`名字`、`名字-*`、`agentsec-名字*` 等）只在容器建于 worker 开始之后才算，免得把用户自己的同名容器当成它的。
+  worker 自己的 claude 把整份任务书当一个参数，里面常有别人的路径）、HOME / PWD / TMPDIR / XDG_* 落在 `/tmp/curia-名字/`、
+  `~/.curia/work/名字/` 下面——这些算「确定」。`/tmp/名字/` 下的（grpscroll 那天就是）和它在跑期间被 init / systemd 收养的
+  headless 浏览器只算「可能」：显示、告警，不拦、不杀。docker 容器：label `curia.worker=名字`、label 值或挂载在那两个目录下；
+  名字（`名字`、`名字-*`、`curia-名字*` 等）只在容器建于 worker 开始之后才算，免得把用户自己的同名容器当成它的。
 - 永远不算：还在某个 tmux 窗格或 Claude Code 会话进程树里的（那是谁的活儿还在跑），和这条命令自己及其上级。
 - ssh ControlMaster（进程名 `ssh: <path> [mux]`）不算残留：本机 ~/.ssh/config 是 ControlMaster auto + ControlPersist yes，
   worker 第一次 ssh 某台机器就会留一个，之后本机所有会话 ssh 那台都共用它（11-10 subproxy 因此 shelve 被拒，edgerelay 的 3 个被报）。
-  不拦 shelve / close（`detached_jobs` 也跳过），不告警，`agentsec leftovers` 里列成「可能」并注明是共用的 ssh 连接，--kill 不动。
+  不拦 shelve / close（`detached_jobs` 也跳过），不告警，`curia leftovers` 里列成「可能」并注明是共用的 ssh 连接，--kill 不动。
   worker 自己开的隧道（`ssh -N -L …`）、自己指定 -S 的 master 仍按原规则算。
 - shelve 有确定的残留就拒绝（--force 过；秘书退出、换模型时的 shelve 不查）。close 先查：有确定的就拒绝，提示叫 worker 自己清掉、
   汇报写清了什么；`--kill-leftovers`（用户或秘书明确要杀时）停掉确定的，`--force` 留着只关窗口；关掉窗口后再查一遍，还剩的打印出来。
-  archive 发现残留打一行提醒。worker.md 要求 DONE 前清掉并在汇报里写明，临时目录用 `/tmp/agentsec-名字/`、容器加 label。
+  archive 发现残留打一行提醒。worker.md 要求 DONE 前清掉并在汇报里写明，临时目录用 `/tmp/curia-名字/`、容器加 label。
 - watchdog：提醒检查器每 10 分钟 `check_leftovers`，对注册表、workers/、work/ 里出现过、现在不在跑的每个名字查一遍，再加上
   没对上 worker、早于所有在跑 worker 启动的孤儿 headless 浏览器；新发现的发「[残留]」告警，每个进程 / 容器只报一次（`leftovers.json`）。
 - 不自动杀：杀不杀由用户定，秘书照告警里的命令做。
 - 任务书不上命令行：原来 worker 的第一条消息用 `"$(cat initial.md)"` 整份放进 agent 的参数，同一天 `pkill -f claude-modelaudit`
-  （本意是清那组 Chrome）把任务书里写着这个路径的 agentsec worker 也杀了，ps 里也能看到每份任务书全文。现在 Claude Code 收到的是
+  （本意是清那组 Chrome）把任务书里写着这个路径的 curia worker 也杀了，ps 里也能看到每份任务书全文。现在 Claude Code 收到的是
   `@…/initial.md` 加一句说明（Claude Code 把文件内容附在这条消息里，不用 Read、不弹权限，手试过交互模式），Codex、Cursor 收到
   「先读 …/initial.md」；文件内容不变（tests/test_task_off_argv.py）。
 
@@ -894,7 +894,7 @@ close 拒绝 / --force / --kill-leftovers / 只有不确定的照关；shelve �
 报已关闭 worker 的和没人管的浏览器。手跑（只读）：真机上认出 edgerelay、subproxy 留下的 ssh ControlMaster，grpscroll 的两组
 headless Chrome（各约 750MB，记为「可能」），rcqueue 在跑所以它的 docker 容器不报，用户自己的 Chrome、kitty、容器都没误判。
 
-### 闲置时主动问（`idle_ask_minutes`、`agentsec dnd`）
+### 闲置时主动问（`idle_ask_minutes`、`curia dnd`）
 
 用户 2026-10-30：「不要再让我催你了，如果窗口闲置超过 5min，就把需要我处理的事情问我」。提醒检查器（每 15 秒）里的 `check_idle`：
 - 闲置：Claude Code 自己的 sessions/<pid>.json 里秘书会话 `status` 是 `idle`，`statusUpdatedAt` 起算。用户说话、worker 消息、
@@ -903,10 +903,10 @@ headless Chrome（各约 750MB，记为「可能」），rcqueue 在跑所以它
 - 有事：决策队列「待问」「待答」里有编号的条目，或者待办事项里没做完的。「搁置」「记录」不算。还有没送出的告警时不叫，那些会先叫醒它。
 - 退避：`idle_ask_minutes` 默认 `[5, 15, 30]`，第 k 次提醒要闲置满第 k 个数，用完就不再叫。次数记在 `idle-nudges.json`，
   连同当时的条目编号；用户说话（secretary-prompt 见到用户自己的话）删掉它，出现新编号也从头算。`[]` 关掉。
-- agy 秘书下「用户说话」要认准：`PreInvocation` 的 `lastUserInput` 是会话里**最近一条**用户消息，`agentsec watch`
+- agy 秘书下「用户说话」要认准：`PreInvocation` 的 `lastUserInput` 是会话里**最近一条**用户消息，`curia watch`
   送一条 `[闲置]` 叫起的轮次里它还是用户上一句，照它算就是「用户又说话了」，于是每轮都把 `idle-nudges.json` 删掉、
   退避回到 5 分钟（12-07 10:39 与 10:45 连叫两次 5 分钟，#116 还在等）。判定改用（`agy_user_turn`）：
-  1. **字数变了**：只有用户本人会写 `lastUserInput`，watch 叫起 / worker 汇报叫起 / agentsec 打进来的补挂行都重复上一轮。
+  1. **字数变了**：只有用户本人会写 `lastUserInput`，watch 叫起 / worker 汇报叫起 / curia 打进来的补挂行都重复上一轮。
      存的是全文 sha256（`last_user_hash`）—— 存 500 字前缀再跟全文比，超过 500 字的消息之后每一轮都会误判（rvp16）。
   2. **同一句再发一遍**：agy 只在用户真发消息时写一条 `USER_INPUT`，后台命令结束 / 补挂行 / 定时器都不写。所以比
      transcript 最新 `USER_INPUT` 的 `step_index`：步号比记录的大、且该步文字与 `lastUserInput` 一致，才算第二条消息。
@@ -915,7 +915,7 @@ headless Chrome（各约 750MB，记为「可能」），rcqueue 在跑所以它
      和 `Stop` 用 `agy_settle_user_step()` 把随后出现的相符步号补记下来，下一轮 watch 就不会把这次落盘当成用户又来了一句（rvp16）。
   两者都没法判断时（老版本 agy、transcript 还没落盘、同一句且步号未落盘）保守判「不是用户发言」：宁可少重置一次，
   也不误重置。`user-turn`（能否弹选择框）用同一个判断。
-- 「别打扰我」：`agentsec dnd on` 写 `dnd`，有它就不叫；`dnd off` 删掉。以前「别打扰我」只是工作手册里的一句，没有状态。
+- 「别打扰我」：`curia dnd on` 写 `dnd`，有它就不叫；`dnd off` 删掉。以前「别打扰我」只是工作手册里的一句，没有状态。
 - 提醒是一条「[闲置]」告警，经告警监听叫醒秘书；那一轮不是用户开的，选择框会被拒，所以工作手册写明用文字问。
 
 已验证（单测 tests/test_idle.py）：闲置不够不叫、够了叫一次且不重复、退避到 15 分钟、三次后停、用户说话重置、新条目重置、
@@ -957,24 +957,24 @@ Esc 结束整轮、不触发 PostToolUse。所以：
 已验证（单测 tests/test_ask.py）：用户开的那轮放行并移到待答、汇报叫醒的那轮和 Stop 之后拒、第一次拒一次、全选项移到已处理、
 打字和备注留在待答、multiSelect。
 
-### 运行中的 worker 切讨论模式（`agentsec discuss NAME on|off`）
+### 运行中的 worker 切讨论模式（`curia discuss NAME on|off`）
 
 讨论模式原来只能在 spawn 时用 `--discuss` 开。2026-11-04 review30 是普通 spawn 的 worker，任务却是在窗口里逐条问用户 30 个问题：
 每轮停下等用户答，Stop hook 要它汇报、不认 PROGRESS，它只好每轮发 BLOCKED「等用户答第 N 条」，每条都叫醒秘书。
-`agentsec discuss NAME on` 把注册表和 worker 目录里的 mode 改成 discuss：Stop hook（Claude Code 的和外部 agent 的）放行，
+`curia discuss NAME on` 把注册表和 worker 目录里的 mode 改成 discuss：Stop hook（Claude Code 的和外部 agent 的）放行，
 状态栏显示「讨论中」，DONE 时把用户切回秘书，wake 后仍是讨论模式；on 同时把用户切到它的窗口。`off` 改回 task。
 worker 自己跑（worker 规则里写了：要在窗口里跟用户一问一答时先切），也可以秘书跑；秘书跑的话命令输出会提示用
-SendMessage / `agentsec send` 告诉它，因为 worker 没有每轮注入的 hook，它自己不知道 mode 变了。
+SendMessage / `curia send` 告诉它，因为 worker 没有每轮注入的 hook，它自己不知道 mode 变了。
 没用「PROGRESS 里写明在等用户就放行」：那要 Stop hook 去解析最近一条 PROGRESS 的文字，等用户这件事一轮轮持续，模式开关更直接。
 
 已验证：单测 tests/test_discuss_switch.py（切前拦、切后放行、off 后又拦；DONE 切回秘书；自己切不提示告诉自己）。
 
-### worker 改名（`agentsec rename OLD NEW`，2026-11-13）
+### worker 改名（`curia rename OLD NEW`，2026-11-13）
 
 用户要把讨论中的 talk 改叫 claude-mod-audit。光改 tmux 窗口名不够：名字还在注册表、`workers/<名字>/`、`reports/<名字>.log`、
 定时任务的 target、决策队列和待办的 `[名字]` 标签里；Claude Code worker 的会话名就是 SendMessage 投递的地址。
 在跑的进程身上也带着旧名，不重启改不掉：hook 命令（`hook worker-stop OLD`）、`--settings` / `--append-system-prompt-file`
-指向 `workers/OLD/`、规则里的 `agentsec report OLD`、外部 agent 的 `AGENTSEC_WORKER=OLD`。
+指向 `workers/OLD/`、规则里的 `curia report OLD`、外部 agent 的 `CURIA_WORKER=OLD`。
 
 做法：
 - **会话名**：Claude Code（2.1.323 实测）的消息 socket（sessions/<pid>.json 的 messagingSocketPath，peers 投递 SendMessage 的那个）
@@ -984,7 +984,7 @@ SendMessage / `agentsec send` 告诉它，因为 worker 没有每轮注入的 ho
   先发 peers 自己用的 auth 帧（token 在 sessions/<pid>.<hash>.key，Linux 上不强制）。会话改名失败就整个拒绝，别的都不动。
   所以不用重启，也就不必因为它在忙、有后台任务而拒绝。
 - **在跑的进程**：旧名留作别名（注册表 `renamed: {OLD: NEW}`），`resolve()` 把它换成新名：`hook`、`report`、`discuss`、
-  `delegate`（委托人和 --name）、`wait`、外部 agent 的 `AGENTSEC_WORKER`。所以不用告诉 worker 它改名了。
+  `delegate`（委托人和 --name）、`wait`、外部 agent 的 `CURIA_WORKER`。所以不用告诉 worker 它改名了。
   `workers/OLD/` 原地不动（进程的 settings、prompt、hook 里测的标记文件都按这个路径），`workers/NEW` 是指向它的软链；
   进程没了（shelve、close，或 wake / 换模型重新 prepare_worker）时 `settle_rename` 去掉别名、把目录真搬成 `workers/NEW/`，
   新进程的规则和 hook 都是新名。别名在的时候，OLD 这个名字不能再 spawn / adopt / 改给别人。连改两次（A→B→C）别名是 A→C；改回 A 别名就没了。
@@ -997,9 +997,9 @@ SendMessage / `agentsec send` 告诉它，因为 worker 没有每轮注入的 ho
   旧条目里的 `[OLD]` 可能是早先另一个同名 worker 的。不改的话，巡检会把 `[OLD]` 当成「标的 worker 已关闭」。
 - **历史**：已归档的文件和 INDEX 行是当时的记录，不改。之后再 archive 还写进同一个文件（注册表的 archived 跟着走），
   frontmatter 写 `worker: NEW` 和 `renamed_from`，INDEX 那一行换成新名字。
-- **残留**：它还按旧规则用 `/tmp/agentsec-OLD/`、容器 label `agentsec.worker=OLD`，所以 leftovers 把 renamed_from 里的旧名都算它的；
+- **残留**：它还按旧规则用 `/tmp/curia-OLD/`、容器 label `curia.worker=OLD`，所以 leftovers 把 renamed_from 里的旧名都算它的；
   旧名不再单独当一个「不在跑的 worker」去报残留。
-- **外部 agent worker**（Codex、Cursor）：没有会话名这回事，注册表、窗口、目录、日志、别名照上面做，`AGENTSEC_WORKER` 走别名。
+- **外部 agent worker**（Codex、Cursor）：没有会话名这回事，注册表、窗口、目录、日志、别名照上面做，`CURIA_WORKER` 走别名。
 - **报错**：OLD 不存在（已经改过名的提示现在叫什么）、NEW 不合 NAME_RE、是秘书的名字、已有 worker 叫 NEW、NEW 是别人在跑的进程的旧名、
   本机有别的活着的 Claude 会话叫 NEW（SendMessage 会分不清，Claude Code 也会给它改个带后缀的名）、Claude Code worker 窗口在
   但找不到它的活会话（还在启动）。
@@ -1016,7 +1016,7 @@ SendMessage / `agentsec send` 告诉它，因为 worker 没有每轮注入的 ho
 用户 2026-11-11：「以后派任务，只用 ttadk claude + deepseek-v4.1-flash 模型」。`spawn` 不带 `--agent` 时用 `spawn_agent`，
 模型用 `spawn_model`（没设就是那个 agent 自己的默认）；都没设还是 Claude Code + `worker_model`。`--model` 给的是 Claude 的模型
 （网关的，或带 `[1m]`）时仍走 Claude Code，因为那是秘书点名要的，ttadk 端点不一定有。`--agent` 点名的照旧，不受这项影响。
-`agentsec review` 用 `review_agent` / `review_model`，没设就跟 `spawn` 不带 `--agent` 一样。
+`curia review` 用 `review_agent` / `review_model`，没设就跟 `spawn` 不带 `--agent` 一样。
 
 2026-12-01 起默认值是用户的三条派活分法：`spawn_agent`/`spawn_model` = `ttadk`/`deepseek-v4.1-flash`（需要多次交互的活），
 `worker_model` = `claude-sonnet-5-5`（ttadk 没 token 时的兜底），Cursor + Gemini 和 ferry 的默认值见「新 token 源：Ferry」一节。
@@ -1025,12 +1025,12 @@ SendMessage / `agentsec send` 告诉它，因为 worker 没有每轮注入的 ho
 ### 换模型时换 agent、effort、wake 不卡 stdin（2026-11-12）
 
 用户要「重启当前所有 workers 用 opus5.5 模型 high effort」，秘书碰到三处：
-- `agentsec model X claude-opus-5-5` 对跑 ttadk + deepseek 的 worker 无效：wake 按 registry 里旧的 agent 和模型算，照样起
+- `curia model X claude-opus-5-5` 对跑 ttadk + deepseek 的 worker 无效：wake 按 registry 里旧的 agent 和模型算，照样起
   `ttadk claude --model claude-opus-5-5`，ttadk 报 E_INVALID_MODEL，留下死窗口。现在 `wake --model` / `model` 用 agent_for_model：
   Claude Code 的对话（直接跑的，或经 `ttadk claude`，两者读同一份 transcript）按新模型换，Claude 的模型走 Claude Code，只有 ttadk
   有的走 `ttadk claude`，并写回 registry 的 agent / runtime。Codex 的对话不能换到 Claude 模型，直接拒。wake 失败时关掉它开的窗口，
   最后一屏放进报错里。
-- `agentsec wake X` 不带 heredoc 时，秘书 Bash 的 stdin 是个 socket，read 一直等。stdin_text：socket 上 1 秒没东西就当没有；
+- `curia wake X` 不带 heredoc 时，秘书 Bash 的 stdin 是个 socket，read 一直等。stdin_text：socket 上 1 秒没东西就当没有；
   管道和文件照常读到底。
 - `--effort`（spawn / wake / model）传给 `claude --effort`，记在 registry 的 effort，以后 wake 沿用。没给就是 Claude Code 自己的
   （用户 settings 的 modelSettings.<id>.effortLevel）。外部 agent 不接。
@@ -1040,18 +1040,18 @@ SendMessage / `agentsec send` 告诉它，因为 worker 没有每轮注入的 ho
 
 ### 「[收尾]」
 
-`agentsec status` 和进度面板给 DONE 超过一小时、队列待问 / 待答里没有带它标签（`[名字]`）的事的 worker 标「[收尾]」，
-秘书一眼看到去 close / shelve（review-1111 提的：DONE 后窗口挂着没人收）。委托来的不标，agentsec 自己归档。最后一轮结束时还有后台命令或定时 prompt 在跑的不标（Claude Code 的 Stop 输入里的
+`curia status` 和进度面板给 DONE 超过一小时、队列待问 / 待答里没有带它标签（`[名字]`）的事的 worker 标「[收尾]」，
+秘书一眼看到去 close / shelve（review-1111 提的：DONE 后窗口挂着没人收）。委托来的不标，curia 自己归档。最后一轮结束时还有后台命令或定时 prompt 在跑的不标（Claude Code 的 Stop 输入里的
 `background_tasks` / `session_crons`）：oncall 这种靠后台轮询过一会儿叫醒自己的，DONE 只是这一轮的。
 
 ### 1M 上下文（模型名带 `[1m]`）
 
-模型名以 `[1m]` 结尾（`claude-opus-5-5[1m]`、`opus[1m]`）的 Claude Code worker，agentsec 在它的 settings.json 里写
+模型名以 `[1m]` 结尾（`claude-opus-5-5[1m]`、`opus[1m]`）的 Claude Code worker，curia 在它的 settings.json 里写
 `modelSettings.<模型 id>.autoCompactWindow: 1000000`。经网关（ANTHROPIC_BASE_URL）跑时 Claude Code 丢掉 `[1m]`，上下文大小
-只看这项设置；用户自己的 settings 可能把它设成 200k（2026-11-03：`agentsec model denoise 'opus[1m]'` 后 /context 仍是 200k，
+只看这项设置；用户自己的 settings 可能把它设成 200k（2026-11-03：`curia model denoise 'opus[1m]'` 后 /context 仍是 200k，
 原因是用户生效的 settings 里 `claude-opus-5-5` 钉了 `autoCompactWindow: 200000`）。`--settings` 按键合并，worker 的这项盖过用户的，
 用户自己的会话不变。别名按 `ANTHROPIC_DEFAULT_<别名>_MODEL`，没设就按内置表（opus → claude-opus-5-5 等）。不带 `[1m]` 的不写，
-沿用用户设置。spawn、wake、`agentsec model` 都走同一个命令，所以换模型、唤醒后也生效；秘书自己不走这里。
+沿用用户设置。spawn、wake、`curia model` 都走同一个命令，所以换模型、唤醒后也生效；秘书自己不走这里。
 
 已验证：单测 tests/test_context_window.py；隔离环境起 `claude-opus-5-5[1m]` worker，/context 显示 `33.9k/1m tokens`；
 网关上一次约 97 万 token 输入的请求正常返回（$7.76）。
@@ -1060,13 +1060,13 @@ SendMessage / `agentsec send` 告诉它，因为 worker 没有每轮注入的 ho
 
 用户 2026-10-30 定的（#304/#305）：调本地 agent 要有统一的接入标准，接一个新的要简单；本机专有的（ttadk）也放进仓库，
 用 config 开关。做法：
-- `bin/agentsec` 里一个 `Agent` 基类和注册表 `AGENTS`，内置 `ClaudeCode`。别的 agent 各一个文件 `agents/<名字>.py`，
-  启动时按文件名顺序 exec 进 agentsec 的全局命名空间（`load_agents()`），用 `@register_agent` 注册。现在有
+- `bin/curia` 里一个 `Agent` 基类和注册表 `AGENTS`，内置 `ClaudeCode`。别的 agent 各一个文件 `agents/<名字>.py`，
+  启动时按文件名顺序 exec 进 curia 的全局命名空间（`load_agents()`），用 `@register_agent` 注册。现在有
   cursor.py、codex.py、ttadk.py（ttadk 用到 codex.py 的类，所以靠文件名顺序）。怎么加一个见 `agents/README.md`。
 - 适配器管：可用性（命令、登录、config 开关）、启动 / resume 的命令行、启动时的对话框、resume 后怎么算起来了、
   interrupt 发什么键、会话还在不在、目录搬了会话跟着搬、全局 hooks 文件、hook 载荷怎么读怎么回。注册表、汇报、委托、
   shelve / wake、告警这些流程只认适配器，不再按 agent 名分支。
-- hook 统一成 `agentsec hook agent-start|agent-prompt|agent-stop <协议>`，协议是 `cursor` 或 `codex`（ttadk 的 Codex
+- hook 统一成 `curia hook agent-start|agent-prompt|agent-stop <协议>`，协议是 `cursor` 或 `codex`（ttadk 的 Codex
   用 codex 协议）。stop 的逻辑只有一份：打断标记、出错、补发汇报的提醒（Cursor 3 次、Codex 1 次，`nags`）、
   催够了告警、委托的 DONE 归档。旧名字（`cursor-session-start` 等，窗口里已经跑着的和旧 hooks.json 还在调）留作别名；
   下次开 Cursor worker 时 hooks.json 改写成新名字（先备份）。
@@ -1080,23 +1080,23 @@ SendMessage / `agentsec send` 告诉它，因为 worker 没有每轮注入的 ho
 
 跑的是 Cursor 的 `agent` CLI。Claude Code 那一套它都没有：没有按会话装的 hook（`--settings`）、没有
 `--append-system-prompt`、没有 SendMessage、没有 sessions/<pid>.json。对应的做法：
-- hook 只能装在全局 `~/.cursor/hooks.json`。spawn / wake 时 agentsec 把自己的三条（sessionStart、
-  beforeSubmitPrompt、stop）写进去，其他条目不动，文件有变化就先备份成 `hooks.json.bak-agentsec-<时间>`。
-  每条都是 `[ -z "$AGENTSEC_WORKER" ] || agentsec hook agent-… cursor`：只有 worker 命令设了这个变量
+- hook 只能装在全局 `~/.cursor/hooks.json`。spawn / wake 时 curia 把自己的三条（sessionStart、
+  beforeSubmitPrompt、stop）写进去，其他条目不动，文件有变化就先备份成 `hooks.json.bak-curia-<时间>`。
+  每条都是 `[ -z "$CURIA_WORKER" ] || curia hook agent-… cursor`：只有 worker 命令设了这个变量
   （hook 进程会继承 agent 的环境，已验证），用户别的 Cursor 会话里什么都不做。
 - 规则：sessionStart 返回 `additional_context`（prompts/worker-external.md）。只在新会话触发；`--resume` 不触发，
   但第一次注入的内容留在会话里。会话 id 也由 sessionStart 回写。
-- 汇报：worker 用 shell 跑 `agentsec report NAME`，记日志、注册表后经通知通道（alerts/ + 秘书的 watcher）叫醒秘书，
+- 汇报：worker 用 shell 跑 `curia report NAME`，记日志、注册表后经通知通道（alerts/ + 秘书的 watcher）叫醒秘书，
   正文以「（通知）Cursor worker 的汇报」开头。
-- subagent：Cursor 的 subagent（Task 工具）继承 worker 的环境变量和规则，会自己跑 `agentsec report`（实际发生过：
+- subagent：Cursor 的 subagent（Task 工具）继承 worker 的环境变量和规则，会自己跑 `curia report`（实际发生过：
   四个并行 subagent 各报一条 DONE，委托人的 wait 拿到的是 subagent 的 DONE，`finish` 标记还会让 worker 没写完就被
   归档关掉）。Cursor 给每个 shell 设 `CURSOR_CONVERSATION_ID`：worker 本人的等于 sessionStart 记下的会话 id，
   subagent 的是它自己的会话 id（已验证）。`report` 见到不一致就拒收，原文记成 `subagent-report-refused`，
   不进注册表、不叫醒谁。Cursor 2026.10 的 CLI 不触发 subagentStart / subagentStop，所以不靠它们。
-- 秘书 → worker：`agentsec send`，tmux 粘贴（bracketed paste，多行算一条）+ 回车。它在忙时消息进 Cursor 的队列，
+- 秘书 → worker：`curia send`，tmux 粘贴（bracketed paste，多行算一条）+ 回车。它在忙时消息进 Cursor 的队列，
   这一轮结束后执行。
 - 忙/闲：beforeSubmitPrompt 写 busy 标记，stop 清掉。没汇报就停下：stop 返回 `followup_message` 让它补发，
-  最多 3 次，再不发就告警。stop 的 status 为 error 时记「API 出错」并告警；但 `agentsec interrupt`（Ctrl+C）
+  最多 3 次，再不发就告警。stop 的 status 为 error 时记「API 出错」并告警；但 `curia interrupt`（Ctrl+C）
   打断的那一轮也报 error，所以 interrupt 先写标记，30 秒内的非 completed 结束都当作打断。
   已经发过最终汇报（DONE / FAILED / BLOCKED / NEED_DECISION）之后这一轮才以 error 结束的，算正常结束：不改状态、不告警，
   委托来的 DONE 照常归档关窗（实际发生过：开完 MR、报完 DONE，收尾那几句话撞上「Server error」，worker 被标成 API 出错留着没关）。
@@ -1107,14 +1107,14 @@ SendMessage / `agentsec send` 告诉它，因为 worker 没有每轮注入的 ho
   `~/.cursor/hooks.json`，hook 全部失效。spawn / wake Cursor worker 时会检查这一项，没开就打 WARNING，
   说明后果和改法，但不替用户改文件，worker 照样开。只在 macOS 上检查：devbox（Linux）走 HTTP/2 正常。
 - Linux（devbox，10-22 试跑）：要 tmux ≥ 3.1（`set-option -p`、`split-window -l N%`；Debian 10 的 apt 只有 2.8，
-  devbox 上自编 3.5a 装在 `~/.local`）、Python ≥ 3.8（系统 python3 是 3.7，agentsec 开头就拒绝并说明）。
+  devbox 上自编 3.5a 装在 `~/.local`）、Python ≥ 3.8（系统 python3 是 3.7，curia 开头就拒绝并说明）。
   git 2.30 没有 `rev-parse --path-format`，所以 `--git-common-dir` 自己按 cwd 解析。Cursor 的
-  `approvalMode` 是用户的设置：不是 unrestricted 时，worker 运行 `agentsec report` 会停在「Not in allowlist」上。
+  `approvalMode` 是用户的设置：不是 unrestricted 时，worker 运行 `curia report` 会停在「Not in allowlist」上。
 - 模型：HTTP/1 下 Grok 4.7 仍每轮以「Server error」结束（交互、-p 都复现），stop 拿到 status=error；Auto 落到 Grok 4.7
   时也一样。默认 `cursor_worker_model: "gpt-5.6-sol[context=1m,reasoning=high,fast=false]"`（GPT-5.6 Sol 1M High，用户 10-22 指定；HTTP/1 下交互 worker 和 -p 都跑通过一轮）。
   不能写 `gpt-5.6-sol-high`：`--list-models` 把它标成「1M High」，实际跑的是 272K（窗口底栏「GPT-5.6 Sol 272K High」）。
   完整的 variant 串才是 1M，参数顺序也得照这个写，换顺序或多加参数会报「Cannot use this model」。agent 每次启动都会把选中的
-  模型和参数写回 `~/.cursor/cli-config.json` 的 `model` / `modelParameters`，这是 Cursor 自己的行为，不是 agentsec 改的。
+  模型和参数写回 `~/.cursor/cli-config.json` 的 `model` / `modelParameters`，这是 Cursor 自己的行为，不是 curia 改的。
   之前默认 gemini-4-argon-high（本账号可用模型里 CursorBench 4.0 分最高），也能用。
 - 模型校验（12-01）：config 写成 `gemini-4-neon[context=1m,effort=high]`，agent 拒（参数名是 `reasoning_effort`），
   cursor-launch 拒两次后兜底到 gpt-5.6-sol-high，两个 worker 跑了一天 GPT 没人发现。现在 spawn / wake / model 起 Cursor
@@ -1122,32 +1122,32 @@ SendMessage / `agentsec send` 告诉它，因为 worker 没有每轮注入的 ho
   `agent -p --output-format stream-json` 试一下，第一行要么是 init（带解析出的显示名，如「Gemini 4 Neon 1M High」，
   记进 `cursor-model-probes.json` 一天），要么是「Cannot use this model」，读完就杀，不跑模型回合。拒了隔 3 秒再试一次
   （agent 偶尔会拒一个一分钟后又认的串），还拒就报错，给 difflib 最接近的 ID 和同族试过能用的带参写法。查不了（列表读不到、
-  试探超时）只警告不拦。兜底本身照旧留着（偶发拒绝），但现在会发「[模型兜底]」告警。`agentsec status` 读 Cursor 窗口底栏
+  试探超时）只警告不拦。兜底本身照旧留着（偶发拒绝），但现在会发「[模型兜底]」告警。`curia status` 读 Cursor 窗口底栏
   第一段（`Gemini 4 Neon 300K High · MAX · 57.9%`）当模型列；跟请求的显示名（去掉 300K / 1M 这类上下文大小后）不一样就标 ⚠
   并在表下说怎么换。
 
-已验证（真机，Cursor agent 2026.10.19-6bbf2c4，临时 AGENTSEC_HOME）：spawn → PROGRESS、DONE 经告警送达、注册表更新；
+已验证（真机，Cursor agent 2026.10.19-6bbf2c4，临时 CURIA_HOME）：spawn → PROGRESS、DONE 经告警送达、注册表更新；
 send 后它不汇报 → stop 的 followup 催出 DONE；忙时 shelve 被拒，闲时 shelve → wake 带指令 → 同一个会话 id
 接着回复并汇报；窗口被杀后 `lifecycle wake-all` 静默恢复；interrupt 打断 shell 命令后状态不变、不告警；
-没有 AGENTSEC_WORKER 的普通 Cursor 会话照常跑完，hook 无输出、注册表不变。
+没有 CURIA_WORKER 的普通 Cursor 会话照常跑完，hook 无输出、注册表不变。
 
 ### Codex worker（`spawn --agent codex`，或 `--agent ttadk` 加 gpt-* 模型）
 
 用户 2026-10-30 要的：用 `ttadk codex` 跑 gpt-6.1-sol，跟 Cursor 一样接独立的活。取舍是用户定的：不沙箱、从不询问
-（`codex_args` 默认 `--dangerously-bypass-approvals-and-sandbox`，可在 config 里换），信任目录由 agentsec 自动答，
+（`codex_args` 默认 `--dangerously-bypass-approvals-and-sandbox`，可在 config 里换），信任目录由 curia 自动答，
 delegate 默认用它。同一天拆成两个 agent：`codex` 直接跑 codex CLI，用它自己的登录（auth.json、`OPENAI_API_KEY`、
 或 config.toml 的 `model_provider`），模型默认用 codex 自己的；`ttadk` 经 ttadk 跑。
-- 启动：`AGENTSEC_WORKER=… AGENTSEC_HOME=… ttadk codex --mode ttadk-only -m <模型> --skip-check -- -c
+- 启动：`CURIA_WORKER=… CURIA_HOME=… ttadk codex --mode ttadk-only -m <模型> --skip-check -- -c
   check_for_update_on_startup=false -c notice.hide_full_access_warning=true <codex_args> [resume <id>] "<首条消息>"`
   （直接跑的是 `codex [-m <模型>] -c …`）。经 ttadk 时不带 `--mode ttadk-only` 可能要登 ChatGPT；更新提示框会挡住启动，
   用参数关掉。`resume` 之后不能再跟选项。
-- hook 装在全局 `~/.codex/hooks.json`（或 `$CODEX_HOME`），每条前面是 `[ -z "${AGENTSEC_WORKER:-}" ] ||`，
-  改之前写 `hooks.json.bak-agentsec-<时间戳>`。三条：SessionStart 记 session id、把 prompt.md 作为 additionalContext
+- hook 装在全局 `~/.codex/hooks.json`（或 `$CODEX_HOME`），每条前面是 `[ -z "${CURIA_WORKER:-}" ] ||`，
+  改之前写 `hooks.json.bak-curia-<时间戳>`。三条：SessionStart 记 session id、把 prompt.md 作为 additionalContext
   交给它（`additionalContextLimit: 0`，否则只给预览；37K 字符实测全量送达）；UserPromptSubmit 记 busy；Stop 跟 Claude Code
   一样能 block：`{"decision":"block","reason":…}` 让这一轮接着做，催一次（`stop_hook_active`）后不再催，写
   `ended-unreported`，没人等的告诉秘书。
 - hook 新装或改过后，codex 启动时弹「Hooks need review」：只能用户在那个窗口选「2. Trust all and continue」，信任记在
-  config.toml 的 trusted_hash。agentsec 不答（也不用 `--dangerously-bypass-hook-trust`）：信不信任 hook 是用户的事。
+  config.toml 的 trusted_hash。curia 不答（也不用 `--dangerously-bypass-hook-trust`）：信不信任 hook 是用户的事。
   spawn / wake 报 STUCK ON A DIALOG 并带一行说明。
 - 自动答的对话框：「Do you trust the contents of this directory?」选 1；从别的目录 resume 时「Choose working directory
   to resume this session」选 2（窗口所在的目录，是 wake 选的）。
@@ -1168,7 +1168,7 @@ worker 用 `ttadk claude -m <模型> --skip-check -- <原来的 claude 参数>` 
 `--settings`，hook、规则、汇报都跟普通 worker 一样（插件看 `who["agent"]` 是 `"ttadk"` 还是 `"claude"`）。
 deepseek-v4-pro-0813 实测：auto 权限模式下 Bash、写文件都能跑，SessionStart hook 记下了 session。
 
-已验证（真机，codex 0.147.0、ttadk 1.0.36，临时 AGENTSEC_HOME 和 CODEX_HOME，`codex_args` 换成 workspace-write 沙箱）：
+已验证（真机，codex 0.147.0、ttadk 1.0.36，临时 CURIA_HOME 和 CODEX_HOME，`codex_args` 换成 workspace-write 沙箱）：
 delegate → hooks review 对话框被识别 → 信任后 PROGRESS、DONE 经 wait 拿到；归档关窗后同名再 delegate → resume 原会话接着做；
 十几秒就交差的活（spawn 还在等对话框时就已归档关窗）不再误报「exited right away」；spawn → 忙时 send 插进这一轮、DONE 带上；
 interrupt → busy 清掉；shelve → wake 恢复同一个会话并汇报。不汇报就停下的那条路只有单测：模型总是先照规则汇报了。
@@ -1183,7 +1183,7 @@ interrupt → busy 清掉；shelve → wake 恢复同一个会话并汇报。不
   wait、归档同用 report_type()。
 - Claude Code worker 压缩上下文后（SessionStart source=compact），hook 注入任务书和规则路径、24 小时内或仍在跑的委托
   （状态、最终汇报原文，前 1000 字）、最近 4 条往来；并告诉秘书（委托出去的和讨论模式的不告诉）。起因：hosted2 96.8 万 token
-  的对话压缩后摘要只剩「(No earlier conversation.)」，交回的结果和报告路径都不知道了。摘要为什么是空的不在 agentsec 里。
+  的对话压缩后摘要只剩「(No earlier conversation.)」，交回的结果和报告路径都不知道了。摘要为什么是空的不在 curia 里。
 - `wait` 交出结果时在 delegation.json 记 delivered_at。委托方这一轮若死于 API 错误（StopFailure），而结果是它上一次正常
   结束之后（last-stop.json 的修改时间）才交出的，给秘书的告警里点名这几件，让秘书叫它先看 log。错误文字取 error_details，
   没有就取 last_assistant_message：StopFailure 的 error 只是分类，代理的 402 就只有 "unknown"。
@@ -1192,16 +1192,16 @@ interrupt → busy 清掉；shelve → wake 恢复同一个会话并汇报。不
   并发满时仍然拒绝，不排队。
 
 已验证：单测 tests/test_delegate_chain.py；对真实状态目录只读跑了 after_compact('hosted2')（7.5k 字，6 件委托）。
-hook 每次现跑 agentsec，在跑的 worker 不用重启；提示词没改。
+hook 每次现跑 curia，在跑的 worker 不用重启；提示词没改。
 
 ## 额度（budget，2026-10-26）
 
 方案见 history/2026-10/2026-10-26-budget.md。记账：usage.json 按「本地小时|模型|速度」分桶，记输入、缓存写 5m、缓存写 1h、
-缓存读、输出；`agentsec cost` 按单价表（PRICES，官方定价页核对，config.json 的 prices 可覆盖）折算，未计价的模型不算 0。
+缓存读、输出；`curia cost` 按单价表（PRICES，官方定价页核对，config.json 的 prices 可覆盖）折算，未计价的模型不算 0。
 预算窗口 budget.json：开始、截止、可选金额。Claude Code worker 每次工具调用前过 PreToolUse 检查（没设预算时只是一次文件测试）：
 剩 15%（时间或金额，取先到的）时用 additionalContext 提示收尾，每个窗口一次；到点冻结，拒绝除 SendMessage / ToolSearch 外的所有
 工具调用，要求发 BLOCKED（ToolSearch 放行是因为 SendMessage 可能要先加载，实测过）。冻结期间 spawn、wake（quiet 的除外）、delegate
-拒绝。`--add` / 新的 `--until` / `--off` 解冻；`--from` 预约的窗口由提醒检查器到点打开。解冻后 agentsec 把「预算已恢复，继续」
+拒绝。`--add` / 新的 `--until` / `--off` 解冻；`--from` 预约的窗口由提醒检查器到点打开。解冻后 curia 把「预算已恢复，继续」
 粘贴进每个被冻结的 worker 窗口，并告诉秘书。已经在跑的 worker 要等下次 spawn / wake 才有这个 hook。Cursor 不管。
 
 失控告警：提醒检查器（跟着秘书跑）每 5 分钟看一次没有自己额度的 Claude Code worker：预算窗口有金额上限时，这个窗口里花了超过上限的
@@ -1210,15 +1210,15 @@ hook 每次现跑 agentsec，在跑的 worker 不用重启；提示词没改。
 
 ### 秘书的对话变成 Claude Code 后台 job（2026-12-03，「每天早上多一个同名 secretary」）
 
-- 现象：11-28、11-29、11-30、12-02 每次换秘书会话（多是 08:00 定时任务 r130 叫秘书跑 `agentsec start --new -d`）后，新秘书叫
+- 现象：11-28、11-29、11-30、12-02 每次换秘书会话（多是 08:00 定时任务 r130 叫秘书跑 `curia start --new -d`）后，新秘书叫
   `secretary-<随机词>`，旧的还挂着叫 secretary；用户早上打开就看到两个。`claude agents` 里到现在还列着一个 blocked 的「secretary」（job 9a502c7d）。
 - 根因：11-29 秘书 pane 里的会话被转成了 Claude Code 的后台 job（transcript 里 `continued-in` 9a502c7d，job 的 respawnFlags 带着
   secretary-settings.json）。job 由 Claude Code 的 daemon 托管，pane 里只剩挂在它上面的前台客户端。`start --new` / `--restart` 只
   respawn pane，杀的是客户端，job 照跑、占着名字，worker 发给 secretary 的消息也进它；新秘书起来时名字被占，Claude Code 给它加了后缀。
   12-02 新秘书一整天没收到消息、没写 transcript，12-03 启动时 secretary.session 指着它，报「cannot read secretary transcript」，用户只好 --new。
-- 修法：`agentsec run`（新秘书 pane 里那个）在起 claude 之前，找出 respawnFlags 带本目录 secretary-settings.json 的 job（`secretary_jobs`），
+- 修法：`curia run`（新秘书 pane 里那个）在起 claude 之前，找出 respawnFlags 带本目录 secretary-settings.json 的 job（`secretary_jobs`），
   `claude stop <id>`（直接杀会被 daemon 拉起）再 `claude rm <id>`（从列表里拿掉；对话保留，`--resume` 照样能接）；写进 lifecycle.log。
-  stop 了宿主还活着的，`refuse_secretary_conflicts` 按 jobId 认出来，拒绝启动。`agentsec start` 不动 job，也不因它拒绝：
+  stop 了宿主还活着的，`refuse_secretary_conflicts` 按 jobId 认出来，拒绝启动。`curia start` 不动 job，也不因它拒绝：
   它可能正跑在那个 job 的 Bash 里，先停 job 就把自己杀了，pane 都来不及 respawn。只看 respawnFlags 里的 settings 文件，
   别人的、只是也叫 secretary 的 job 不碰。
 - 12-03 补：合进 main 后秘书重启两次，9a502c7d 都没清掉，每次启动打一行「the secretary's conversation was also running as … job」，
@@ -1227,12 +1227,12 @@ hook 每次现跑 agentsec，在跑的 worker 不用重启；提示词没改。
   现在有要清的 job 时先 `ensure_claude_daemon`（`claude daemon status` 不通就 `claude daemon run` 拉起来，等它应答），再 stop、rm；
   daemon 在时 stop 一个它不托管的 job 直接算停了。清不掉时那行提示照实说「could NOT retire it」并给出手动命令，不再说已清掉。
 - 还有一层：0f90605 给秘书的 claude 设了 CLAUDE_CODE_DISABLE_AGENT_VIEW=1，秘书跑的每个 shell 都继承，这个变量下 `claude stop` / `rm`
-  直接拒绝（「'stop' is disabled by CLAUDE_CODE_DISABLE_AGENT_VIEW」，用户 12-03 在秘书窗口手动跑时撞上）。从秘书 Bash 起的 agentsec
-  （`start --restart`、`adopt`）也带着它。agentsec 调 stop / rm 时用 `bg_cli_env()` 去掉这个变量。变量本身留在秘书进程上：
-  它只挡 agents view 相关的子命令，agentsec 自己的调用已经去掉，没必要为它改秘书的启动方式。
+  直接拒绝（「'stop' is disabled by CLAUDE_CODE_DISABLE_AGENT_VIEW」，用户 12-03 在秘书窗口手动跑时撞上）。从秘书 Bash 起的 curia
+  （`start --restart`、`adopt`）也带着它。curia 调 stop / rm 时用 `bg_cli_env()` 去掉这个变量。变量本身留在秘书进程上：
+  它只挡 agents view 相关的子命令，curia 自己的调用已经去掉，没必要为它改秘书的启动方式。
 - 为什么会被转到后台：Claude Code 2.1.329 里，输入框为空时按 ←（全局选项 leftArrowOpensAgents，默认开）会打开 agents 视图并把当前会话
   转成后台 job；Ctrl+B 绑定 task:background（本机 tmux 前缀是 Ctrl+A，Ctrl+B 直达 Claude Code）。11-28 17:35（跑工具时，「Backgrounding
-  after the current tool finishes…」）、11-28 18:23、11-29 13:30、11-30 09:34 各一次，都是秘书窗口里的按键，agentsec 不发这两个键。
+  after the current tool finishes…」）、11-28 18:23、11-29 13:30、11-30 09:34 各一次，都是秘书窗口里的按键，curia 不发这两个键。
 - 根治：秘书的 settings 加 `"disableAgentView": true`，claude 进程环境再带 `CLAUDE_CODE_DISABLE_AGENT_VIEW=1`，只关秘书一个会话的
   agents 视图，不动全局选项（那会影响所有会话）。手试过（v2.1.329，私有 tmux）：带这个设置按 ← 无反应、不生成 job；不带的对照按一次 ←
   就进了 agents 视图、生成了后台 job（试完 `claude stop` + `claude rm` 清掉）。
@@ -1244,7 +1244,7 @@ hook 每次现跑 agentsec，在跑的 worker 不用重启；提示词没改。
   现在 `delegate` 起会话前（新起和恢复归档的都算）先在 Claude Code 的配置（`$CLAUDE_CONFIG_DIR/.claude.json`，没设就是 `~/.claude.json`）
   里给这个目录写 `projects[目录].hasTrustDialogAccepted = true`：只改这一个键，先占 `<文件>.lock` 目录锁、写临时文件再 rename、保留权限；
   锁 3 秒拿不到、文件不在或坏了就不写，照旧弹框。只信任委托方自己的目录：它的 dir 或其下、`/tmp/claude-<委托方>/`、`work/<委托方>/`，
-  家目录本身和别处不碰，留给用户。只对 Claude Code（ttadk、ferry 等有自己的配置目录，不在此列；Codex 的信任框本来就由 agentsec 答）。
+  家目录本身和别处不碰，留给用户。只对 Claude Code（ttadk、ferry 等有自己的配置目录，不在此列；Codex 的信任框本来就由 curia 答）。
   手试过（v2.1.329）：写了键的目录直接进输入框，对照目录弹信任框。
 - 11-30 useregress：`spawn --dir` 指向不存在的目录，tmux 把窗口开在家目录，卡在家目录的信任框上。现在直接报错，不自动建
   （拼错的路径不该变成一个新目录），提示先建好或不传 --dir 用 `work/<名字>/`。delegate、wake --dir 本来就查。
@@ -1252,14 +1252,14 @@ hook 每次现跑 agentsec，在跑的 worker 不用重启；提示词没改。
 
 ### agy 会话靠后台监听收消息，不靠往窗口里粘贴（2026-12-04）
 
-- 起因：agy 没有 asyncRewake hook，以前只能往它的 tmux 窗口里贴字：秘书的告警由 `agentsec run`
-  的线程贴，`agentsec send` 给 agy worker 的消息也是贴。贴只在它正好停在空提示符时成立，且所有东西都顶着同一个开头。
+- 起因：agy 没有 asyncRewake hook，以前只能往它的 tmux 窗口里贴字：秘书的告警由 `curia run`
+  的线程贴，`curia send` 给 agy worker 的消息也是贴。贴只在它正好停在空提示符时成立，且所有东西都顶着同一个开头。
 - 机制：每条告警 / 汇报 / 发给 agy worker 的消息记成一个事件文件（`events/NNNNNN.json`，带指纹去重），agy 自己在后台挂
-  `agentsec watch`：阻塞到有一条未读，打印那一条就退出，agy 拿这个后台命令的输出唤醒会话。打印时用的是和 Claude Code
-  秘书一批一样的前缀（`[agentsec 异常]` 出了事，`[agentsec 通知]` 例行消息，都走 `alert_kind`）。秘书在 `HOME/events/`，
+  `curia watch`：阻塞到有一条未读，打印那一条就退出，agy 拿这个后台命令的输出唤醒会话。打印时用的是和 Claude Code
+  秘书一批一样的前缀（`[curia 异常]` 出了事，`[curia 通知]` 例行消息，都走 `alert_kind`）。秘书在 `HOME/events/`，
   worker 在 `workers/<名字>/events/`（跟着名字走，名字重用前清空）。事件记 `conv`（交给哪一次会话），只有那一次会话的
-  Stop 才 ack 它 —— agy 子代理继承 `AGENTSEC_WORKER`、跑同一套 hook，否则子代理的 Stop 会把主会话还没读的消息 ack 掉。
-- 真机验证（agy 1.5.24，隔离 `AGENTSEC_HOME` + 真 tmux）：后台命令哪怕不打印任何东西，结束时 agy 也会唤醒会话并让模型继续；
+  Stop 才 ack 它 —— agy 子代理继承 `CURIA_WORKER`、跑同一套 hook，否则子代理的 Stop 会把主会话还没读的消息 ack 掉。
+- 真机验证（agy 1.5.24，隔离 `CURIA_HOME` + 真 tmux）：后台命令哪怕不打印任何东西，结束时 agy 也会唤醒会话并让模型继续；
   Stop 在后台命令结束前就触发了（所以一有输出就 ack 是对的）。端到端跑通三件：消息入队→被 watch 输出唤醒→delivered→acked
   且不重复；连发三条按序逐条投递、逐条 ack；杀掉 watch 模拟「忘了重挂」后 `check_agy_worker_watches` 救回（粘贴一行不要求回复的
   提示起一轮，消息随后 delivered→acked 并自动重挂）。

@@ -1,6 +1,6 @@
 # plugins/calendar: 通用日历集成插件（L1 + L2 + 预留 L3）
 
-为 `agentsec` 提供可选、后端可插拔的日历感知与提醒联动能力；未软链启用时对主程序零侵入、零开销。
+为 `curia` 提供可选、后端可插拔的日历感知与提醒联动能力；未软链启用时对主程序零侵入、零开销。
 
 ## 能力分层
 
@@ -14,7 +14,7 @@
 
 | Hook | 作用 |
 |---|---|
-| `commands` | 注册 `agentsec plugin calendar today|range|ooo|freebusy|search|check|create` |
+| `commands` | 注册 `curia plugin calendar today|range|ooo|freebusy|search|check|create` |
 | `prompt` | 向 `secretary` 注入日程联动与免噪音规则（worker 不注入） |
 | `remind_check` | 新建或 `--move` 改期 `secretary` 提醒后做只读冲突/休假提示 |
 | `daily_context` | 在 `first_sight` 与 `session_start` 注入「今日日程 + 未来两周休假」 |
@@ -32,12 +32,12 @@
 ### 1. 软链启用插件
 
 ```sh
-repo=$(dirname "$(dirname "$(readlink -f ~/.local/bin/agentsec)")")
-mkdir -p ~/.agentsec/plugins
-ln -s "$repo/plugins/calendar" ~/.agentsec/plugins/calendar
+repo=$(dirname "$(dirname "$(readlink -f ~/.local/bin/curia)")")
+mkdir -p ~/.curia/plugins
+ln -s "$repo/plugins/calendar" ~/.curia/plugins/calendar
 ```
 
-### 2. 写入 `~/.agentsec/calendar.json`
+### 2. 写入 `~/.curia/calendar.json`
 
 #### 方式 A：Lark（调用本机 `lark-cli --as user`，只读）
 
@@ -78,9 +78,9 @@ ln -s "$repo/plugins/calendar" ~/.agentsec/plugins/calendar
 ### 3. 验证并重启生效
 
 ```sh
-agentsec plugin calendar check --dry-run   # 只读预览连通性、休假与待顺延提醒
-agentsec plugin calendar check             # 执行连通性检查并对撞休假的 secretary 提醒顺延
-agentsec --restart
+curia plugin calendar check --dry-run   # 只读预览连通性、休假与待顺延提醒
+curia plugin calendar check             # 执行连通性检查并对撞休假的 secretary 提醒顺延
+curia --restart
 ```
 
 ## 完整配置项参考
@@ -103,7 +103,7 @@ agentsec --restart
 
 ## L3 写日程护栏设计（默认关闭）
 
-因为秘书执行 `agentsec plugin ...` 免工具确认弹窗，任何会对外产生副作用的写日程操作必须经过三层隔离：
+因为秘书执行 `curia plugin ...` 免工具确认弹窗，任何会对外产生副作用的写日程操作必须经过三层隔离：
 1. **配置显式开启**：`calendar.json` 中 `write.enabled` 默认 `false`，关闭状态下 `create` 立即拒绝；
 2. **凭证权限隔离**：例如 `lark-cli` 默认仅需只读权限（`calendar:calendar:read`、`calendar:calendar.event:read`、`calendar:calendar.free_busy:read`），开通 L3 前需用户另行授权写 scope；
 3. **用户确认护栏**：`write.require_confirmation` 默认 `true`，未传 `--confirmed-by-user` 时只输出待确认摘要（标题、起止时间、参会人）并拒绝执行。
@@ -111,5 +111,5 @@ agentsec --restart
 ## 测试
 
 ```sh
-env -u ANTIGRAVITY_CONVERSATION_ID -u AGENTSEC_WORKER python3 -m unittest tests/test_calendar_plugin.py
+env -u ANTIGRAVITY_CONVERSATION_ID -u CURIA_WORKER python3 -m unittest tests/test_calendar_plugin.py
 ```

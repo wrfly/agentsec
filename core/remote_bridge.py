@@ -1,11 +1,11 @@
 """Remote worker event bridge: local UDS RPC server, SSH -R reverse UDS tunnel,
-and self-contained remote Python 3 stdlib `agentsec` shim.
+and self-contained remote Python 3 stdlib `curia` shim.
 
 Security model:
 - Each remote worker gets its own local Unix domain socket under
-  `~/.agentsec/remote-bridge/<worker>.sock` (dir 0700, sock 0600) and a
+  `~/.curia/remote-bridge/<worker>.sock` (dir 0700, sock 0600) and a
   per-worker random bearer token (`secrets.token_urlsafe(32)`).
-- The socket is reverse-forwarded to `~/.agentsec-remote/<worker>/bridge.sock`
+- The socket is reverse-forwarded to `~/.curia-remote/<worker>/bridge.sock`
   (dir 0700) via `ssh -R`, never binding any TCP port on 127.0.0.1.
 - The local RPC server enforces constant-time token verification, binds the
   worker identity to the socket (remote callers cannot impersonate another
@@ -104,18 +104,18 @@ def ensure_bridge_token(home: Path, worker: str, *, rotate: bool = False) -> str
 
 def _subprocess_dispatch(
     home: Path,
-    agentsec_bin: Path,
+    curia_bin: Path,
     worker: str,
     method: str,
     params: Mapping[str, Any],
     conn: Optional[socket.socket] = None,
     proc_tracker: Optional[tuple[set[subprocess.Popen[Any]], threading.Lock, threading.Event]] = None,
 ) -> dict[str, Any]:
-    """Execute a whitelisted RPC against the local `agentsec` CLI."""
+    """Execute a whitelisted RPC against the local `curia` CLI."""
     env = dict(os.environ)
-    env["AGENTSEC_HOME"] = str(home)
-    env["AGENTSEC_WORKER"] = worker
-    env["AGENTSEC_REMOTE_BRIDGE"] = "1"
+    env["CURIA_HOME"] = str(home)
+    env["CURIA_WORKER"] = worker
+    env["CURIA_REMOTE_BRIDGE"] = "1"
     # Strip host-local tmux & agy conversation vars so remote RPCs never inherit local session identity.
     env.pop("TMUX", None)
     env.pop("TMUX_PANE", None)
@@ -126,7 +126,7 @@ def _subprocess_dispatch(
 
     if method == "report":
         text = str(params.get("text") or "")
-        argv = [sys.executable, str(agentsec_bin), "report", worker]
+        argv = [sys.executable, str(curia_bin), "report", worker]
         stdin_data = text
         conv = params.get("conv")
         if conv:
@@ -136,18 +136,18 @@ def _subprocess_dispatch(
         if event not in ALLOWED_HOOK_EVENTS:
             return {"ok": False, "error": f"hook event not allowed: {event!r}"}
         if event == "agent-exit":
-            argv = [sys.executable, str(agentsec_bin), "hook", "agent-exit", worker]
+            argv = [sys.executable, str(curia_bin), "hook", "agent-exit", worker]
             rc_val = params.get("rc")
             if rc_val is not None:
-                env["AGENTSEC_RC"] = str(rc_val)
+                env["CURIA_RC"] = str(rc_val)
         else:
             protocol = str(params.get("protocol") or "agy").strip()
             if not protocol or not all(c.isalnum() or c in "-_" for c in protocol):
                 return {"ok": False, "error": f"invalid protocol: {protocol!r}"}
-            argv = [sys.executable, str(agentsec_bin), "hook", event, protocol]
+            argv = [sys.executable, str(curia_bin), "hook", event, protocol]
             stdin_data = str(params.get("stdin") or "")
     elif method == "watch_wait":
-        argv = [sys.executable, str(agentsec_bin), "watch"]
+        argv = [sys.executable, str(curia_bin), "watch"]
         req_timeout = params.get("timeout")
         if req_timeout is not None:
             t = max(1, min(int(req_timeout), 86400))
@@ -214,7 +214,7 @@ def _run_watch_interruptible(
     timeout: Optional[float] = None,
     proc_tracker: Optional[tuple[set[subprocess.Popen[Any]], threading.Lock, threading.Event]] = None,
 ) -> dict[str, Any]:
-    """Run local `agentsec watch` and terminate it promptly if the remote peer disconnects or server stops."""
+    """Run local `curia watch` and terminate it promptly if the remote peer disconnects or server stops."""
     if proc_tracker is not None and proc_tracker[2].is_set():
         return {"ok": False, "error": "bridge stopping", "returncode": 1}
     proc = subprocess.Popen(
@@ -281,7 +281,7 @@ class RemoteBridgeServer:
         token: str,
         *,
         home: Optional[Path] = None,
-        agentsec_bin: Optional[Path] = None,
+        curia_bin: Optional[Path] = None,
         dispatch: Optional[Callable[[str, str, Mapping[str, Any]], dict[str, Any]]] = None,
         max_connections: int = DEFAULT_MAX_CONNECTIONS,
         read_timeout: float = DEFAULT_READ_TIMEOUT,
@@ -290,7 +290,7 @@ class RemoteBridgeServer:
         self.socket_path = Path(socket_path)
         self.token = str(token)
         self.home = Path(home) if home is not None else self.socket_path.parent.parent
-        self.agentsec_bin = Path(agentsec_bin) if agentsec_bin is not None else None
+        self.curia_bin = Path(curia_bin) if curia_bin is not None else None
         self._custom_dispatch = dispatch
         self.max_connections = max(1, int(max_connections))
         self.read_timeout = float(read_timeout)
@@ -330,11 +330,11 @@ class RemoteBridgeServer:
 
         if self._custom_dispatch is not None:
             return self._custom_dispatch(self.worker, method, params)
-        if self.agentsec_bin is None:
-            return {"ok": False, "error": "agentsec_bin not configured"}
+        if self.curia_bin is None:
+            return {"ok": False, "error": "curia_bin not configured"}
         tracker = (self._active_procs, self._procs_lock, self._stopping)
         return _subprocess_dispatch(
-            self.home, self.agentsec_bin, self.worker, method, params, conn=conn, proc_tracker=tracker
+            self.home, self.curia_bin, self.worker, method, params, conn=conn, proc_tracker=tracker
         )
 
     def _make_handler(self):
@@ -431,10 +431,10 @@ class RemoteBridgeServer:
 # ---------- Self-contained remote Python 3 stdlib shim ----------
 
 REMOTE_SHIM_SCRIPT = r'''#!/usr/bin/env python3
-"""Lightweight remote agentsec shim (Python 3 stdlib only).
+"""Lightweight remote curia shim (Python 3 stdlib only).
 
 Forwards `report`, `watch`, and `hook agent-start|agent-prompt|agent-stop|agent-exit`
-over the SSH `-R` forwarded private Unix domain socket back to the local agentsec host.
+over the SSH `-R` forwarded private Unix domain socket back to the local curia host.
 """
 import argparse
 import contextlib
@@ -452,7 +452,7 @@ import sys
 @contextlib.contextmanager
 def _hold_watch_lock(sock_path):
     """Hold a best-effort shared flock on events-watch.lock beside bridge.sock while waiting so
-    agentsec-agy-statusline can recognize the routine watch task and subtract it from task_count."""
+    curia-agy-statusline can recognize the routine watch task and subtract it from task_count."""
     if not sock_path or fcntl is None:
         yield
         return
@@ -483,24 +483,24 @@ def _hold_watch_lock(sock_path):
 
 
 def _resolve_worker(explicit=None):
-    return explicit or os.environ.get("AGENTSEC_WORKER") or ""
+    return explicit or os.environ.get("CURIA_WORKER") or ""
 
 
 def _resolve_socket(worker):
-    sock = os.environ.get("AGENTSEC_BRIDGE_SOCK")
+    sock = os.environ.get("CURIA_BRIDGE_SOCK")
     if sock:
         return sock
     if worker:
-        return str(Path.home() / ".agentsec-remote" / worker / "bridge.sock")
+        return str(Path.home() / ".curia-remote" / worker / "bridge.sock")
     return ""
 
 
 def _resolve_token(worker):
-    tok = os.environ.get("AGENTSEC_BRIDGE_TOKEN")
+    tok = os.environ.get("CURIA_BRIDGE_TOKEN")
     if tok:
         return tok.strip()
     if worker:
-        p = Path.home() / ".agentsec-remote" / worker / "token"
+        p = Path.home() / ".curia-remote" / worker / "token"
         if p.is_file():
             return p.read_text(encoding="utf-8").strip()
     return ""
@@ -508,10 +508,10 @@ def _resolve_token(worker):
 
 def _rpc(sock_path, token, method, params, timeout=None):
     if not sock_path:
-        sys.stderr.write("agentsec-shim: AGENTSEC_BRIDGE_SOCK not set and worker unknown\n")
+        sys.stderr.write("curia-shim: CURIA_BRIDGE_SOCK not set and worker unknown\n")
         return 1
     if not token:
-        sys.stderr.write("agentsec-shim: AGENTSEC_BRIDGE_TOKEN not set\n")
+        sys.stderr.write("curia-shim: CURIA_BRIDGE_TOKEN not set\n")
         return 1
     req = json.dumps({"token": token, "method": method, "params": params}, ensure_ascii=False) + "\n"
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -529,7 +529,7 @@ def _rpc(sock_path, token, method, params, timeout=None):
             if b"\n" in chunk:
                 break
     except OSError as exc:
-        sys.stderr.write(f"agentsec-shim: bridge connection failed ({sock_path}): {exc}\n")
+        sys.stderr.write(f"curia-shim: bridge connection failed ({sock_path}): {exc}\n")
         return 1
     finally:
         try:
@@ -537,15 +537,15 @@ def _rpc(sock_path, token, method, params, timeout=None):
         except OSError:
             pass
     if not buf:
-        sys.stderr.write("agentsec-shim: empty response from bridge\n")
+        sys.stderr.write("curia-shim: empty response from bridge\n")
         return 1
     try:
         resp = json.loads(buf.decode("utf-8"))
     except ValueError as exc:
-        sys.stderr.write(f"agentsec-shim: invalid bridge response: {exc}\n")
+        sys.stderr.write(f"curia-shim: invalid bridge response: {exc}\n")
         return 1
     if not resp.get("ok"):
-        sys.stderr.write(f"agentsec-shim: {resp.get('error', 'unknown error')}\n")
+        sys.stderr.write(f"curia-shim: {resp.get('error', 'unknown error')}\n")
         return int(resp.get("returncode", 1) or 1)
     out = resp.get("stdout") or ""
     err = resp.get("stderr") or ""
@@ -559,7 +559,7 @@ def _rpc(sock_path, token, method, params, timeout=None):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(prog="agentsec")
+    p = argparse.ArgumentParser(prog="curia")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s_rep = sub.add_parser("report")
@@ -617,7 +617,7 @@ def main(argv=None):
             params = {
                 "event": "agent-exit",
                 "name": worker,
-                "rc": os.environ.get("AGENTSEC_RC", ""),
+                "rc": os.environ.get("CURIA_RC", ""),
             }
         else:
             worker = _resolve_worker()
@@ -652,7 +652,7 @@ from pathlib import Path
 shim = shlex.quote(sys.argv[1])
 cfg_dir = Path(os.environ.get("AGY_CONFIG_DIR") or (Path.home() / ".gemini" / "config"))
 cfg_dir.mkdir(parents=True, exist_ok=True)
-lock_path = cfg_dir / ".hooks.json.agentsec.lock"
+lock_path = cfg_dir / ".hooks.json.curia.lock"
 path = cfg_dir / "hooks.json"
 
 with open(lock_path, "a+", encoding="utf-8") as lock_f:
@@ -664,15 +664,15 @@ with open(lock_path, "a+", encoding="utf-8") as lock_f:
             conf = {}
         spec = {}
         for event, kind in (("SessionStart", "start"), ("PreInvocation", "prompt"), ("Stop", "stop")):
-            cmd = f'[ -z "${{AGENTSEC_WORKER:-}}" ] || {shim} hook agent-{kind} agy'
+            cmd = f'[ -z "${{CURIA_WORKER:-}}" ] || {shim} hook agent-{kind} agy'
             spec[event] = [{"type": "command", "command": cmd}]
-        conf["agentsec-worker"] = spec
+        conf["curia-worker"] = spec
         new = json.dumps(conf, indent=2, ensure_ascii=False) + "\n"
         if new != old:
             if old:
-                bak = path.parent / f"{path.name}.bak-agentsec-{int(time.time())}-{os.getpid()}"
+                bak = path.parent / f"{path.name}.bak-curia-{int(time.time())}-{os.getpid()}"
                 bak.write_text(old, encoding="utf-8")
-            fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".hooks.agentsec-", suffix=".tmp")
+            fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".hooks.curia-", suffix=".tmp")
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as tmp_f:
                     tmp_f.write(new)
@@ -689,20 +689,20 @@ with open(lock_path, "a+", encoding="utf-8") as lock_f:
 
 
 def remote_shim_bin(remote_home: str = "~") -> str:
-    """Return the remote `agentsec` shim path under `<remote_home>/.agentsec-remote/bin/agentsec`."""
-    base = f"{(remote_home or '~').rstrip('/')}/.agentsec-remote"
-    return f"{base}/bin/agentsec"
+    """Return the remote `curia` shim path under `<remote_home>/.curia-remote/bin/curia`."""
+    base = f"{(remote_home or '~').rstrip('/')}/.curia-remote"
+    return f"{base}/bin/curia"
 
 
 def remote_worker_paths(remote_home: str, worker: str) -> dict[str, str]:
     worker = validate_worker_name(worker)
-    base = f"{remote_home.rstrip('/')}/.agentsec-remote"
+    base = f"{remote_home.rstrip('/')}/.curia-remote"
     wdir = f"{base}/{worker}"
     return {
         "base_dir": base,
         "bin_dir": f"{base}/bin",
-        "agentsec_bin": remote_shim_bin(remote_home),
-        "statusline_bin": f"{base}/bin/agentsec-agy-statusline",
+        "curia_bin": remote_shim_bin(remote_home),
+        "statusline_bin": f"{base}/bin/curia-agy-statusline",
         "worker_dir": wdir,
         "bridge_sock": f"{wdir}/bridge.sock",
         "token_file": f"{wdir}/token",
@@ -742,7 +742,7 @@ _REMOTE_DEPLOY_BUNDLE_SCRIPT = (
     "    p.parent.mkdir(parents=True, exist_ok=True)\n"
     "    if item.get('dir_mode'):\n"
     "        os.chmod(p.parent, int(str(item['dir_mode']), 8))\n"
-    "    fd, tmp_name = tempfile.mkstemp(dir=str(p.parent), prefix='.agentsec-', suffix='.tmp')\n"
+    "    fd, tmp_name = tempfile.mkstemp(dir=str(p.parent), prefix='.curia-', suffix='.tmp')\n"
     "    try:\n"
     "        with os.fdopen(fd, 'w', encoding='utf-8') as f:\n"
     "            f.write(item['content'])\n"
@@ -756,11 +756,11 @@ _REMOTE_DEPLOY_BUNDLE_SCRIPT = (
     "    with contextlib.suppress(OSError):\n"
     "        os.unlink(up)\n"
     "if payload.get('install_agy_hooks'):\n"
-    "    shim = shlex.quote(payload['agentsec_bin'])\n"
+    "    shim = shlex.quote(payload['curia_bin'])\n"
     "    cfg_dir = Path(os.environ.get('AGY_CONFIG_DIR') or (Path.home() / '.gemini' / 'config'))\n"
     "    cfg_dir.mkdir(parents=True, exist_ok=True)\n"
     "    path = cfg_dir / 'hooks.json'\n"
-    "    lock_path = cfg_dir / '.hooks.json.agentsec.lock'\n"
+    "    lock_path = cfg_dir / '.hooks.json.curia.lock'\n"
     "    with open(lock_path, 'a+', encoding='utf-8') as lock_f:\n"
     "        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)\n"
     "        try:\n"
@@ -770,15 +770,15 @@ _REMOTE_DEPLOY_BUNDLE_SCRIPT = (
     "                conf = {}\n"
     "            spec = {}\n"
     "            for event, kind in (('SessionStart', 'start'), ('PreInvocation', 'prompt'), ('Stop', 'stop')):\n"
-    "                cmd = f'[ -z \"${{AGENTSEC_WORKER:-}}\" ] || {shim} hook agent-{kind} agy'\n"
+    "                cmd = f'[ -z \"${{CURIA_WORKER:-}}\" ] || {shim} hook agent-{kind} agy'\n"
     "                spec[event] = [{'type': 'command', 'command': cmd}]\n"
-    "            conf['agentsec-worker'] = spec\n"
+    "            conf['curia-worker'] = spec\n"
     "            new = json.dumps(conf, indent=2, ensure_ascii=False) + '\\n'\n"
     "            if new != old:\n"
     "                if old:\n"
-    "                    bak = path.parent / f'{path.name}.bak-agentsec-{int(time.time())}-{os.getpid()}'\n"
+    "                    bak = path.parent / f'{path.name}.bak-curia-{int(time.time())}-{os.getpid()}'\n"
     "                    bak.write_text(old, encoding='utf-8')\n"
-    "                fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix='.hooks.agentsec-', suffix='.tmp')\n"
+    "                fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix='.hooks.curia-', suffix='.tmp')\n"
     "                try:\n"
     "                    with os.fdopen(fd, 'w', encoding='utf-8') as tmp_f:\n"
     "                        tmp_f.write(new)\n"
@@ -823,7 +823,7 @@ def deploy_remote_worker_files(
     rhome = host.remote_home()
     paths = remote_worker_paths(rhome, worker)
     files_spec = [
-        {"path": paths["agentsec_bin"], "content": REMOTE_SHIM_SCRIPT, "mode": "0755", "dir_mode": "0700"},
+        {"path": paths["curia_bin"], "content": REMOTE_SHIM_SCRIPT, "mode": "0755", "dir_mode": "0700"},
     ]
     if statusline_script:
         files_spec.append(
@@ -847,7 +847,7 @@ def deploy_remote_worker_files(
             "files": files_spec,
             "unlink": [paths["bridge_sock"]],
             "install_agy_hooks": bool(install_agy_hooks),
-            "agentsec_bin": paths["agentsec_bin"],
+            "curia_bin": paths["curia_bin"],
         }
         host.run_remote(
             f"python3 -c {shlex.quote(_REMOTE_DEPLOY_BUNDLE_SCRIPT)}",
@@ -868,7 +868,7 @@ def deploy_remote_worker_files(
     for item in files_spec:
         host.upload_text(item["path"], item["content"], mode=item["mode"], dir_mode=item["dir_mode"])
     if install_agy_hooks:
-        q_shim = shlex.quote(paths["agentsec_bin"])
+        q_shim = shlex.quote(paths["curia_bin"])
         host.run_remote(
             f"python3 - {q_shim}",
             stdin_text=_REMOTE_HOOKS_INSTALLER,
@@ -913,7 +913,7 @@ def stop_remote_bridge(home: Path, worker: str) -> None:
 
 def start_remote_bridge(
     home: Path,
-    agentsec_bin: Path,
+    curia_bin: Path,
     host: Any,
     worker: str,
     remote_sock: str,
@@ -928,10 +928,10 @@ def start_remote_bridge(
 
     local_sock = bridge_socket_path(home, worker)
     env = dict(os.environ)
-    env["AGENTSEC_HOME"] = str(home)
+    env["CURIA_HOME"] = str(home)
 
     bridge_proc = subprocess.Popen(
-        [sys.executable, str(agentsec_bin), "remote-bridge", worker],
+        [sys.executable, str(curia_bin), "remote-bridge", worker],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -992,7 +992,7 @@ def start_remote_bridge(
     return local_sock
 
 
-# ---------- Host diagnostics (`agentsec host-check`) ----------
+# ---------- Host diagnostics (`curia host-check`) ----------
 
 _HOST_CHECK_SCRIPT = r'''
 import json, os, shutil, subprocess, sys

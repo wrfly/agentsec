@@ -1369,7 +1369,7 @@ export function formatWhenDisplay(rawWhen: string, now = new Date()): string {
   return s;
 }
 
-/** Validate manual `when` override syntax compatible with `bin/agentsec parse_when()`. */
+/** Validate manual `when` override syntax compatible with `bin/curia parse_when()`. */
 export function isValidManualWhen(raw: string): boolean {
   const s = (raw || '').trim();
   if (!s || s.startsWith('-') || /[\r\n\0]/.test(s)) return false;

@@ -15,7 +15,7 @@ describe('Electron VoiceConfigStore & transcribeVoiceAudio', () => {
   let tmpDir: string;
 
   beforeEach(() => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentsec-voice-test-'));
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'curia-voice-test-'));
   });
 
   afterEach(() => {

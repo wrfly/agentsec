@@ -1,4 +1,4 @@
-"""Tests for agy secretary silent-turn termination (`agentsec silent` + PostInvocation hook),
+"""Tests for agy secretary silent-turn termination (`curia silent` + PostInvocation hook),
 watch_stop_heal auto-silent finish, `stuck_on_dialog` early exit, and `spawn --no-wait`."""
 import contextlib
 import io
@@ -22,14 +22,14 @@ class AgySilentTurnTests(AgyBase):
         self.orig_env = {
             k: os.environ.get(k)
             for k in (
-                "AGENTSEC_SECRETARY",
-                "AGENTSEC_WORKER",
+                "CURIA_SECRETARY",
+                "CURIA_WORKER",
                 "ANTIGRAVITY_CONVERSATION_ID",
                 "ANTIGRAVITY_ROOT_CONVERSATION_ID",
             )
         }
-        os.environ["AGENTSEC_SECRETARY"] = "1"
-        os.environ.pop("AGENTSEC_WORKER", None)
+        os.environ["CURIA_SECRETARY"] = "1"
+        os.environ.pop("CURIA_WORKER", None)
         os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
         os.environ.pop("ANTIGRAVITY_ROOT_CONVERSATION_ID", None)
 
@@ -257,7 +257,7 @@ class AgySilentTurnTests(AgyBase):
         self.assertEqual(rec.get("status"), "delivered")
 
     def test_watch_heal_cleared_on_concurrent_event_never_swallows_report(self):
-        """Regression for blocker #2: when `agentsec silent` without watch triggers force_continue
+        """Regression for blocker #2: when `curia silent` without watch triggers force_continue
         (mode=watch_heal) and the subsequent `watch` immediately exits with a new unread worker
         report, watch_heal must be cleared (never left sticky to terminate & ack the report)."""
         armed = {"ok": False}
@@ -276,7 +276,7 @@ class AgySilentTurnTests(AgyBase):
             "initialNumSteps": 1,
             "lastUserInput": "",
         })
-        # Secretary calls `agentsec silent` without watch armed -> PostInvocation forces watch_heal
+        # Secretary calls `curia silent` without watch armed -> PostInvocation forces watch_heal
         self.cs.cmd_silent(SimpleNamespace())
         res1 = self._run_hook(self.cs.hook_agy_secretary_post_invocation, {
             "conversationId": conv,
@@ -347,19 +347,19 @@ class AgySilentTurnTests(AgyBase):
     def test_silent_marker_guards_conv_ttl_subagent_worker_and_turn_reset(self):
         self.cs._watcher_armed_for = lambda who, conv="": True
 
-        # Non-secretary shell (neither AGENTSEC_SECRETARY nor AGENTSEC_WORKER) is a no-op
-        os.environ.pop("AGENTSEC_SECRETARY", None)
-        os.environ.pop("AGENTSEC_WORKER", None)
+        # Non-secretary shell (neither CURIA_SECRETARY nor CURIA_WORKER) is a no-op
+        os.environ.pop("CURIA_SECRETARY", None)
+        os.environ.pop("CURIA_WORKER", None)
         os.environ["ANTIGRAVITY_CONVERSATION_ID"] = "conv-A"
         self.cs.cmd_silent(SimpleNamespace())
         self.assertFalse((self.home / self.cs.AGY_SILENT_FILE).exists())
 
-        # Worker without AGENTSEC_SECRETARY is a no-op
-        os.environ["AGENTSEC_WORKER"] = "w1"
+        # Worker without CURIA_SECRETARY is a no-op
+        os.environ["CURIA_WORKER"] = "w1"
         self.cs.cmd_silent(SimpleNamespace())
         self.assertFalse((self.home / self.cs.AGY_SILENT_FILE).exists())
-        os.environ.pop("AGENTSEC_WORKER", None)
-        os.environ["AGENTSEC_SECRETARY"] = "1"
+        os.environ.pop("CURIA_WORKER", None)
+        os.environ["CURIA_SECRETARY"] = "1"
 
         # Subagent under secretary (CONVERSATION_ID != ROOT_CONVERSATION_ID) is a no-op
         os.environ["ANTIGRAVITY_CONVERSATION_ID"] = "sub-1"
@@ -418,7 +418,7 @@ class AgySilentTurnTests(AgyBase):
     def test_secretary_prompt_includes_silent_rules_for_agy(self):
         (self.home / "config.json").write_text(json.dumps({"secretary_agent": "agy"}))
         prompt = self.cs.secretary_prompt(agent="agy").read_text()
-        self.assertIn("agentsec silent", prompt)
+        self.assertIn("curia silent", prompt)
         self.assertIn("严禁", prompt)
         self.assertIn("·", prompt)
         self.assertIn("--no-wait", prompt)
@@ -426,7 +426,7 @@ class AgySilentTurnTests(AgyBase):
     def test_post_invocation_terminate_acks_claimed_events_and_prevents_watch_redelivery(self):
         """When PostInvocation terminates a turn silently (`terminationBehavior: terminate`),
         claimed events must be acked immediately so skipping Stop or emitting a trailing
-        USER_CANCELED Stop can never leave them `delivered` and cause `agentsec watch` to
+        USER_CANCELED Stop can never leave them `delivered` and cause `curia watch` to
         redeliver them on a later turn, while unclaimed mid-turn watch deliveries stay intact."""
         self.cs._watcher_armed_for = lambda who, conv="": True
         self.cs._wait_watcher_armed = lambda conv, timeout=0.3: True
@@ -436,8 +436,8 @@ class AgySilentTurnTests(AgyBase):
         os.environ["ANTIGRAVITY_CONVERSATION_ID"] = conv
 
         # Two desktop watch messages delivered to this turn
-        id1 = int(self.cs.record_event("[agentsec] 用户从桌面端发来的消息：\n问题", kind="message"))
-        id2 = int(self.cs.record_event("[agentsec] 用户从桌面端发来的消息：\n没对齐", kind="message"))
+        id1 = int(self.cs.record_event("[curia] 用户从桌面端发来的消息：\n问题", kind="message"))
+        id2 = int(self.cs.record_event("[curia] 用户从桌面端发来的消息：\n没对齐", kind="message"))
         for eid in (id1, id2):
             ev = self.cs.read_event(self.cs.events_root(None) / f"{eid:06d}.json")
             self.cs.take_event(ev, who=None, conv=conv, via="watch", flushed=True, turn_claimed=False)
@@ -453,11 +453,11 @@ class AgySilentTurnTests(AgyBase):
         self.assertEqual(self.cs._turn_claimed_ids(conv), sorted([id1, id2]))
 
         # A third message arrives via watch AFTER PreInvocation (unclaimed, meant for the next turn)
-        id3 = int(self.cs.record_event("[agentsec] 用户从桌面端发来的消息：\n第三条", kind="message"))
+        id3 = int(self.cs.record_event("[curia] 用户从桌面端发来的消息：\n第三条", kind="message"))
         ev3 = self.cs.read_event(self.cs.events_root(None) / f"{id3:06d}.json")
         self.cs.take_event(ev3, who=None, conv=conv, via="watch", flushed=True, turn_claimed=False)
 
-        # Secretary finishes with `agentsec silent` -> PostInvocation terminates silently
+        # Secretary finishes with `curia silent` -> PostInvocation terminates silently
         self.cs.cmd_silent(SimpleNamespace())
         res = self._run_hook(self.cs.hook_agy_secretary_post_invocation, {
             "conversationId": conv,
@@ -509,7 +509,7 @@ class AgySilentTurnTests(AgyBase):
         os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
         os.environ.pop("ANTIGRAVITY_ROOT_CONVERSATION_ID", None)
 
-        id1 = int(self.cs.record_event("[agentsec] 用户从桌面端发来的消息：\n无conv测试", kind="message"))
+        id1 = int(self.cs.record_event("[curia] 用户从桌面端发来的消息：\n无conv测试", kind="message"))
         ev1 = self.cs.read_event(self.cs.events_root(None) / f"{id1:06d}.json")
         self.cs.take_event(ev1, who=None, conv=conv, via="watch", flushed=True, turn_claimed=False)
 
@@ -667,7 +667,7 @@ class StuckOnDialogAndNoWaitTests(AgyBase):
     def test_cmd_wake_remote_dir_prefilled_session_catches_delayed_trust_dialog(self):
         """End-to-end regression for blocker #3 through `cmd_wake --dir` on a remote agy worker."""
         (self.home / "config.json").write_text(json.dumps({
-            "tmux_session": "agentsec",
+            "tmux_session": "curia",
             "hosts": {"box": {"ssh": "dev@box.example"}},
         }))
         (self.home / "registry.json").write_text(json.dumps({
@@ -723,11 +723,11 @@ class StuckOnDialogAndNoWaitTests(AgyBase):
         fake_host = FakeRemoteHost()
         self.cs.host_for = lambda w, cfg=None: fake_host
         self.cs.deploy_remote_worker_files = lambda h, name, initial, tok, **kw: {
-            "agentsec_bin": "/home/dev/.agentsec-remote/bin/agentsec",
-            "statusline_bin": "/home/dev/.agentsec-remote/bin/agentsec-agy-statusline",
-            "bridge_sock": f"/home/dev/.agentsec-remote/{name}/bridge.sock",
-            "initial_md": f"/home/dev/.agentsec-remote/{name}/initial.md",
-            "agy_settings": f"/home/dev/.agentsec-remote/{name}/agy-settings.json",
+            "curia_bin": "/home/dev/.curia-remote/bin/curia",
+            "statusline_bin": "/home/dev/.curia-remote/bin/curia-agy-statusline",
+            "bridge_sock": f"/home/dev/.curia-remote/{name}/bridge.sock",
+            "initial_md": f"/home/dev/.curia-remote/{name}/initial.md",
+            "agy_settings": f"/home/dev/.curia-remote/{name}/agy-settings.json",
         }
         self.cs.start_remote_bridge = lambda home, bin_p, h, name, rsock, tok: self.home / "remote-bridge" / f"{name}.sock"
         self.cs.open_remote_view_tab = lambda name, w, cfg, select=False: None
@@ -825,7 +825,7 @@ class StuckOnDialogAndNoWaitTests(AgyBase):
             " ⣷  Signing in...\n"
             "\n"
             "Accessing workspace:\n"
-            "/home/dev/.agentsec/work/gnome-topbar-mon\n"
+            "/home/dev/.curia/work/gnome-topbar-mon\n"
             "Do you trust the contents of this project?\n"
             "Antigravity CLI requires permission to read, edit, and execute files here.\n"
             "> Yes, I trust this folder\n"
@@ -859,7 +859,7 @@ class StuckOnDialogAndNoWaitTests(AgyBase):
     def test_stuck_on_dialog_local_and_remote_agy_trust_persists_after_enter_reports_stuck_once(self):
         trust_screen = (
             "Accessing workspace:\n"
-            "/home/dev/.agentsec/work/gnome-topbar-mon\n"
+            "/home/dev/.curia/work/gnome-topbar-mon\n"
             "Do you trust the contents of this project?\n"
             "Antigravity CLI requires permission to read, edit, and execute files here.\n"
             "> Yes, I trust this folder\n"
@@ -919,7 +919,7 @@ class StuckOnDialogAndNoWaitTests(AgyBase):
     def test_stuck_on_dialog_agy_trust_cursor_on_no_never_presses_enter(self):
         no_selected = (
             "Accessing workspace:\n"
-            "/home/dev/.agentsec/work/gnome-topbar-mon\n"
+            "/home/dev/.curia/work/gnome-topbar-mon\n"
             "Do you trust the contents of this project?\n"
             "  Yes, I trust this folder\n"
             "> No, exit\n"
@@ -958,7 +958,7 @@ class StuckOnDialogAndNoWaitTests(AgyBase):
     def test_stuck_on_dialog_agy_trust_on_last_poll_still_verifies_outcome(self):
         trust_screen = (
             "Accessing workspace:\n"
-            "/home/dev/.agentsec/work/gnome-topbar-mon\n"
+            "/home/dev/.curia/work/gnome-topbar-mon\n"
             "Do you trust the contents of this project?\n"
             "> Yes, I trust this folder\n"
             "  No, exit\n"
@@ -1022,7 +1022,7 @@ class StuckOnDialogAndNoWaitTests(AgyBase):
     def test_stuck_on_dialog_agy_partial_trust_render_and_live_tui_trust_quote(self):
         partial_trust = (
             "Accessing workspace:\n"
-            "/home/dev/.agentsec/work/gnome-topbar-mon\n"
+            "/home/dev/.curia/work/gnome-topbar-mon\n"
             "Do you trust the contents of this project?\n"
         )
         full_trust = (
@@ -1123,7 +1123,7 @@ class StuckOnDialogAndNoWaitTests(AgyBase):
     def test_confirm_resume_local_agy_auto_trust_cap_and_no_selected(self):
         trust_screen = (
             "Accessing workspace:\n"
-            "/home/dev/.agentsec/work/gnome-topbar-mon\n"
+            "/home/dev/.curia/work/gnome-topbar-mon\n"
             "Do you trust the contents of this project?\n"
             "> Yes, I trust this folder\n"
             "  No, exit\n"
@@ -1159,9 +1159,9 @@ class StuckOnDialogAndNoWaitTests(AgyBase):
             self.cs.time.sleep = orig_sleep
 
     def test_cmd_spawn_default_work_dir_and_wake_auto_trust_with_statusline(self):
-        """End-to-end regression for `agentsec spawn vultr-phase0 --agent agy` (default
-        `~/.agentsec/work/<name>` workspace) and `confirm_resume` / remote `stuck_on_dialog`
-        when agy renders the 2-line `agentsec-agy-statusline` below the trust modal."""
+        """End-to-end regression for `curia spawn vultr-phase0 --agent agy` (default
+        `~/.curia/work/<name>` workspace) and `confirm_resume` / remote `stuck_on_dialog`
+        when agy renders the 2-line `curia-agy-statusline` below the trust modal."""
         expected_dir = self.home / "work" / "vultr-phase0"
         trust_with_sl = (
             "Accessing workspace:\n"

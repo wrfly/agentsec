@@ -326,7 +326,7 @@ export const SettingsModal: React.FC = () => {
 
   const handleExportLocale = (targetLocaleId: string) => {
     const doc = buildLocaleExportDocument(targetLocaleId, customPacks);
-    const filename = `agentsec-locale-${targetLocaleId}.json`;
+    const filename = `curia-locale-${targetLocaleId}.json`;
     triggerJsonDownload(filename, doc);
     showToast(t('language.toastExported', { filename }), 'success');
   };
@@ -348,7 +348,7 @@ export const SettingsModal: React.FC = () => {
     try {
       const text = await file.text();
       setImportJsonText(text);
-      const stem = file.name.replace(/\.json$/i, '').replace(/^agentsec-locale-/i, '').trim();
+      const stem = file.name.replace(/\.json$/i, '').replace(/^curia-locale-/i, '').trim();
       try {
         const parsed = JSON.parse(text) as Record<string, unknown>;
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {

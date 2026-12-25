@@ -3,7 +3,7 @@
  * for Desktop chat bubbles.
  *
  * Responsibilities:
- * 1. Formats structured AgentSec worker reports (`TYPE`, `DID`, `NEXT`, `RESULT`, `ISSUE`,
+ * 1. Formats structured Curia worker reports (`TYPE`, `DID`, `NEXT`, `RESULT`, `ISSUE`,
  *    `ASK`, `NOTIFY`, `DECISIONS`, `TODO`) into cleanly separated sections — supporting both
  *    standard multi-line reports and single-line collapsed reports without mis-splitting
  *    body text or list items in multi-line reports.
@@ -643,7 +643,7 @@ function expandInlineReportKeysOnLine(line: string): string {
 
 /**
  * Return true if any non-fenced line after line 0 starts at column 0 with a
- * canonical AgentSec report key (`DID:`, `NEXT:`, `RESULT:`, etc.).
+ * canonical Curia report key (`DID:`, `NEXT:`, `RESULT:`, etc.).
  */
 function hasSubsequentLineStartReportKey(text: string): boolean {
   let lineIndex = 0;
@@ -667,7 +667,7 @@ function hasSubsequentLineStartReportKey(text: string): boolean {
 }
 
 /**
- * Detect and format a structured AgentSec worker report (`TYPE`, `DID`, `NEXT`,
+ * Detect and format a structured Curia worker report (`TYPE`, `DID`, `NEXT`,
  * `RESULT`, `ISSUE`, `ASK`, `NOTIFY`, `DECISIONS`, `TODO`) into cleanly separated
  * Markdown sections. Returns `null` when the input is not a structured report.
  */
@@ -788,7 +788,7 @@ export function formatStructuredReportMarkdown(raw: string): string | null {
 /**
  * Normalize chat/report Markdown for readable rendering in Desktop message bubbles:
  * - Normalizes CRLF/CR to LF
- * - Formats structured AgentSec worker reports (`TYPE`/`DID`/`NEXT`/`RESULT`/...)
+ * - Formats structured Curia worker reports (`TYPE`/`DID`/`NEXT`/`RESULT`/...)
  * - Splits inline sequential numbered steps (`1) ...; 2) ...`) onto separate lines
  */
 export function formatMessageMarkdown(raw: string): string {

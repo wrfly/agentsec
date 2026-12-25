@@ -1,7 +1,7 @@
 # ARK workers: Claude Code on a BytePlus / Volcengine ARK endpoint (DeepSeek and others), through
 # bin/claude-ark-deepseek, which translates Anthropic Messages into ARK's OpenAI Chat Completions on
 # the fly. The model is the endpoint ID (ep-...), which ARK requires instead of a model ID.
-# Loaded into bin/agentsec after ttadk.py (see agents/README.md).
+# Loaded into bin/curia after ttadk.py (see agents/README.md).
 
 
 @register_agent

@@ -1,7 +1,7 @@
 """Config spawn_agent / spawn_model: what `spawn` starts without --agent (the user, 2026-11-11:
 dispatch only on ttadk claude + deepseek-v4.1-flash). Unset, Claude Code on worker_model as
 before; a --model of Claude's still runs plain Claude Code. review_agent / review_model: what
-`agentsec review` starts; unset, as spawn without --agent.
+`curia review` starts; unset, as spawn without --agent.
 
     python3 -m unittest discover -s tests
 """

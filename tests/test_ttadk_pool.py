@@ -1,6 +1,6 @@
 """bin/ttadk-pool and agents/ttadk.py pool integration: isolated multi-account storage,
 error classification (quota 403 vs auto-mode model-not-allowed 403 vs 401), live HTTP/SSE
-failover proxy, hot token reload, and agentsec launcher routing.
+failover proxy, hot token reload, and curia launcher routing.
 
     python3 -m unittest discover -s tests
 """
@@ -22,7 +22,7 @@ import time
 import unittest
 from pathlib import Path
 
-from test_external_sessions import load as load_agentsec
+from test_external_sessions import load as load_curia
 
 REPO = Path(__file__).resolve().parent.parent
 POOL_BIN = REPO / "bin" / "ttadk-pool"
@@ -801,7 +801,7 @@ class LoginDiagnosticsCliTests(unittest.TestCase):
         self.assertIn("device code expired", tail)
 
 
-class AgentSecIntegrationTests(unittest.TestCase):
+class CuriaIntegrationTests(unittest.TestCase):
     def setUp(self):
         self.m = load_pool()
         self.tmp = tempfile.TemporaryDirectory()
@@ -818,7 +818,7 @@ class AgentSecIntegrationTests(unittest.TestCase):
         self.saved_env = {k: os.environ.get(k) for k in ("TTADK_POOL_PORT", "TTADK_POOL_HOME")}
         os.environ["TTADK_POOL_PORT"] = str(self.port)
         os.environ["TTADK_POOL_HOME"] = str(self.pool_home)
-        self.cs = load_agentsec(self.state)
+        self.cs = load_curia(self.state)
 
     def tearDown(self):
         for k, v in self.saved_env.items():

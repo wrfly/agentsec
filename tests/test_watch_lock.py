@@ -146,7 +146,7 @@ class StaleHolder(unittest.TestCase):
         self.cs.pane_text = lambda target, suggestion="mark", timeout=None: "❯ \n"
         self.cs.watcher_armed = lambda: not self.killed
         self.session = {"sessionId": "sec", "status": "idle", "statusUpdatedAt": NOW * 1000,
-                        "tmux": "agentsec:@0.%0"}
+                        "tmux": "curia:@0.%0"}
         self.cs.secretary_session = lambda: self.session
         self.cs.secretary_pane = lambda s: "%0"
         self.cs.time = SimpleNamespace(monotonic=lambda: self.mono, time=lambda: NOW,
@@ -169,13 +169,13 @@ class StaleHolder(unittest.TestCase):
         beat.update(extra)
         (self.home / "watch-beat.json").write_text(json.dumps(beat))
 
-    def holding(self, pid=HOLDER, cmd=b"python3\0/data00/x/agentsec\0hook\0secretary-watch\0",
+    def holding(self, pid=HOLDER, cmd=b"python3\0/data00/x/curia\0hook\0secretary-watch\0",
                 beat=True, start="1000"):
         self.HOLDER = pid if pid != 4242 else self.HOLDER
         self.cs.watch_lock_holder = lambda: (pid, start)
         self.cs.watch_cmdline = lambda p: cmd
         self.cs.process_alive = lambda p, s=None: int(p) != 4242 or not self.killed
-        self.cs.is_agentsec_run = lambda p: b"agentsec\0run\0" in cmd
+        self.cs.is_curia_run = lambda p: b"curia\0run\0" in cmd
         self.cs.handing_over = lambda p, s=None: False
         if beat:
             self.beat(pid)
@@ -245,9 +245,9 @@ class StaleHolder(unittest.TestCase):
         self.alert()
         self.beat(pid=2956202)
         self.cs.watch_lock_holder = lambda: None
-        self.cs.watch_cmdline = lambda p: b"python3\0/data00/x/agentsec\0run\0"
+        self.cs.watch_cmdline = lambda p: b"python3\0/data00/x/curia\0run\0"
         self.cs.process_alive = lambda p, s=None: True
-        self.cs.is_agentsec_run = lambda p: True
+        self.cs.is_curia_run = lambda p: True
         self.assertIsNone(self.round())
         self.tick(self.cs.WATCH_STALL_SECS * 4)
         self.assertIsNone(self.round())
@@ -266,7 +266,7 @@ class StaleHolder(unittest.TestCase):
     def test_a_leftover_run_waiting_for_nothing_is_freed(self):
         self.setUp_seen()
         self.alert("r14 → latency")
-        self.holding(2956202, cmd=b"python3\0/data00/x/agentsec\0run\0")
+        self.holding(2956202, cmd=b"python3\0/data00/x/curia\0run\0")
         self.cs.process_alive = lambda p, s=None: int(p) != 2956202 or not self.killed
         self.assertIsNone(self.round())
         self.tick(self.cs.WATCH_STALL_SECS)
@@ -275,9 +275,9 @@ class StaleHolder(unittest.TestCase):
     def test_a_run_waiting_for_the_old_process_to_exit_is_a_restart_not_a_leftover(self):
         self.setUp_seen()
         self.alert()
-        self.holding(2956202, cmd=b"python3\0/data00/x/agentsec\0run\0")
+        self.holding(2956202, cmd=b"python3\0/data00/x/curia\0run\0")
         self.cs.process_alive = lambda p, s=None: True
-        self.cs.is_agentsec_run = lambda pid: pid == 2956202
+        self.cs.is_curia_run = lambda pid: pid == 2956202
         self.cs.handing_over = lambda pid, start=None: True
         self.assertIsNone(self.round())
         self.tick(self.cs.WATCH_STALL_SECS * 2)
@@ -303,7 +303,7 @@ class StaleHolder(unittest.TestCase):
         def kill(pid, sig):
             sent.append(sig)
             self.cs.watch_cmdline = lambda p: b"python3\0/somebody/else.py\0"
-            self.cs.is_agentsec_run = lambda p: False
+            self.cs.is_curia_run = lambda p: False
             self.cs.process_alive = lambda p, s=None: True
 
         self.cs.os = SimpleNamespace(kill=kill, getpid=os.getpid)
@@ -315,9 +315,9 @@ class StaleHolder(unittest.TestCase):
     def test_the_current_run_is_reported_not_killed(self):
         self.setUp_seen()
         self.alert()
-        self.holding(777, cmd=b"python3\0/data00/x/agentsec\0run\0")
+        self.holding(777, cmd=b"python3\0/data00/x/curia\0run\0")
         self.cs.process_alive = lambda p, s=None: True
-        self.cs.is_agentsec_run = lambda p: p == 777
+        self.cs.is_curia_run = lambda p: p == 777
         self.cs.current_run = lambda: 777
         self.assertIsNone(self.round())
         self.tick(self.cs.WATCH_STALL_SECS)
@@ -329,7 +329,7 @@ class StaleHolder(unittest.TestCase):
         self.setUp_seen()
         self.alert()
         self.holding(cmd=b"python3\0/somebody/else.py\0")
-        self.cs.is_agentsec_run = lambda p: False
+        self.cs.is_curia_run = lambda p: False
         self.cs.process_alive = lambda p, s=None: True
         self.assertIsNone(self.round())
         self.tick(self.cs.WATCH_STALL_SECS * 2)
@@ -370,16 +370,16 @@ class AfterFreeing(unittest.TestCase):
         self.addCleanup(setattr, self.cs, "time", time)
         self.cs.secretary_session = lambda: {"sessionId": "sec", "status": "idle",
                                              "statusUpdatedAt": (NOW - 3600) * 1000,
-                                             "tmux": "agentsec:@0.%0"}
+                                             "tmux": "curia:@0.%0"}
         self.cs.secretary_pane = lambda s: "%0"
         self.cs.watcher_armed = lambda: not self.killed
         self.cs.tmux = lambda *a, check=True, timeout=None: self.typed.append(a) or ""
         self.cs.pane_text = lambda target, suggestion="mark", timeout=None: "❯ \n"
         self.cs.lifecycle_note = lambda text: None
         self.cs.watch_lock_holder = lambda: (4242, "1000")
-        self.cs.watch_cmdline = lambda p: b"python3\0/data00/x/agentsec\0hook\0secretary-watch\0"
+        self.cs.watch_cmdline = lambda p: b"python3\0/data00/x/curia\0hook\0secretary-watch\0"
         self.cs.process_alive = lambda p, s=None: int(p) != 4242 or not self.killed
-        self.cs.is_agentsec_run = lambda p: False
+        self.cs.is_curia_run = lambda p: False
         beat = {"pid": 4242, "start": "1000", "beat": NOW, "delivered": NOW, "mono": self.mono}
         (self.home / "watch-beat.json").write_text(json.dumps(beat))
         (self.home / "watch-rescue.json").write_text(
@@ -424,9 +424,9 @@ class AfterFreeing(unittest.TestCase):
 
     def test_stuck_current_run_cooldown_returns_none_until_retry_window(self):
         self.cs.watch_lock_holder = lambda: (777, "1000")
-        self.cs.watch_cmdline = lambda p: b"python3\0/data00/x/agentsec\0run\0"
+        self.cs.watch_cmdline = lambda p: b"python3\0/data00/x/curia\0run\0"
         self.cs.process_alive = lambda p, s=None: True
-        self.cs.is_agentsec_run = lambda p: p == 777
+        self.cs.is_curia_run = lambda p: p == 777
         self.cs.current_run = lambda: 777
         beat = {"pid": 777, "start": "1000", "beat": NOW, "delivered": NOW, "mono": self.mono}
         (self.home / "watch-beat.json").write_text(json.dumps(beat))

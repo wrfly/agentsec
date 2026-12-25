@@ -38,9 +38,9 @@ class ReminderOrder(unittest.TestCase):
         self.assertEqual(got, ["r1", "r7", "r9", "r10", "r8", "r11", "r6"])
 
     def listed(self, *flags):
-        """The ids `agentsec remind --list [flags]` prints, top to bottom."""
+        """The ids `curia remind --list [flags]` prints, top to bottom."""
         out, saved = io.StringIO(), sys.argv
-        sys.argv = ["agentsec", "remind", "--list", *flags]
+        sys.argv = ["curia", "remind", "--list", *flags]
         try:
             with contextlib.redirect_stdout(out):
                 self.cs.main()

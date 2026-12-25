@@ -11,7 +11,7 @@ Covers:
   - Normal busy agy worker with queued messages (including the 10-second post-send trigger from an
     older `delivered` event in `owed_events`): NEVER interrupted.
   - `WAITING` workers and workers with active background tasks: NEVER killed by `C-c`, while an
-    idle `WAITING` worker missing `agentsec watch` is safely nudged via paste.
+    idle `WAITING` worker missing `curia watch` is safely nudged via paste.
   - Interrupted worker at empty `>` prompt: clears stale `busy`, skips `escape`, immediately nudges
     into a fresh turn whose PreInvocation requeues orphaned `delivered` events and injects all owed
     messages; respects user drafts and `user_watching`.
@@ -21,7 +21,7 @@ Covers:
   - Sibling fixes: `check_stuck` alerting on abandoned `Interrupted` agy workers with no messages,
     and `check_watch` recovering an agy secretary stuck at `status == "busy"` on `Interrupted`.
 
-    env -u ANTIGRAVITY_CONVERSATION_ID -u AGENTSEC_WORKER PYTHONPATH=tests python3 -m unittest tests/test_agy_watch_rescue.py
+    env -u ANTIGRAVITY_CONVERSATION_ID -u CURIA_WORKER PYTHONPATH=tests python3 -m unittest tests/test_agy_watch_rescue.py
 """
 import contextlib
 import datetime as dt
@@ -66,7 +66,7 @@ INTERRUPTED_WITH_DRAFT = (
 )
 
 BUSY_CHECKLIST = (
-    "● Explored 2 files (agentsec, host.py) (ctrl+o to expand)\n"
+    "● Explored 2 files (curia, host.py) (ctrl+o to expand)\n"
     "⣽  1/5 steps · Investigating watch-rescue and agy state detection... 3s\n"
     "  ⎿  ✓ Sync repo and create worktree\n"
     "     ● Investigate watch-rescue and agy state detection\n"
@@ -135,7 +135,7 @@ class RescueTestBase(unittest.TestCase):
         self.home = self.root / "state"
         self.home.mkdir()
         self.saved_env = {k: os.environ.get(k) for k in (
-            "AGENTSEC_WORKER", "AGENTSEC_SECRETARY", "AGENTSEC_SECRETARY_AGENT",
+            "CURIA_WORKER", "CURIA_SECRETARY", "CURIA_SECRETARY_AGENT",
             "ANTIGRAVITY_CONVERSATION_ID", "AGY_DATA_DIR", "AGY_CONFIG_DIR",
         )}
         for k in self.saved_env:
@@ -177,7 +177,7 @@ class RescueTestBase(unittest.TestCase):
         (self.home / "registry.json").write_text(json.dumps({"focus": None, "workers": {name: w}}))
         d = self.cs.worker_dir(name)
         d.mkdir(parents=True, exist_ok=True)
-        (d / "prompt.md").write_text("worker rules with agentsec watch\n")
+        (d / "prompt.md").write_text("worker rules with curia watch\n")
         return w
 
     def write_busy(self, name="konka-tv", mtime=None):
@@ -368,7 +368,7 @@ class AgyScreenStateTests(RescueTestBase):
             + "  ↑/↓ Navigate · enter Confirm\n"
         )
         narrow_wrapped_trust = (
-            "Accessing workspace: /home/dev/.agentsec/work/gnome-topbar-mon\n"
+            "Accessing workspace: /home/dev/.curia/work/gnome-topbar-mon\n"
             "Do you trust the contents of this\n"
             "project?\n"
             "Antigravity CLI requires permission\n"
@@ -533,13 +533,13 @@ class AgyScreenStateTests(RescueTestBase):
         self.assertEqual([k for k in keys if k and k[0] == "send-keys"], [])
 
     def test_agy_trust_dialog_with_custom_statusline_variants_and_anti_false_positives(self):
-        """Reproduces the gvfs-gdrive-eval / vultr-phase0 incident: `agentsec` launches agy with
-        `--settings ~/.agentsec/agy-secretary-settings.json`, so agy renders the 1-2 line
-        `agentsec-agy-statusline` at the bottom of the pane even while the pre-session
+        """Reproduces the gvfs-gdrive-eval / vultr-phase0 incident: `curia` launches agy with
+        `--settings ~/.curia/agy-secretary-settings.json`, so agy renders the 1-2 line
+        `curia-agy-statusline` at the bottom of the pane even while the pre-session
         workspace-trust modal is open."""
         trust_modal = (
             "Accessing workspace:\n"
-            "/home/mr/.agentsec/work/gvfs-gdrive-eval\n"
+            "/home/mr/.curia/work/gvfs-gdrive-eval\n"
             "Do you trust the contents of this project?\n"
             "Antigravity CLI requires permission to read, edit, and execute files here.\n"
             "> Yes, I trust this folder\n"
@@ -714,7 +714,7 @@ class AgyScreenStateTests(RescueTestBase):
     def test_check_stuck_scoped_tmux_socket_auto_answers_agy_trust_with_statusline(self):
         trust_with_sl = (
             "Accessing workspace:\n"
-            "/home/mr/.agentsec/work/gvfs-gdrive-eval\n"
+            "/home/mr/.curia/work/gvfs-gdrive-eval\n"
             "Do you trust the contents of this project?\n"
             "Antigravity CLI requires permission to read, edit, and execute files here.\n"
             "> Yes, I trust this folder\n"
@@ -732,12 +732,12 @@ class AgyScreenStateTests(RescueTestBase):
         )
         self.register_worker(
             "scoped-agy", agent="agy", status="STARTING", window="@9",
-            tmux_socket="agentsec-desktop-test",
+            tmux_socket="curia-desktop-test",
         )
         state = {"screen": trust_with_sl}
         scoped_keys = []
         fake_scoped_host = SimpleNamespace(
-            tmux_session="agentsec",
+            tmux_session="curia",
             alive_windows=lambda: {"@9"},
             capture_screen=lambda target, lines=0, suggestion="drop": state["screen"],
             send_key=lambda target, key: (
@@ -787,7 +787,7 @@ class StaleBusyAndPeekTests(RescueTestBase):
         )
         self.assertTrue(busy_path.exists())
 
-        # Once `agentsec interrupt` ran at/after busy was written: recognized immediately
+        # Once `curia interrupt` ran at/after busy was written: recognized immediately
         int_path = self.cs.worker_dir("konka-tv") / "interrupted"
         int_path.write_text(self.cs.now())
         os.utime(int_path, (now_t - 0.5, now_t - 0.5))
@@ -854,7 +854,7 @@ class WatchRescueBehaviorTests(RescueTestBase):
     def test_konka_tv_10s_post_send_while_busy_is_never_interrupted(self):
         """Reproduces the exact 21:25:17 -> 21:27:20 -> 21:27:30 incident:
         Worker is mid-turn with an older `delivered` event from the current turn plus a fresh
-        message sent 10s ago; no `agentsec watch` is armed. watch-rescue must NOT send C-c."""
+        message sent 10s ago; no `curia watch` is armed. watch-rescue must NOT send C-c."""
         self.register_worker("konka-tv", status="PROGRESS")
         now_t = time.time()
         self.write_busy("konka-tv", mtime=now_t - 90)
@@ -942,7 +942,7 @@ class WatchRescueBehaviorTests(RescueTestBase):
         self.screen = IDLE_WITH_BG_STRIP
         self.assertEqual(self.cs.check_agy_worker_watches(now_t), "nudged")
         self.assertEqual(interrupts, [])
-        self.assertEqual(pastes, [("konka-tv", "agentsec", True)])
+        self.assertEqual(pastes, [("konka-tv", "curia", True)])
 
     def test_interrupted_empty_prompt_clears_stale_busy_and_nudges_and_reinjects_events(self):
         self.register_worker("konka-tv", status="WAITING")
@@ -973,19 +973,19 @@ class WatchRescueBehaviorTests(RescueTestBase):
 
         # When the nudged turn's PreInvocation runs, was_busy is False -> first_turn=True ->
         # both the orphaned delivered event and the new event are injected!
-        saved_stdin, saved_worker = sys.stdin, os.environ.get("AGENTSEC_WORKER")
+        saved_stdin, saved_worker = sys.stdin, os.environ.get("CURIA_WORKER")
         sys.stdin = io.StringIO(json.dumps({
             "conversationId": "conv-konka", "invocationNum": 1, "lastUserInput": pastes[0][1],
         }))
-        os.environ["AGENTSEC_WORKER"] = "konka-tv"
+        os.environ["CURIA_WORKER"] = "konka-tv"
         try:
             hook_out = self.capture_stdout(lambda: self.cs.hook_agent_prompt("agy"))
         finally:
             sys.stdin = saved_stdin
             if saved_worker is None:
-                os.environ.pop("AGENTSEC_WORKER", None)
+                os.environ.pop("CURIA_WORKER", None)
             else:
-                os.environ["AGENTSEC_WORKER"] = saved_worker
+                os.environ["CURIA_WORKER"] = saved_worker
         injected = json.loads(hook_out)["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn("orphaned delivered msg", injected)
         self.assertIn("fresh follow-up", injected)
@@ -1064,7 +1064,7 @@ class WatchRescueBehaviorTests(RescueTestBase):
         self.write_busy("konka-tv", mtime=now_t - 600)
         self.cs.record_event("stuck", kind=self.cs.MESSAGE_KIND, who="konka-tv")
         self.age_event(1, now_t - 600)
-        # Legacy watch-rescue file left by an older agentsec version 60s ago after a bad escape
+        # Legacy watch-rescue file left by an older curia version 60s ago after a bad escape
         (self.cs.worker_dir("konka-tv") / "watch-rescue").write_text(
             json.dumps({"at": now_t - 60, "what": "escape"})
         )
@@ -1112,7 +1112,7 @@ class WatchRescueBehaviorTests(RescueTestBase):
         remote_captures = []
         fake_remote = SimpleNamespace(
             ssh_target="dev@box",
-            remote_session="agentsec-remote",
+            remote_session="curia-remote",
             alive_windows=lambda: {"@0"},
             is_alive=lambda win: win == "@0",
             worker_pane=lambda w: "@0",
@@ -1208,7 +1208,7 @@ class SiblingWatchdogTests(RescueTestBase):
         remote_captures = []
         fake_remote = SimpleNamespace(
             ssh_target="dev@box",
-            remote_session="agentsec-remote",
+            remote_session="curia-remote",
             alive_windows=lambda: {"@0"},
             is_alive=lambda win: win == "@0",
             capture_screen=lambda target, lines=0, suggestion="drop": remote_captures.append(target) or BUSY_SPINNER,
@@ -1261,7 +1261,7 @@ class SiblingWatchdogTests(RescueTestBase):
 
         fake_remote = SimpleNamespace(
             ssh_target="dev@syd",
-            remote_session="agentsec-remote",
+            remote_session="curia-remote",
             alive_windows=lambda: {"@0"},
             is_alive=lambda win: win == "@0",
             capture_screen=lambda target, lines=0, suggestion="drop": remote_state["screen"],
@@ -1319,7 +1319,7 @@ class SiblingWatchdogTests(RescueTestBase):
         now_t = time.time()
         fake_remote = SimpleNamespace(
             ssh_target="dev@syd",
-            remote_session="agentsec-remote",
+            remote_session="curia-remote",
             alive_windows=lambda: {"@0"},
             is_alive=lambda win: win == "@0",
             capture_screen=lambda target, lines=0, suggestion="drop": perm_screen,
@@ -1390,7 +1390,7 @@ class SiblingWatchdogTests(RescueTestBase):
         class FakeHost:
             def __init__(self, target, log, mode):
                 self.ssh_target = target
-                self.remote_session = "agentsec-remote"
+                self.remote_session = "curia-remote"
                 self._log = log
                 self._mode = mode
 
@@ -1536,7 +1536,7 @@ class SiblingWatchdogTests(RescueTestBase):
 
         fake_remote = SimpleNamespace(
             ssh_target="dev@syd",
-            remote_session="agentsec-remote",
+            remote_session="curia-remote",
             alive_windows=lambda *, timeout=None: {"@1"},
             capture_screen=fake_capture,
             send_key=lambda target, key, *, timeout=None: calls.append(("send_key", target, key, timeout)),
@@ -1615,7 +1615,7 @@ class SiblingWatchdogTests(RescueTestBase):
         # t=4s: PermissionRequest hook fires and owns WAITING_PERMISSION + raises 1 alert
         marker = self.cs.worker_dir("claude-perm") / "waiting-permission"
         marker.write_text(json.dumps({"token": "tok-1", "detail": "Write app.py"}))
-        with mock.patch.dict(os.environ, {"AGENTSEC_TOKEN": "tok-1", "AGENTSEC_DELAY": "0"}):
+        with mock.patch.dict(os.environ, {"CURIA_TOKEN": "tok-1", "CURIA_DELAY": "0"}):
             self.cs.hook_worker_permission_alert("claude-perm")
         self.assertEqual(len(alerts), 1)
         reg = self.cs.read_registry()[1]["claude-perm"]

@@ -86,7 +86,7 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
         sshAttachCmd:
           inspector?.worker_meta.ssh_attach_cmd ||
           sessionMeta?.ssh_attach_cmd ||
-          `tmux attach -t agentsec:${s.activeSessionName}`,
+          `tmux attach -t curia:${s.activeSessionName}`,
         remoteServerName: isRemote
           ? formatShortServerName(serverEntry?.profile.name) ||
             serverEntry?.profile.ssh?.alias ||

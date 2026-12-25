@@ -406,7 +406,7 @@ class TestTranscriptStreamerClaudeCodexReports(unittest.TestCase):
         self.assertEqual(asst_blocks[0]["tool_calls"][0]["result_preview"], "On branch main")
         self.assertEqual(asst_blocks[2]["section_heading"], "Fix Summary")
 
-    def test_agentsec_report_log_incremental(self):
+    def test_curia_report_log_incremental(self):
         rep = self.root / "state" / "reports" / "worker-b.log"
         rep.parent.mkdir(parents=True, exist_ok=True)
         rep.write_text(
@@ -417,7 +417,7 @@ class TestTranscriptStreamerClaudeCodexReports(unittest.TestCase):
             "DID: Finished parser\n",
             encoding="utf-8",
         )
-        r1 = self.streamer.read_turns("agentsec", "worker-b")
+        r1 = self.streamer.read_turns("curia", "worker-b")
         self.assertEqual(r1["total_turns"], 2)
         self.assertEqual(r1["turns"][0]["role"], "user")
         self.assertEqual(r1["turns"][0]["blocks"][0]["type"], "report")
@@ -435,7 +435,7 @@ class TestTranscriptStreamerClaudeCodexReports(unittest.TestCase):
                 "DID: All green\n"
                 "RESULT: 100% pass\n"
             )
-        delta = self.streamer.read_delta_turns("agentsec", "worker-b")
+        delta = self.streamer.read_delta_turns("curia", "worker-b")
         self.assertEqual(delta["total_turns"], 4)
         # Delta includes updated turn 1 + new turns 2 & 3
         self.assertEqual(len(delta["turns"]), 3)
@@ -621,7 +621,7 @@ class TestTranscriptStreamerClaudeCodexReports(unittest.TestCase):
                 self.assertIsNone(self.streamer.resolve_source_path("claude", bad_ident))
                 self.assertIsNone(self.streamer.resolve_source_path("codex", bad_ident))
                 self.assertIsNone(self.streamer.resolve_source_path("agy", bad_ident))
-                self.assertIsNone(self.streamer.resolve_source_path("agentsec", bad_ident))
+                self.assertIsNone(self.streamer.resolve_source_path("curia", bad_ident))
 
 
 class TestSessionInspector(unittest.TestCase):
@@ -924,7 +924,7 @@ class TestAgyPurificationAndPagination(unittest.TestCase):
             "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n"
             "<SYSTEM_MESSAGE>\n"
             "The following system message was injected by a SessionStart hook:\n"
-            "# 你是 AgentSec 秘书\n\n## 铁律（永不自改）\n" + ("长篇系统提示词内容 " * 300) + "\n"
+            "# 你是 Curia 秘书\n\n## 铁律（永不自改）\n" + ("长篇系统提示词内容 " * 300) + "\n"
             "</SYSTEM_MESSAGE>"
         )
         _write_jsonl(self.compact, [
@@ -934,7 +934,7 @@ class TestAgyPurificationAndPagination(unittest.TestCase):
                 "created_at": "2026-12-23T04:00:00Z",
                 "content": (
                     "<USER_REQUEST>\n"
-                    "[agentsec] 秘书会话启动 / 重启 / 恢复初始化（不是用户说的话）：立刻用后台命令挂上 `agentsec watch`（不要等它）。\n"
+                    "[curia] 秘书会话启动 / 重启 / 恢复初始化（不是用户说的话）：立刻用后台命令挂上 `curia watch`（不要等它）。\n"
                     "</USER_REQUEST>\n"
                     "<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-23T12:00:00+08:00.\n</ADDITIONAL_METADATA>\n"
                     "<USER_SETTINGS_CHANGE>\n"
@@ -998,7 +998,7 @@ class TestAgyPurificationAndPagination(unittest.TestCase):
         self.assertIn("/home/mr/uploads/shot1.jpg", user_md)
         # Zero leakage of hook manuals, settings tags, or timestamp noise
         all_rendered = json.dumps(res["turns"], ensure_ascii=False)
-        self.assertNotIn("你是 AgentSec 秘书", all_rendered)
+        self.assertNotIn("你是 Curia 秘书", all_rendered)
         self.assertNotIn("Model Selection", all_rendered)
         self.assertNotIn("The current local time is", all_rendered)
         self.assertNotIn("<SYSTEM_MESSAGE>", all_rendered)
@@ -1018,7 +1018,7 @@ class TestAgyPurificationAndPagination(unittest.TestCase):
                 "model": "gemini-4-carbon-high",
                 "content": "好的，完成后第一时间汇报。",
             },
-            # Pure silent background wakeup #1 (watch received PROGRESS -> status check + agentsec silent)
+            # Pure silent background wakeup #1 (watch received PROGRESS -> status check + curia silent)
             {
                 "step_index": 2,
                 "type": "SYSTEM_MESSAGE",
@@ -1027,7 +1027,7 @@ class TestAgyPurificationAndPagination(unittest.TestCase):
                     "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n"
                     "<SYSTEM_MESSAGE>\n"
                     "The following system message was injected by a PreInvocation hook:\n"
-                    "[agentsec 进度] 仅同步进度（不用转告用户）：\n- [w-fix 12:05] 正在跑单测\n"
+                    "[curia 进度] 仅同步进度（不用转告用户）：\n- [w-fix 12:05] 正在跑单测\n"
                     "</SYSTEM_MESSAGE>"
                 ),
             },
@@ -1036,7 +1036,7 @@ class TestAgyPurificationAndPagination(unittest.TestCase):
                 "type": "PLANNER_RESPONSE",
                 "created_at": "2026-12-23T04:05:02Z",
                 "tool_calls": [
-                    {"id": "tc-s1", "name": "run_command", "args": {"CommandLine": "agentsec status && agentsec silent"}},
+                    {"id": "tc-s1", "name": "run_command", "args": {"CommandLine": "curia status && curia silent"}},
                 ],
             },
             {
@@ -1057,7 +1057,7 @@ class TestAgyPurificationAndPagination(unittest.TestCase):
                     "<SYSTEM_MESSAGE>\n"
                     '[Message] timestamp=2026-12-23T04:10:00Z sender=conv/task-9 content=Task id "conv/task-9" finished with result:\n'
                     "Command output:\n"
-                    "[agentsec 通知]\n（通知）Antigravity worker 的汇报「w-fix」：\nTYPE: DONE\nDID: 修复完成\n"
+                    "[curia 通知]\n（通知）Antigravity worker 的汇报「w-fix」：\nTYPE: DONE\nDID: 修复完成\n"
                     "</SYSTEM_MESSAGE>"
                 ),
             },
@@ -1066,7 +1066,7 @@ class TestAgyPurificationAndPagination(unittest.TestCase):
                 "type": "PLANNER_RESPONSE",
                 "created_at": "2026-12-23T04:10:01Z",
                 "tool_calls": [
-                    {"id": "tc-w1", "name": "run_command", "args": {"CommandLine": "agentsec watch"}},
+                    {"id": "tc-w1", "name": "run_command", "args": {"CommandLine": "curia watch"}},
                 ],
             },
             {
@@ -1091,7 +1091,7 @@ class TestAgyPurificationAndPagination(unittest.TestCase):
                     "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n"
                     "<SYSTEM_MESSAGE>\n"
                     'Task id "conv/task-10" finished with result:\nCommand output:\n'
-                    "[agentsec] 秘书转来的消息（不是用户在你窗口里打的字）：\n请改用极简设置入口\n"
+                    "[curia] 秘书转来的消息（不是用户在你窗口里打的字）：\n请改用极简设置入口\n"
                     "Log: file:///tmp/task-10.log\n"
                     "</SYSTEM_MESSAGE>"
                 ),
@@ -1119,7 +1119,7 @@ class TestAgyPurificationAndPagination(unittest.TestCase):
         self.assertEqual(turns[3]["role"], "system")
         self.assertEqual(turns[3]["blocks"][0]["raw_markdown"], "[秘书转达] 请改用极简设置入口")
         self.assertNotIn("[后台事件]", json.dumps(turns, ensure_ascii=False))
-        self.assertNotIn("agentsec silent", json.dumps(turns, ensure_ascii=False))
+        self.assertNotIn("curia silent", json.dumps(turns, ensure_ascii=False))
 
     def test_turns_limit_returns_latest_without_after_and_incremental_with_after(self):
         entries = []
@@ -1371,8 +1371,8 @@ class TestMultiEngineStepsAndSubtasks(unittest.TestCase):
                         "id": "tc-watch",
                         "name": "run_command",
                         "args": {
-                            "CommandLine": "/home/dev/.agentsec-remote/bin/agentsec watch",
-                            "toolSummary": "Start agentsec watch listener",
+                            "CommandLine": "/home/dev/.curia-remote/bin/curia watch",
+                            "toolSummary": "Start curia watch listener",
                         },
                     },
                     {
@@ -1418,7 +1418,7 @@ class TestMultiEngineStepsAndSubtasks(unittest.TestCase):
         ])
 
         res1 = self.streamer.read_turns("agy", conv)
-        # Internal `agentsec watch` must NOT pollute user-facing subtasks
+        # Internal `curia watch` must NOT pollute user-facing subtasks
         titles = [s["title"] for s in res1["live_subtasks"]]
         self.assertEqual(titles, ["Codebase Researcher", "Build desktop bundle"])
         self.assertEqual(res1["live_subtasks"][0]["status"], "running")
@@ -1515,7 +1515,7 @@ class TestMultiEngineStepsAndSubtasks(unittest.TestCase):
                         "id": "tc-watch-env",
                         "name": "run_command",
                         "args": {
-                            "CommandLine": "AGENTSEC_HOME=/tmp/x /usr/local/bin/agentsec watch --timeout 60",
+                            "CommandLine": "CURIA_HOME=/tmp/x /usr/local/bin/curia watch --timeout 60",
                             "toolSummary": "Arm watch",
                         },
                     },
@@ -1523,7 +1523,7 @@ class TestMultiEngineStepsAndSubtasks(unittest.TestCase):
                         "id": "tc-grep-watch",
                         "name": "run_command",
                         "args": {
-                            "CommandLine": 'grep -rn "agentsec watch" core/',
+                            "CommandLine": 'grep -rn "curia watch" core/',
                             "toolSummary": "Grep watch usages",
                         },
                     },
@@ -1564,7 +1564,7 @@ class TestMultiEngineStepsAndSubtasks(unittest.TestCase):
         res1 = self.streamer.read_turns("agy", conv)
         by_t = {s["title"]: s for s in res1["live_subtasks"]}
         self.assertNotIn("Arm watch", by_t)
-        # Normal command mentioning "agentsec watch" in args must NOT be filtered out
+        # Normal command mentioning "curia watch" in args must NOT be filtered out
         self.assertIn("Grep watch usages", by_t)
         self.assertEqual(by_t["Grep watch usages"]["status"], "running")
         # Swarm worker must remain running after immediate GENERIC ack
@@ -1662,10 +1662,10 @@ class TestMultiEngineStepsAndSubtasks(unittest.TestCase):
                     {
                         "name": "run_command",
                         "args": {
-                            "CommandLine": '"/home/dev/.agentsec-remote/bin/agentsec watch"',
+                            "CommandLine": '"/home/dev/.curia-remote/bin/curia watch"',
                             "IsDaemon": "false",
                             "WaitMsBeforeAsync": "500",
-                            "toolSummary": '"Background agentsec watch listener"',
+                            "toolSummary": '"Background curia watch listener"',
                         },
                     },
                 ],
@@ -1682,7 +1682,7 @@ class TestMultiEngineStepsAndSubtasks(unittest.TestCase):
                     "Tool is running as a background task with task id: fake/task-999\n"
                 ),
             },
-            # GENERIC 2 (agentsec watch) — no tool_call_id, RUNNING
+            # GENERIC 2 (curia watch) — no tool_call_id, RUNNING
             {
                 "step_index": 5,
                 "type": "GENERIC",
@@ -1691,11 +1691,11 @@ class TestMultiEngineStepsAndSubtasks(unittest.TestCase):
                 "content": (
                     "Created At: 2026-12-24T04:05:54Z\n"
                     f"Tool is running as a background task with task id: {conv}/task-5\n"
-                    "Task Description: /home/dev/.agentsec-remote/bin/agentsec watch\n"
+                    "Task Description: /home/dev/.curia-remote/bin/curia watch\n"
                     f"Task logs are available at: file:///tmp/{conv}/task-5.log"
                 ),
             },
-            # Watch finishes with an agentsec message
+            # Watch finishes with an curia message
             {
                 "step_index": 6,
                 "type": "SYSTEM_MESSAGE",
@@ -1706,7 +1706,7 @@ class TestMultiEngineStepsAndSubtasks(unittest.TestCase):
                     f'[Message] timestamp=2026-12-24T04:06:33Z sender={conv}/task-5 '
                     f'priority=MESSAGE_PRIORITY_HIGH content=Task id "{conv}/task-5" finished with result:\n'
                     "Duration: 36s\nCommand exited with code 0.\n\nCommand output:\n"
-                    "[agentsec] 秘书转来的消息：检查状态\n</SYSTEM_MESSAGE>"
+                    "[curia] 秘书转来的消息：检查状态\n</SYSTEM_MESSAGE>"
                 ),
             },
             # Turn 2: re-arm watch (legacy claudesec watch --batch) + 2 real bg commands + invoke_subagent (no ids!)
@@ -1863,7 +1863,7 @@ class TestMultiEngineStepsAndSubtasks(unittest.TestCase):
         conv = "agy-orphan-watch-conv"
         tpath = self.root / "agy" / "brain" / conv / ".system_generated" / "logs" / "transcript.jsonl"
         _write_jsonl(tpath, [
-            # Orphan GENERIC with Task Description = agentsec watch (no preceding PLANNER_RESPONSE)
+            # Orphan GENERIC with Task Description = curia watch (no preceding PLANNER_RESPONSE)
             {
                 "step_index": 1,
                 "type": "GENERIC",
@@ -1872,7 +1872,7 @@ class TestMultiEngineStepsAndSubtasks(unittest.TestCase):
                 "content": (
                     "Created At: 2026-12-24T04:10:00Z\n"
                     f"Tool is running as a background task with task id: {conv}/task-1\n"
-                    "Task Description: /home/dev/.agentsec-remote/bin/agentsec watch\n"
+                    "Task Description: /home/dev/.curia-remote/bin/curia watch\n"
                     f"Task logs are available at: file:///tmp/{conv}/task-1.log"
                 ),
             },
@@ -1891,7 +1891,7 @@ class TestMultiEngineStepsAndSubtasks(unittest.TestCase):
                 "content": (
                     "<SYSTEM_MESSAGE>\n"
                     f'[Message] sender={conv}/task-2 content=Task id "{conv}/task-2" finished with result:\n'
-                    "Command exited with code 0.\n\nCommand output:\n[agentsec 通知] worker-a DONE\n</SYSTEM_MESSAGE>"
+                    "Command exited with code 0.\n\nCommand output:\n[curia 通知] worker-a DONE\n</SYSTEM_MESSAGE>"
                 ),
             },
             # Orphan GENERIC with NO Task Description that gets canceled
@@ -1931,7 +1931,7 @@ class TestMultiEngineStepsAndSubtasks(unittest.TestCase):
                             "id": "tu-watch",
                             "name": "Bash",
                             "input": {
-                                "command": "/home/dev/.agentsec-remote/bin/agentsec watch",
+                                "command": "/home/dev/.curia-remote/bin/curia watch",
                                 "description": "Start watch listener",
                                 "run_in_background": True,
                             },
@@ -1978,7 +1978,7 @@ class TestMultiEngineStepsAndSubtasks(unittest.TestCase):
                 "content": (
                     "<task-notification>"
                     "<task-id>bg-watch-1</task-id><status>completed</status>"
-                    "<summary>[agentsec] msg</summary></task-notification>"
+                    "<summary>[curia] msg</summary></task-notification>"
                 ),
             },
             {
@@ -2009,7 +2009,7 @@ class TestMultiEngineStepsAndSubtasks(unittest.TestCase):
                     "type": "function_call",
                     "call_id": "c-watch",
                     "name": "exec_command",
-                    "arguments": json.dumps({"cmd": "/home/dev/.agentsec-remote/bin/agentsec watch"}),
+                    "arguments": json.dumps({"cmd": "/home/dev/.curia-remote/bin/curia watch"}),
                 },
             },
             {
@@ -2084,14 +2084,14 @@ class TestMultiEngineStepsAndSubtasks(unittest.TestCase):
                     {
                         "name": "run_command",
                         "args": {
-                            "CommandLine": '"nohup /home/dev/.agentsec-remote/bin/agentsec watch >/dev/null 2>&1 &"',
+                            "CommandLine": '"nohup /home/dev/.curia-remote/bin/curia watch >/dev/null 2>&1 &"',
                             "toolSummary": '"Watch with fd redirect"',
                         },
                     },
                     {
                         "name": "run_command",
                         "args": {
-                            "CommandLine": '"python3 /home/dev/.agentsec-remote/bin/agentsec watch"',
+                            "CommandLine": '"python3 /home/dev/.curia-remote/bin/curia watch"',
                             "toolSummary": '"Python-wrapped watch"',
                         },
                     },
@@ -2119,7 +2119,7 @@ class TestMultiEngineStepsAndSubtasks(unittest.TestCase):
                     "content": (
                         "Created At: 2026-12-24T07:00:01Z\n"
                         f"Tool is running as a background task with task id: {conv}/task-2\n"
-                        "Task Description: nohup /home/dev/.agentsec-remote/bin/agentsec watch >/dev/null 2>&1 &\n"
+                        "Task Description: nohup /home/dev/.curia-remote/bin/curia watch >/dev/null 2>&1 &\n"
                         f"Task logs are available at: file:///tmp/{conv}/task-2.log"
                     ),
                 },
@@ -2131,7 +2131,7 @@ class TestMultiEngineStepsAndSubtasks(unittest.TestCase):
                     "content": (
                         "Created At: 2026-12-24T07:00:01Z\n"
                         f"Tool is running as a background task with task id: {conv}/task-3\n"
-                        "Task Description: python3 /home/dev/.agentsec-remote/bin/agentsec watch\n"
+                        "Task Description: python3 /home/dev/.curia-remote/bin/curia watch\n"
                         f"Task logs are available at: file:///tmp/{conv}/task-3.log"
                     ),
                 },
@@ -2170,7 +2170,7 @@ class TestMultiEngineStepsAndSubtasks(unittest.TestCase):
             f"=== 2026-12-26T02:20:58+08:00 worker→secretary\n{body}",
             encoding="utf-8",
         )
-        res = self.streamer.read_turns("agentsec", "worker-nl")
+        res = self.streamer.read_turns("curia", "worker-nl")
         self.assertEqual(len(res["turns"]), 1)
         norm = _normalize_turn(res["turns"][0])
         blk = norm["blocks"][0]

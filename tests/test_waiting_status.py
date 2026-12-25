@@ -3,11 +3,11 @@
   background commands without being forced into a fake `BLOCKED` ("卡住了" / "you? ← yes").
 - `NOTIFY:` on WAITING / PROGRESS wakes the secretary immediately via the notice channel (not error)
   for milestones such as "PR #747 merged, ready to open PR #749" while keeping WAITING/PROGRESS status.
-- Dashboard (`status_blocks`), `agentsec status` (`print_workers`), sidebar, `check_stuck`,
+- Dashboard (`status_blocks`), `curia status` (`print_workers`), sidebar, `check_stuck`,
   `back_at_work`, `cmd_shelve`, `agy_busy`, delegated `wait`, and `agy_background_tasks` all handle
   WAITING consistently in both zh and en.
 
-    env -u ANTIGRAVITY_CONVERSATION_ID -u AGENTSEC_WORKER python3 -m unittest tests/test_waiting_status.py
+    env -u ANTIGRAVITY_CONVERSATION_ID -u CURIA_WORKER python3 -m unittest tests/test_waiting_status.py
 """
 import contextlib
 import io
@@ -34,7 +34,7 @@ class WaitingStatusTests(unittest.TestCase):
         self.home.mkdir()
         self.agy_data = self.home / "agy-data"
         self.saved_env = {k: os.environ.get(k) for k in (
-            "AGENTSEC_WORKER", "AGENTSEC_SECRETARY", "AGENTSEC_SECRETARY_AGENT",
+            "CURIA_WORKER", "CURIA_SECRETARY", "CURIA_SECRETARY_AGENT",
             "ANTIGRAVITY_CONVERSATION_ID", "CURSOR_CONVERSATION_ID", "CLAUDE_CONFIG_DIR",
             "AGY_DATA_DIR",
         )}
@@ -93,7 +93,7 @@ class WaitingStatusTests(unittest.TestCase):
         raw = self._run_io(
             lambda: self.cs.hook_agent_stop("agy"),
             json.dumps(payload),
-            {"AGENTSEC_WORKER": name},
+            {"CURIA_WORKER": name},
         )
         return json.loads(raw) if raw.strip() else {}
 
@@ -159,7 +159,7 @@ class WaitingStatusTests(unittest.TestCase):
             "window": "@1", "dir": "/tmp", "model": "gemini-4-neon-high", "task": "t",
         })
         self.cs.worker_dir("w").mkdir(parents=True, exist_ok=True)
-        (self.cs.worker_dir("w") / "prompt.md").write_text("rules with agentsec watch")
+        (self.cs.worker_dir("w") / "prompt.md").write_text("rules with curia watch")
         self.cs.watcher_armed = lambda who=None: False
 
         self._report("w", "TYPE: WAITING\nDID: 等 CI\nNEXT: CI 绿后收尾\n")
@@ -242,7 +242,7 @@ class WaitingStatusTests(unittest.TestCase):
             },
         })
 
-        # Chinese: agentsec status (`print_workers`)
+        # Chinese: curia status (`print_workers`)
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             self.cs.print_workers(None, self.cs.read_registry()[1])
@@ -332,7 +332,7 @@ class WaitingStatusTests(unittest.TestCase):
             "status": "PROGRESS", "dir": "/tmp", "task": "t", "session": "s-cc",
             "window": "@1", "model": "claude-opus-5-5",
         })
-        # Silent WAITING via `agentsec report` is allowed for Claude Code worker
+        # Silent WAITING via `curia report` is allowed for Claude Code worker
         out = self._report("cc", "TYPE: WAITING\nDID: 等外部审批\nNEXT: 获批后部署\n")
         self.assertIn("recorded: status set to WAITING", out)
         self.assertEqual(self.cs.read_registry()[1]["cc"]["status"], "WAITING")
@@ -373,7 +373,7 @@ class WaitingStatusTests(unittest.TestCase):
                 "step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE",
                 "tool_calls": [
                     {"name": "run_command", "args": {"CommandLine": '"npm run dev"', "IsDaemon": "true"}},
-                    {"name": "run_command", "args": {"CommandLine": '"/usr/local/bin/agentsec watch"'}},
+                    {"name": "run_command", "args": {"CommandLine": '"/usr/local/bin/curia watch"'}},
                     {"name": "run_command", "args": {"CommandLine": '"gh run watch 12345"'}},
                     {"name": "run_command", "args": {"CommandLine": '"pytest -q"'}},
                     {"name": "run_command", "args": {"CommandLine": '"sleep 300"'}},
@@ -387,7 +387,7 @@ class WaitingStatusTests(unittest.TestCase):
             {
                 "step_index": 4, "type": "GENERIC", "status": "RUNNING",
                 "created_at": "2026-12-07T01:10:01Z",
-                "content": "Tool is running as a background task with task id: conv-bg-1/task-watch\nTask Description: /usr/local/bin/agentsec watch\n",
+                "content": "Tool is running as a background task with task id: conv-bg-1/task-watch\nTask Description: /usr/local/bin/curia watch\n",
             },
             {
                 "step_index": 5, "type": "GENERIC", "status": "RUNNING",
@@ -435,7 +435,7 @@ class WaitingStatusTests(unittest.TestCase):
             {
                 "step_index": 1, "type": "GENERIC", "status": "RUNNING",
                 "created_at": "2026-12-07T01:05:00Z",
-                "content": "Tool is running as a background task with task id: conv-auto-wait/task-1\nTask Description: agentsec watch\n",
+                "content": "Tool is running as a background task with task id: conv-auto-wait/task-1\nTask Description: curia watch\n",
             },
             {
                 "step_index": 2, "type": "GENERIC", "status": "RUNNING",
@@ -471,7 +471,7 @@ class WaitingStatusTests(unittest.TestCase):
             {
                 "step_index": 1, "type": "GENERIC", "status": "RUNNING",
                 "created_at": "2026-12-07T01:05:00Z",
-                "content": "Tool is running as a background task with task id: conv-only-watch/task-1\nTask Description: /home/dev/.agentsec-remote/bin/agentsec watch\n",
+                "content": "Tool is running as a background task with task id: conv-only-watch/task-1\nTask Description: /home/dev/.curia-remote/bin/curia watch\n",
             },
         ])
         out = self._stop_agy(
@@ -495,7 +495,7 @@ class WaitingStatusTests(unittest.TestCase):
                 "terminationReason": "NO_TOOL_CALL",
                 "continuationActive": False,
                 "background_tasks": [
-                    {"command": "agentsec watch", "status": "running"},
+                    {"command": "curia watch", "status": "running"},
                     {"command": "gh run watch 777", "status": "running"},
                 ],
             },
@@ -513,7 +513,7 @@ class WaitingStatusTests(unittest.TestCase):
             "task": "t", "started_at": "2026-12-07T01:00:00+00:00",
         })
         self.cs.worker_dir("w").mkdir(parents=True, exist_ok=True)
-        (self.cs.worker_dir("w") / "prompt.md").write_text("rules with agentsec watch")
+        (self.cs.worker_dir("w") / "prompt.md").write_text("rules with curia watch")
         self.cs.watcher_armed = lambda who=None: False
         self._write_agy_transcript(sid, [{
             "step_index": 1, "type": "GENERIC", "status": "RUNNING",

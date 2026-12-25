@@ -1,7 +1,7 @@
 """What the secretary's exit may put away, and who counts as the secretary. 11-13 17:11 the secretary
 exited and shelve-all killed worker disk: at its prompt, its background Bash was running paced
 DELETEs on a production database, and Claude Code's status for that, "shell", was taken for idle.
-17:18-17:27 a Claude session debugging the secretary's failed start ran `agentsec run` in scratch
+17:18-17:27 a Claude session debugging the secretary's failed start ran `curia run` in scratch
 tmux sessions against the real state directory; each run woke the shelved workers and, as its
 claude exited, shelved them all again. That start had failed because Popen, given the name
 `claude`, skipped a launcher script it could not exec ("# !/bin/sh") for the next claude on PATH.
@@ -23,7 +23,7 @@ from unittest import mock
 
 from test_external_sessions import load
 
-SESS = "agentsec"
+SESS = "curia"
 
 
 class Base(unittest.TestCase):
@@ -164,7 +164,7 @@ class Run(Base):
         self.assertFalse((self.home / "restarting").exists())
 
     def test_restart_waits_for_the_old_process_before_starting_anything(self):
-        live = [{"pid": 1234, "name": "secretary", "sessionId": "old", "tmux": "agentsec:@1.%1"}]
+        live = [{"pid": 1234, "name": "secretary", "sessionId": "old", "tmux": "curia:@1.%1"}]
         self.cs.claude_sessions = lambda: live
         events = []
 
@@ -237,7 +237,7 @@ class Run(Base):
 
 class Resume(Run):
     """11-15: secretary.session named a transcript of only a title and a name; `claude --resume` of it
-    said "No conversation found" and exited, and every `agentsec` closed its window within seconds."""
+    said "No conversation found" and exited, and every `curia` closed its window within seconds."""
 
     def setUp(self):
         super().setUp()
@@ -478,7 +478,7 @@ class SecretaryIdentity(Base):
         self.assertEqual(idle is not None, session is not None)
 
     def entry(self, sid, name="secretary", pane="%1"):
-        return {"pid": 1234, "sessionId": sid, "name": name, "tmux": f"agentsec:@1.{pane}",
+        return {"pid": 1234, "sessionId": sid, "name": name, "tmux": f"curia:@1.{pane}",
                 "status": "idle", "statusUpdatedAt": self.cs.time.time() * 1000}
 
     def test_name_and_recorded_uuid_share_one_identity(self):
@@ -533,7 +533,7 @@ class SecretaryPane(unittest.TestCase):
         for pane, want in ((sec, True), (other, False), (scratch, False), ("", False)):
             with mock.patch.dict(os.environ, {"TMUX_PANE": pane}):
                 self.assertEqual(self.cs.in_secretary_pane(SESS), want, pane)
-        self.cs.tmux("set-option", "-p", "-t", sec, "@agentsec-role", "secretary")
+        self.cs.tmux("set-option", "-p", "-t", sec, "@curia-role", "secretary")
         with mock.patch.dict(os.environ, {"TMUX_PANE": sec}):
             self.assertTrue(self.cs.in_secretary_pane(SESS))
 

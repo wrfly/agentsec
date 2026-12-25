@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from core.daemon import AgentSecDaemon
+from core.daemon import CuriaDaemon
 
 REAL_AGY_Q1_SCREEN = """? #119 定时任务自然语言解析：是否接入轻量模型兜底？
 
@@ -70,7 +70,7 @@ auto · Gemini 4 Neon (High) │ ctx 36%
 
 class AskQuestionDialogDaemonTests(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory(prefix="agentsec-ask-dlg-")
+        self._tmp = tempfile.TemporaryDirectory(prefix="curia-ask-dlg-")
         self.home = Path(self._tmp.name) / "home"
         self.home.mkdir(parents=True)
         self.agy_dir = Path(self._tmp.name) / "agy"
@@ -83,7 +83,7 @@ class AskQuestionDialogDaemonTests(unittest.TestCase):
         (self.home / "config.json").write_text(
             json.dumps({
                 "secretary_agent": "agy",
-                "tmux_session": "agentsec-test",
+                "tmux_session": "curia-test",
             }),
             encoding="utf-8",
         )
@@ -126,7 +126,7 @@ class AskQuestionDialogDaemonTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-        self.daemon = AgentSecDaemon(
+        self.daemon = CuriaDaemon(
             home=self.home,
             host="127.0.0.1",
             port=0,

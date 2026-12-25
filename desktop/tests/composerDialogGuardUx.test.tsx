@@ -60,7 +60,7 @@ describe('ComposerBar active-dialog guard & 409 dialog_active draft/attachment p
               hostname: 'local-box',
               platform: 'linux',
               version: 'v1',
-              home: '/home/dev/.agentsec',
+              home: '/home/dev/.curia',
             },
             sessions: [
               {
@@ -95,7 +95,7 @@ describe('ComposerBar active-dialog guard & 409 dialog_active draft/attachment p
       id: 'att-shot-1',
       filename: 'evidence.png',
       mime_type: 'image/png',
-      path: '/home/dev/.agentsec/attachments/evidence.png',
+      path: '/home/dev/.curia/attachments/evidence.png',
       size: 2048,
       preview_data_url: 'data:image/png;base64,iVBORw0KGgo=',
     };
@@ -203,7 +203,7 @@ describe('ComposerBar active-dialog guard & 409 dialog_active draft/attachment p
       id: 'att-shot-409',
       filename: 'crash.png',
       mime_type: 'image/png',
-      path: '/home/dev/.agentsec/attachments/crash.png',
+      path: '/home/dev/.curia/attachments/crash.png',
       size: 4096,
       preview_data_url: 'data:image/png;base64,iVBORw0KGgo=',
     };

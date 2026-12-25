@@ -221,22 +221,22 @@ class TestMemoryEngine(unittest.TestCase):
             scope="global",
         )
         self.engine.record_memory(
-            "project_agentsec_worktree",
-            "AgentSec Worktree 规范",
+            "project_curia_worktree",
+            "Curia Worktree 规范",
             "并行战线必须使用独立 worktree 且严格遵守文件边界",
-            "在 claudesec / agentsec 仓库开发新功能时，基于 origin/main 开独立 worktree。",
+            "在 claudesec / curia 仓库开发新功能时，基于 origin/main 开独立 worktree。",
             mem_type="project",
-            tags=["agentsec", "claudesec", "git"],
+            tags=["curia", "claudesec", "git"],
             scope="claudesec",
         )
         self.engine.record_memory(
-            "arch_agentsec_daemon",
-            "AgentSec Daemon HTTP 契约",
+            "arch_curia_daemon",
+            "Curia Daemon HTTP 契约",
             "Daemon 仅绑定 127.0.0.1 并要求 Bearer Token",
             "所有新增 API 路由在 core/daemon.py 注册并校验 Bearer Token。",
             mem_type="architecture",
-            tags=["agentsec", "daemon", "api"],
-            scope="agentsec",
+            tags=["curia", "daemon", "api"],
+            scope="curia",
         )
         self.engine.record_memory(
             "project_xixitv_hls",
@@ -248,7 +248,7 @@ class TestMemoryEngine(unittest.TestCase):
             scope="xixitv",
         )
 
-        # Worktree path should normalize `claudesec-wt-mem-insights` -> `claudesec` <-> `agentsec`
+        # Worktree path should normalize `claudesec-wt-mem-insights` -> `claudesec` <-> `curia`
         brief = self.engine.build_project_brief(
             "/home/dev/github/claudesec-wt-mem-insights",
             prompt="实现 daemon API 路由并保持 worktree 边界",
@@ -257,9 +257,9 @@ class TestMemoryEngine(unittest.TestCase):
         self.assertEqual(brief["project_dir"], "/home/dev/github/claudesec-wt-mem-insights")
         returned_files = [it["file"] for it in brief["items"]]
         self.assertIn("feedback_no_eta.md", returned_files)
-        self.assertIn("project_agentsec_worktree.md", returned_files)
-        self.assertIn("arch_agentsec_daemon.md", returned_files)
-        # Unrelated xixitv project memory must NOT leak into agentsec brief
+        self.assertIn("project_curia_worktree.md", returned_files)
+        self.assertIn("arch_curia_daemon.md", returned_files)
+        # Unrelated xixitv project memory must NOT leak into curia brief
         self.assertNotIn("project_xixitv_hls.md", returned_files)
         self.assertIn("## Memory Brief (claudesec)", brief["markdown_brief"])
         self.assertIn("Global Hard Rules", brief["markdown_brief"])

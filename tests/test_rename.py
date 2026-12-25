@@ -1,8 +1,8 @@
-"""`agentsec rename OLD NEW` gives a worker another name while it runs: the registry (same place in
+"""`curia rename OLD NEW` gives a worker another name while it runs: the registry (same place in
 the table), its tmux window, workers/ and reports/, pending reminders, open queue items and to-dos
 tagged [OLD], and a Claude Code worker's session name, through the session's messaging socket so
 neither its conversation nor its input box is touched. Its process keeps calling hooks and
-`agentsec report` with the old name until it is restarted: an alias, and workers/NEW a symlink to
+`curia report` with the old name until it is restarted: an alias, and workers/NEW a symlink to
 the directory its paths point at, until it is shelved, closed or woken.
 
     python3 -m unittest discover -s tests
@@ -57,7 +57,7 @@ class Rename(unittest.TestCase):
         self.running = {"talk": True, "ext": True}
         self.cs.agent_running = lambda w: self.running.get(w.get("_n"), False)
         self.sessions = [{"pid": 4242, "sessionId": "sid-talk", "name": "talk", "status": "busy",
-                          "messagingSocketPath": "/run/x/4242.sock", "tmux": "agentsec:@2.%2"}]
+                          "messagingSocketPath": "/run/x/4242.sock", "tmux": "curia:@2.%2"}]
         self.cs.claude_sessions = lambda: self.sessions
         self.cs.message_socket = self.deliver
         self.sleep = mock.patch.object(self.cs.time, "sleep", lambda s: None)
@@ -223,7 +223,7 @@ class Rename(unittest.TestCase):
         self.cs.prepare_worker("ext", {"secretary_name": "secretary"}, "hi", self.home, agent=self.cs.AGENTS["cursor"])
         self.rename("ext", "ext2")
         self.assertEqual(self.frames, [])  # no Claude Code session to rename
-        with mock.patch.dict(os.environ, {"AGENTSEC_WORKER": "ext"}):
+        with mock.patch.dict(os.environ, {"CURIA_WORKER": "ext"}):
             self.assertEqual(self.cs.hooked_worker(), "ext2")
         old = sys.stdin
         sys.stdin = io.StringIO("TYPE: PROGRESS\nDID: 半路\nNEXT: 接着")
@@ -258,10 +258,10 @@ class Rename(unittest.TestCase):
 
     def test_what_it_left_under_its_old_name_is_still_its_own(self):
         self.rename()
-        p = SimpleNamespace(cwd="/tmp/agentsec-talk/server", argv=["python3", "-m", "http.server"], env={}, ppid=1,
+        p = SimpleNamespace(cwd="/tmp/curia-talk/server", argv=["python3", "-m", "http.server"], env={}, ppid=1,
                             start=0, comm="python3", rss=0)
         found = self.cs.leftovers("claude-mod-audit", snap={99: p}, keep=set(), containers=[
-            {"id": "c1", "name": "x", "labels": {"agentsec.worker": "talk"}, "mounts": [], "created": None}])
+            {"id": "c1", "name": "x", "labels": {"curia.worker": "talk"}, "mounts": [], "created": None}])
         self.assertEqual({f["id"] for f in found}, {99, "c1"})
 
     def test_a_later_archive_updates_its_record_and_says_the_old_name(self):

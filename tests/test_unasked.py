@@ -34,7 +34,7 @@ class Unasked(unittest.TestCase):
         self.cs.ensure_reminder_checker = lambda: None
         self.cs.claude_sessions = lambda: [self.session]
         self.cs.secretary_pane = lambda sess: "%0"
-        self.session = {"pid": 1, "name": "secretary", "sessionId": "sec", "tmux": "agentsec:@0.%0",
+        self.session = {"pid": 1, "name": "secretary", "sessionId": "sec", "tmux": "curia:@0.%0",
                         "status": "idle", "statusUpdatedAt": time.time() * 1000}
         (self.home / "secretary.session").write_text("sec\n")
         (self.home / "queue.md").write_text(self.cs.queue_template())

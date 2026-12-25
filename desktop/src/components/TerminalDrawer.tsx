@@ -16,7 +16,7 @@ import {
 } from '../store/workbenchStore';
 import { isShellToggleShortcut } from './ShellDrawer';
 
-const HEIGHT_STORAGE_KEY = 'agentsec.desktop.terminal_height';
+const HEIGHT_STORAGE_KEY = 'curia.desktop.terminal_height';
 const DEFAULT_DRAWER_HEIGHT = 320;
 const MIN_DRAWER_HEIGHT = 180;
 const MAX_DRAWER_HEIGHT = 720;

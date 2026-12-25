@@ -1,4 +1,4 @@
-"""Tests for Daemon `/api/locales` custom language pack endpoints (`~/.agentsec/locales/*.json`).
+"""Tests for Daemon `/api/locales` custom language pack endpoints (`~/.curia/locales/*.json`).
 
 Covers:
 - `GET /api/locales` empty listing, metadata listing, `?include_messages=1`, and direct drop-in JSON files
@@ -25,7 +25,7 @@ REPO = Path(__file__).resolve().parent.parent
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from core.daemon import AgentSecDaemon, MAX_LOCALE_JSON_BYTES
+from core.daemon import CuriaDaemon, MAX_LOCALE_JSON_BYTES
 
 
 def _http_req(
@@ -64,9 +64,9 @@ def _http_req(
 
 class TestDaemonLocalesApi(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory(prefix="agentsec-locales-test-")
+        self._tmp = tempfile.TemporaryDirectory(prefix="curia-locales-test-")
         self.home = Path(self._tmp.name)
-        self.daemon = AgentSecDaemon(
+        self.daemon = CuriaDaemon(
             self.home,
             host="127.0.0.1",
             port=0,

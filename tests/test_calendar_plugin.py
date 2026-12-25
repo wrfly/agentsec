@@ -1,6 +1,6 @@
 """Calendar plugin (plugins/calendar) + core remind --move and plugin hooks tests.
 
-    env -u ANTIGRAVITY_CONVERSATION_ID -u AGENTSEC_WORKER python3 -m unittest tests/test_calendar_plugin.py
+    env -u ANTIGRAVITY_CONVERSATION_ID -u CURIA_WORKER python3 -m unittest tests/test_calendar_plugin.py
 """
 import argparse
 import contextlib
@@ -195,7 +195,7 @@ class CalendarBase(unittest.TestCase):
     def run_cli(self, cs, *argv):
         out, err = io.StringIO(), io.StringIO()
         code = 0
-        with mock.patch("sys.argv", ["agentsec", *argv]), \
+        with mock.patch("sys.argv", ["curia", *argv]), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             try:
                 cs.main()
@@ -379,7 +379,7 @@ class ClassificationAndDeferral(CalendarBase):
         })
         self.assertEqual(note_w, "")
 
-        # End-to-end via `agentsec remind` CLI prints conflict advice after saving
+        # End-to-end via `curia remind` CLI prints conflict advice after saving
         future_ooo = {
             "id": "ooo-2099", "summary": "Annual Leave",
             "start": "2099-12-14T00:00:00+08:00", "end": "2099-12-14T23:59:59+08:00",
@@ -392,13 +392,13 @@ class ClassificationAndDeferral(CalendarBase):
         self.assertIn("撞上休假", out)
         self.assertIn("remind --move r1", out)
 
-        # `agentsec plugin` lists calendar hooks and commands
+        # `curia plugin` lists calendar hooks and commands
         code, out, err = self.run_cli(cs, "plugin")
         self.assertEqual(code, 0, err)
         self.assertIn("calendar", out)
         for h in ("prompt", "commands", "remind_check", "daily_context", "watchdog_tick"):
             self.assertIn(h, out)
-        self.assertIn("agentsec plugin calendar today|range|ooo|freebusy|search|check|create", out)
+        self.assertIn("curia plugin calendar today|range|ooo|freebusy|search|check|create", out)
 
 
 class DailyContextPromptAndWatchdog(CalendarBase):
@@ -458,7 +458,7 @@ class DailyContextPromptAndWatchdog(CalendarBase):
     def test_prompt_only_for_secretary_and_covers_rules(self):
         cs, cal = self.load_with_calendar({"provider": "lark"})
         sec_p = cal["prompt"](cs.config(), {"role": "secretary"})
-        self.assertIn("agentsec plugin calendar", sec_p)
+        self.assertIn("curia plugin calendar", sec_p)
         self.assertIn("remind --move", sec_p)
         self.assertIn("日程 × 手头任务", sec_p)
         self.assertIn("L3", sec_p)

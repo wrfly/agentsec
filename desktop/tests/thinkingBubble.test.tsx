@@ -84,7 +84,7 @@ function seedSessionStore(opts: {
             hostname: 'devbox',
             platform: 'linux',
             version: '2.0.0',
-            home: '/home/dev/.agentsec',
+            home: '/home/dev/.curia',
           },
           sessions: [session],
           decisions: [],

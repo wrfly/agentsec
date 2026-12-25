@@ -1,7 +1,7 @@
-"""Real-time session & daily token / context / cache-hit metrics for AgentSec Daemon.
+"""Real-time session & daily token / context / cache-hit metrics for Curia Daemon.
 
-Strictly aligns with CLI `agentsec status` / `agentsec cost` (`bin/agentsec`, `agents/agy.py`,
-`bin/agentsec-agy-statusline`) formulas:
+Strictly aligns with CLI `curia status` / `curia cost` (`bin/curia`, `agents/agy.py`,
+`bin/curia-agy-statusline`) formulas:
 - Cache hit rate: `cache_read / (input + cache_creation + cache_read)` * 100.0 (0..100 float),
   or `None` when prompt tokens == 0.
   - Claude Code: `input_tokens`, `cache_creation_input_tokens` (5m + 1h), `cache_read_input_tokens`,
@@ -37,7 +37,7 @@ from typing import Any, Mapping, Optional, Sequence
 from urllib.parse import quote as url_quote
 
 
-# Matches bin/agentsec PRICES (USD per 1M tokens: input, cache_w5m, cache_w1h, cache_read, output)
+# Matches bin/curia PRICES (USD per 1M tokens: input, cache_w5m, cache_w1h, cache_read, output)
 PRICES: dict[str, list[float]] = {
     "claude-fable-5-1": [10, 12.5, 20, 0.25, 50],
     "claude-mythos-5-1": [10, 12.5, 20, 0.25, 50],
@@ -313,7 +313,7 @@ def price_of(
     *,
     prices: Optional[Mapping[str, Sequence[float]]] = None,
 ) -> Optional[Sequence[float]]:
-    """Return USD/1M price tuple for model+speed (matches bin/agentsec price_of)."""
+    """Return USD/1M price tuple for model+speed (matches bin/curia price_of)."""
     table = prices if prices is not None else PRICES
     low = str(model or "").strip().lower()
     if not low:
@@ -1610,7 +1610,7 @@ class UsageMetricsCollector:
     ) -> dict[str, Any]:
         """Compute today's global token total, cache hit rate, breakdown, and USD spend.
 
-        Matches `bin/agentsec` `spend_today_line()` / `usage_by_owner(since=today)`.
+        Matches `bin/curia` `spend_today_line()` / `usage_by_owner(since=today)`.
         Results are cached in memory for `today_summary_ttl_sec` (default 30s); pass
         `force_refresh=True` or `ttl_sec=0` (or call `clear_today_summary_cache()`) to bypass.
         """

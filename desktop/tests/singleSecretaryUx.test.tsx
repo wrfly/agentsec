@@ -32,7 +32,7 @@ function createDaemonFetchByHost(datasets: Record<string, { hostname: string; wo
             hostname: ds.hostname,
             platform: 'linux',
             version: '2.0',
-            home: `/home/dev/.agentsec`,
+            home: `/home/dev/.curia`,
           },
           sessions: [
             {
@@ -48,7 +48,7 @@ function createDaemonFetchByHost(datasets: Record<string, { hostname: string; wo
               role: 'worker',
               engine: 'claude',
               status: 'running',
-              repo_name: 'agentsec',
+              repo_name: 'curia',
               dir: '/repo',
               has_pty: true,
             },
@@ -393,7 +393,7 @@ describe('Single Active Secretary Architecture & Minimalist UI', () => {
     expect(useWorkbenchStore.getState().groupBy).toBe('project');
 
     // 4. Electron ServerConfigStore backward compatibility with legacy array servers.json + active-server.json
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentsec-serverstore-'));
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'curia-serverstore-'));
     try {
       fs.writeFileSync(
         path.join(tmpDir, 'servers.json'),

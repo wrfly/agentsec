@@ -85,14 +85,14 @@ class Budget(unittest.TestCase):
         self.cs.send_text = lambda name, w, text, by="secretary": told.append((name, by, text))
         self.cs.alive_windows = lambda: {"@1"}
         out, saved = io.StringIO(), sys.argv
-        sys.argv = ["agentsec", "budget", "--until", "+2h"]
+        sys.argv = ["curia", "budget", "--until", "+2h"]
         try:
             with contextlib.redirect_stdout(out):
                 self.cs.main()
         finally:
             sys.argv = saved
         self.assertFalse(self.cs.read_budget()["frozen"])
-        self.assertEqual([(n, by) for n, by, _ in told], [("w", "agentsec")])
+        self.assertEqual([(n, by) for n, by, _ in told], [("w", "curia")])
         self.assertIn("Carry on", told[0][2])
         self.cs.refuse_while_frozen("spawn x")  # no longer refused
 
@@ -129,7 +129,7 @@ class WorkerBudgetCommands(Budget):
 
     def run_cli(self, *argv, stdin=""):
         out, saved_argv, saved_stdin = io.StringIO(), sys.argv, sys.stdin
-        sys.argv, sys.stdin = ["agentsec", *argv], io.StringIO(stdin)
+        sys.argv, sys.stdin = ["curia", *argv], io.StringIO(stdin)
         try:
             with contextlib.redirect_stdout(out):
                 self.cs.main()
@@ -159,7 +159,7 @@ class WorkerBudgetCommands(Budget):
         out = self.run_cli("budget", "--worker", "w", "--add", "5")
         self.assertIn("$15.0", out)
         self.assertEqual(json.loads((self.home / "registry.json").read_text())["workers"]["w"]["budget_usd"], 15)
-        self.assertEqual(told, [("w", "agentsec")])
+        self.assertEqual(told, [("w", "curia")])
         self.assertFalse((self.cs.worker_dir("w") / "frozen-own").exists())
         self.run_cli("budget", "--worker", "w", "--off")
         self.assertFalse((self.cs.worker_dir("w") / "budget_usd").exists())

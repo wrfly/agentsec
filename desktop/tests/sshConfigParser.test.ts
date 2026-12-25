@@ -88,7 +88,7 @@ Host *
   });
 
   it('supports Include directives safely', () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentsec-ssh-test-'));
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'curia-ssh-test-'));
     try {
       const confD = path.join(tmpDir, 'config.d');
       fs.mkdirSync(confD);

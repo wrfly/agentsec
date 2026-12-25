@@ -567,7 +567,7 @@ describe('StreamView Auto-Scroll, Smart Outline & Modern Chrome-Style Settings U
                 engine: 'agy',
                 model: 'Gemini Neon (High)',
                 status: 'idle',
-                dir: '/home/mr/.agentsec',
+                dir: '/home/mr/.curia',
               },
             ],
             decisions: [],
@@ -655,7 +655,7 @@ describe('StreamView Auto-Scroll, Smart Outline & Modern Chrome-Style Settings U
             children: [],
             leftovers: [],
             reports: [],
-            git_diff: { repo_dir: '/home/mr/.agentsec', branch: 'main', files: [] },
+            git_diff: { repo_dir: '/home/mr/.curia', branch: 'main', files: [] },
           }),
         };
       }

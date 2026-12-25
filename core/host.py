@@ -103,7 +103,7 @@ class SessionHost(Protocol):
 class TmuxSessionHost:
     """Lossless tmux implementation of SessionHost.
 
-    When bound to the `agentsec` module (`cs`), all low-level tmux calls route
+    When bound to the `curia` module (`cs`), all low-level tmux calls route
     through `cs.tmux` / `cs.pane_text` / `cs.resolve_worker_pane` so existing
     CLI behavior, sidebar safety, and test monkeypatches remain 100% intact.
     """
@@ -180,10 +180,10 @@ class TmuxSessionHost:
         target = self._resolve_target(handle)
         if bracketed_paste:
             subprocess.run(
-                ["tmux", "load-buffer", "-b", "agentsec-send", "-"],
+                ["tmux", "load-buffer", "-b", "curia-send", "-"],
                 input=text, text=True, check=True,
             )
-            self._tmux("paste-buffer", "-p", "-d", "-b", "agentsec-send", "-t", target)
+            self._tmux("paste-buffer", "-p", "-d", "-b", "curia-send", "-t", target)
         else:
             self._tmux("send-keys", "-t", target, "-l", text)
         if submit:
@@ -258,7 +258,7 @@ class TmuxSessionHost:
     def window_panes(self, target: str) -> list[tuple[str, str, str]]:
         if self._cs is not None:
             return self._cs.window_panes(target)
-        out = self._tmux("list-panes", "-t", target, "-F", "#{pane_id}|#{@agentsec-role}|#{pane_index}", check=False)
+        out = self._tmux("list-panes", "-t", target, "-F", "#{pane_id}|#{@curia-role}|#{pane_index}", check=False)
         panes = []
         for line in out.splitlines():
             parts = line.split("|", 2)
@@ -317,7 +317,7 @@ class TmuxSessionHost:
             self._cs.arrange_all_worker_sidebars()
 
 
-DEFAULT_REMOTE_TMUX_SESSION = "agentsec-remote"
+DEFAULT_REMOTE_TMUX_SESSION = "curia-remote"
 
 
 def _validate_ssh_target(target: str) -> str:
@@ -336,7 +336,7 @@ class RemoteSessionHost:
     """SSH ControlMaster + remote tmux implementation of SessionHost.
 
     Runs all tmux operations on a remote SSH host over a multiplexed
-    ControlMaster socket stored under `~/.agentsec/ssh/` (mode 0700).
+    ControlMaster socket stored under `~/.curia/ssh/` (mode 0700).
     All remote shell arguments are strictly escaped via `shlex.quote`,
     `ssh_target` is validated and separated with `--`, and `send_input`
     pipes text over stdin to a per-call random tmux buffer to prevent
@@ -387,7 +387,7 @@ class RemoteSessionHost:
         elif cs is not None and hasattr(cs, "HOME"):
             self.control_dir = Path(cs.HOME) / "ssh"
         else:
-            self.control_dir = Path.home() / ".agentsec" / "ssh"
+            self.control_dir = Path.home() / ".curia" / "ssh"
         self._remote_home_cache: Optional[str] = None
 
     @property
@@ -565,7 +565,7 @@ class RemoteSessionHost:
             parts.append(f"mkdir -p {shlex.quote(parent)}")
             if dir_mode:
                 parts.append(f"chmod {shlex.quote(dir_mode)} {shlex.quote(parent)}")
-        tmp = f"{rp}.agentsec-{secrets.token_hex(8)}.tmp"
+        tmp = f"{rp}.curia-{secrets.token_hex(8)}.tmp"
         parts.append(
             f"cat > {shlex.quote(tmp)} && chmod {shlex.quote(mode)} {shlex.quote(tmp)} "
             f"&& mv -f {shlex.quote(tmp)} {shlex.quote(rp)}"
@@ -646,7 +646,7 @@ class RemoteSessionHost:
     ) -> None:
         target = self.resolve_worker_pane(_target_id(handle))
         q_target = shlex.quote(target)
-        buf_name = f"agentsec-{secrets.token_hex(6)}"
+        buf_name = f"curia-{secrets.token_hex(6)}"
         q_buf = shlex.quote(buf_name)
         paste_flags = "-p -d" if bracketed_paste else "-d"
         # Pipe arbitrary text over stdin to a per-call unique tmux buffer so Chinese, newlines,
@@ -747,7 +747,7 @@ class RemoteSessionHost:
         if not tid or tid.startswith("%"):
             return tid
         out = self._remote_tmux(
-            "list-panes", "-t", tid, "-F", "#{pane_id}|#{@agentsec-role}|#{pane_index}",
+            "list-panes", "-t", tid, "-F", "#{pane_id}|#{@curia-role}|#{pane_index}",
             check=False, timeout=timeout,
         )
         for line in out.splitlines():
@@ -762,7 +762,7 @@ class RemoteSessionHost:
 
 
 def _ssh_tmux_factory(cs: Any = None) -> SessionHost:
-    raise ValueError("host 'ssh-tmux' requires a per-worker SSH target; use `agentsec spawn --host <target>`")
+    raise ValueError("host 'ssh-tmux' requires a per-worker SSH target; use `curia spawn --host <target>`")
 
 
 _HOST_FACTORIES: dict[str, Any] = {

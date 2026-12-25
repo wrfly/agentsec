@@ -75,7 +75,7 @@ describe('TextQuoteSelector anchoring & drift-resistant re-anchoring', () => {
 
   it('round-trips DOM Range offsets across nested elements without mutating DOM', () => {
     const container = document.createElement('div');
-    container.innerHTML = '<p>Hello <strong>bold <em>world</em></strong> from AgentSec!</p>';
+    container.innerHTML = '<p>Hello <strong>bold <em>world</em></strong> from Curia!</p>';
     document.body.appendChild(container);
     const initialHtml = container.innerHTML;
 

@@ -52,7 +52,7 @@ export const STATUS_ORDER: SessionStatus[] = [
 ];
 
 export const COLLAPSED_STATUS_GROUPS_STORAGE_KEY =
-  'agentsec.desktop.collapsed_status_groups';
+  'curia.desktop.collapsed_status_groups';
 
 export const DEFAULT_COLLAPSED_STATUS_GROUPS: SessionStatus[] = ['shelved'];
 

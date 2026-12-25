@@ -16,8 +16,8 @@ import type {
   TranslationParams,
 } from './types';
 
-export const LOCALE_STORAGE_KEY = 'agentsec.desktop.locale';
-export const CUSTOM_LOCALES_STORAGE_KEY = 'agentsec.desktop.custom_locales.v1';
+export const LOCALE_STORAGE_KEY = 'curia.desktop.locale';
+export const CUSTOM_LOCALES_STORAGE_KEY = 'curia.desktop.custom_locales.v1';
 
 function syncDocumentLang(localeId: string): void {
   try {

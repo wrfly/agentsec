@@ -8,7 +8,7 @@ cannot parse a complex Chinese/English reminder expression (e.g., "下周三去�
 Security & isolation guarantees:
 - Strict argv list execution (`shell=False`, never interpolates user text into a shell string)
 - Runs in an isolated empty temporary directory (`cwd=tmpdir`) so no workspace context is loaded
-- Strips `AGENTSEC_*` and `CLAUDECODE` environment variables so agentsec hooks never trigger
+- Strips `CURIA_*` and `CLAUDECODE` environment variables so curia hooks never trigger
 - Auto-selects the lightest available local CLI/model (`agy` print mode -> `claude -p --model haiku`),
   with optional `config.json` overrides (`reminder_parse_model`, `reminder_parse_cmd`)
 - Best-effort cleanup of ephemeral `agy` print conversations so user history stays clean
@@ -84,11 +84,11 @@ _AGY_MODEL_CACHE_TTL = 300.0
 
 
 def _clean_subprocess_env() -> dict[str, str]:
-    """Strip agentsec/antigravity/nested-session/tmux env vars so helper CLIs never trigger hooks or guards."""
+    """Strip curia/antigravity/nested-session/tmux env vars so helper CLIs never trigger hooks or guards."""
     return {
         k: v
         for k, v in os.environ.items()
-        if not k.startswith("AGENTSEC_")
+        if not k.startswith("CURIA_")
         and not k.startswith("ANTIGRAVITY_")
         and not k.startswith("CLAUDE_CODE_")
         and k not in ("CLAUDECODE", "TMUX", "TMUX_PANE")
@@ -220,7 +220,7 @@ def _cleanup_agy_conversation_async(agy_bin: str, conversation_id: str) -> None:
 
     def _worker() -> None:
         with contextlib.suppress(Exception):
-            with tempfile.TemporaryDirectory(prefix="agentsec-remclean-") as tmpdir:
+            with tempfile.TemporaryDirectory(prefix="curia-remclean-") as tmpdir:
                 subprocess.run(
                     [agy_bin, "conversations", "clean", "--yes", cid],
                     shell=False,
@@ -232,7 +232,7 @@ def _cleanup_agy_conversation_async(agy_bin: str, conversation_id: str) -> None:
                     env=_clean_subprocess_env(),
                 )
 
-    threading.Thread(target=_worker, name="agentsec-remparse-clean", daemon=True).start()
+    threading.Thread(target=_worker, name="curia-remparse-clean", daemon=True).start()
 
 
 def _unwrap_cli_output(raw_stdout: str) -> tuple[str, Optional[str]]:
@@ -617,7 +617,7 @@ def _run_cli_isolated(
     max_output_bytes: int = MAX_OUTPUT_BYTES,
 ) -> subprocess.CompletedProcess[str]:
     """Execute a CLI command in an empty temp dir with sanitized environment, bounded output, and no shell."""
-    with tempfile.TemporaryDirectory(prefix="agentsec-remparse-") as tmpdir:
+    with tempfile.TemporaryDirectory(prefix="curia-remparse-") as tmpdir:
         return _run_subprocess_bounded(
             argv,
             cwd=tmpdir,

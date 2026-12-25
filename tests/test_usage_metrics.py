@@ -10,7 +10,7 @@ import time
 import unittest
 import urllib.request
 
-from core.daemon import AgentSecDaemon
+from core.daemon import CuriaDaemon
 from core.transcript_streamer import TranscriptStreamer
 from core.usage_metrics import (
     UsageMetricsCollector,
@@ -82,7 +82,7 @@ class UsageMetricsUnitTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        self.home = self.root / "agentsec"
+        self.home = self.root / "curia"
         self.agy_dir = self.root / "agy"
         self.claude_dir = self.root / "claude"
         self.codex_dir = self.root / "codex"
@@ -449,7 +449,7 @@ class UsageMetricsUnitTest(unittest.TestCase):
             claude_dir=self.claude_dir,
             codex_dir=self.codex_dir,
         )
-        daemon = AgentSecDaemon(
+        daemon = CuriaDaemon(
             self.home,
             host="127.0.0.1",
             port=0,
@@ -510,7 +510,7 @@ class UsageMetricsUnitTest(unittest.TestCase):
             claude_dir=self.root / "empty-claude",
             codex_dir=self.root / "empty-codex",
         )
-        daemon = AgentSecDaemon(
+        daemon = CuriaDaemon(
             empty_home,
             host="127.0.0.1",
             port=0,

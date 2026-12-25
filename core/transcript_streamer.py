@@ -1,6 +1,6 @@
 """Semantic Transcript Streamer & Security-Hardened Session Inspector.
 
-Implements Battlefront B §1 for AgentSec Desktop:
+Implements Battlefront B §1 for Curia Workbench:
 - `TranscriptStreamer`: incremental byte-offset streaming & lossless normalization
   of four transcript/log sources into unified `TurnCard` structures:
   1. `agy`: `brain/<conv-id>/.system_generated/logs/transcript.jsonl`
@@ -11,7 +11,7 @@ Implements Battlefront B §1 for AgentSec Desktop:
      `tool_result` merged into collapsible `tool_group` blocks).
   3. `codex`: `~/.codex/sessions/.../rollout-*.jsonl`
      (both modern `response_item` / `event_msg` envelopes and flat legacy items).
-  4. `agentsec`: `reports/<worker>.log`
+  4. `curia`: `reports/<worker>.log`
      (`=== <ts> task / secretary→worker / worker→secretary` milestone blocks).
 - `split_markdown_blocks`: deterministic top-level Markdown block splitter producing
   stable `block_index` and nearest preceding ATX `section_heading` for inline
@@ -74,18 +74,18 @@ _AGY_CLAUDE_SLUG_RE = re.compile(
     re.I,
 )
 _AGY_SILENT_CMD_RE = re.compile(
-    r"(?:^|[\s/\"'&;|(])agentsec['\"]?\s+silent(?:\s|$|['\"&;|)])"
+    r"(?:^|[\s/\"'&;|(])curia['\"]?\s+silent(?:\s|$|['\"&;|)])"
 )
 _AGY_WORKER_REPORT_RE = re.compile(
     r"(?:worker\s+的汇报|汇报)「([^」]+)」"
 )
 _AGY_FORWARDED_MSG_RE = re.compile(
-    r"\[agentsec\]\s*(?:秘书转来的消息|(?:worker\s+\S+|\S+)\s*(?:的消息|委托给你的任务))"
+    r"\[curia\]\s*(?:秘书转来的消息|(?:worker\s+\S+|\S+)\s*(?:的消息|委托给你的任务))"
     r"(?:（不是用户在你窗口里打的字）)?[：:]?\s*(.*)",
     re.S,
 )
 _AGY_DESKTOP_USER_MSG_RE = re.compile(
-    r"\[agentsec\]\s*用户从桌面端发来的消息[：:]\s*(.*)",
+    r"\[curia\]\s*用户从桌面端发来的消息[：:]\s*(.*)",
     re.S,
 )
 _AGY_BG_TASK_ID_RE = re.compile(
@@ -108,15 +108,15 @@ _AGY_INTERNAL_WATCH_RE = re.compile(
     r"^\s*(?:cd\s+(?:'[^']+'|\"[^\"]+\"|[^\s&;|()<>`]+)\s*&&\s*)?"
     r"(?:(?:nohup|env|exec)\s+)*(?:(?:-u\s+[A-Za-z_][A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*=\S+)\s+)*"
     r"(?:['\"]?(?:[^\s'\"&;|()]*/)?python3?(?:\.\d+)?['\"]?\s+)?"
-    r"['\"]?(?:[^\s'\"&;|()]*/)?(?:agentsec|claudesec)['\"]?\s+watch"
+    r"['\"]?(?:[^\s'\"&;|()]*/)?(?:curia|agentsec|claudesec)['\"]?\s+watch"
     r"(?:\s+[^\s&;|()<>`]+)*\s*(?:(?:[0-9]*>>?|&>>?|<)\s*(?:&[0-9]+|[^\s&;|()<>`]+)\s*)*&?\s*$"
 )
 _AGY_WATCH_OUTPUT_RE = re.compile(
-    r"(?:\[agentsec(?:\s+通知|\s+提醒)?\]|agentsec-shim:\s*empty response|已有一个\s*watch\s*在运行|another\s+watch\s+is\s+already)",
+    r"(?:\[(?:curia|agentsec)(?:\s+通知|\s+提醒)?\]|(?:curia|agentsec)-shim:\s*empty response|已有一个\s*watch\s*在运行|another\s+watch\s+is\s+already)",
     re.I,
 )
 _INTERNAL_BG_SYSTEM_TEXT_RE = re.compile(
-    r"^\s*(?:\[后台事件\]|\[agentsec(?:\s+通知|\s+进度|\s+提醒)\]|The following system message was injected by a \w+ hook:)",
+    r"^\s*(?:\[后台事件\]|\[(?:curia|agentsec)(?:\s+通知|\s+进度|\s+提醒)\]|The following system message was injected by a \w+ hook:)",
     re.I,
 )
 _AGY_BG_CAPABLE_TOOLS = frozenset({"", "run_command", "schedule", "run_workflow"})
@@ -448,7 +448,7 @@ def _clean_subtasks(subtasks: Sequence[Mapping[str, Any]]) -> list[dict[str, Any
 
 
 def _is_internal_watch_command(cmd_line: str, task_desc: str = "") -> bool:
-    """Return True if a background command is internal `agentsec watch` / `claudesec watch` plumbing."""
+    """Return True if a background command is internal `curia watch` / `claudesec watch` plumbing."""
     for candidate in (cmd_line, task_desc):
         s = str(candidate or "").strip()
         if s and _AGY_INTERNAL_WATCH_RE.search(s):
@@ -800,7 +800,7 @@ def _purify_agy_user_input(
       `<USER_SETTINGS_CHANGE>`, and `<ADDITIONAL_METADATA>` when tags are absent).
     - Preserves uploaded image paths from `<ADDITIONAL_METADATA>` / `media` cleanly.
     - Extracts any human-readable `Model Selection` change from `<USER_SETTINGS_CHANGE>`.
-    - Detects internal `[agentsec] 秘书会话启动 / 重启 / 恢复初始化` bootstrap prompts.
+    - Detects internal `[curia] 秘书会话启动 / 重启 / 恢复初始化` bootstrap prompts.
     """
     raw = str(raw_content or "")
     model_display = ""
@@ -836,7 +836,7 @@ def _purify_agy_user_input(
         stripped = _AGY_ADDITIONAL_METADATA_RE.sub("", stripped)
         clean_text = stripped.strip()
 
-    is_bootstrap = clean_text.startswith("[agentsec] 秘书会话启动 / 重启 / 恢复初始化（不是用户说的话）")
+    is_bootstrap = clean_text.startswith("[curia] 秘书会话启动 / 重启 / 恢复初始化（不是用户说的话）")
     if img_paths and not is_bootstrap:
         att_md = "\n".join(f"- `{p}`" for p in img_paths)
         clean_text = f"{clean_text}\n\n附图：\n{att_md}" if clean_text else f"附图：\n{att_md}"
@@ -867,21 +867,21 @@ def _classify_agy_system_message(raw_content: str) -> tuple[str, str]:
     # Strip trailing `Log: file:///...` lines from background task notifications
     cleaned_inner = re.sub(r"\n+Log:\s*file://\S+\s*$", "", inner.replace("\r\n", "\n")).strip()
 
-    # 0. Direct user message delivered via AgentSec Desktop event queue
+    # 0. Direct user message delivered via Curia Workbench event queue
     dm = _AGY_DESKTOP_USER_MSG_RE.search(cleaned_inner)
     if dm:
         body = dm.group(1).strip()
         if body:
             return "desktop_user", body
 
-    # 1. Forwarded message from secretary / delegating worker (`agentsec send`)
+    # 1. Forwarded message from secretary / delegating worker (`curia send`)
     fm = _AGY_FORWARDED_MSG_RE.search(cleaned_inner)
     if fm:
         body = fm.group(1).strip()
         if body:
             return "forwarded", f"[秘书转达] {body}"
 
-    # 2. Worker report notification (`agentsec report` delivered via watch or PreInvocation rescue)
+    # 2. Worker report notification (`curia report` delivered via watch or PreInvocation rescue)
     wm = _AGY_WORKER_REPORT_RE.search(cleaned_inner)
     if wm:
         wname = wm.group(1).strip()
@@ -891,7 +891,7 @@ def _classify_agy_system_message(raw_content: str) -> tuple[str, str]:
         return "bg_event", f"[后台事件] 收到 worker 汇报{suffix}"
 
     # 3. Scheduled reminder fired
-    if "[agentsec 提醒]" in cleaned_inner or "定时提醒" in cleaned_inner:
+    if "[curia 提醒]" in cleaned_inner or "定时提醒" in cleaned_inner:
         return "bg_event", "[后台事件] 定时提醒触发"
 
     # 4. SessionStart / PreInvocation / PostInvocation hook injections
@@ -1119,7 +1119,7 @@ def _build_stream_live_metrics(state: _StreamState) -> dict[str, Any]:
 
 class TranscriptStreamer:
     """Incremental byte-offset transcript streamer normalizing `agy`, `claude`, `codex`,
-    and `agentsec` report logs into unified `TurnCard` sequences."""
+    and `curia` report logs into unified `TurnCard` sequences."""
 
     def __init__(
         self,
@@ -1129,7 +1129,7 @@ class TranscriptStreamer:
         claude_dir: Optional[Path] = None,
         codex_dir: Optional[Path] = None,
     ):
-        self.state_dir = Path(state_dir) if state_dir else Path(os.environ.get("AGENTSEC_HOME") or Path.home() / ".agentsec")
+        self.state_dir = Path(state_dir) if state_dir else Path(os.environ.get("CURIA_HOME") or Path.home() / ".curia")
         self.agy_dir = Path(agy_dir) if agy_dir else Path(os.environ.get("AGY_DATA_DIR") or Path.home() / ".gemini" / "antigravity-cli")
         self.claude_dir = Path(claude_dir) if claude_dir else Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
         self.codex_dir = Path(codex_dir) if codex_dir else Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
@@ -1145,7 +1145,7 @@ class TranscriptStreamer:
             return self.claude_dir
         if src == "codex":
             return self.codex_dir
-        if src == "agentsec":
+        if src == "curia":
             return self.state_dir
         raise ValueError(f"unsupported transcript source: {src!r}")
 
@@ -1165,8 +1165,8 @@ class TranscriptStreamer:
         """
         src = str(source or "").strip().lower()
         if src in ("report", "reports"):
-            src = "agentsec"
-        if src not in ("agy", "claude", "codex", "agentsec"):
+            src = "curia"
+        if src not in ("agy", "claude", "codex", "curia"):
             raise ValueError(f"unsupported transcript source: {source!r}")
 
         ident = str(identifier or "").strip()
@@ -1207,7 +1207,7 @@ class TranscriptStreamer:
                 if not matches:
                     matches = sorted(sessions.rglob(f"*{ident}*.jsonl"))
                 candidates.extend(reversed(matches))
-        elif src == "agentsec":
+        elif src == "curia":
             p = self.state_dir / "reports" / f"{ident}.log"
             if p.is_file():
                 candidates.append(p)
@@ -1242,7 +1242,7 @@ class TranscriptStreamer:
         limit: Optional[int] = None,
         include_system: bool = True,
     ) -> dict[str, Any]:
-        """Incrementally read & normalize turns from `source` (`agy|claude|codex|agentsec`).
+        """Incrementally read & normalize turns from `source` (`agy|claude|codex|curia`).
 
         Aligns with `GET /api/sessions/<name>/turns`.
         - `since_offset is None`: uses cached incremental byte offset and returns all turns
@@ -1256,8 +1256,8 @@ class TranscriptStreamer:
         """
         src = str(source or "").strip().lower()
         if src in ("report", "reports"):
-            src = "agentsec"
-        if src not in ("agy", "claude", "codex", "agentsec"):
+            src = "curia"
+        if src not in ("agy", "claude", "codex", "curia"):
             raise ValueError(f"unsupported transcript source: {source!r}")
         if since_offset is not None and (isinstance(since_offset, bool) or not isinstance(since_offset, int) or since_offset < 0):
             raise ValueError(f"invalid since_offset: {since_offset!r}")
@@ -1393,7 +1393,7 @@ class TranscriptStreamer:
         by the newly appended bytes (for WebSocket / polling incremental pushes)."""
         src = str(source or "").strip().lower()
         if src in ("report", "reports"):
-            src = "agentsec"
+            src = "curia"
         resolved = Path(path_or_id) if isinstance(path_or_id, Path) else self.resolve_source_path(src, path_or_id)
         if resolved is None or not resolved.is_file():
             return {
@@ -1466,7 +1466,7 @@ class TranscriptStreamer:
         complete = raw[: last_nl + 1]
         state.offset += len(complete)
 
-        if state.source == "agentsec":
+        if state.source == "curia":
             self._consume_report_lines(state, complete.decode("utf-8", errors="replace").splitlines())
             return
 
@@ -2001,7 +2001,7 @@ class TranscriptStreamer:
                     cmd_line = str(matched_tc.get("cmd_line") or "")
                 else:
                     cmd_summary, cmd_line = state.agy_pending_cmds.get(eff_call_id, ("", ""))
-                # Exclude internal agentsec/claudesec watch plumbing listeners from user-facing sub-tasks
+                # Exclude internal curia/claudesec watch plumbing listeners from user-facing sub-tasks
                 if _is_internal_watch_command(cmd_line, task_desc):
                     state.ignored_subtask_ids.add(bg_tid)
                     if eff_call_id:
@@ -2794,7 +2794,7 @@ class TranscriptStreamer:
                 })
                 state.heading_by_turn[tid] = heading
 
-    # ----- Source 4: agentsec reports/<worker>.log -----
+    # ----- Source 4: curia reports/<worker>.log -----
 
     def _finalize_open_report(self, state: _StreamState) -> None:
         if state.report_open is None:

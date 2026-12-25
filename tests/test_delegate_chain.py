@@ -132,7 +132,7 @@ class DelegateChain(unittest.TestCase):
     def test_a_refused_delegate_is_what_wait_explains(self):
         self.cs.AGENTS["cursor"].available = lambda: (False, "no cursor here")
         saved_argv, saved_stdin = sys.argv, sys.stdin
-        sys.argv = ["agentsec", "delegate", "boss", "--name", "r1", "--agent", "cursor"]
+        sys.argv = ["curia", "delegate", "boss", "--name", "r1", "--agent", "cursor"]
         sys.stdin = io.StringIO("只读审核")
         try:
             with self.assertRaises(SystemExit) as e, contextlib.redirect_stdout(io.StringIO()):

@@ -5,14 +5,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildAugmentedPath,
   buildBootstrapEnv,
-  isAgentSecRunProcess,
+  isCuriaRunProcess,
   LocalBootstrapManager,
   redactSensitiveLogText,
-  resolveAgentSecBinary,
+  resolveCuriaBinary,
   type DetachedLaunchHandle,
   type HttpJsonResponse,
 } from '../electron/localBootstrap';
-import { detectLocalDaemon, readLocalAgentSecConfig } from '../electron/serverStore';
+import { detectLocalDaemon, readLocalCuriaConfig } from '../electron/serverStore';
 import type { LocalBootstrapState } from '../electron/types';
 
 const tempDirs: string[] = [];
@@ -32,22 +32,22 @@ afterEach(() => {
 
 describe('localBootstrap CLI/PATH/env & config helpers', () => {
   it('reads custom daemon host/port and tmux_session from config.json when daemon.json is absent', () => {
-    const home = makeTempDir('agentsec-cfg-');
-    const agentsecHome = path.join(home, '.agentsec');
-    fs.mkdirSync(agentsecHome, { recursive: true });
+    const home = makeTempDir('curia-cfg-');
+    const curiaHome = path.join(home, '.curia');
+    fs.mkdirSync(curiaHome, { recursive: true });
     fs.writeFileSync(
-      path.join(agentsecHome, 'config.json'),
+      path.join(curiaHome, 'config.json'),
       JSON.stringify({
         daemon_host: '127.0.0.1',
         daemon_port: 19444,
-        tmux_session: 'agentsec-custom',
+        tmux_session: 'curia-custom',
         secretary_agent: 'agy',
       }),
     );
 
-    const cfg = readLocalAgentSecConfig(home, {});
+    const cfg = readLocalCuriaConfig(home, {});
     expect(cfg.daemonPort).toBe(19444);
-    expect(cfg.tmuxSession).toBe('agentsec-custom');
+    expect(cfg.tmuxSession).toBe('curia-custom');
     expect(cfg.secretaryAgent).toBe('agy');
 
     const local = detectLocalDaemon(home, {});
@@ -57,8 +57,8 @@ describe('localBootstrap CLI/PATH/env & config helpers', () => {
     expect(local.token).toBe('');
   });
 
-  it('builds a clean tmux/home env matching terminal `agentsec` and augments GUI PATH', () => {
-    const home = makeTempDir('agentsec-env-');
+  it('builds a clean tmux/home env matching terminal `curia` and augments GUI PATH', () => {
+    const home = makeTempDir('curia-env-');
     const nvmBin = path.join(home, '.nvm', 'versions', 'node', 'v22.14.0', 'bin');
     fs.mkdirSync(nvmBin, { recursive: true });
 
@@ -68,28 +68,28 @@ describe('localBootstrap CLI/PATH/env & config helpers', () => {
         TMUX: '/tmp/tmux-1001/some-other-socket,999,0',
         TMUX_PANE: '%87',
         TMUX_TMPDIR: '/custom/tmux/tmp',
-        AGENTSEC_WORKER: 'some-worker',
-        AGENTSEC_SECRETARY: '1',
-        AGENTSEC_BRIDGE_SOCK: '/tmp/bridge.sock',
+        CURIA_WORKER: 'some-worker',
+        CURIA_SECRETARY: '1',
+        CURIA_BRIDGE_SOCK: '/tmp/bridge.sock',
         CLAUDE_CODE_DISABLE_AGENT_VIEW: '1',
       },
       home,
-      '/opt/agentsec/bin/agentsec',
+      '/opt/curia/bin/curia',
       'linux',
     );
 
     expect(env.TMUX).toBeUndefined();
     expect(env.TMUX_PANE).toBeUndefined();
-    expect(env.AGENTSEC_WORKER).toBeUndefined();
-    expect(env.AGENTSEC_SECRETARY).toBeUndefined();
-    expect(env.AGENTSEC_BRIDGE_SOCK).toBeUndefined();
+    expect(env.CURIA_WORKER).toBeUndefined();
+    expect(env.CURIA_SECRETARY).toBeUndefined();
+    expect(env.CURIA_BRIDGE_SOCK).toBeUndefined();
     expect(env.CLAUDE_CODE_DISABLE_AGENT_VIEW).toBeUndefined();
     // Preserve TMUX_TMPDIR when explicitly set so desktop & terminal share the same socket dir
     expect(env.TMUX_TMPDIR).toBe('/custom/tmux/tmp');
-    expect(env.AGENTSEC_HOME).toBe(path.join(home, '.agentsec'));
+    expect(env.CURIA_HOME).toBe(path.join(home, '.curia'));
 
     const pathParts = (env.PATH || '').split(':');
-    expect(pathParts[0]).toBe('/opt/agentsec/bin');
+    expect(pathParts[0]).toBe('/opt/curia/bin');
     expect(pathParts).toContain(path.join(home, '.local', 'bin'));
     expect(pathParts).toContain(path.join(home, '.gemini', 'antigravity-cli', 'bin'));
     expect(pathParts).toContain(nvmBin);
@@ -101,20 +101,20 @@ describe('localBootstrap CLI/PATH/env & config helpers', () => {
     expect(buildAugmentedPath({ PATH: '/usr/bin:/usr/bin' }, home, [], 'linux').split(':').filter((p) => p === '/usr/bin')).toHaveLength(1);
   });
 
-  it('resolves agentsec CLI in strict priority: AGENTSEC_BIN -> repo bin -> ~/.local/bin -> PATH', () => {
-    const home = makeTempDir('agentsec-bin-');
-    const customBin = path.join(home, 'custom', 'agentsec');
-    const repoBin = path.join(home, 'repo', 'bin', 'agentsec');
-    const localBin = path.join(home, '.local', 'bin', 'agentsec');
-    const pathBin = path.join(home, 'extra', 'agentsec');
+  it('resolves curia CLI in strict priority: CURIA_BIN -> repo bin -> ~/.local/bin -> PATH', () => {
+    const home = makeTempDir('curia-bin-');
+    const customBin = path.join(home, 'custom', 'curia');
+    const repoBin = path.join(home, 'repo', 'bin', 'curia');
+    const localBin = path.join(home, '.local', 'bin', 'curia');
+    const pathBin = path.join(home, 'extra', 'curia');
 
     const existing = new Set<string>([customBin, repoBin, localBin, pathBin]);
     const check = (p: string) => existing.has(p);
 
-    // 1. AGENTSEC_BIN wins
+    // 1. CURIA_BIN wins
     expect(
-      resolveAgentSecBinary({
-        env: { AGENTSEC_BIN: customBin, PATH: path.dirname(pathBin) },
+      resolveCuriaBinary({
+        env: { CURIA_BIN: customBin, PATH: path.dirname(pathBin) },
         homeDir: home,
         moduleDir: path.join(home, 'repo', 'desktop', 'out', 'electron'),
         cwd: home,
@@ -122,10 +122,10 @@ describe('localBootstrap CLI/PATH/env & config helpers', () => {
       }),
     ).toBe(customBin);
 
-    // 2. Repo-relative bin/agentsec wins over ~/.local/bin
+    // 2. Repo-relative bin/curia wins over ~/.local/bin
     existing.delete(customBin);
     expect(
-      resolveAgentSecBinary({
+      resolveCuriaBinary({
         env: { PATH: path.dirname(pathBin) },
         homeDir: home,
         moduleDir: path.join(home, 'repo', 'desktop', 'out', 'electron'),
@@ -134,10 +134,10 @@ describe('localBootstrap CLI/PATH/env & config helpers', () => {
       }),
     ).toBe(repoBin);
 
-    // 3. ~/.local/bin/agentsec wins over generic PATH
+    // 3. ~/.local/bin/curia wins over generic PATH
     existing.delete(repoBin);
     expect(
-      resolveAgentSecBinary({
+      resolveCuriaBinary({
         env: { PATH: path.dirname(pathBin) },
         homeDir: home,
         moduleDir: path.join(home, 'repo', 'desktop', 'out', 'electron'),
@@ -149,7 +149,7 @@ describe('localBootstrap CLI/PATH/env & config helpers', () => {
     // 4. Falls back to PATH
     existing.delete(localBin);
     expect(
-      resolveAgentSecBinary({
+      resolveCuriaBinary({
         env: { PATH: path.dirname(pathBin) },
         homeDir: home,
         moduleDir: path.join(home, 'repo', 'desktop', 'out', 'electron'),
@@ -171,18 +171,18 @@ describe('LocalBootstrapManager idempotency, cold start, token refresh & fault t
   }
 
   it('skips both daemon and secretary launches when both are already running', async () => {
-    const home = makeTempDir('agentsec-both-up-');
-    const agentsecHome = path.join(home, '.agentsec');
-    fs.mkdirSync(agentsecHome, { recursive: true });
-    fs.writeFileSync(path.join(agentsecHome, 'daemon.json'), JSON.stringify({ port: 17830, url: 'http://127.0.0.1:17830', pid: 100 }));
-    fs.writeFileSync(path.join(agentsecHome, 'daemon.token'), 'existing-token-123\n');
+    const home = makeTempDir('curia-both-up-');
+    const curiaHome = path.join(home, '.curia');
+    fs.mkdirSync(curiaHome, { recursive: true });
+    fs.writeFileSync(path.join(curiaHome, 'daemon.json'), JSON.stringify({ port: 17830, url: 'http://127.0.0.1:17830', pid: 100 }));
+    fs.writeFileSync(path.join(curiaHome, 'daemon.token'), 'existing-token-123\n');
 
     const spawnDetached = vi.fn();
     const phases: string[] = [];
     const manager = new LocalBootstrapManager({
       homeDir: home,
       env: {},
-      resolveBinary: () => '/usr/local/bin/agentsec',
+      resolveBinary: () => '/usr/local/bin/curia',
       spawnDetached,
       probeTmuxSecretary: () => false,
       sleep: async () => {},
@@ -217,9 +217,9 @@ describe('LocalBootstrapManager idempotency, cold start, token refresh & fault t
   });
 
   it('starts only daemon when daemon is down, refreshes newly generated token, and spares running secretary', async () => {
-    const home = makeTempDir('agentsec-only-daemon-');
-    const agentsecHome = path.join(home, '.agentsec');
-    fs.mkdirSync(agentsecHome, { recursive: true });
+    const home = makeTempDir('curia-only-daemon-');
+    const curiaHome = path.join(home, '.curia');
+    fs.mkdirSync(curiaHome, { recursive: true });
 
     let daemonUp = false;
     const spawnDetached = vi.fn((_cmd: string, args: string[]) => {
@@ -227,10 +227,10 @@ describe('LocalBootstrapManager idempotency, cold start, token refresh & fault t
         daemonUp = true;
         // Simulate cold generation of daemon.json & daemon.token
         fs.writeFileSync(
-          path.join(agentsecHome, 'daemon.json'),
+          path.join(curiaHome, 'daemon.json'),
           JSON.stringify({ port: 17830, url: 'http://127.0.0.1:17830', pid: 2222 }),
         );
-        fs.writeFileSync(path.join(agentsecHome, 'daemon.token'), 'fresh-cold-token-xyz\n');
+        fs.writeFileSync(path.join(curiaHome, 'daemon.token'), 'fresh-cold-token-xyz\n');
       }
       return makeHandle({ exitCode: 0 });
     });
@@ -239,7 +239,7 @@ describe('LocalBootstrapManager idempotency, cold start, token refresh & fault t
     const manager = new LocalBootstrapManager({
       homeDir: home,
       env: {},
-      resolveBinary: () => '/opt/bin/agentsec',
+      resolveBinary: () => '/opt/bin/curia',
       spawnDetached,
       probeTmuxSecretary: () => false,
       sleep: async () => {},
@@ -276,11 +276,11 @@ describe('LocalBootstrapManager idempotency, cold start, token refresh & fault t
   });
 
   it('starts only secretary when daemon is already healthy and secretary is not running', async () => {
-    const home = makeTempDir('agentsec-only-sec-');
-    const agentsecHome = path.join(home, '.agentsec');
-    fs.mkdirSync(agentsecHome, { recursive: true });
-    fs.writeFileSync(path.join(agentsecHome, 'daemon.json'), JSON.stringify({ port: 17830, url: 'http://127.0.0.1:17830', pid: 100 }));
-    fs.writeFileSync(path.join(agentsecHome, 'daemon.token'), 'tok-existing\n');
+    const home = makeTempDir('curia-only-sec-');
+    const curiaHome = path.join(home, '.curia');
+    fs.mkdirSync(curiaHome, { recursive: true });
+    fs.writeFileSync(path.join(curiaHome, 'daemon.json'), JSON.stringify({ port: 17830, url: 'http://127.0.0.1:17830', pid: 100 }));
+    fs.writeFileSync(path.join(curiaHome, 'daemon.token'), 'tok-existing\n');
 
     let secUp = false;
     const spawnDetached = vi.fn((_cmd: string, args: string[]) => {
@@ -294,7 +294,7 @@ describe('LocalBootstrapManager idempotency, cold start, token refresh & fault t
     const manager = new LocalBootstrapManager({
       homeDir: home,
       env: {},
-      resolveBinary: () => '/opt/bin/agentsec',
+      resolveBinary: () => '/opt/bin/curia',
       spawnDetached,
       probeTmuxSecretary: () => false,
       sleep: async () => {},
@@ -327,9 +327,9 @@ describe('LocalBootstrapManager idempotency, cold start, token refresh & fault t
   });
 
   it('cold-starts both daemon and secretary sequentially and deduplicates concurrent ensureReady calls', async () => {
-    const home = makeTempDir('agentsec-cold-');
-    const agentsecHome = path.join(home, '.agentsec');
-    fs.mkdirSync(agentsecHome, { recursive: true });
+    const home = makeTempDir('curia-cold-');
+    const curiaHome = path.join(home, '.curia');
+    fs.mkdirSync(curiaHome, { recursive: true });
 
     let daemonPolls = 0;
     let secPolls = 0;
@@ -346,7 +346,7 @@ describe('LocalBootstrapManager idempotency, cold start, token refresh & fault t
     const manager = new LocalBootstrapManager({
       homeDir: home,
       env: {},
-      resolveBinary: () => '/opt/bin/agentsec',
+      resolveBinary: () => '/opt/bin/curia',
       spawnDetached,
       probeTmuxSecretary: () => false,
       sleep: async () => {},
@@ -356,10 +356,10 @@ describe('LocalBootstrapManager idempotency, cold start, token refresh & fault t
           daemonPolls += 1;
           if (daemonPolls >= 2) {
             fs.writeFileSync(
-              path.join(agentsecHome, 'daemon.json'),
+              path.join(curiaHome, 'daemon.json'),
               JSON.stringify({ port: 17830, url: 'http://127.0.0.1:17830', pid: 555 }),
             );
-            fs.writeFileSync(path.join(agentsecHome, 'daemon.token'), 'cold-token-999\n');
+            fs.writeFileSync(path.join(curiaHome, 'daemon.token'), 'cold-token-999\n');
             return { ok: true, status: 200, body: { ok: true } };
           }
           return { ok: false, status: 0, body: null };
@@ -392,9 +392,9 @@ describe('LocalBootstrapManager idempotency, cold start, token refresh & fault t
   });
 
   it('reports crisp error with log detail on daemon startup timeout and allows subsequent retry', async () => {
-    const home = makeTempDir('agentsec-timeout-');
-    const agentsecHome = path.join(home, '.agentsec');
-    fs.mkdirSync(agentsecHome, { recursive: true });
+    const home = makeTempDir('curia-timeout-');
+    const curiaHome = path.join(home, '.curia');
+    fs.mkdirSync(curiaHome, { recursive: true });
 
     let clock = 1000;
     let allowDaemonStart = false;
@@ -402,7 +402,7 @@ describe('LocalBootstrapManager idempotency, cold start, token refresh & fault t
     const spawnDetached = vi.fn(() => {
       if (allowDaemonStart) {
         daemonUp = true;
-        fs.writeFileSync(path.join(agentsecHome, 'daemon.token'), 'recovered-token\n');
+        fs.writeFileSync(path.join(curiaHome, 'daemon.token'), 'recovered-token\n');
       }
       return makeHandle({
         exitCode: allowDaemonStart ? 0 : null,
@@ -419,7 +419,7 @@ describe('LocalBootstrapManager idempotency, cold start, token refresh & fault t
       sleep: async (ms) => {
         clock += ms;
       },
-      resolveBinary: () => '/opt/bin/agentsec',
+      resolveBinary: () => '/opt/bin/curia',
       spawnDetached,
       probeTmuxSecretary: () => daemonUp,
       httpGetJson: async (url): Promise<HttpJsonResponse> => {
@@ -451,8 +451,8 @@ describe('LocalBootstrapManager idempotency, cold start, token refresh & fault t
     expect(retryRes.token).toBe('recovered-token');
   });
 
-  it('fails fast when agentsec binary is missing or exits non-zero', async () => {
-    const home = makeTempDir('agentsec-missing-');
+  it('fails fast when curia binary is missing or exits non-zero', async () => {
+    const home = makeTempDir('curia-missing-');
     const managerMissing = new LocalBootstrapManager({
       homeDir: home,
       env: {},
@@ -461,12 +461,12 @@ describe('LocalBootstrapManager idempotency, cold start, token refresh & fault t
     });
     const res1 = await managerMissing.ensureReady();
     expect(res1.phase).toBe('error');
-    expect(res1.error).toContain('agentsec');
+    expect(res1.error).toContain('curia');
 
     const managerCrash = new LocalBootstrapManager({
       homeDir: home,
       env: {},
-      resolveBinary: () => '/opt/bin/agentsec',
+      resolveBinary: () => '/opt/bin/curia',
       spawnDetached: () => makeHandle({ exitCode: 1, logTail: 'tmux: command not found' }),
       probeTmuxSecretary: () => false,
       sleep: async () => {},
@@ -475,8 +475,8 @@ describe('LocalBootstrapManager idempotency, cold start, token refresh & fault t
           ? { ok: true, status: 200, body: { ok: true } }
           : { ok: true, status: 200, body: { secretary: { runtime: 'external' }, sessions: [{ name: 'secretary', has_pty: false }] } },
     });
-    fs.mkdirSync(path.join(home, '.agentsec'), { recursive: true });
-    fs.writeFileSync(path.join(home, '.agentsec', 'daemon.token'), 'tok-1\n');
+    fs.mkdirSync(path.join(home, '.curia'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.curia', 'daemon.token'), 'tok-1\n');
 
     const res2 = await managerCrash.ensureReady();
     expect(res2.phase).toBe('error');
@@ -484,10 +484,10 @@ describe('LocalBootstrapManager idempotency, cold start, token refresh & fault t
     expect(res2.detail).toContain('tmux: command not found');
   });
 
-  it('rejects non-agentsec PIDs in run.pid (reboot PID reuse) and redacts tokens from log tails', () => {
-    // Current vitest worker PID is alive, yet is not an `agentsec run` process
+  it('rejects non-curia PIDs in run.pid (reboot PID reuse) and redacts tokens from log tails', () => {
+    // Current vitest worker PID is alive, yet is not an `curia run` process
     if (process.platform === 'linux' || process.platform === 'darwin') {
-      expect(isAgentSecRunProcess(process.pid, process.platform)).toBe(false);
+      expect(isCuriaRunProcess(process.pid, process.platform)).toBe(false);
     }
     expect(
       redactSensitiveLogText(
@@ -497,26 +497,26 @@ describe('LocalBootstrapManager idempotency, cold start, token refresh & fault t
   });
 
   it('preserves config.json fallback daemon URL when daemon.json points to a stale port', async () => {
-    const home = makeTempDir('agentsec-stale-port-');
-    const agentsecHome = path.join(home, '.agentsec');
-    fs.mkdirSync(agentsecHome, { recursive: true });
+    const home = makeTempDir('curia-stale-port-');
+    const curiaHome = path.join(home, '.curia');
+    fs.mkdirSync(curiaHome, { recursive: true });
     fs.writeFileSync(
-      path.join(agentsecHome, 'config.json'),
+      path.join(curiaHome, 'config.json'),
       JSON.stringify({ daemon_host: '127.0.0.1', daemon_port: 18999 }),
     );
     // Stale daemon.json on dead port 17830
     fs.writeFileSync(
-      path.join(agentsecHome, 'daemon.json'),
+      path.join(curiaHome, 'daemon.json'),
       JSON.stringify({ port: 17830, url: 'http://127.0.0.1:17830', pid: 999999 }),
     );
-    fs.writeFileSync(path.join(agentsecHome, 'daemon.token'), 'tok-fallback-8999\n');
+    fs.writeFileSync(path.join(curiaHome, 'daemon.token'), 'tok-fallback-8999\n');
 
     const seenStateUrls: string[] = [];
     const spawnDetached = vi.fn();
     const manager = new LocalBootstrapManager({
       homeDir: home,
       env: {},
-      resolveBinary: () => '/opt/bin/agentsec',
+      resolveBinary: () => '/opt/bin/curia',
       spawnDetached,
       probeTmuxSecretary: () => false,
       sleep: async () => {},

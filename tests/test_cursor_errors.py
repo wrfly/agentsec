@@ -24,6 +24,7 @@ class CursorErrors(unittest.TestCase):
         self.cs.lang.cache_clear()
         self.screen = ""
         self.cs.pane_text = lambda target, suggestion="mark": self.screen
+        self.addCleanup(setattr, self.cs.time, "sleep", self.cs.time.sleep)
         self.cs.time.sleep = lambda s: None
         self.alerts = []
         self.cs.raise_alert = self.alerts.append
@@ -55,7 +56,7 @@ class CursorErrors(unittest.TestCase):
         self.assertEqual(w["pending_ask"], "Cursor (grok-4.7-high): Error: Model Blocked")
         self.assertEqual(len(self.alerts), 1)
         self.assertIn("Error: Model Blocked", self.alerts[0])
-        self.assertIn("agentsec model up <model>", self.alerts[0])
+        self.assertIn("curia model up <model>", self.alerts[0])
 
     def test_send_refuses_a_pasted_model_switch(self):
         (self.home / "registry.json").write_text(json.dumps({"focus": None, "workers": {
@@ -68,7 +69,7 @@ class CursorErrors(unittest.TestCase):
                 self.cs.cmd_send(SimpleNamespace(name="up"))
         finally:
             sys.stdin = old
-        self.assertIn("agentsec model up <model>", str(e.exception.code))
+        self.assertIn("curia model up <model>", str(e.exception.code))
 
     def test_model_switch_is_shelve_then_wake(self):
         (self.home / "registry.json").write_text(json.dumps({"focus": None, "workers": {

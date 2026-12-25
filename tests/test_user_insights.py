@@ -462,7 +462,7 @@ class TestUserInsightsAnalyzer(unittest.TestCase):
             self._write_history(
                 "2026-12", f"2026-12-20-legit-{idx}.md",
                 date="2026-12-20", archived=ts,
-                project="/repo/agentsec", worker=f"w-{idx}",
+                project="/repo/curia", worker=f"w-{idx}",
                 task="修复单测并推送 PR",
             )
 

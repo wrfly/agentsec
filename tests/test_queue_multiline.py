@@ -297,7 +297,7 @@ class QueueMultiline(unittest.TestCase):
             groups, _ = self.seed(20, text="x" * 100)
             brief = self.cs.secretary_startup_briefing()
             lines = brief.splitlines()
-            self.assertEqual(brief.count("agentsec queue list"), 2)
+            self.assertEqual(brief.count("curia queue list"), 2)
             for section in ("backlog", "ideas"):
                 shown = [line for line in lines if line in groups[section]]
                 self.assertGreater(len(shown), 1)

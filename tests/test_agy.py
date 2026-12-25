@@ -77,7 +77,7 @@ class AgyBase(unittest.TestCase):
         self.home = self.root / "state"
         self.home.mkdir()
         self.saved_env = {k: os.environ.get(k) for k in (
-            "AGENTSEC_WORKER", "AGENTSEC_SECRETARY", "AGENTSEC_SECRETARY_AGENT",
+            "CURIA_WORKER", "CURIA_SECRETARY", "CURIA_SECRETARY_AGENT",
             "ANTIGRAVITY_CONVERSATION_ID", "CURSOR_CONVERSATION_ID", "CLAUDE_CONFIG_DIR",
         )}
         for k in self.saved_env:
@@ -133,21 +133,21 @@ class AgyWorker(AgyBase):
         self.cs.install_agy_secretary_hooks()
         conf = json.loads(path.read_text())
         self.assertEqual(conf["my-hook"], user_group)
-        self.assertIn("agentsec-worker", conf)
-        self.assertIn("agentsec-secretary", conf)
-        self.assertEqual(sorted(conf["agentsec-worker"]), ["PreInvocation", "SessionStart", "Stop"])
-        self.assertEqual(sorted(conf["agentsec-secretary"]),
+        self.assertIn("curia-worker", conf)
+        self.assertIn("curia-secretary", conf)
+        self.assertEqual(sorted(conf["curia-worker"]), ["PreInvocation", "SessionStart", "Stop"])
+        self.assertEqual(sorted(conf["curia-secretary"]),
                          ["PostInvocation", "PreInvocation", "PreToolUse", "SessionStart", "Stop"])
         # Idempotent second install does not create an extra backup
-        backups_before = list(path.parent.glob(path.name + ".bak-agentsec-*"))
+        backups_before = list(path.parent.glob(path.name + ".bak-curia-*"))
         agy.install()
         self.cs.install_agy_secretary_hooks()
-        self.assertEqual(list(path.parent.glob(path.name + ".bak-agentsec-*")), backups_before)
+        self.assertEqual(list(path.parent.glob(path.name + ".bak-curia-*")), backups_before)
         # Guarded commands exit 0 with empty output outside worker/secretary
-        for group_name in ("agentsec-worker", "agentsec-secretary"):
+        for group_name in ("curia-worker", "curia-secretary"):
             cmd = conf[group_name]["Stop"][0]["command"].replace(str(self.cs.SELF), "/bin/false")
             r = subprocess.run(["sh", "-c", cmd], env={k: v for k, v in os.environ.items()
-                                                       if k not in ("AGENTSEC_WORKER", "AGENTSEC_SECRETARY")},
+                                                       if k not in ("CURIA_WORKER", "CURIA_SECRETARY")},
                                capture_output=True, text=True)
             self.assertEqual((r.returncode, r.stdout), (0, ""), group_name)
 
@@ -156,7 +156,7 @@ class AgyWorker(AgyBase):
         d = self.root / "work"
         d.mkdir()
         cmd = self.cs.AGENTS["agy"].command("w", "gemini-4-hydrogen-high", d, cfg, resume="conv-1", prompt=True)
-        self.assertTrue(cmd.startswith("AGENTSEC_WORKER=w "))
+        self.assertTrue(cmd.startswith("CURIA_WORKER=w "))
         self.assertIn("--model gemini-4-hydrogen-high", cmd)
         self.assertIn("--mode auto", cmd)
         self.assertIn("--settings ", cmd)
@@ -186,29 +186,29 @@ class AgyWorker(AgyBase):
         (self.cs.worker_dir("w") / "prompt.md").write_text("AGY WORKER RULES")
 
         start_out = json.loads(self.run_hook(
-            lambda: self.cs.hook_agent_start("agy"), {"conversationId": "conv-42"}, {"AGENTSEC_WORKER": "w"}))
+            lambda: self.cs.hook_agent_start("agy"), {"conversationId": "conv-42"}, {"CURIA_WORKER": "w"}))
         self.assertEqual(start_out["injectSteps"][0]["systemMessage"]["systemMessage"], "AGY WORKER RULES")
         self.assertEqual(self.cs.read_registry()[1]["w"]["session"], "conv-42")
 
         # Stop without report nags once with decision: continue; second stop (continuationActive) stops
         stop1 = json.loads(self.run_hook(
             lambda: self.cs.hook_agent_stop("agy"),
-            {"terminationReason": "NO_TOOL_CALL", "continuationActive": False}, {"AGENTSEC_WORKER": "w"}))
+            {"terminationReason": "NO_TOOL_CALL", "continuationActive": False}, {"CURIA_WORKER": "w"}))
         self.assertEqual(stop1["decision"], "continue")
         stop2 = json.loads(self.run_hook(
             lambda: self.cs.hook_agent_stop("agy"),
-            {"terminationReason": "NO_TOOL_CALL", "continuationActive": True}, {"AGENTSEC_WORKER": "w"}))
+            {"terminationReason": "NO_TOOL_CALL", "continuationActive": True}, {"CURIA_WORKER": "w"}))
         self.assertEqual(stop2, {})
         # agy 1.5.24 may leave continuationActive=False while incrementing executionNum > 0
         stop3 = json.loads(self.run_hook(
             lambda: self.cs.hook_agent_stop("agy"),
             {"terminationReason": "NO_TOOL_CALL", "continuationActive": False, "executionNum": 1},
-            {"AGENTSEC_WORKER": "w"}))
+            {"CURIA_WORKER": "w"}))
         self.assertEqual(stop3, {})
 
         # Error termination marks API_ERROR and alerts secretary
         self.run_hook(lambda: self.cs.hook_agent_stop("agy"),
-                      {"terminationReason": "ERROR", "continuationActive": False}, {"AGENTSEC_WORKER": "w"})
+                      {"terminationReason": "ERROR", "continuationActive": False}, {"CURIA_WORKER": "w"})
         self.assertEqual(self.cs.read_registry()[1]["w"]["status"], "API_ERROR")
         self.assertTrue(any("Antigravity" in a for a in self.alerts))
 
@@ -241,7 +241,7 @@ class AgyWorker(AgyBase):
         with mock.patch.object(self.cs.sys, "platform", "linux"):
             with mock.patch.dict(os.environ, clean_env(), clear=True):
                 cmd = agy.command("w", "gemini-4-hydrogen-high", d, cfg, prompt=False)
-                self.assertTrue(cmd.startswith("AGENTSEC_WORKER=w "))
+                self.assertTrue(cmd.startswith("CURIA_WORKER=w "))
                 self.assertIn(f"{key}=0 ", cmd)
                 self.assertIn(f"{key}=0 ", agy.spawn_command("w", "gemini-4-hydrogen-high", d, cfg))
                 # Remote agy extra env also defaults to 0, while host_env overrides win.
@@ -315,7 +315,7 @@ class DualModeSecretary(AgyBase):
         self.assertTrue(settings["copyOnSelect"])
         self.assertEqual(settings["statusLine"]["type"], "command")
         self.assertFalse(settings["statusLine"]["stack_with_default"])
-        self.assertIn("agentsec-agy-statusline", settings["statusLine"]["command"])
+        self.assertIn("curia-agy-statusline", settings["statusLine"]["command"])
 
         # Disabling all settings omits --settings; explicit --settings in extra_args is preserved
         (self.home / "config.json").write_text(json.dumps({
@@ -415,7 +415,7 @@ class DualModeSecretary(AgyBase):
         orig_lacking = cs.AGENTS["agy"].lacking
         orig_pane = os.environ.get("TMUX_PANE")
         os.environ["TMUX_PANE"] = ""
-        os.environ["AGENTSEC_WORKER"] = "leaked-worker"
+        os.environ["CURIA_WORKER"] = "leaked-worker"
         cs.shutil.which = lambda c: "/usr/bin/agy" if c == "agy" else orig_which(c)
         cs.subprocess.Popen = FakeChild
         cs.signal.signal = lambda *a, **kw: None
@@ -436,7 +436,7 @@ class DualModeSecretary(AgyBase):
                 os.environ.pop("TMUX_PANE", None)
             else:
                 os.environ["TMUX_PANE"] = orig_pane
-            os.environ.pop("AGENTSEC_WORKER", None)
+            os.environ.pop("CURIA_WORKER", None)
 
         self.assertEqual(spawned["argv"], [
             "/usr/bin/agy", "--mode", "auto",
@@ -444,10 +444,10 @@ class DualModeSecretary(AgyBase):
             "--model", "gemini-4-hydrogen-high",
             "-i", self.cs.AGY_NEW_WATCH_BOOT_EN,
         ])
-        self.assertEqual(spawned["env"]["AGENTSEC_SECRETARY"], "1")
-        self.assertEqual(spawned["env"]["AGENTSEC_SECRETARY_AGENT"], "agy")
-        self.assertEqual(spawned["env"]["AGENTSEC_HOME"], str(self.home))
-        self.assertNotIn("AGENTSEC_WORKER", spawned["env"])
+        self.assertEqual(spawned["env"]["CURIA_SECRETARY"], "1")
+        self.assertEqual(spawned["env"]["CURIA_SECRETARY_AGENT"], "agy")
+        self.assertEqual(spawned["env"]["CURIA_HOME"], str(self.home))
+        self.assertNotIn("CURIA_WORKER", spawned["env"])
         self.assertEqual(state_while_running.get("pid"), fake_pid)
         self.assertEqual(state_while_running.get("status"), "idle")
         self.assertNotIn("quiet_until", state_while_running)
@@ -501,7 +501,7 @@ class DualModeSecretary(AgyBase):
         self.cs.tmux = lambda *a, check=True, timeout=None: (tmux_calls.append(a), "%7")[1]
         self.cs.has_session = lambda sess: True
         self.cs.secretary_pane = lambda sess: "%7"
-        self.cs.secretary_runs_agentsec = lambda sess, pane: True
+        self.cs.secretary_runs_curia = lambda sess, pane: True
         self.cs.refuse_secretary_conflicts = lambda *a, **k: None
         self.cs.arrange_dashboard = lambda sess: None
         self.cs.extended_keys = lambda: None
@@ -620,9 +620,9 @@ class DualModeSecretary(AgyBase):
         # Each run cleans stale watches on startup AND on clean exit (6 runs * 2).
         self.assertEqual(len(stop_calls), 12)
 
-    def test_no_undefined_global_names_in_agentsec_and_agents(self):
+    def test_no_undefined_global_names_in_curia_and_agents(self):
         repo = Path(__file__).resolve().parent.parent
-        files = [repo / "bin" / "agentsec", *sorted((repo / "agents").glob("*.py"))]
+        files = [repo / "bin" / "curia", *sorted((repo / "agents").glob("*.py"))]
         allowed = set(dir(builtins)) | {
             "__file__", "__name__", "__doc__", "__package__", "__spec__", "__cached__", "__class__",
             # Python 3.14+ (PEP 649) synthesizes these in implicit __annotate__ / class scopes
@@ -673,14 +673,14 @@ class DualModeSecretary(AgyBase):
         # SessionStart injects rules + agy addendum + briefing across steps capped below agy's 48 KiB limit
         out = json.loads(self.run_hook(
             self.cs.hook_agy_secretary_session_start,
-            {"conversationId": "sec-conv"}, {"AGENTSEC_SECRETARY": "1"}))
+            {"conversationId": "sec-conv"}, {"CURIA_SECRETARY": "1"}))
         steps = [s["systemMessage"]["systemMessage"] for s in out["injectSteps"]]
         self.assertGreaterEqual(len(steps), 2)
         for step in steps:
             self.assertLessEqual(len(step.encode("utf-8")), self.cs.AGY_SYSTEM_MESSAGE_MAX_BYTES)
         sys_msg = "\n\n".join(steps)
         self.assertIn("Antigravity CLI（agy）秘书模式说明", sys_msg)
-        self.assertIn("agentsec send", sys_msg)
+        self.assertIn("curia send", sys_msg)
         self.assertIn("GEMINI.md", sys_msg)
         self.assertIn(str(self.cs.secretary_memory_dir("agy").resolve()), sys_msg)
         self.assertIn("Current state", sys_msg)
@@ -691,14 +691,14 @@ class DualModeSecretary(AgyBase):
         p1 = json.loads(self.run_hook(
             self.cs.hook_agy_secretary_prompt,
             {"conversationId": "sec-conv", "invocationNum": 1, "initialNumSteps": 2, "lastUserInput": "status?"},
-            {"AGENTSEC_SECRETARY": "1"}))
+            {"CURIA_SECRETARY": "1"}))
         self.assertIn("built", p1["injectSteps"][0]["systemMessage"]["systemMessage"])
         self.assertTrue((self.home / self.cs.USER_TURN).exists())
 
         p2 = json.loads(self.run_hook(
             self.cs.hook_agy_secretary_prompt,
             {"conversationId": "sec-conv", "invocationNum": 2, "initialNumSteps": 2, "lastUserInput": "status?"},
-            {"AGENTSEC_SECRETARY": "1"}))
+            {"CURIA_SECRETARY": "1"}))
         self.assertEqual(p2, {})
 
         # PreToolUse on ask_question: first time gives heads-up, second time allows & moves queue #1 to doing
@@ -706,12 +706,12 @@ class DualModeSecretary(AgyBase):
         ask1 = json.loads(self.run_hook(
             self.cs.hook_agy_secretary_ask,
             {"toolCall": {"name": "ask_question", "args": {"questions": [{"header": "#1", "question": "pick"}]}}},
-            {"AGENTSEC_SECRETARY": "1"}))
+            {"CURIA_SECRETARY": "1"}))
         self.assertEqual(ask1["decision"], "deny")
         ask2 = json.loads(self.run_hook(
             self.cs.hook_agy_secretary_ask,
             {"toolCall": {"name": "ask_question", "args": {"questions": [{"header": "#1", "question": "pick"}]}}},
-            {"AGENTSEC_SECRETARY": "1"}))
+            {"CURIA_SECRETARY": "1"}))
         self.assertEqual(ask2["decision"], "allow")
         self.assertEqual(self.cs.queue_item_section("1"), "doing")
 
@@ -722,7 +722,7 @@ class DualModeSecretary(AgyBase):
         self.assertIsNotNone(taken)
         self.cs.take_event(taken)  # handed to that turn
         self.run_hook(self.cs.hook_agy_secretary_stop,
-                      {"terminationReason": "ERROR"}, {"AGENTSEC_SECRETARY": "1"})
+                      {"terminationReason": "ERROR"}, {"CURIA_SECRETARY": "1"})
         self.assertFalse((self.home / self.cs.USER_TURN).exists())
         self.assertEqual(self.cs.read_agy_secretary_state()["status"], "idle")
         self.assertEqual(self.cs.pending_events()[0]["status"], "new")  # owed again
@@ -734,20 +734,20 @@ class DualModeSecretary(AgyBase):
         taken, _ = self.cs.pending_events()
         self.cs.take_event(taken)
         self.run_hook(self.cs.hook_agy_secretary_stop,
-                      {"terminationReason": "COMPLETED"}, {"AGENTSEC_SECRETARY": "1"})
+                      {"terminationReason": "COMPLETED"}, {"CURIA_SECRETARY": "1"})
         self.assertEqual(self.cs.all_events()[0]["status"], "acked")
         self.assertEqual(self.cs.event_hold_until(), 0)
 
         # Non-user turn (alert message) denies ask_question
         self.run_hook(
             self.cs.hook_agy_secretary_prompt,
-            {"conversationId": "sec-conv", "invocationNum": 1, "initialNumSteps": 5, "lastUserInput": "[agentsec notice]\nfoo"},
-            {"AGENTSEC_SECRETARY": "1"})
+            {"conversationId": "sec-conv", "invocationNum": 1, "initialNumSteps": 5, "lastUserInput": "[curia notice]\nfoo"},
+            {"CURIA_SECRETARY": "1"})
         self.assertFalse((self.home / self.cs.USER_TURN).exists())
         ask_denied = json.loads(self.run_hook(
             self.cs.hook_agy_secretary_ask,
             {"toolCall": {"name": "ask_question", "args": {"questions": [{"header": "#1", "question": "pick"}]}}},
-            {"AGENTSEC_SECRETARY": "1"}))
+            {"CURIA_SECRETARY": "1"}))
         self.assertEqual(ask_denied["decision"], "deny")
 
     def test_alert_batching_still_serves_the_claude_watcher(self):
@@ -755,7 +755,7 @@ class DualModeSecretary(AgyBase):
         alerts.mkdir()
         (alerts / "1.txt").write_text("worker a DONE")
         payload = self.cs.format_and_take_alert_batch(sorted(alerts.glob("*.txt")))
-        self.assertTrue(payload.startswith("[agentsec notice]\n"))
+        self.assertTrue(payload.startswith("[curia notice]\n"))
         self.assertIn("worker a DONE", payload)
         self.assertFalse((alerts / "1.txt").exists())
         self.assertTrue((alerts / "delivered" / "1.txt").exists())
@@ -769,11 +769,11 @@ class DualModeSecretary(AgyBase):
         (alerts / "3.txt").write_text("[budget] the window is frozen")
         payload = self.cs.format_and_take_alert_batch(sorted(alerts.glob("*.txt")))
         # errors first, then notices, each group under one prefix
-        self.assertTrue(payload.startswith("[agentsec error]\n"), payload)
+        self.assertTrue(payload.startswith("[curia error]\n"), payload)
         lines = payload.splitlines()
         self.assertIn("stuck on a confirmation dialog", lines[1])
         self.assertEqual(lines[2], "")
-        self.assertEqual(lines[3], "[agentsec notice]")
+        self.assertEqual(lines[3], "[curia notice]")
         self.assertIn("[定时任务 r7]", lines[4])
         self.assertIn("[budget]", lines[5])
 
@@ -782,16 +782,16 @@ class DualModeSecretary(AgyBase):
         alerts.mkdir()
         (alerts / "1.txt").write_text("worker w 卡在一个确认对话框上，等用户在窗口 w 里处理：Bash rm -rf build")
         payload = self.cs.format_and_take_alert_batch(sorted(alerts.glob("*.txt")))
-        self.assertTrue(payload.startswith("[agentsec error]\n"))
+        self.assertTrue(payload.startswith("[curia error]\n"))
         self.assertIn("Bash rm -rf build", payload)
 
     def test_kinds_fall_back_to_notice_when_unsure(self):
         self.assertEqual(self.cs.alert_kind("worker a DONE"), "notice")
         self.assertEqual(self.cs.alert_kind(""), "notice")
         self.assertEqual(self.cs.alert_kind("[闲置] 窗口闲置 15 分钟"), "notice")
-        self.assertEqual(self.cs.alert_kind("[agentsec 预算] 已恢复"), "notice")
+        self.assertEqual(self.cs.alert_kind("[curia 预算] 已恢复"), "notice")
         self.assertEqual(self.cs.alert_kind("[残留] w 没在跑，但它留下的东西还在"), "error")
-        self.assertEqual(self.cs.alert_kind("[agentsec watchdog] heartbeat failed"), "error")
+        self.assertEqual(self.cs.alert_kind("[curia watchdog] heartbeat failed"), "error")
         self.assertEqual(self.cs.alert_kind("worker w 这一轮因 API 错误中断"), "error")
         self.assertEqual(self.cs.alert_kind("worker w 卡住 12 分钟以上了"), "error")
 
@@ -812,7 +812,7 @@ class DualModeSecretary(AgyBase):
             sys.stdin = old_in
         self.assertEqual(sent, [("cw", "please check tests")])
 
-        # Claude worker can also report DONE via `agentsec report` when secretary is agy
+        # Claude worker can also report DONE via `curia report` when secretary is agy
         self.cs.secretary_alive = lambda: True
         old_in = sys.stdin
         sys.stdin = io.StringIO("TYPE: DONE\nDID: fixed\nRESULT: green\nDECISIONS: none\n")
@@ -936,7 +936,7 @@ class AgyUsageQuotaAndCost(AgyBase):
         self.assertEqual(self.cs.agy_quota_summary({"buckets": buckets}, now_dt=now_dt),
                          "5h 98% (4h45m) / 7d 71% (6d22h)")
 
-        # Stub cached quota and verify spend_today_line() and `agentsec cost`
+        # Stub cached quota and verify spend_today_line() and `curia cost`
         self.cs.agy_quota = lambda *a, **kw: {"fetched_at": time.time(), "buckets": buckets}
         self.cs.format_reset_left = lambda iso, now_dt=None: "4h45m" if "11:13" in iso else ("6d22h" if "2026-12-11" in iso else "")
         line = self.cs.spend_today_line()
@@ -947,7 +947,7 @@ class AgyUsageQuotaAndCost(AgyBase):
         self.assertIn("agy quota 5h 98% (4h45m) / 7d 71% (6d22h)", line)
 
         out, saved_argv = io.StringIO(), sys.argv
-        sys.argv = ["agentsec", "cost"]
+        sys.argv = ["curia", "cost"]
         try:
             with contextlib.redirect_stdout(out):
                 self.cs.main()
@@ -1020,7 +1020,7 @@ class AgyUsageQuotaAndCost(AgyBase):
         # 1) SessionStart with real ~48 KB secretary.md + agy addendum + large briefing
         out = json.loads(self.run_hook(
             self.cs.hook_agy_secretary_session_start,
-            {"conversationId": "sec-big"}, {"AGENTSEC_SECRETARY": "1"}))
+            {"conversationId": "sec-big"}, {"CURIA_SECRETARY": "1"}))
         steps = [s["systemMessage"]["systemMessage"] for s in out["injectSteps"]]
         self.assertGreaterEqual(len(steps), 2)
         for step in steps:
@@ -1041,7 +1041,7 @@ class AgyUsageQuotaAndCost(AgyBase):
         p_out = json.loads(self.run_hook(
             self.cs.hook_agy_secretary_prompt,
             {"conversationId": "sec-big", "invocationNum": 1, "initialNumSteps": 4, "lastUserInput": "继续"},
-            {"AGENTSEC_SECRETARY": "1"}))
+            {"CURIA_SECRETARY": "1"}))
         p_steps = [s["systemMessage"]["systemMessage"] for s in p_out["injectSteps"]]
         for step in p_steps:
             self.assertLessEqual(len(step.encode("utf-8")), self.cs.AGY_SYSTEM_MESSAGE_MAX_BYTES)
@@ -1055,7 +1055,7 @@ class AgyUsageQuotaAndCost(AgyBase):
         n_out = json.loads(self.run_hook(
             self.cs.hook_agy_secretary_prompt,
             {"conversationId": "sec-big-new", "invocationNum": 1, "initialNumSteps": 1, "lastUserInput": "你好"},
-            {"AGENTSEC_SECRETARY": "1"}))
+            {"CURIA_SECRETARY": "1"}))
         n_steps = [s["systemMessage"]["systemMessage"] for s in n_out["injectSteps"]]
         self.assertGreaterEqual(len(n_steps), 2)
         for step in n_steps:
@@ -1070,7 +1070,7 @@ class AgyUsageQuotaAndCost(AgyBase):
             (1527, "gemini-4-neon-high", time.time(), 100_000, 30_000, 900_000, "r1"),
             (1527, "gemini-4-neon-high", time.time(), 100_000, 30_000, 900_000, "r1"),  # duplicate resp_id
         ])
-        sl_bin = Path(__file__).resolve().parent.parent / "bin" / "agentsec-agy-statusline"
+        sl_bin = Path(__file__).resolve().parent.parent / "bin" / "curia-agy-statusline"
         payload = {
             "conversation_id": "sl-conv",
             "cycle_mode": "auto",
@@ -1084,12 +1084,12 @@ class AgyUsageQuotaAndCost(AgyBase):
             },
         }
         env = {
-            **{k: v for k, v in os.environ.items() if k not in ("AGENTSEC_WORKER", "AGENTSEC_BRIDGE_SOCK")},
+            **{k: v for k, v in os.environ.items() if k not in ("CURIA_WORKER", "CURIA_BRIDGE_SOCK")},
             "AGY_DATA_DIR": str(self.cs.agy_dir()),
-            "AGENTSEC_HOME": str(self.home),
+            "CURIA_HOME": str(self.home),
             "NO_COLOR": "1",
         }
-        # Hold events-watch.lock to simulate an active `agentsec watch`
+        # Hold events-watch.lock to simulate an active `curia watch`
         lock_file = self.home / "events-watch.lock"
         lock_file.write_text("1234\n")
         with open(lock_file, "r+") as lf:
@@ -1143,7 +1143,7 @@ class AgyUsageQuotaAndCost(AgyBase):
                 self.assertIn("$1.66", l3[1])
 
                 # Worker mode checks workers/<name>/events-watch.lock (NOT secretary's lock)
-                # and falls back to $AGENTSEC_HOME/agy-quota.json when stdin omits `quota`
+                # and falls back to $CURIA_HOME/agy-quota.json when stdin omits `quota`
                 (self.home / "agy-quota.json").write_text(json.dumps({
                     "fetched_at": time.time(),
                     "buckets": [
@@ -1156,7 +1156,7 @@ class AgyUsageQuotaAndCost(AgyBase):
                 worker_payload = {k: v for k, v in payload.items() if k != "quota"}
                 worker_payload["task_count"] = 1
                 worker_payload["terminal_width"] = 140
-                worker_env = {**env, "AGENTSEC_WORKER": "w1"}
+                worker_env = {**env, "CURIA_WORKER": "w1"}
                 # Without worker's own watch lock, task_count=1 is NOT subtracted
                 rw1 = subprocess.run([str(sl_bin)], input=json.dumps(worker_payload),
                                      capture_output=True, text=True, env=worker_env)
@@ -1183,11 +1183,11 @@ class AgyUsageQuotaAndCost(AgyBase):
         `ctx` keeps that used reading, while 5h/7d quota shows remaining (agy native).
         Remaining alerts when the number is low: >=40 green, >=15 yellow, <15 red.
         100% remaining must stay green; 0% and 10% remaining are red."""
-        sl_bin = Path(__file__).resolve().parent.parent / "bin" / "agentsec-agy-statusline"
+        sl_bin = Path(__file__).resolve().parent.parent / "bin" / "curia-agy-statusline"
         color_env = {
-            **{k: v for k, v in os.environ.items() if k not in ("NO_COLOR", "AGENTSEC_WORKER", "AGENTSEC_BRIDGE_SOCK")},
+            **{k: v for k, v in os.environ.items() if k not in ("NO_COLOR", "CURIA_WORKER", "CURIA_BRIDGE_SOCK")},
             "AGY_DATA_DIR": str(self.cs.agy_dir()),
-            "AGENTSEC_HOME": str(self.home),
+            "CURIA_HOME": str(self.home),
         }
 
         def run_case(rem_5h, rem_7d, used_ctx=None):
@@ -1245,7 +1245,7 @@ class AgyUsageQuotaAndCost(AgyBase):
 
     def test_agy_screen_up_and_confirm_resume_with_two_line_statusline(self):
         running_screen = (
-            "> 先读 /home/mr/.agentsec/workers/cl-docker-cred/initial.md\n"
+            "> 先读 /home/mr/.curia/workers/cl-docker-cred/initial.md\n"
             "  全文：那是秘书给你的消息原文（任务书或唤醒说明），放在文件里只为不让它出现在命令行上。照它做。\n"
             "5.2k in | 564 out | 292 thinking\n"
             "● Bash(echo \"PATH=$PATH\") (ctrl+o to expand)\n"

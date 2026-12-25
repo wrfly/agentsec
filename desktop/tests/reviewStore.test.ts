@@ -51,7 +51,7 @@ describe('Review Draft Store & batch submission', () => {
     store.addItem('demo-local', 'secretary', anchor1, '本地会话独立草稿');
 
     // Verify localStorage persistence
-    const persistedRaw = localStorage.getItem('agentsec.review.drafts.v1');
+    const persistedRaw = localStorage.getItem('curia.review.drafts.v1');
     expect(persistedRaw).toBeTruthy();
     const persisted = JSON.parse(persistedRaw!);
     expect(persisted['demo-syd::as-tmux-core'].items).toHaveLength(2);

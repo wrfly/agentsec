@@ -20,7 +20,7 @@ from pathlib import Path
 
 from test_external_sessions import load
 
-SESS = "agentsec"
+SESS = "curia"
 
 
 class TmuxCase(unittest.TestCase):
@@ -61,7 +61,7 @@ class TmuxCase(unittest.TestCase):
     def open_secretary(self):
         win = self.open("secretary")
         pane = self.cs.tmux("display-message", "-p", "-t", win, "#{pane_id}").strip()
-        self.cs.tmux("set-option", "-p", "-t", pane, "@agentsec-role", "secretary")
+        self.cs.tmux("set-option", "-p", "-t", pane, "@curia-role", "secretary")
         return win
 
     def secretary_alone(self):

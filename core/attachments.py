@@ -1,6 +1,6 @@
 """Clipboard Paste & Drag-Drop Attachment Service with Remote SSH Sync.
 
-Implements Battlefront B §3 for AgentSec Desktop:
+Implements Battlefront B §3 for Curia Workbench:
 - Aligns with `POST /api/attachments`:
   - Sanitizes filenames (strips directory traversal, control chars, shell metacharacters).
   - Validates MIME type, extension allowlist, magic-byte sniffing / executable rejection,
@@ -479,7 +479,7 @@ class AttachmentService:
         self,
         attachment_id: str,
         ssh_host: str,
-        remote_state_dir: str = "~/.agentsec",
+        remote_state_dir: str = "~/.curia",
         runner: Optional[Callable[..., Any]] = None,
         *,
         timeout: float = 30.0,

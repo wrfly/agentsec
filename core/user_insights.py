@@ -1,6 +1,6 @@
 """User Communication Habits, Decision Preference & Attention Insights Engine.
 
-Pure-stdlib local analyzer (`UserInsightsAnalyzer`) over AgentSec state:
+Pure-stdlib local analyzer (`UserInsightsAnalyzer`) over Curia state:
 - `<state_dir>/history/YYYY-MM/*.md`: task prompts (`## 任务`/`## Task`),
   `status`, `tags`, `project`, `--discuss` vs autonomous workers, process turns
   (`## 过程`/`## Process`), user decisions (`## 用户决策`/`## User decisions`),
@@ -712,7 +712,7 @@ class UserInsightsAnalyzer:
         if total_tasks == 0:
             return [
                 "当前历史样本较少，随着任务归档、queue 决策与 lessons 积累，系统会自动细化沟通与注意力画像。",
-                "建议每次被纠正时用 `agentsec lesson` 记录原话，并在决策题中附带明确推荐选项以积累偏好基线。",
+                "建议每次被纠正时用 `curia lesson` 记录原话，并在决策题中附带明确推荐选项以积累偏好基线。",
             ]
 
         if recommend_adopt_rate >= 0.75:

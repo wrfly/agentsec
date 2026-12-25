@@ -1,6 +1,6 @@
 # Antigravity CLI (`agy`) workers and shared helpers: protobuf usage parsing from per-conversation
 # SQLite DBs, named-group ~/.gemini/config/hooks.json installation, and cached weekly quota lookup.
-# Loaded into bin/agentsec (see agents/README.md).
+# Loaded into bin/curia (see agents/README.md).
 
 AGY_UP = re.compile(r"\? for shortcuts|(?:ctrl\+c|esc) to (?:interrupt|cancel)", re.I)
 AGY_TRUST = re.compile(
@@ -132,7 +132,7 @@ def _is_agy_statusline_line1(line, *, has_line2=False, prev_line=""):
 
 
 def _strip_agy_statusline(lines):
-    """Return `lines` without at most 2 trailing `agentsec-agy-statusline` lines.
+    """Return `lines` without at most 2 trailing `curia-agy-statusline` lines.
     `agy` renders a configured `statusLine` even while its pre-session workspace-trust modal
     is open; peeling those 1-2 lines lets dialog matchers inspect the actual bottom dialog."""
     out = list(lines)
@@ -199,7 +199,7 @@ def _agy_has_trust_structure(cand):
 def agy_trust_dialog(screen):
     """True when the bottom of `screen` shows agy's workspace-trust modal dialog (never scrollback,
     streaming/busy output quoting trust text, user drafts inside the `>` input box, or another
-    engine's live terminal). Handles the 1-2 line `agentsec-agy-statusline` rendered beneath
+    engine's live terminal). Handles the 1-2 line `curia-agy-statusline` rendered beneath
     the pre-session trust modal when `--settings` enables `statusLine`."""
     if not screen or not screen.strip():
         return False
@@ -392,7 +392,7 @@ def agy_hooks_file():
 
 def install_agy_hook_group(group_name, group_spec):
     """Write one named hook group into agy's ~/.gemini/config/hooks.json without touching other
-    groups (user hooks, or the other agentsec group). Backs up before changing."""
+    groups (user hooks, or the other curia group). Backs up before changing."""
     path = agy_hooks_file()
     if not path:
         return
@@ -406,8 +406,8 @@ def install_agy_hook_group(group_name, group_spec):
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     if old:
-        (path.parent / f"{path.name}.bak-agentsec-{int(time.time())}").write_text(old)
-    tmp = path.with_suffix(".agentsec-tmp")
+        (path.parent / f"{path.name}.bak-curia-{int(time.time())}").write_text(old)
+    tmp = path.with_suffix(".curia-tmp")
     tmp.write_text(new)
     tmp.replace(path)
 
@@ -452,8 +452,8 @@ def agy_user_text(content):
 def agy_newest_user_input(sid, size=1 << 18):
     """(step index, words) of the newest USER_INPUT step in an agy conversation's transcript, or
     (None, ""): the last thing the user actually sent. A turn something else started — a background
-    command of an earlier turn finishing, which is how `agentsec watch` hands over a report, an
-    alert or an idle nudge; agentsec typing a rescue line; a timer firing — writes no USER_INPUT
+    command of an earlier turn finishing, which is how `curia watch` hands over a report, an
+    alert or an idle nudge; curia typing a rescue line; a timer firing — writes no USER_INPUT
     step of its own, so the newest one stays the user's older message."""
     path = agy_transcript(sid)
     if path is None:
@@ -622,7 +622,7 @@ def agy_latest_context_tokens(sid, size=1 << 18):
     return 0
 
 
-_AGY_WATCH_CMD_RE = re.compile(r"(?:^|[/\s'\"])agentsec['\"]?\s+watch(?:\s|$)")
+_AGY_WATCH_CMD_RE = re.compile(r"(?:^|[/\s'\"])curia['\"]?\s+watch(?:\s|$)")
 _AGY_BG_START_RE = re.compile(r"\btask\s+id:\s*(\S+)", re.I)
 _AGY_BG_DESC_RE = re.compile(r"^Task Description:\s*(.+)$", re.M)
 _AGY_BG_DONE_RE = re.compile(
@@ -662,7 +662,7 @@ def agy_payload_background_tasks(data):
 
 def agy_background_tasks(sid, since_iso=None):
     """Active non-watch, non-daemon background tasks recorded in an agy conversation's transcript.jsonl.
-    Excludes `agentsec watch` (which every agy worker keeps armed for messages), `IsDaemon` commands,
+    Excludes `curia watch` (which every agy worker keeps armed for messages), `IsDaemon` commands,
     and recurring `schedule` crons (`CronExpression`), and ignores tasks created before `since_iso`.
     One-shot timers (`schedule` with `DurationSeconds`) are cleared when their wakeup `SYSTEM_MESSAGE`
     arrives (even though timer messages carry the prompt text without a `finished` keyword) or when
@@ -1314,9 +1314,9 @@ class Agy(Agent):
             initial_path = remote["initial_md"] if (remote and remote.get("initial_md")) else (d / "initial.md")
             args += ["-i", pointer_message(initial_path)]
         if remote:
-            env_parts = [f"AGENTSEC_WORKER={shlex.quote(name)}"]
+            env_parts = [f"CURIA_WORKER={shlex.quote(name)}"]
             if remote.get("bridge_sock"):
-                env_parts.append(f"AGENTSEC_BRIDGE_SOCK={shlex.quote(str(remote['bridge_sock']))}")
+                env_parts.append(f"CURIA_BRIDGE_SOCK={shlex.quote(str(remote['bridge_sock']))}")
             env_prefix = " ".join(env_parts) + " "
         else:
             env_prefix = self.env(name)
@@ -1324,13 +1324,13 @@ class Agy(Agent):
 
     def spawn_command(self, name, model, d, cfg, remote=None):
         if remote:
-            shim = shlex.quote(str(remote["agentsec_bin"]))
+            shim = shlex.quote(str(remote["curia_bin"]))
             env_parts = [
-                f"AGENTSEC_WORKER={shlex.quote(name)}",
-                "AGENTSEC_RC=$?",
+                f"CURIA_WORKER={shlex.quote(name)}",
+                "CURIA_RC=$?",
             ]
             if remote.get("bridge_sock"):
-                env_parts.append(f"AGENTSEC_BRIDGE_SOCK={shlex.quote(str(remote['bridge_sock']))}")
+                env_parts.append(f"CURIA_BRIDGE_SOCK={shlex.quote(str(remote['bridge_sock']))}")
             return (
                 self.command(name, model, d, cfg, remote=remote)
                 + f"; {' '.join(env_parts)} {shim} hook agent-exit {shlex.quote(name)}"
@@ -1361,13 +1361,13 @@ class Agy(Agent):
         return agy_config_dir() / "hooks.json"
 
     def install(self):
-        """Manage the named 'agentsec-worker' group inside ~/.gemini/config/hooks.json."""
+        """Manage the named 'curia-worker' group inside ~/.gemini/config/hooks.json."""
         spec = {}
         for event, kind in self.hook_events.items():
-            cmd = (f'[ -z "${{AGENTSEC_WORKER:-}}" ] || '
+            cmd = (f'[ -z "${{CURIA_WORKER:-}}" ] || '
                    f'{shlex.quote(str(SELF))} hook agent-{kind} {self.protocol}')
             spec[event] = [{"type": "command", "command": cmd}]
-        install_agy_hook_group("agentsec-worker", spec)
+        install_agy_hook_group("curia-worker", spec)
 
     def session_id(self, data):
         return data.get("conversationId") or data.get("session_id")

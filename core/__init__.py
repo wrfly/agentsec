@@ -1,4 +1,4 @@
-"""Core abstractions & Phase 1 cross-platform Daemon modules for AgentSec / Agent Secretary.
+"""Core abstractions & Phase 1 cross-platform Daemon modules for Curia / Agent Secretary.
 
 Phase 0 modules:
 - core.host: SessionHost protocol & TmuxSessionHost

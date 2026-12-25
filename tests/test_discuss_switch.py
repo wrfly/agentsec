@@ -1,4 +1,4 @@
-"""`agentsec discuss NAME on|off` puts a running worker into discussion mode and back: on, its
+"""`curia discuss NAME on|off` puts a running worker into discussion mode and back: on, its
 turns end waiting for the user in its window with no report (the Stop hook lets them through) and
 the user is switched to it; its DONE takes the user back to the secretary. Run by the secretary,
 it says how to tell the worker; run by the worker on itself, it doesn't.
@@ -40,7 +40,7 @@ class DiscussSwitch(unittest.TestCase):
         out = io.StringIO()
         with mock.patch.dict(os.environ, env or {}), contextlib.redirect_stdout(out):
             if env is None:  # run by the secretary, or from a worker's subprocess in this test run
-                os.environ.pop("AGENTSEC_WORKER", None)
+                os.environ.pop("CURIA_WORKER", None)
             self.cs.cmd_discuss(SimpleNamespace(name="w", state=state))
         return out.getvalue()
 
@@ -67,7 +67,7 @@ class DiscussSwitch(unittest.TestCase):
         self.assertIn("block", self.stop())
 
     def test_the_worker_switching_itself_is_not_told_to_tell_itself(self):
-        out = self.discuss("on", env={"AGENTSEC_WORKER": "w"})
+        out = self.discuss("on", env={"CURIA_WORKER": "w"})
         self.assertNotIn("SendMessage", out)
         self.assertEqual(self.cs.read_registry()[1]["w"]["mode"], "discuss")
 

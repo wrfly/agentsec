@@ -1,9 +1,9 @@
 """The secretary's conversation running on as a Claude Code background job is retired before a
 new secretary starts. 11-29 the secretary's pane session "continued in" background job 9a502c7d;
-the daemon keeps such a job out of the pane's reach, so each daily `agentsec start --new -d`
+the daemon keeps such a job out of the pane's reach, so each daily `curia start --new -d`
 (reminder r130, 08:00) respawned the pane while the old conversation ran on under the name, and
 the new secretary came up as secretary-<random> beside it (11-28, 11-29, 11-30, 12-02). The user:
-「每天早上启动 agentsec 的时候, 都会有一个额外的 secretary 的 session(重名)」.
+「每天早上启动 curia 的时候, 都会有一个额外的 secretary 的 session(重名)」.
 
     python3 -m unittest discover -s tests
 """
@@ -130,7 +130,7 @@ class SecretaryBackgroundJob(tse.Base):
         self.assertEqual(self.cs.secretary_jobs(), [])
 
     def test_stop_and_rm_run_with_the_agents_view_allowed(self):
-        """agentsec run from the secretary's Bash inherits secretary_env's
+        """curia run from the secretary's Bash inherits secretary_env's
         CLAUDE_CODE_DISABLE_AGENT_VIEW=1, under which Claude Code refuses `stop` and `rm`."""
         self.job("aaaa1111")
         envs = []
@@ -179,7 +179,7 @@ class SecretaryBackgroundJob(tse.Base):
         self.assertEqual((started, self.detached), ([], []))
 
     def test_start_from_inside_the_job_is_not_refused(self):
-        """`agentsec start --new -d` run by a secretary that lives in the job: start leaves the job
+        """`curia start --new -d` run by a secretary that lives in the job: start leaves the job
         to the new secretary's run, which stops it after the pane has been respawned."""
         self.job("aaaa1111", state="working")
         self.live = [{"pid": 4321, "kind": "bg", "jobId": "aaaa1111", "sessionId": "aaaa1111-sid"}]
@@ -207,7 +207,7 @@ class SecretaryBackgroundJob(tse.Base):
         settings = json.loads((self.home / "secretary-settings.json").read_text())
         self.assertIs(settings["disableAgentView"], True)
         self.assertEqual(envs[0]["CLAUDE_CODE_DISABLE_AGENT_VIEW"], "1")
-        self.assertEqual(envs[0]["AGENTSEC_HOME"], str(self.home))  # the rest of the environment kept
+        self.assertEqual(envs[0]["CURIA_HOME"], str(self.home))  # the rest of the environment kept
 
     def test_holders_count_the_job_host_for_the_watchdog_too(self):
         self.job("aaaa1111")

@@ -1,11 +1,11 @@
 """Unit tests for:
-1. `agentsec init` (alias `setup`) & `agentsec doctor`:
+1. `curia init` (alias `setup`) & `curia doctor`:
    - creates `<state_home>/work` & `config.json`
    - interactive mode guides one-time parent workspace trust via official CLI UI
    - non-interactive / non-TTY / `--json` / `--skip-trust` modes never block
    - never mutates third-party CLI trust files (e.g. `~/.gemini/trustedFolders.json`, `~/.claude.json`)
-   - `agentsec doctor` checks `<state_home>/work` existence/writability and onboarding status (read-only)
-2. `agentsec spawn` deferred exposure:
+   - `curia doctor` checks `<state_home>/work` existence/writability and onboarding status (read-only)
+2. `curia spawn` deferred exposure:
    - default wait mode hides worker from `registry.json` while startup / workspace-trust dialog runs
    - early worker hooks (`SessionStart`, `PreInvocation`, `report`, `watch`) still work during staging
      and merge atomically into `registry.json` upon readiness
@@ -34,7 +34,7 @@ class InitAndDoctorTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        self.home = self.root / "agentsec-home"
+        self.home = self.root / "curia-home"
         self.cs = load(self.home)
 
     def tearDown(self):
@@ -42,7 +42,7 @@ class InitAndDoctorTests(unittest.TestCase):
 
     def _run_main(self, *argv):
         saved_argv = sys.argv
-        sys.argv = ["agentsec", *argv]
+        sys.argv = ["curia", *argv]
         out = io.StringIO()
         try:
             with contextlib.redirect_stdout(out):
@@ -204,7 +204,7 @@ class InitAndDoctorTests(unittest.TestCase):
         (self.home / "work").write_text("not a dir", encoding="utf-8")
         out_err = io.StringIO()
         saved_argv = sys.argv
-        sys.argv = ["agentsec", "doctor", "--json"]
+        sys.argv = ["curia", "doctor", "--json"]
         try:
             with contextlib.redirect_stdout(out_err), self.assertRaises(SystemExit) as ctx:
                 self.cs.main()
@@ -336,7 +336,7 @@ class DeferredSpawnExposureTests(unittest.TestCase):
                 self.assertTrue((self.home / "workers" / "early-w" / "spawning.json").is_file())
 
                 # 1) SessionStart hook fires while still staged: injects prompt.md and stores session ID
-                with mock.patch.dict(os.environ, {"AGENTSEC_WORKER": "early-w"}), \
+                with mock.patch.dict(os.environ, {"CURIA_WORKER": "early-w"}), \
                         mock.patch.object(self.cs, "hook_input", lambda: {"conversationId": "conv-early-1"}):
                     buf = io.StringIO()
                     with contextlib.redirect_stdout(buf):
@@ -344,7 +344,7 @@ class DeferredSpawnExposureTests(unittest.TestCase):
                     hook_outputs.append(buf.getvalue())
 
                 # 2) watch_owner() recognizes the staged agy worker (does not mistake it for secretary)
-                with mock.patch.dict(os.environ, {"AGENTSEC_WORKER": "early-w"}):
+                with mock.patch.dict(os.environ, {"CURIA_WORKER": "early-w"}):
                     watch_seen.append(self.cs.watch_owner())
 
                 # 3) Early PROGRESS report succeeds while still staged (with matching conversation ID)
@@ -453,11 +453,11 @@ class DeferredSpawnExposureTests(unittest.TestCase):
         fake_host = RemoteCrashHost("ubuntu@51.161.160.169", control_dir=self.home / "ssh")
         self.cs.host_for = lambda w, cfg=None: fake_host if (isinstance(w, dict) and w.get("host")) else self.cs.session_host(cfg)
         self.cs.deploy_remote_worker_files = lambda h, name, initial, tok, **kw: {
-            "agentsec_bin": "/home/ubuntu/.agentsec-remote/bin/agentsec",
-            "statusline_bin": "/home/ubuntu/.agentsec-remote/bin/agentsec-agy-statusline",
-            "bridge_sock": f"/home/ubuntu/.agentsec-remote/{name}/bridge.sock",
-            "initial_md": f"/home/ubuntu/.agentsec-remote/{name}/initial.md",
-            "agy_settings": f"/home/ubuntu/.agentsec-remote/{name}/agy-settings.json",
+            "curia_bin": "/home/ubuntu/.curia-remote/bin/curia",
+            "statusline_bin": "/home/ubuntu/.curia-remote/bin/curia-agy-statusline",
+            "bridge_sock": f"/home/ubuntu/.curia-remote/{name}/bridge.sock",
+            "initial_md": f"/home/ubuntu/.curia-remote/{name}/initial.md",
+            "agy_settings": f"/home/ubuntu/.curia-remote/{name}/agy-settings.json",
         }
         self.cs.start_remote_bridge = lambda home, bin_p, h, name, rsock, tok: self.home / "remote-bridge" / f"{name}.sock"
         self.cs.stop_remote_bridge = lambda home, name: rolled.append(("stop_bridge", name))
@@ -599,7 +599,7 @@ class DeferredSpawnExposureTests(unittest.TestCase):
         self.assertFalse((self.home / "workers" / "nowait-w" / "spawning.json").exists())
 
     def test_daemon_never_sees_transient_trust_dialog_during_deferred_spawn(self):
-        from core.daemon import AgentSecDaemon
+        from core.daemon import CuriaDaemon
 
         expected_dir = self.home / "work" / "daemon-clean"
         trust_screen = (
@@ -614,7 +614,7 @@ class DeferredSpawnExposureTests(unittest.TestCase):
         current_screen = [trust_screen]
         broadcasts = []
 
-        daemon = AgentSecDaemon(home=self.home, host="127.0.0.1", port=0, enable_event_poller=False)
+        daemon = CuriaDaemon(home=self.home, host="127.0.0.1", port=0, enable_event_poller=False)
         daemon._capture_session_screen = lambda sname: current_screen[0] if sname == "daemon-clean" else ""
         orig_broadcast = daemon.broadcast_event
         daemon.broadcast_event = lambda ev_type, payload, session=None: (
@@ -709,11 +709,11 @@ class DeferredSpawnExposureTests(unittest.TestCase):
         old_reg_untouched = []
 
         def fake_pane_text(target, suggestion="drop"):
-            with mock.patch.dict(os.environ, {"AGENTSEC_WORKER": "reuse-w"}), \
+            with mock.patch.dict(os.environ, {"CURIA_WORKER": "reuse-w"}), \
                     mock.patch.object(self.cs, "hook_input", lambda: {"conversationId": "new-agy-conv"}):
                 with contextlib.redirect_stdout(io.StringIO()):
                     self.cs.hook_agent_start("agy")
-            with mock.patch.dict(os.environ, {"AGENTSEC_WORKER": "reuse-w"}):
+            with mock.patch.dict(os.environ, {"CURIA_WORKER": "reuse-w"}):
                 watch_seen.append(self.cs.watch_owner())
             saved_stdin = sys.stdin
             sys.stdin = io.StringIO("TYPE: PROGRESS\nDID: new incarnation working\nNEXT: finish\n")
@@ -790,7 +790,7 @@ class DeferredSpawnExposureTests(unittest.TestCase):
         self.cs.alive_windows = lambda: {"@92"}
 
         def fake_pane_text(target, suggestion="drop"):
-            with mock.patch.dict(os.environ, {"AGENTSEC_WORKER": "err-w"}), \
+            with mock.patch.dict(os.environ, {"CURIA_WORKER": "err-w"}), \
                     mock.patch.object(self.cs, "hook_input", lambda: {
                         "conversationId": "conv-err-1",
                         "terminationReason": "ERROR",
@@ -824,11 +824,11 @@ class DeferredSpawnExposureTests(unittest.TestCase):
         fake_host = RemoteBridgeFailHost("ubuntu@51.161.160.169", control_dir=self.home / "ssh")
         self.cs.host_for = lambda w, cfg=None: fake_host if (isinstance(w, dict) and w.get("host")) else self.cs.session_host(cfg)
         self.cs.deploy_remote_worker_files = lambda h, name, initial, tok, **kw: {
-            "agentsec_bin": "/home/ubuntu/.agentsec-remote/bin/agentsec",
-            "statusline_bin": "/home/ubuntu/.agentsec-remote/bin/agentsec-agy-statusline",
-            "bridge_sock": f"/home/ubuntu/.agentsec-remote/{name}/bridge.sock",
-            "initial_md": f"/home/ubuntu/.agentsec-remote/{name}/initial.md",
-            "agy_settings": f"/home/ubuntu/.agentsec-remote/{name}/agy-settings.json",
+            "curia_bin": "/home/ubuntu/.curia-remote/bin/curia",
+            "statusline_bin": "/home/ubuntu/.curia-remote/bin/curia-agy-statusline",
+            "bridge_sock": f"/home/ubuntu/.curia-remote/{name}/bridge.sock",
+            "initial_md": f"/home/ubuntu/.curia-remote/{name}/initial.md",
+            "agy_settings": f"/home/ubuntu/.curia-remote/{name}/agy-settings.json",
         }
 
         def fail_bridge(*a, **kw):

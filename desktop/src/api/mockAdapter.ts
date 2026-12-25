@@ -73,7 +73,7 @@ function buildDefaultMemories(): {
   const memItems: MemoryItem[] = [
     {
       name: 'feedback-attention-first',
-      file: '/home/dev/.agentsec/memory/feedback-attention-first.md',
+      file: '/home/dev/.curia/memory/feedback-attention-first.md',
       title: '注意力优先：只升级真正阻塞的决策',
       description: '常规实现细节自主决策并记入 DECISIONS，仅架构分叉与权限审批才中断用户。',
       type: 'feedback',
@@ -84,7 +84,7 @@ function buildDefaultMemories(): {
     },
     {
       name: 'preference-concise-zh-en',
-      file: '/home/dev/.agentsec/memory/preference-concise-zh-en.md',
+      file: '/home/dev/.curia/memory/preference-concise-zh-en.md',
       title: '极简结论先行 + 中英混排专业术语',
       description: '汇报与回复先给结论再给最少理由，保留 git worktree / PR / API / tmux 等英文术语。',
       type: 'preference',
@@ -95,41 +95,41 @@ function buildDefaultMemories(): {
     },
     {
       name: 'architecture-desktop-triage',
-      file: '/home/dev/.agentsec/memory/architecture-desktop-triage.md',
+      file: '/home/dev/.curia/memory/architecture-desktop-triage.md',
       title: 'Desktop 工作台高信噪比三栏与注意力焦点栏',
       description: 'Electron 工作台顶部聚合阻塞审批、待拍板决策、待办三类信号，零阻塞时进入静默巡航胶囊。',
       type: 'architecture',
-      tags: ['desktop', 'electron', 'ux', 'agentsec'],
-      related: ['feedback-attention-first', 'project-agentsec-worktrees'],
+      tags: ['desktop', 'electron', 'ux', 'curia'],
+      related: ['feedback-attention-first', 'project-curia-worktrees'],
       updated_at: '2026-12-22T09:15:00Z',
       excerpt: '跨服务器聚合三类需要用户介入的信号；Focus 过滤与一键 Close DONE 保持侧栏清爽。',
     },
     {
-      name: 'project-agentsec-worktrees',
-      file: '/home/dev/.agentsec/memory/project-agentsec-worktrees.md',
-      title: 'AgentSec 并行战线 Worktree 与文件边界约定',
+      name: 'project-curia-worktrees',
+      file: '/home/dev/.curia/memory/project-curia-worktrees.md',
+      title: 'Curia 并行战线 Worktree 与文件边界约定',
       description: '多条并行战线严禁使用 git stash，每条战线独占独立 worktree 与严格目录边界。',
       type: 'project',
-      tags: ['agentsec', 'git', 'worktree', 'parallel'],
+      tags: ['curia', 'git', 'worktree', 'parallel'],
       related: ['architecture-desktop-triage', 'reference-sim-scenarios'],
       updated_at: '2026-12-22T08:00:00Z',
       excerpt: '桌面端战线仅改 desktop/，后端战线仅改 core/；完结 Worker 合并后及时 close 清理。',
     },
     {
       name: 'reference-sim-scenarios',
-      file: '/home/dev/.agentsec/memory/reference-sim-scenarios.md',
+      file: '/home/dev/.curia/memory/reference-sim-scenarios.md',
       title: '零订阅全保真模拟沙箱 5 大标准剧本速查',
       description: '涵盖 normal_lifecycle、agy_trust_dialog、claude_permission_gui_approve、inline_batch_review_roundtrip、api_retry_recovery。',
       type: 'reference',
-      tags: ['simulation', 'testing', 'zero-sub', 'agentsec'],
-      related: ['project-agentsec-worktrees'],
+      tags: ['simulation', 'testing', 'zero-sub', 'curia'],
+      related: ['project-curia-worktrees'],
       updated_at: '2026-12-22T11:30:00Z',
       excerpt: 'POST /api/sim/run 可零成本在本地复现权限弹窗、信任框与多处划词批注闭环。',
     },
   ];
 
   const files: Record<string, string> = {
-    '/home/dev/.agentsec/memory/feedback-attention-first.md': `# 注意力优先：只升级真正阻塞的决策
+    '/home/dev/.curia/memory/feedback-attention-first.md': `# 注意力优先：只升级真正阻塞的决策
 
 - **核心原则**：保护用户的深度工作流，减少上下文切换。
 - 小范围实现取舍由 Worker 自行拍板并写入 \`DECISIONS\`；
@@ -137,7 +137,7 @@ function buildDefaultMemories(): {
 
 关联记忆：[[preference-concise-zh-en]] · [[architecture-desktop-triage]]
 `,
-    '/home/dev/.agentsec/memory/preference-concise-zh-en.md': `# 极简结论先行 + 中英混排专业术语
+    '/home/dev/.curia/memory/preference-concise-zh-en.md': `# 极简结论先行 + 中英混排专业术语
 
 - 回复先给**结论与关键数字**，排查过程和冗长日志全部重定向到 \`/tmp/\`。
 - 保留技术原词：\`worktree\`、\`PR\`、\`tmux -CC\`、\`Vitest\`、\`API\`。
@@ -145,15 +145,15 @@ function buildDefaultMemories(): {
 
 关联记忆：[[feedback-attention-first]]
 `,
-    '/home/dev/.agentsec/memory/architecture-desktop-triage.md': `# Desktop 工作台高信噪比三栏与注意力焦点栏
+    '/home/dev/.curia/memory/architecture-desktop-triage.md': `# Desktop 工作台高信噪比三栏与注意力焦点栏
 
 1. 顶部 **Attention Triage Bar** 聚合所有已连接节点的三类介入信号；
 2. 零介入时自动切换为 \`✓ 零打扰巡航中 · N 个任务后台推进\`；
 3. 左栏提供 \`仅看需我介入 (Focus)\` 与 \`一键收起已完结 (Close DONE)\`。
 
-关联记忆：[[feedback-attention-first]] · [[project-agentsec-worktrees]]
+关联记忆：[[feedback-attention-first]] · [[project-curia-worktrees]]
 `,
-    '/home/dev/.agentsec/memory/project-agentsec-worktrees.md': `# AgentSec 并行战线 Worktree 与文件边界约定
+    '/home/dev/.curia/memory/project-curia-worktrees.md': `# Curia 并行战线 Worktree 与文件边界约定
 
 - 仓库目录：\`/home/dev/github/claudesec\`
 - 每条并行战线通过 \`git worktree add\` 隔离分支；
@@ -162,7 +162,7 @@ function buildDefaultMemories(): {
 
 关联记忆：[[architecture-desktop-triage]] · [[reference-sim-scenarios]]
 `,
-    '/home/dev/.agentsec/memory/reference-sim-scenarios.md': `# 零订阅全保真模拟沙箱 5 大标准剧本速查
+    '/home/dev/.curia/memory/reference-sim-scenarios.md': `# 零订阅全保真模拟沙箱 5 大标准剧本速查
 
 | 剧本 ID | 演练目标 |
 | --- | --- |
@@ -172,7 +172,7 @@ function buildDefaultMemories(): {
 | \`inline_batch_review_roundtrip\` | 多处划词批注 + 打包回传闭环 |
 | \`api_retry_recovery\` | 429 限流退避重试与自愈 |
 
-关联记忆：[[project-agentsec-worktrees]]
+关联记忆：[[project-curia-worktrees]]
 `,
   };
 
@@ -213,7 +213,7 @@ function buildDefaultInsights(): InsightsResponse {
       discuss_ratio: 0.16,
       attention_leverage: 4.8,
       top_projects: [
-        { project: 'agentsec', count: 38, pct: 59 },
+        { project: 'curia', count: 38, pct: 59 },
         { project: 'inference-engine', count: 16, pct: 25 },
         { project: 'web-portal', count: 10, pct: 16 },
       ],
@@ -234,7 +234,7 @@ function buildDefaultInsights(): InsightsResponse {
       '定期使用「一键收起已完结 (Close DONE)」清理完结窗口，保持项目树高信噪比。',
     ],
     communication_guide_markdown: `## 最适沟通规范\n\n- 每次派单约 **42 字**，偏好多战线并行与高自治执行。\n- 推荐方案采纳率 **86%**，常规小事请自主拍板并记录 \`DECISIONS\`。`,
-    report_path: '/home/dev/.agentsec/insights/latest.md',
+    report_path: '/home/dev/.curia/insights/latest.md',
   };
 }
 
@@ -249,7 +249,7 @@ function buildSydDataset(): MockDataset {
       hostname: 'syd-gpu-01.internal',
       platform: 'linux',
       version: '2.0.0-v1',
-      home: '/home/dev/.agentsec',
+      home: '/home/dev/.curia',
       ssh_host_label: 'syd',
       uptime_sec: 182400,
       remote_hosts: [
@@ -280,14 +280,14 @@ function buildSydDataset(): MockDataset {
         status: 'needs_attention',
         dir: '/home/dev/github/claudesec',
         repo_root: '/home/dev/github/claudesec',
-        repo_name: 'agentsec',
+        repo_name: 'curia',
         branch: 'main',
         has_pty: true,
         pending_dialog: false,
         unread_count: 2,
         last_activity_at: now,
         summary: '3 条并行战线开发中，2 项架构拍板待确认',
-        ssh_attach_cmd: 'ssh -t syd "tmux attach -t agentsec"',
+        ssh_attach_cmd: 'ssh -t syd "tmux attach -t curia"',
         context_pct: 28.4,
         context_tokens: 284000,
         context_window: 1000000,
@@ -308,7 +308,7 @@ function buildSydDataset(): MockDataset {
         status: 'needs_attention',
         dir: '/home/dev/github/claudesec-wt-tmux-core',
         repo_root: '/home/dev/github/claudesec',
-        repo_name: 'agentsec',
+        repo_name: 'curia',
         branch: 'feat/desktop-tmux-core',
         worktree_name: 'wt-tmux-core',
         delegated_by: 'secretary',
@@ -330,7 +330,7 @@ function buildSydDataset(): MockDataset {
         },
         last_activity_at: now,
         summary: '等待授权执行 pytest 验证 tmux -CC 控制模式重连测试',
-        ssh_attach_cmd: 'ssh -t syd "tmux attach -t agentsec:as-tmux-core"',
+        ssh_attach_cmd: 'ssh -t syd "tmux attach -t curia:as-tmux-core"',
         context_pct: 78.5,
         context_tokens: 157000,
         context_window: 200000,
@@ -351,14 +351,14 @@ function buildSydDataset(): MockDataset {
         status: 'running',
         dir: '/home/dev/github/claudesec-wt-tmux-core',
         repo_root: '/home/dev/github/claudesec',
-        repo_name: 'agentsec',
+        repo_name: 'curia',
         branch: 'feat/desktop-tmux-core',
         worktree_name: 'wt-tmux-core',
         delegated_by: 'as-tmux-core',
         has_pty: true,
         last_activity_at: now,
         summary: '解析 %output / %layout-change 增量事件帧',
-        ssh_attach_cmd: 'ssh -t syd "tmux attach -t agentsec:as-tmux-cc-parser"',
+        ssh_attach_cmd: 'ssh -t syd "tmux attach -t curia:as-tmux-cc-parser"',
         context_pct: 42.0,
         context_tokens: 108500,
         context_window: 258400,
@@ -379,7 +379,7 @@ function buildSydDataset(): MockDataset {
         status: 'discussing',
         dir: '/home/dev/github/claudesec-wt-stream-review',
         repo_root: '/home/dev/github/claudesec',
-        repo_name: 'agentsec',
+        repo_name: 'curia',
         branch: 'feat/desktop-stream-review',
         worktree_name: 'wt-stream-review',
         discuss: true,
@@ -387,7 +387,7 @@ function buildSydDataset(): MockDataset {
         has_pty: true,
         last_activity_at: now,
         summary: '已完成 /api/reviews/submit 持久化接口与锚点序列化',
-        ssh_attach_cmd: 'ssh -t syd "tmux attach -t agentsec:as-stream-review"',
+        ssh_attach_cmd: 'ssh -t syd "tmux attach -t curia:as-stream-review"',
       },
       {
         name: 'gpu-bench-runner',
@@ -404,7 +404,7 @@ function buildSydDataset(): MockDataset {
         has_pty: true,
         last_activity_at: now,
         summary: '远程 --host 节点运行 FP8 KV-Cache 吞吐压测',
-        ssh_attach_cmd: 'ssh -t tokyo-build-02 "tmux attach -t agentsec:gpu-bench-runner"',
+        ssh_attach_cmd: 'ssh -t tokyo-build-02 "tmux attach -t curia:gpu-bench-runner"',
       },
       {
         name: 'docs-cleanup',
@@ -414,7 +414,7 @@ function buildSydDataset(): MockDataset {
         status: 'shelved',
         dir: '/home/dev/github/claudesec',
         repo_root: '/home/dev/github/claudesec',
-        repo_name: 'agentsec',
+        repo_name: 'curia',
         branch: 'chore/docs-toc',
         delegated_by: 'secretary',
         has_pty: false,
@@ -430,7 +430,7 @@ function buildSydDataset(): MockDataset {
         raw_state: 'DONE',
         dir: '/home/dev/github/claudesec-wt-lint',
         repo_root: '/home/dev/github/claudesec',
-        repo_name: 'agentsec',
+        repo_name: 'curia',
         branch: 'chore/lint-cleanup',
         worktree_name: 'wt-lint',
         delegated_by: 'secretary',
@@ -449,7 +449,7 @@ function buildSydDataset(): MockDataset {
         worker: 'as-stream-review',
         question: '批注草稿在 Daemon 重启后的保留周期是否设为 14 天自动归档？',
         details: [
-          '当前草稿保存在 ~/.agentsec/review_drafts/<target>.json，占用空间极小（<50KB/会话）。',
+          '当前草稿保存在 ~/.curia/review_drafts/<target>.json，占用空间极小（<50KB/会话）。',
           'A. 14 天后自动归档到 archive/（推荐）',
           'B. 永久保留，仅手动清空或提交后移除',
         ],
@@ -494,7 +494,7 @@ function buildSydDataset(): MockDataset {
         id: 't-8',
         number: 8,
         text: '复核 Electron 桌面端 PR #37 并合并前测试 Wayland 渲染',
-        url: 'https://github.com/wrfly/agentsec/pulls',
+        url: 'https://github.com/wrfly/curia/pulls',
         status: 'open',
         from_worker: 'secretary',
       },
@@ -559,7 +559,7 @@ function buildSydDataset(): MockDataset {
               block_index: 0,
               type: 'markdown',
               raw_markdown:
-                '同步一下 AgentSec 桌面端三条并行战线的进度，特别是 SSH 隧道池与多处划词批注的联调状态。',
+                '同步一下 Curia 桌面端三条并行战线的进度，特别是 SSH 隧道池与多处划词批注的联调状态。',
             },
           ],
         },
@@ -575,7 +575,7 @@ function buildSydDataset(): MockDataset {
               raw_markdown: '',
               tool_calls: [
                 {
-                  name: 'agentsec status',
+                  name: 'curia status',
                   summary: 'Inspect 5 workers across syd & tokyo-build-02',
                   status: 'done',
                   duration_ms: 142,
@@ -798,7 +798,7 @@ const payload: ReviewSubmitPayload = {
         dir: '/home/dev/github/claudesec',
         branch: 'main',
         status: 'needs_attention',
-        ssh_attach_cmd: 'ssh -t syd "tmux attach -t agentsec"',
+        ssh_attach_cmd: 'ssh -t syd "tmux attach -t curia"',
       },
       steps: [
         { index: 1, title: '拆分 3 条零冲突并行战线', status: 'done' },
@@ -854,7 +854,7 @@ const payload: ReviewSubmitPayload = {
         ],
       },
       reports: [
-        { path: reportArchPath, title: 'AgentSec 桌面端重构架构设计', mtime: '14:01' },
+        { path: reportArchPath, title: 'Curia 桌面端重构架构设计', mtime: '14:01' },
         { path: reportAuditPath, title: 'SSH 隧道池与安全边界审查', mtime: '13:42' },
       ],
       leftovers: [],
@@ -870,7 +870,7 @@ const payload: ReviewSubmitPayload = {
         branch: 'feat/desktop-tmux-core',
         delegated_by: 'secretary',
         status: 'needs_attention',
-        ssh_attach_cmd: 'ssh -t syd "tmux attach -t agentsec:as-tmux-core"',
+        ssh_attach_cmd: 'ssh -t syd "tmux attach -t curia:as-tmux-core"',
       },
       steps: [
         { index: 1, title: '封装 tmux -CC 控制通道状态机', status: 'done' },
@@ -943,7 +943,7 @@ const payload: ReviewSubmitPayload = {
   };
 
   const filesByPath: Record<string, string> = {
-    [reportArchPath]: `# AgentSec 跨平台桌面端架构设计
+    [reportArchPath]: `# Curia 跨平台桌面端架构设计
 
 ## 1. 外壳与连接层
 
@@ -951,7 +951,7 @@ const payload: ReviewSubmitPayload = {
 
 - Linux Wayland 环境下默认注入 \`--ozone-platform-hint=auto\`，规避 WebKitGTK 白屏。
 - 无需依赖系统 OpenSSH \`ControlMaster\`，直接解析 \`~/.ssh/config\`（包括 \`HostName\`、\`User\`、\`Port\`、\`IdentityFile\` 与多跳 \`ProxyJump\`）建立本地回环转发端口。
-- 自动发现远端 \`~/.agentsec/daemon.json\` 与 \`daemon.token\`，全程透传 Bearer Token。
+- 自动发现远端 \`~/.curia/daemon.json\` 与 \`daemon.token\`，全程透传 Bearer Token。
 
 ## 2. 抗漂移多处划词批注引擎
 
@@ -999,7 +999,7 @@ function buildLocalDataset(): MockDataset {
       hostname: 'macbook-pro.local',
       platform: 'darwin',
       version: '2.0.0-v1',
-      home: '/Users/dev/.agentsec',
+      home: '/Users/dev/.curia',
       ssh_host_label: 'local',
       uptime_sec: 14200,
     },
@@ -1680,7 +1680,7 @@ export class MockServerAdapter implements DaemonClient {
       model: req.model || 'claude-sonnet-4-5',
       status: req.discuss ? ('discussing' as const) : ('running' as const),
       dir: req.dir || '/home/dev/github/claudesec',
-      repo_name: 'agentsec',
+      repo_name: 'curia',
       branch: `feat/${req.name}`,
       host: req.host,
       discuss: Boolean(req.discuss),
@@ -2060,7 +2060,7 @@ export class MockServerAdapter implements DaemonClient {
       id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       filename: req.filename,
       mime_type: req.mime_type,
-      remote_path: `/tmp/agentsec-attachments/${req.filename}`,
+      remote_path: `/tmp/curia-attachments/${req.filename}`,
       preview_data_url: req.mime_type.startsWith('image/')
         ? `data:${req.mime_type};base64,${req.data_base64}`
         : undefined,
@@ -2143,7 +2143,7 @@ export class MockServerAdapter implements DaemonClient {
     const scored = this.data.memories.map((m) => {
       let score = 0.55;
       const hay = `${m.name} ${m.title} ${m.description} ${m.tags.join(' ')}`.toLowerCase();
-      if (leaf && (hay.includes(leaf) || (leaf.includes('claudesec') && hay.includes('agentsec')))) {
+      if (leaf && (hay.includes(leaf) || (leaf.includes('claudesec') && hay.includes('curia')))) {
         score += 0.3;
       }
       if (prompt) {
@@ -2259,8 +2259,8 @@ export class MockServerAdapter implements DaemonClient {
       model: `${req.engine}-sim-v1`,
       status,
       raw_state: status === 'done' ? 'DONE' : status === 'waiting_permission' ? 'WAITING_PERMISSION' : 'RUNNING',
-      dir: '/tmp/agentsec-sim-sandbox',
-      repo_root: '/tmp/agentsec-sim-sandbox',
+      dir: '/tmp/curia-sim-sandbox',
+      repo_root: '/tmp/curia-sim-sandbox',
       repo_name: 'sim-sandbox',
       branch: `sim/${req.scenario}`,
       delegated_by: 'secretary',
@@ -2317,7 +2317,7 @@ export class MockServerAdapter implements DaemonClient {
         role: 'worker',
         engine: req.engine,
         model: `${req.engine}-sim-v1`,
-        dir: '/tmp/agentsec-sim-sandbox',
+        dir: '/tmp/curia-sim-sandbox',
         branch: `sim/${req.scenario}`,
         delegated_by: 'secretary',
         status,
@@ -2332,7 +2332,7 @@ export class MockServerAdapter implements DaemonClient {
       ],
       children: [],
       git_diff: {
-        repo_dir: '/tmp/agentsec-sim-sandbox',
+        repo_dir: '/tmp/curia-sim-sandbox',
         branch: `sim/${req.scenario}`,
         files: diffFiles,
       },
@@ -2373,7 +2373,7 @@ export class MockServerAdapter implements DaemonClient {
 
     setTimeout(() => {
       emit(
-        `\x1b[1;36m[AgentSec PTY · ${this.serverId}:${sessionName}]\x1b[0m\r\n` +
+        `\x1b[1;36m[Curia PTY · ${this.serverId}:${sessionName}]\x1b[0m\r\n` +
           `\x1b[2mConnected via on-demand /ws/pty/${sessionName} (WebGL2 xterm.js)\x1b[0m\r\n` +
           `dev@${this.data.state.server.hostname}:~$ `,
       );

@@ -118,7 +118,7 @@ export function toPublicVoiceSettings(cfg: StoredVoiceConfig): VoiceSettingsPubl
 }
 
 /**
- * Secure file-backed store for desktop voice dictation settings (`~/.agentsec/desktop-voice.json`).
+ * Secure file-backed store for desktop voice dictation settings (`~/.curia/desktop-voice.json`).
  * Persists API keys exclusively in the Electron main process with 0600 permissions.
  */
 export class VoiceConfigStore {
@@ -128,7 +128,7 @@ export class VoiceConfigStore {
     if (filePath) {
       this.filePath = filePath;
     } else {
-      const baseDir = process.env.AGENTSEC_HOME || path.join(os.homedir(), '.agentsec');
+      const baseDir = process.env.CURIA_HOME || path.join(os.homedir(), '.curia');
       this.filePath = path.join(baseDir, 'desktop-voice.json');
     }
   }
@@ -596,7 +596,7 @@ export async function transcribeVoiceAudio(
   }
 
   // Write audio to a private temp file (0600) for local CLI invocation
-  const workDir = fs.mkdtempSync(path.join(tmpDir, 'agentsec-voice-'));
+  const workDir = fs.mkdtempSync(path.join(tmpDir, 'curia-voice-'));
   const ext = extensionForMime(mimeType);
   const audioFile = path.join(workDir, `input${ext}`);
 

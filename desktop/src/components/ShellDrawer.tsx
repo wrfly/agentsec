@@ -19,7 +19,7 @@ import {
   type ShellTabItem,
 } from '../store/workbenchStore';
 
-const SHELL_HEIGHT_STORAGE_KEY = 'agentsec.desktop.shell_height';
+const SHELL_HEIGHT_STORAGE_KEY = 'curia.desktop.shell_height';
 const DEFAULT_SHELL_HEIGHT = 280;
 const MIN_SHELL_HEIGHT = 160;
 const MAX_SHELL_HEIGHT = 720;

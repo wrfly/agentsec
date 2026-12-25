@@ -286,7 +286,7 @@ describe('useI18nStore persistence, daemon sync, and offline fallback', () => {
     const deleteLocale = vi.fn().mockResolvedValue({ ok: true, id: 'ja' });
     const listLocales = vi.fn().mockResolvedValue({
       ok: true,
-      locales_dir: '/home/dev/.agentsec/locales',
+      locales_dir: '/home/dev/.curia/locales',
       locales: [
         {
           id: 'es',
@@ -323,7 +323,7 @@ describe('useI18nStore persistence, daemon sync, and offline fallback', () => {
     // Unmapped key falls back to baseLocale ('en')
     expect(t('common.cancel')).toBe('Cancel');
 
-    // Hydrate from daemon discovers drop-in ~/.agentsec/locales/es.json
+    // Hydrate from daemon discovers drop-in ~/.curia/locales/es.json
     const hydrated = await useI18nStore.getState().hydrateFromDaemon(fakeClient);
     expect(hydrated).toEqual({ ok: true, count: 1 });
     expect(useI18nStore.getState().customPacks.es?.messages['composer.send']).toBe('Enviar');
@@ -374,7 +374,7 @@ describe('useI18nStore persistence, daemon sync, and offline fallback', () => {
     const fakeClient = {
       listLocales: vi.fn().mockResolvedValue({
         ok: true,
-        locales_dir: '/home/dev/.agentsec/locales',
+        locales_dir: '/home/dev/.curia/locales',
         locales: [
           {
             id: 'constructor',

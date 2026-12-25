@@ -28,9 +28,9 @@ describe('Electron navigation & loopback origin security', () => {
     expect(openExternal).not.toHaveBeenCalled();
 
     const httpsEvent = { preventDefault: vi.fn() };
-    handleWebContentsNavigation(httpsEvent, 'https://github.com/wrfly/agentsec', null, openExternal);
+    handleWebContentsNavigation(httpsEvent, 'https://github.com/wrfly/curia', null, openExternal);
     expect(httpsEvent.preventDefault).toHaveBeenCalledTimes(1);
-    expect(openExternal).toHaveBeenCalledWith('https://github.com/wrfly/agentsec');
+    expect(openExternal).toHaveBeenCalledWith('https://github.com/wrfly/curia');
   });
 
   it('allows only configured Vite dev server origin during development', () => {
@@ -194,7 +194,7 @@ describe('MarkdownRenderer link interception & fenced code block parsing', () =>
           {
             block_index: 0,
             type: 'code',
-            raw_markdown: '```python\nprint("agentsec-ok")\n```',
+            raw_markdown: '```python\nprint("curia-ok")\n```',
           },
         ],
       },
@@ -206,7 +206,7 @@ describe('MarkdownRenderer link interception & fenced code block parsing', () =>
 
     expect(screen.getByText('python')).toBeInTheDocument();
     const codeEl = container.querySelector('pre code');
-    expect(codeEl?.textContent).toBe('print("agentsec-ok")');
+    expect(codeEl?.textContent).toBe('print("curia-ok")');
     expect(codeEl?.textContent).not.toContain('```');
   });
 });

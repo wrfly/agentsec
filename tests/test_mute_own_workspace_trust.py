@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from core.daemon import AgentSecDaemon
+from core.daemon import CuriaDaemon
 from core.tui_projector import (
     TuiStateProjector,
     classify_workspace_trust_dialog,
@@ -50,7 +50,7 @@ CLAUDE_TRUST_SCREEN = (
 
 HOOKS_REVIEW_SCREEN = (
     "Accessing workspace:\n"
-    "/home/mr/.agentsec/work/c1aud3-launch-check\n"
+    "/home/mr/.curia/work/c1aud3-launch-check\n"
     "Hooks need review before enabling\n"
     "> 1. Review hooks\n"
     "  2. Exit\n"
@@ -85,12 +85,12 @@ class WorkspaceTrustProjectorTests(unittest.TestCase):
 
     def test_extract_workspace_trust_path_variants(self) -> None:
         self.assertEqual(
-            extract_workspace_trust_path("Accessing workspace:\n/home/mr/.agentsec/work/c1aud3-launch-check"),
-            "/home/mr/.agentsec/work/c1aud3-launch-check",
+            extract_workspace_trust_path("Accessing workspace:\n/home/mr/.curia/work/c1aud3-launch-check"),
+            "/home/mr/.curia/work/c1aud3-launch-check",
         )
         self.assertEqual(
-            extract_workspace_trust_path("Accessing workspace: /home/mr/.agentsec/work/c1aud3-launch-ch..."),
-            "/home/mr/.agentsec/work/c1aud3-launch-ch...",
+            extract_workspace_trust_path("Accessing workspace: /home/mr/.curia/work/c1aud3-launch-ch..."),
+            "/home/mr/.curia/work/c1aud3-launch-ch...",
         )
         self.assertEqual(
             extract_workspace_trust_path("│ Accessing workspace: ~/github/claudesec │"),
@@ -103,7 +103,7 @@ class WorkspaceTrustProjectorTests(unittest.TestCase):
 
     def test_projector_sets_workspace_trust_and_trust_path_while_keeping_kind(self) -> None:
         st = self.proj.project(
-            _agy_trust_screen("/home/mr/.agentsec/work/c1aud3-launch-check"),
+            _agy_trust_screen("/home/mr/.curia/work/c1aud3-launch-check"),
             engine="agy",
         )
         self.assertEqual(st["status"], "waiting_permission")
@@ -111,7 +111,7 @@ class WorkspaceTrustProjectorTests(unittest.TestCase):
         assert dlg is not None
         self.assertEqual(dlg["kind"], "trust")
         self.assertTrue(dlg.get("workspace_trust"))
-        self.assertEqual(dlg.get("trust_path"), "/home/mr/.agentsec/work/c1aud3-launch-check")
+        self.assertEqual(dlg.get("trust_path"), "/home/mr/.curia/work/c1aud3-launch-check")
 
     def test_hooks_need_review_is_never_classified_as_workspace_trust(self) -> None:
         st = self.proj.project(HOOKS_REVIEW_SCREEN, engine="agy")
@@ -121,12 +121,12 @@ class WorkspaceTrustProjectorTests(unittest.TestCase):
         classified = classify_workspace_trust_dialog(
             dlg,
             session_name="c1aud3-launch-check",
-            registered_dir="/home/mr/.agentsec/work/c1aud3-launch-check",
+            registered_dir="/home/mr/.curia/work/c1aud3-launch-check",
         )
         self.assertFalse(classified.get("auto_handled", False))
 
     def test_is_own_workspace_path_matching_and_security_boundaries(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="agentsec-trust-path-") as td:
+        with tempfile.TemporaryDirectory(prefix="curia-trust-path-") as td:
             real_repo = Path(td) / "real-repo"
             real_repo.mkdir()
             link_repo = Path(td) / "link-repo"
@@ -134,10 +134,10 @@ class WorkspaceTrustProjectorTests(unittest.TestCase):
             state_home = Path(td) / "state"
             (state_home / "work" / "c1aud3-launch-check").mkdir(parents=True)
 
-            # Own standard work dirs (.agentsec, .claudesec, custom state_home, truncated)
+            # Own standard work dirs (.curia, .claudesec, custom state_home, truncated)
             self.assertTrue(
                 is_own_workspace_path(
-                    "/home/mr/.agentsec/work/c1aud3-launch-check",
+                    "/home/mr/.curia/work/c1aud3-launch-check",
                     session_name="c1aud3-launch-check",
                 )
             )
@@ -149,13 +149,13 @@ class WorkspaceTrustProjectorTests(unittest.TestCase):
             )
             self.assertTrue(
                 is_own_workspace_path(
-                    "~/.agentsec/work/c1aud3-launch-check",
+                    "~/.curia/work/c1aud3-launch-check",
                     session_name="c1aud3-launch-check",
                 )
             )
             self.assertTrue(
                 is_own_workspace_path(
-                    "/home/mr/.agentsec/work/c1aud3-launch-ch...",
+                    "/home/mr/.curia/work/c1aud3-launch-ch...",
                     session_name="c1aud3-launch-check",
                 )
             )
@@ -200,7 +200,7 @@ class WorkspaceTrustProjectorTests(unittest.TestCase):
             )
             self.assertFalse(
                 is_own_workspace_path(
-                    "/home/mr/.agentsec/work/other-worker",
+                    "/home/mr/.curia/work/other-worker",
                     session_name="c1aud3-launch-check",
                 )
             )
@@ -220,7 +220,7 @@ class WorkspaceTrustProjectorTests(unittest.TestCase):
             )
             self.assertFalse(
                 is_own_workspace_path(
-                    "/home/mr/.agentsec/work/c1aud3-launch-check/../../etc",
+                    "/home/mr/.curia/work/c1aud3-launch-check/../../etc",
                     session_name="c1aud3-launch-check",
                 )
             )
@@ -234,19 +234,19 @@ class WorkspaceTrustProjectorTests(unittest.TestCase):
             # Prefix collision: foo-bar / foo... / single-char c... must NOT match
             self.assertFalse(
                 is_own_workspace_path(
-                    "/home/mr/.agentsec/work/foo-bar",
+                    "/home/mr/.curia/work/foo-bar",
                     session_name="foo",
                 )
             )
             self.assertFalse(
                 is_own_workspace_path(
-                    "/home/mr/.agentsec/work/foo...",
+                    "/home/mr/.curia/work/foo...",
                     session_name="foo",
                 )
             )
             self.assertFalse(
                 is_own_workspace_path(
-                    "/home/mr/.agentsec/work/c...",
+                    "/home/mr/.curia/work/c...",
                     session_name="c1aud3-launch-check",
                 )
             )
@@ -349,14 +349,14 @@ class WorkspaceTrustProjectorTests(unittest.TestCase):
 
 class DaemonOwnWorkspaceTrustSuppressionTests(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory(prefix="agentsec-daemon-trust-")
+        self._tmp = tempfile.TemporaryDirectory(prefix="curia-daemon-trust-")
         self.home = Path(self._tmp.name) / "state"
         self.home.mkdir(parents=True)
         self.repo_dir = Path(self._tmp.name) / "my-repo"
         self.repo_dir.mkdir(parents=True)
 
         (self.home / "config.json").write_text(
-            json.dumps({"secretary_agent": "agy", "tmux_session": "agentsec-test"}),
+            json.dumps({"secretary_agent": "agy", "tmux_session": "curia-test"}),
             encoding="utf-8",
         )
         (self.home / "registry.json").write_text(
@@ -390,7 +390,7 @@ class DaemonOwnWorkspaceTrustSuppressionTests(unittest.TestCase):
             }),
             encoding="utf-8",
         )
-        self.daemon = AgentSecDaemon(home=self.home)
+        self.daemon = CuriaDaemon(home=self.home)
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
@@ -421,7 +421,7 @@ class DaemonOwnWorkspaceTrustSuppressionTests(unittest.TestCase):
     def test_own_work_dir_trust_dialog_is_auto_handled_and_never_broadcasts_tui_dialog(self) -> None:
         events = self._poll_with_screens({
             "c1aud3-launch-check": _agy_trust_screen(
-                "/home/mr/.agentsec/work/c1aud3-launch-check",
+                "/home/mr/.curia/work/c1aud3-launch-check",
                 single_line=True,
             ),
         })

@@ -137,6 +137,7 @@ class Proxy(unittest.TestCase):
     def setUp(self):
         self.m = load()
         self.upstream = []
+        self._orig_urlopen = self.m.urllib.request.urlopen
 
     def start(self, lines):
         m = self.m
@@ -147,8 +148,10 @@ class Proxy(unittest.TestCase):
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
 
     def tearDown(self):
-        self.srv.shutdown()
-        self.srv.server_close()
+        self.m.urllib.request.urlopen = self._orig_urlopen
+        if hasattr(self, "srv"):
+            self.srv.shutdown()
+            self.srv.server_close()
 
     def post(self, path, body):
         conn = http.client.HTTPConnection("127.0.0.1", self.srv.server_address[1], timeout=10)

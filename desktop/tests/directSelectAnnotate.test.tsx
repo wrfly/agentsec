@@ -256,7 +256,7 @@ describe('Direct select-to-annotate UX (zero extra click + Ctrl/Cmd+C compatibil
     window.removeEventListener('keydown', parentEscSpy);
   });
 
-  it('manages CSS.highlights agentsec-selection-pending cleanly across open, close, unmount, and unsupported browsers', () => {
+  it('manages CSS.highlights curia-selection-pending cleanly across open, close, unmount, and unsupported browsers', () => {
     const originalCss = (globalThis as unknown as { CSS?: unknown }).CSS;
     const originalHighlight = (globalThis as unknown as { Highlight?: unknown }).Highlight;
     const highlightsMap = new Map<string, unknown>();
@@ -303,7 +303,7 @@ describe('Direct select-to-annotate UX (zero extra click + Ctrl/Cmd+C compatibil
         />,
       );
 
-      expect(highlightsMap.has('agentsec-selection-pending')).toBe(true);
+      expect(highlightsMap.has('curia-selection-pending')).toBe(true);
 
       // Closing overlay clears pending highlight cleanly
       rerender(
@@ -314,7 +314,7 @@ describe('Direct select-to-annotate UX (zero extra click + Ctrl/Cmd+C compatibil
           onUploadAttachment={vi.fn()}
         />,
       );
-      expect(highlightsMap.has('agentsec-selection-pending')).toBe(false);
+      expect(highlightsMap.has('curia-selection-pending')).toBe(false);
 
       // Re-opening and unmounting also cleans up without leaving stale highlight
       rerender(
@@ -325,9 +325,9 @@ describe('Direct select-to-annotate UX (zero extra click + Ctrl/Cmd+C compatibil
           onUploadAttachment={vi.fn()}
         />,
       );
-      expect(highlightsMap.has('agentsec-selection-pending')).toBe(true);
+      expect(highlightsMap.has('curia-selection-pending')).toBe(true);
       unmount();
-      expect(highlightsMap.has('agentsec-selection-pending')).toBe(false);
+      expect(highlightsMap.has('curia-selection-pending')).toBe(false);
 
       // Browser without CSS.highlights renders and cleans up with zero errors
       Object.defineProperty(globalThis, 'CSS', {

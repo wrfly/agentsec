@@ -74,21 +74,21 @@
 }
 
 /* Native Chromium CSS Custom Highlights API (zero DOM mutation) */
-::highlight(agentsec-review) {
+::highlight(curia-review) {
   background-color: var(--highlight-bg);
   color: inherit;
   text-decoration: underline wavy var(--amber);
   text-underline-offset: 2px;
 }
 
-::highlight(agentsec-review-active) {
+::highlight(curia-review-active) {
   background-color: var(--highlight-active-bg);
   color: inherit;
   text-decoration: underline solid var(--accent);
   text-underline-offset: 2px;
 }
 
-::highlight(agentsec-selection-pending) {
+::highlight(curia-selection-pending) {
   background-color: var(--highlight-active-bg);
   color: inherit;
 }

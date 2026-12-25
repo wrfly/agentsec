@@ -133,10 +133,10 @@ describe('Secretary Chat Persistence, Local Time, Image Lightbox, 3-Role Bubbles
     ]);
 
     const mdMixed =
-      '[Attachments]\n- /home/mr/.agentsec/attachments/2026-12/shot.webp\n- /home/mr/.agentsec/attachments/2026-12/spec.pdf';
+      '[Attachments]\n- /home/mr/.curia/attachments/2026-12/shot.webp\n- /home/mr/.curia/attachments/2026-12/spec.pdf';
     const parsedMixed = extractBlockImages(mdMixed);
     expect(parsedMixed.imagePaths).toEqual([
-      '/home/mr/.agentsec/attachments/2026-12/shot.webp',
+      '/home/mr/.curia/attachments/2026-12/shot.webp',
     ]);
     expect(parsedMixed.cleanMarkdown).toContain('spec.pdf');
     expect(parsedMixed.cleanMarkdown).not.toContain('shot.webp');
@@ -446,7 +446,7 @@ describe('Secretary Chat Persistence, Local Time, Image Lightbox, 3-Role Bubbles
     fireEvent.mouseDown(handle, { clientY: 500 });
     fireEvent.mouseMove(window, { clientY: 420 });
     fireEvent.mouseUp(window);
-    expect(localStorage.getItem('agentsec.desktop.terminal_height')).toBe('400');
+    expect(localStorage.getItem('curia.desktop.terminal_height')).toBe('400');
 
     // Verify client snapshot formatting integrates cleanly
     const dummyClient: Partial<DaemonClient> = {};

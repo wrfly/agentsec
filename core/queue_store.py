@@ -1,7 +1,7 @@
-"""Structured, lock-safe storage for AgentSec `queue.md` and `notices.md`.
+"""Structured, lock-safe storage for Curia `queue.md` and `notices.md`.
 
 Fully compatible with the real checkbox-free markdown format maintained by
-`bin/agentsec`:
+`bin/curia`:
 - `queue.md` sections: 记录 (ideas) / 搁置 (later/backlog) / 待问 (todo) /
   待答 (doing) / 已处理 (done), plus legacy aliases (`已问未答`, English headings).
 - `notices.md` sections: 待办 (open) / 已完成 (done).
@@ -66,9 +66,9 @@ QUEUE_INTRO_ZH = """# 决策队列
 秘书维护。worker 的 NEED_DECISION、要用户定的 TODO 先进这里，按重要程度排序，一次只问用户一件。
 像 backlog → todo → doing → done：「搁置」用户说以后再说的，不主动问；「待问」接下来一件件问的；
 「待答」问过了、等用户回答；「已处理」定了的，新的在上。「记录」是用户只让记下的想法，不是要问的问题。
-每条一行 `- #编号 [worker] 问题（高|中|低）`。编号用 `agentsec queue add` 拿，跟着条目走，不改；满上限
+每条一行 `- #编号 [worker] 问题（高|中|低）`。编号用 `curia queue add` 拿，跟着条目走，不改；满上限
 （默认 999）后从 1 轮转跳过未处理的号，复用已处理的号时旧条目改为 `#编号@日期`；
-在块之间挪用 `agentsec queue move 编号 backlog|todo|doing|done`。用户看着面板用编号回答。
+在块之间挪用 `curia queue move 编号 backlog|todo|doing|done`。用户看着面板用编号回答。
 """
 
 QUEUE_INTRO_EN = """# Decision queue
@@ -79,30 +79,30 @@ Like backlog -> todo -> doing -> done: Backlog, what the user put off (not asked
 asked next, one by one; Waiting, asked and waiting for the answer; Done, decided, newest first.
 Ideas holds what the user only asked to note down: not questions.
 One line an item: `- #number [worker] question (high|medium|low)`. Numbers come from
-`agentsec queue add` and stay with the item; past the cap (default 999) they wrap back to 1,
+`curia queue add` and stay with the item; past the cap (default 999) they wrap back to 1,
 skipping open items and rewriting reused Done entries to `#number@YYYY-MM-DD`;
-`agentsec queue move N backlog|todo|doing|done` moves one. The user answers by number from the panel.
+`curia queue move N backlog|todo|doing|done` moves one. The user answers by number from the panel.
 """
 
 NOTICE_INTRO_ZH = """# 待办事项
 
 秘书维护。要用户去做、但不用用户拍板的事：去某个 worker 窗口说 push、在 VNC 里装扩展、登录一下。
-要用户定的仍然进决策队列。每条一行 `- #编号 [worker] 要做什么`；`agentsec notice add` 登记（编号和
-决策队列共用一个序列），用户做完 `agentsec notice done 编号`。
+要用户定的仍然进决策队列。每条一行 `- #编号 [worker] 要做什么`；`curia notice add` 登记（编号和
+决策队列共用一个序列），用户做完 `curia notice done 编号`。
 """
 
 NOTICE_INTRO_EN = """# To do
 
 Kept by the secretary: things the user has to do that need no decision (say push in a worker's
 window, install the extension over VNC, log in somewhere). Decisions still go to the queue. One line
-each, `- #number [worker] what to do`; `agentsec notice add` files one (numbers shared with the
-decision queue), `agentsec notice done number` once the user has done it.
+each, `- #number [worker] what to do`; `curia notice add` files one (numbers shared with the
+decision queue), `curia notice done number` once the user has done it.
 """
 
 # Line-number prefixes left by pasting Read's numbered output ("  12\t"), once per paste.
 LINE_NUMBER_RE = re.compile(r"^(?: *\d+\t)+")
 
-# Matches real checkbox-free AgentSec items:
+# Matches real checkbox-free Curia items:
 #   - #104 [worker] question（中）
 #   - #12@2026-10-20 [worker] 用户答：...
 #   - [worker] unnumbered item
@@ -113,7 +113,7 @@ _BULLET_RE = re.compile(
     r"^\s*(?:[0-9A-Za-z]{1,4}\.|[-*])\s+"
     r"(?:(?:\[[ xX]\]\s+)?#(\d+)(?:@(\S+))?\s+)?(\S.*)$"
 )
-# Exact matchers mirroring bin/agentsec for bare vs retired items.
+# Exact matchers mirroring bin/curia for bare vs retired items.
 QUEUE_ITEM_RE = re.compile(
     r"^\s*(?:[0-9A-Za-z]{1,4}\.|[-*])\s+(?:(?:\[[ xX]\]\s+)?#(\d+)\s+)?(\S.*)$"
 )
@@ -462,7 +462,7 @@ def parse_notice_line(line: str, *, section: Optional[str] = None) -> Optional[d
 
 
 class QueueStore:
-    """Lock-safe, format-compatible reader/writer for AgentSec `queue.md` and `notices.md`."""
+    """Lock-safe, format-compatible reader/writer for Curia `queue.md` and `notices.md`."""
 
     def __init__(
         self,

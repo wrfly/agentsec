@@ -6,8 +6,8 @@ import type { LocalDaemonInfo, ServerProfile } from './types';
 const DEFAULT_LOCAL_HOST = '127.0.0.1';
 const DEFAULT_LOCAL_PORT = 17830;
 
-export interface LocalAgentSecConfig {
-  agentsecHome: string;
+export interface LocalCuriaConfig {
+  curiaHome: string;
   daemonHost: string;
   daemonPort: number;
   tmuxSession: string;
@@ -15,24 +15,24 @@ export interface LocalAgentSecConfig {
   hostMode: string;
 }
 
-export function resolveAgentSecHome(
+export function resolveCuriaHome(
   homeDir = os.homedir(),
   env: NodeJS.ProcessEnv = process.env,
 ): string {
-  const raw = env.AGENTSEC_HOME?.trim();
-  return raw ? path.resolve(raw) : path.join(homeDir, '.agentsec');
+  const raw = env.CURIA_HOME?.trim();
+  return raw ? path.resolve(raw) : path.join(homeDir, '.curia');
 }
 
-export function readLocalAgentSecConfig(
+export function readLocalCuriaConfig(
   homeDir = os.homedir(),
   env: NodeJS.ProcessEnv = process.env,
-): LocalAgentSecConfig {
-  const agentsecHome = resolveAgentSecHome(homeDir, env);
-  const configPath = path.join(agentsecHome, 'config.json');
+): LocalCuriaConfig {
+  const curiaHome = resolveCuriaHome(homeDir, env);
+  const configPath = path.join(curiaHome, 'config.json');
 
   let daemonHost = DEFAULT_LOCAL_HOST;
   let daemonPort = DEFAULT_LOCAL_PORT;
-  let tmuxSession = 'agentsec';
+  let tmuxSession = 'curia';
   let secretaryAgent = 'claude';
   let hostMode = 'tmux';
 
@@ -65,7 +65,7 @@ export function readLocalAgentSecConfig(
   }
 
   return {
-    agentsecHome,
+    curiaHome,
     daemonHost,
     daemonPort,
     tmuxSession,
@@ -78,10 +78,10 @@ export function detectLocalDaemon(
   homeDir = os.homedir(),
   env: NodeJS.ProcessEnv = process.env,
 ): LocalDaemonInfo {
-  const cfg = readLocalAgentSecConfig(homeDir, env);
-  const agentsecHome = cfg.agentsecHome;
-  const daemonJsonPath = path.join(agentsecHome, 'daemon.json');
-  const tokenPath = path.join(agentsecHome, 'daemon.token');
+  const cfg = readLocalCuriaConfig(homeDir, env);
+  const curiaHome = cfg.curiaHome;
+  const daemonJsonPath = path.join(curiaHome, 'daemon.json');
+  const tokenPath = path.join(curiaHome, 'daemon.token');
 
   let host = cfg.daemonHost;
   let port = cfg.daemonPort;

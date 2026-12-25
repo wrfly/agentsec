@@ -1,5 +1,5 @@
 """A worker's first message (its task, or why it was woken) stays off its agent's command line:
-agentsec used to pass `"$(cat initial.md)"`, so the whole task sat in argv. `pkill -f
+curia used to pass `"$(cat initial.md)"`, so the whole task sat in argv. `pkill -f
 claude-modelaudit`, meant for modelaudit's leftover Chrome, then also killed the worker whose
 task named /tmp/claude-modelaudit/chrome (2026-11-09), and ps showed every task in full. Now
 Claude Code gets an @-mention of the file (attached to the message itself), the others a line
@@ -17,7 +17,7 @@ from pathlib import Path
 
 from test_external_sessions import load
 
-TASK = "kill the headless chrome in /tmp/agentsec-modelaudit/chrome, then report"
+TASK = "kill the headless chrome in /tmp/curia-modelaudit/chrome, then report"
 
 
 class TaskOffArgv(unittest.TestCase):
@@ -52,7 +52,7 @@ class TaskOffArgv(unittest.TestCase):
     def test_no_task_text_in_any_command(self):
         for label, cmd in self.commands():
             with self.subTest(label):
-                self.assertNotIn("agentsec-modelaudit", cmd)
+                self.assertNotIn("curia-modelaudit", cmd)
                 self.assertNotIn("$(cat", cmd)
                 self.assertIn(str(self.d / "initial.md"), shlex.split(cmd)[-1])
 

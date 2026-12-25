@@ -286,7 +286,7 @@ describe('GitDiffView duplicate lines, data-line anchoring, scroll focus, DraftT
       expect(capturedWebLinksHandlers.length).toBeGreaterThanOrEqual(1);
     });
 
-    capturedWebLinksHandlers[0](new MouseEvent('click'), 'https://github.com/wrfly/agentsec/pull/38');
-    expect(openExternal).toHaveBeenCalledWith('https://github.com/wrfly/agentsec/pull/38');
+    capturedWebLinksHandlers[0](new MouseEvent('click'), 'https://github.com/wrfly/curia/pull/38');
+    expect(openExternal).toHaveBeenCalledWith('https://github.com/wrfly/curia/pull/38');
   });
 });

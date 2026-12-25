@@ -21,7 +21,7 @@ REPO = Path(__file__).resolve().parent.parent
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from core.daemon import AgentSecDaemon
+from core.daemon import CuriaDaemon
 from core.pty_host import (
     build_clean_shell_env,
     resolve_default_shell,
@@ -202,9 +202,9 @@ class TestShellEnvAndPathHelpers(unittest.TestCase):
             "HOME": "/home/tester",
             "PATH": "/usr/bin:/bin",
             "USER": "tester",
-            "AGENTSEC_WORKER": "w1",
-            "AGENTSEC_HOME": "/tmp/agentsec",
-            "AGENTSEC_CUSTOM": "secret",
+            "CURIA_WORKER": "w1",
+            "CURIA_HOME": "/tmp/curia",
+            "CURIA_CUSTOM": "secret",
             "ANTIGRAVITY_CONVERSATION_ID": "abc-123",
             "ANTIGRAVITY_CLI_TOKEN": "tok",
             "CLAUDECODE": "1",
@@ -217,9 +217,9 @@ class TestShellEnvAndPathHelpers(unittest.TestCase):
         }
         clean = build_clean_shell_env(dirty, cwd="/tmp")
         for forbidden in (
-            "AGENTSEC_WORKER",
-            "AGENTSEC_HOME",
-            "AGENTSEC_CUSTOM",
+            "CURIA_WORKER",
+            "CURIA_HOME",
+            "CURIA_CUSTOM",
             "ANTIGRAVITY_CONVERSATION_ID",
             "ANTIGRAVITY_CLI_TOKEN",
             "CLAUDECODE",
@@ -261,7 +261,7 @@ class TestShellEnvAndPathHelpers(unittest.TestCase):
 class TestInteractiveShellDaemonEndToEnd(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
-        self.home = Path(self._tmp.name) / "agentsec_home"
+        self.home = Path(self._tmp.name) / "curia_home"
         self.home.mkdir()
         self.work_dir = Path(self._tmp.name) / "my_project"
         self.work_dir.mkdir()
@@ -299,7 +299,7 @@ class TestInteractiveShellDaemonEndToEnd(unittest.TestCase):
             }),
             encoding="utf-8",
         )
-        self.daemon = AgentSecDaemon(
+        self.daemon = CuriaDaemon(
             home=self.home,
             port=0,
             token="test-shell-secret-token-123456",
@@ -330,8 +330,8 @@ class TestInteractiveShellDaemonEndToEnd(unittest.TestCase):
 
     def test_real_shell_pty_env_stripping_cwd_utf8_resize_keepalive_and_cleanup(self):
         injected_env = {
-            "AGENTSEC_WORKER": "leaked-worker",
-            "AGENTSEC_HOME": "/tmp/leaked-home",
+            "CURIA_WORKER": "leaked-worker",
+            "CURIA_HOME": "/tmp/leaked-home",
             "ANTIGRAVITY_CONVERSATION_ID": "leaked-conv",
             "ANTIGRAVITY_SECRET": "leaked-secret",
             "CLAUDECODE": "1",
@@ -376,7 +376,7 @@ class TestInteractiveShellDaemonEndToEnd(unittest.TestCase):
                 "export SHELL_KEEPALIVE_TOKEN=alive_9876; "
                 "printf 'CWD=%s|TERM=%s|CT=%s|BAD=%s:%s:%s:%s:%s|UTF8=%s|PROBE_%s\\n' "
                 "\"$PWD\" \"$TERM\" \"$COLORTERM\" "
-                "\"$AGENTSEC_WORKER\" \"$ANTIGRAVITY_CONVERSATION_ID\" \"$CLAUDECODE\" \"$TMUX\" \"$TMUX_PANE\" "
+                "\"$CURIA_WORKER\" \"$ANTIGRAVITY_CONVERSATION_ID\" \"$CLAUDECODE\" \"$TMUX\" \"$TMUX_PANE\" "
                 "\"你好终端\" \"DONE\"\r"
             )
             ws.send_bytes(probe.encode("utf-8"))
@@ -460,7 +460,7 @@ class TestInteractiveShellDaemonEndToEnd(unittest.TestCase):
             f"{self.base_url}/api/shells",
             method="POST",
             token=self.token,
-            body={"cwd": "/nonexistent/agentsec/dir/xyz"},
+            body={"cwd": "/nonexistent/curia/dir/xyz"},
         )
         self.assertEqual(code, 201, created)
         shell_info = created["shell"]

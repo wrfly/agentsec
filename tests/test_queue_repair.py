@@ -1,4 +1,4 @@
-"""queue.md damaged by a paste of Read's numbered output, and the sections agentsec then
+"""queue.md damaged by a paste of Read's numbered output, and the sections curia then
 appended a second time (2026-10-25), are repaired; the 记录 section, ages, list and doctor.
 
     python3 -m unittest discover -s tests
@@ -35,7 +35,7 @@ CLEAN = """# 决策队列
 
 - #71 [chatsub] 2026-10-24 用户答：A
 """
-# what the agentsec run that came next appended, its headings unrecognized under the numbers
+# what the curia run that came next appended, its headings unrecognized under the numbers
 APPENDED = """
 ## 搁置
 

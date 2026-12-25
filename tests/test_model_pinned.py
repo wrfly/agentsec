@@ -1,5 +1,5 @@
 """A model asked for by name (spawn / wake --model) is the one that runs, even after an earlier
-usage-credits dialog taught agentsec to swap it; its credits dialog is left up and reported as
+usage-credits dialog taught curia to swap it; its credits dialog is left up and reported as
 STUCK ON A DIALOG, since paying for it is the user's call.
 
     python3 -m unittest discover -s tests
@@ -63,7 +63,7 @@ class ModelPinned(unittest.TestCase):
 
     def spawn(self, *argv):
         saved_argv, saved_stdin = sys.argv, sys.stdin
-        sys.argv, sys.stdin = ["agentsec", "spawn", *argv], io.StringIO("do it")
+        sys.argv, sys.stdin = ["curia", "spawn", *argv], io.StringIO("do it")
         out = io.StringIO()
         try:
             with contextlib.redirect_stdout(out):

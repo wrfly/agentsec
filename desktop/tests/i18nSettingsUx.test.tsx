@@ -87,7 +87,7 @@ describe('Desktop 4-language i18n & Settings Language Management UX', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: '导出 JSON 模板' }));
     expect(createObjectURL).toHaveBeenCalledTimes(1);
     expect(clickSpy).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole('status')).toHaveTextContent('agentsec-locale-zh-CN.json');
+    expect(screen.getByRole('status')).toHaveTextContent('curia-locale-zh-CN.json');
 
     // 2. Open Import panel & test invalid JSON validation error
     fireEvent.click(within(dialog).getByRole('button', { name: '导入 / 自定义映射' }));
@@ -154,7 +154,7 @@ describe('Desktop 4-language i18n & Settings Language Management UX', () => {
     });
 
     // 6. Sync button in demo/offline mode degrades gracefully without error
-    fireEvent.click(screen.getByRole('button', { name: 'Sync ~/.agentsec/locales/' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Sync ~/.curia/locales/' }));
     await waitFor(() => {
       expect(screen.getByRole('status')).toHaveTextContent(/local packs/i);
     });

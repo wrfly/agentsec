@@ -1,4 +1,4 @@
-"""Pure, side-effect-free terminal screen state projector for AgentSec TUI agents.
+"""Pure, side-effect-free terminal screen state projector for Curia TUI agents.
 
 Extracts structured live UI state (`tui_state`) and denoised body blocks from
 `tmux capture-pane -p -e -J` snapshots across all supported agent CLIs:
@@ -7,7 +7,7 @@ Extracts structured live UI state (`tui_state`) and denoised body blocks from
 - OpenAI Codex CLI (`codex`)
 - Cursor Agent CLI (`cursor`)
 
-Distilled and upgraded from the proven screen-parsing primitives in `bin/agentsec`
+Distilled and upgraded from the proven screen-parsing primitives in `bin/curia`
 (`dim_runs`, `_prompt_box`, `_box_has_user_draft`, `extract_pane_tokens`,
 `_detect_screen_tool`, `analyze_stall_screen`, `screen_dialog`, `agy_trust_dialog`).
 """
@@ -253,8 +253,8 @@ _INLINE_TRUST_PATH_RE = re.compile(
 )
 _SHELL_META_RE = re.compile(r"(?:&&|\|\||[;|`$<>])")
 _USER_HOME_PREFIX_RE = re.compile(r"^(?:/home/[^/]+|/Users/[^/]+|/root)(?=/|$)")
-_AGENTSEC_WORK_DIR_RE = re.compile(
-    r"^(?:~|/home/[^/]+|/Users/[^/]+|/root)/\.(?:agentsec|claudesec)/work/([^/]+)(?:/(.*))?$"
+_CURIA_WORK_DIR_RE = re.compile(
+    r"^(?:~|/home/[^/]+|/Users/[^/]+|/root)/\.(?:curia|agentsec|claudesec)/work/([^/]+)(?:/(.*))?$"
 )
 _WIN_PATH_RE = re.compile(r"^[A-Za-z]:\\")
 PERMISSION_DIALOG_RE = re.compile(
@@ -341,7 +341,7 @@ _FOOTER_BG_TOOL_RE = re.compile(
     re.I,
 )
 _AGY_BG_STRIP_RE = re.compile(r"^\s*[●⏺]\s+\[\d{2}:\d{2}:\d{2}\]\s+(.+?)\s+running\s*$", re.I)
-_WATCH_CMD_RE = re.compile(r"(?:^|[/\s'\"])agentsec['\"]?\s+watch(?:\s|$)")
+_WATCH_CMD_RE = re.compile(r"(?:^|[/\s'\"])curia['\"]?\s+watch(?:\s|$)")
 
 _TOOL_HEADER_RE = re.compile(
     r"^\s*[●⏺•]\s+("
@@ -795,7 +795,7 @@ def _bg_task_strip_len(lines: Sequence[str]) -> int:
 
 
 def _strip_dialog_statusline(lines: Sequence[str]) -> list[str]:
-    """Peel trailing `agentsec-agy-statusline`, agy turn-in-progress footer (`esc to cancel ...`),
+    """Peel trailing `curia-agy-statusline`, agy turn-in-progress footer (`esc to cancel ...`),
     and optional rule-framed background task strip sitting below a modal dialog."""
     out = list(lines)
     if not out:
@@ -1114,7 +1114,7 @@ def _detect_prompt_dialog(
     if not has_footer and not has_trust:
         return None
 
-    # Anti-false-positive guards matching bin/agentsec `screen_dialog` & `agy_trust_dialog`:
+    # Anti-false-positive guards matching bin/curia `screen_dialog` & `agy_trust_dialog`:
     # quoted dialog text in scrollback above an idle or busy prompt box must NOT trigger.
     if box is not None:
         top_i, box_lines, footer = box
@@ -1568,13 +1568,13 @@ def is_own_workspace_path(
             if _path_matches_target_dir(raw, st_str, allow_subdir=not _is_bare_root_or_home(st_str)):
                 return True
         # Secretary auto-accepts its own bare home dir (`~`, current user's home, or parent of
-        # `~/.agentsec` / `~/.claudesec`) — never `/root` or another user's home.
+        # `~/.curia` / `~/.agentsec` / `~/.claudesec`) — never `/root` or another user's home.
         if not raw.endswith(("...", "…")):
             real_raw = _canonical_local_path(raw).rstrip("/") or "/"
             allowed_homes = {_canonical_local_path("~").rstrip("/") or "/"}
             if state_home:
                 real_st = _canonical_local_path(str(state_home)).rstrip("/") or "/"
-                if os.path.basename(real_st) in (".agentsec", ".claudesec"):
+                if os.path.basename(real_st) in (".curia", ".agentsec", ".claudesec"):
                     st_parent = os.path.dirname(real_st).rstrip("/") or "/"
                     if st_parent != "/":
                         allowed_homes.add(st_parent)
@@ -1591,8 +1591,9 @@ def is_own_workspace_path(
     if not sname:
         return False
 
-    # 2. Standard worker work directories: `<state_home>/work/<name>`, `~/.agentsec/work/<name>`, `~/.claudesec/work/<name>`
+    # 2. Standard worker work directories: `<state_home>/work/<name>`, `~/.curia/work/<name>`, `~/.agentsec/work/<name>`, `~/.claudesec/work/<name>`
     candidate_work_dirs: list[str] = [
+        f"~/.curia/work/{sname}",
         f"~/.agentsec/work/{sname}",
         f"~/.claudesec/work/{sname}",
     ]
@@ -1602,13 +1603,13 @@ def is_own_workspace_path(
         if _path_matches_target_dir(raw, wdir, allow_subdir=True):
             return True
 
-    # 3. Remote / other-user home paths like `/home/mr/.agentsec/work/<name>` (incl. ellipsis truncation)
+    # 3. Remote / other-user home paths like `/home/mr/.curia/work/<name>` (incl. ellipsis truncation)
     is_truncated = raw.endswith(("...", "…"))
     if is_truncated:
         trunc_prefix = raw[:-3] if raw.endswith("...") else raw[:-1]
         if not _has_parent_traversal(trunc_prefix):
             had_trailing_slash = trunc_prefix.endswith("/")
-            m = _AGENTSEC_WORK_DIR_RE.match(trunc_prefix)
+            m = _CURIA_WORK_DIR_RE.match(trunc_prefix)
             if m:
                 wpart = m.group(1)
                 subpart = m.group(2)
@@ -1632,7 +1633,7 @@ def is_own_workspace_path(
                         return True
     else:
         norm_raw = os.path.normpath(raw)
-        m = _AGENTSEC_WORK_DIR_RE.match(norm_raw)
+        m = _CURIA_WORK_DIR_RE.match(norm_raw)
         if m and m.group(1) == sname:
             work_base = norm_raw[: m.start(1)] + sname
             real_work_base = _canonical_local_path(work_base).rstrip("/") or "/"
@@ -1692,7 +1693,7 @@ def classify_workspace_trust_dialog(
 
 
 def _box_has_user_draft(box_lines: Sequence[str]) -> bool:
-    """Plain-text compatibility helper mirroring `bin/agentsec._box_has_user_draft`."""
+    """Plain-text compatibility helper mirroring `bin/curia._box_has_user_draft`."""
     if not box_lines:
         return False
     first = box_lines[0]
@@ -1707,7 +1708,7 @@ def _box_has_user_draft(box_lines: Sequence[str]) -> bool:
 
 
 def analyze_stall_screen(screen: str) -> dict[str, Any]:
-    """Pure stall-detection screen analyzer (compatible with `bin/agentsec.analyze_stall_screen`)."""
+    """Pure stall-detection screen analyzer (compatible with `bin/curia.analyze_stall_screen`)."""
     raw_lines = [strip_ansi(l).rstrip() for l in (screen or "").splitlines()]
     raw_lines = [l for l in raw_lines if l.strip()]
     if not raw_lines:

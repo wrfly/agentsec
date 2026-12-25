@@ -282,9 +282,9 @@ describe('Attention UX, Memory v2, Insights & Zero-Sub Sim Sandbox', () => {
       token: 'secret-token',
     });
 
-    await client.getMemory({ q: 'worktree', project: 'agentsec', type: 'project' });
+    await client.getMemory({ q: 'worktree', project: 'curia', type: 'project' });
     expect(fetchMock).toHaveBeenLastCalledWith(
-      'http://127.0.0.1:17830/api/memory?q=worktree&project=agentsec&type=project',
+      'http://127.0.0.1:17830/api/memory?q=worktree&project=curia&type=project',
       expect.objectContaining({
         method: 'GET',
         headers: expect.objectContaining({ Authorization: 'Bearer secret-token' }),
@@ -627,7 +627,7 @@ describe('Attention UX, Memory v2, Insights & Zero-Sub Sim Sandbox', () => {
   });
 
   it('strictly restricts todo external links to http/https in AttentionTriageBar and RightInspector and catches openExternal errors (rv-as45 #3)', async () => {
-    expect(isSafeExternalHttpUrl('https://github.com/wrfly/agentsec/pull/45')).toBe(true);
+    expect(isSafeExternalHttpUrl('https://github.com/wrfly/curia/pull/45')).toBe(true);
     expect(isSafeExternalHttpUrl('http://localhost:8080/docs')).toBe(true);
     expect(isSafeExternalHttpUrl('javascript:alert(1)')).toBe(false);
     expect(isSafeExternalHttpUrl('file:///etc/passwd')).toBe(false);
@@ -678,7 +678,7 @@ describe('Attention UX, Memory v2, Insights & Zero-Sub Sim Sandbox', () => {
                   id: 't-safe',
                   number: 51,
                   text: 'Safe HTTPS Todo',
-                  url: 'https://github.com/wrfly/agentsec/pull/45',
+                  url: 'https://github.com/wrfly/curia/pull/45',
                   status: 'open',
                 },
                 {
@@ -714,7 +714,7 @@ describe('Attention UX, Memory v2, Insights & Zero-Sub Sim Sandbox', () => {
       });
       expect(openExternal).toHaveBeenNthCalledWith(
         1,
-        'https://github.com/wrfly/agentsec/pull/45',
+        'https://github.com/wrfly/curia/pull/45',
       );
     } finally {
       delete window.desktopBridge;
@@ -760,7 +760,7 @@ describe('Attention UX, Memory v2, Insights & Zero-Sub Sim Sandbox', () => {
       {
         name: 'Entry B',
         file: 'sub/beta_stem_only.md',
-        path: '/home/dev/.agentsec/memory/beta_stem_only.md',
+        path: '/home/dev/.curia/memory/beta_stem_only.md',
         title: 'Beta Memory',
         description: 'Beta description fallback',
         excerpt: 'Beta excerpt fallback',
@@ -803,7 +803,7 @@ describe('Attention UX, Memory v2, Insights & Zero-Sub Sim Sandbox', () => {
     const getFileContentSpy = vi
       .spyOn(client, 'getFileContent')
       .mockResolvedValue({
-        path: '/home/dev/.agentsec/memory/beta_stem_only.md',
+        path: '/home/dev/.curia/memory/beta_stem_only.md',
         content: 'Loaded via absolute path fallback! Link to [[gamma_no_abs_path]]',
       });
 
@@ -827,7 +827,7 @@ describe('Attention UX, Memory v2, Insights & Zero-Sub Sim Sandbox', () => {
       expect(within(drawer).getByText(/Loaded via absolute path fallback!/)).toBeInTheDocument();
     });
     expect(getMemoryItemSpy).toHaveBeenCalledWith('sub/beta_stem_only.md');
-    expect(getFileContentSpy).toHaveBeenCalledWith('/home/dev/.agentsec/memory/beta_stem_only.md');
+    expect(getFileContentSpy).toHaveBeenCalledWith('/home/dev/.curia/memory/beta_stem_only.md');
 
     // 3. Click [[gamma_no_abs_path]] -> Entry C has NO absolute path; getMemoryItem returns 404
     // Must NOT call getFileContent; must gracefully show description + excerpt with NO alert role

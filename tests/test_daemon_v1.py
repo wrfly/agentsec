@@ -43,7 +43,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from core.attachments import AttachmentService
-from core.daemon import AgentSecDaemon, RegistryCorruptedError, launch_simulated_worker
+from core.daemon import CuriaDaemon, RegistryCorruptedError, launch_simulated_worker
 from core.queue_store import QueueStore
 from core.tmux_control import TmuxControlError
 from core.transcript_streamer import TranscriptStreamer
@@ -300,9 +300,9 @@ class _FakeTmuxBridge:
 
 class TestDaemonV1AuthAndCors(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory(prefix="agentsec-v1-cors-")
+        self.tmp = tempfile.TemporaryDirectory(prefix="curia-v1-cors-")
         self.home = Path(self.tmp.name)
-        self.daemon = AgentSecDaemon(self.home, host="127.0.0.1", port=0, enable_event_poller=False)
+        self.daemon = CuriaDaemon(self.home, host="127.0.0.1", port=0, enable_event_poller=False)
         self.info = self.daemon.start(background=True)
         self.base = self.info["url"]
         self.token = self.daemon.token
@@ -431,7 +431,7 @@ class TestDaemonV1AuthAndCors(unittest.TestCase):
 
 class TestDaemonV1QueueStateAndDecisions(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory(prefix="agentsec-v1-queue-")
+        self.tmp = tempfile.TemporaryDirectory(prefix="curia-v1-queue-")
         self.home = Path(self.tmp.name)
         self.fake_tmux = _FakeTmuxBridge(version=(3, 6))
 
@@ -439,7 +439,7 @@ class TestDaemonV1QueueStateAndDecisions(unittest.TestCase):
         # reminders.json, budget.json, agy-quota.json
         (self.home / "config.json").write_text(
             json.dumps({
-                "tmux_session": "agentsec-prod",
+                "tmux_session": "curia-prod",
                 "secretary_agent": "agy",
                 "secretary_model": "Gemini 2.5 Pro",
             }),
@@ -482,7 +482,7 @@ class TestDaemonV1QueueStateAndDecisions(unittest.TestCase):
         qs.add_queue_item("选择缓存失效策略", worker="w-core", section="doing", priority="high")
         qs.add_queue_item("下周再定文档结构", worker="w-shelved", section="later", priority="low")
         qs.add_queue_item("支持深色主题快捷键", section="ideas")
-        qs.add_notice("去 GitHub 复核 PR #40 https://github.com/wrfly/agentsec/pull/40", worker="w-core")
+        qs.add_notice("去 GitHub 复核 PR #40 https://github.com/wrfly/curia/pull/40", worker="w-core")
 
         (self.home / "reminders.json").write_text(
             json.dumps([{"id": "rem-9", "at": "18:30", "text": "Check nightly run"}]),
@@ -503,7 +503,7 @@ class TestDaemonV1QueueStateAndDecisions(unittest.TestCase):
             encoding="utf-8",
         )
 
-        self.daemon = AgentSecDaemon(
+        self.daemon = CuriaDaemon(
             self.home,
             host="127.0.0.1",
             port=0,
@@ -521,7 +521,7 @@ class TestDaemonV1QueueStateAndDecisions(unittest.TestCase):
     def test_server_info_and_unified_state_snapshot(self) -> None:
         code, _, sinfo = _http_req(f"{self.base}/api/server/info", token=self.token)
         self.assertEqual(code, 200)
-        self.assertEqual(sinfo["session_name"], "agentsec-prod")
+        self.assertEqual(sinfo["session_name"], "curia-prod")
         self.assertEqual(sinfo["tmux_version"], "3.6")
         self.assertEqual(
             sinfo["capabilities"],
@@ -562,7 +562,7 @@ class TestDaemonV1QueueStateAndDecisions(unittest.TestCase):
         self.assertEqual(len(state["notices"]["open"]), 1)
         self.assertEqual(len(state["todos"]), 1)
         self.assertEqual(state["todos"][0]["number"], 4)
-        self.assertIn("https://github.com/wrfly/agentsec/pull/40", state["todos"][0].get("url", ""))
+        self.assertIn("https://github.com/wrfly/curia/pull/40", state["todos"][0].get("url", ""))
 
         # Reminders + Cost & agy quota
         self.assertEqual(len(state["reminders"]), 1)
@@ -632,7 +632,7 @@ class TestDaemonV1QueueStateAndDecisions(unittest.TestCase):
 
 class TestDaemonV1TurnsTuiActionAndInspector(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory(prefix="agentsec-v1-turns-")
+        self.tmp = tempfile.TemporaryDirectory(prefix="curia-v1-turns-")
         self.home = Path(self.tmp.name)
         self.agy_dir = self.home / "mock_agy"
         self.claude_dir = self.home / "mock_claude"
@@ -735,7 +735,7 @@ class TestDaemonV1TurnsTuiActionAndInspector(unittest.TestCase):
             encoding="utf-8",
         )
 
-        # 3. Seed Codex JSONL transcript + agentsec reports/<name>.log
+        # 3. Seed Codex JSONL transcript + curia reports/<name>.log
         codex_sess = self.codex_dir / "sessions" / "2026" / "12" / "22"
         codex_sess.mkdir(parents=True, exist_ok=True)
         (codex_sess / "rollout-2026-12-22-codex-1.jsonl").write_text(
@@ -831,7 +831,7 @@ class TestDaemonV1TurnsTuiActionAndInspector(unittest.TestCase):
             claude_dir=self.claude_dir,
             codex_dir=self.codex_dir,
         )
-        self.daemon = AgentSecDaemon(
+        self.daemon = CuriaDaemon(
             self.home,
             host="127.0.0.1",
             port=0,
@@ -905,7 +905,7 @@ class TestDaemonV1TurnsTuiActionAndInspector(unittest.TestCase):
         self.assertEqual(len(codex_data["turns"]), 2)
         self.assertIn("Diff looks clean.", codex_data["turns"][1]["blocks"][0]["raw_markdown"])
 
-        # agentsec reports/<name>.log fallback
+        # curia reports/<name>.log fallback
         code, _, rep_data = _http_req(f"{self.base}/api/sessions/w-report/turns", token=self.token)
         self.assertEqual(code, 200)
         self.assertEqual(len(rep_data["turns"]), 2)
@@ -953,7 +953,7 @@ class TestDaemonV1TurnsTuiActionAndInspector(unittest.TestCase):
 
         # Verify _flat_report_belongs_to_session edge cases: worker names containing -report / -report-,
         # special chars (._-), case sensitivity, uppercase .MD, empty suffixes, and prefix collisions.
-        belongs = AgentSecDaemon._flat_report_belongs_to_session
+        belongs = CuriaDaemon._flat_report_belongs_to_session
         self.assertTrue(belongs("fix-report-bug.md", "fix-report-bug"))
         self.assertTrue(belongs("fix-report-bug-report.md", "fix-report-bug"))
         self.assertTrue(belongs("fix-report-bug-report-1001.md", "fix-report-bug"))
@@ -1057,13 +1057,13 @@ class TestDaemonV1TurnsTuiActionAndInspector(unittest.TestCase):
 
 class TestDaemonV1SendControlSpawnReviewsAndAttachments(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory(prefix="agentsec-v1-reviews-")
+        self.tmp = tempfile.TemporaryDirectory(prefix="curia-v1-reviews-")
         self.home = Path(self.tmp.name)
         self.fake_tmux = _FakeTmuxBridge()
 
         # Fake CLI binary that records argv & stdin for control/spawn verification
         self.cli_log = self.home / "cli_calls.jsonl"
-        self.fake_cli = self.home / "fake_agentsec.py"
+        self.fake_cli = self.home / "fake_curia.py"
         self.fake_cli.write_text(
             "import json, sys\n"
             f"log = {str(self.cli_log)!r}\n"
@@ -1101,7 +1101,7 @@ class TestDaemonV1SendControlSpawnReviewsAndAttachments(unittest.TestCase):
             def _fake_runner(argv: list[str], **rkw: Any):
                 class _Res:
                     returncode = 0
-                    stdout = "/remote/home/.agentsec/attachments/2026-12\n"
+                    stdout = "/remote/home/.curia/attachments/2026-12\n"
                     stderr = ""
                 return _Res()
 
@@ -1109,13 +1109,13 @@ class TestDaemonV1SendControlSpawnReviewsAndAttachments(unittest.TestCase):
 
         self.att_service.sync_to_remote = _mock_sync  # type: ignore[method-assign]
 
-        self.daemon = AgentSecDaemon(
+        self.daemon = CuriaDaemon(
             self.home,
             host="127.0.0.1",
             port=0,
             attachment_service=self.att_service,
             tmux_bridge=self.fake_tmux,
-            agentsec_bin=self.fake_cli,
+            curia_bin=self.fake_cli,
             enable_event_poller=False,
         )
         self.info = self.daemon.start(background=True)
@@ -1154,7 +1154,7 @@ class TestDaemonV1SendControlSpawnReviewsAndAttachments(unittest.TestCase):
             },
         )
         self.assertEqual(code, 201)
-        self.assertIn("/remote/home/.agentsec/attachments/2026-12/", att_remote["remote_path"])
+        self.assertIn("/remote/home/.curia/attachments/2026-12/", att_remote["remote_path"])
         self.assertEqual(len(self.sync_calls), 1)
 
         # 3. Executable ELF payload rejected with 400
@@ -1441,7 +1441,7 @@ class TestDaemonV1SendControlSpawnReviewsAndAttachments(unittest.TestCase):
 
 class TestDaemonV1WebSockets(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory(prefix="agentsec-v1-ws-")
+        self.tmp = tempfile.TemporaryDirectory(prefix="curia-v1-ws-")
         self.home = Path(self.tmp.name)
         self.fake_tmux = _FakeTmuxBridge()
         self.fake_tmux.panes["%41"] = "initial snapshot line\r\n"
@@ -1455,7 +1455,7 @@ class TestDaemonV1WebSockets(unittest.TestCase):
             }),
             encoding="utf-8",
         )
-        self.daemon = AgentSecDaemon(
+        self.daemon = CuriaDaemon(
             self.home,
             host="127.0.0.1",
             port=0,
@@ -1652,7 +1652,7 @@ class TestDaemonV1WebSockets(unittest.TestCase):
             ws_sh.close()
 
     def test_ws_pty_graceful_404_without_tmux(self) -> None:
-        d_notmux = AgentSecDaemon(self.home, host="127.0.0.1", port=0, tmux_bridge=None, enable_event_poller=False)
+        d_notmux = CuriaDaemon(self.home, host="127.0.0.1", port=0, tmux_bridge=None, enable_event_poller=False)
         d_notmux.start(background=True)
         try:
             with self.assertRaises(RuntimeError) as cm:
@@ -1664,11 +1664,11 @@ class TestDaemonV1WebSockets(unittest.TestCase):
 
 class TestDaemonV1RemindersApi(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory(prefix="agentsec-v1-reminders-")
+        self.tmp = tempfile.TemporaryDirectory(prefix="curia-v1-reminders-")
         self.home = Path(self.tmp.name)
         (self.home / "config.json").write_text(json.dumps({"lang": "zh"}), encoding="utf-8")
-        # Uses real bin/agentsec so remind creation/cancellation & reminders.json schema are verified end-to-end
-        self.daemon = AgentSecDaemon(
+        # Uses real bin/curia so remind creation/cancellation & reminders.json schema are verified end-to-end
+        self.daemon = CuriaDaemon(
             self.home,
             host="127.0.0.1",
             port=0,
@@ -1742,7 +1742,7 @@ class TestDaemonV1RemindersApi(unittest.TestCase):
         try:
             self.assertEqual(ws.recv_json(timeout=3.0)["type"], "hello")
 
-            # POST /api/reminders -> creates r149 via real `agentsec remind` and broadcasts state.updated
+            # POST /api/reminders -> creates r149 via real `curia remind` and broadcasts state.updated
             code, _, created = _http_req(
                 f"{self.base}/api/reminders",
                 method="POST",
@@ -1767,7 +1767,7 @@ class TestDaemonV1RemindersApi(unittest.TestCase):
                 any(r["id"] == "r149" for r in ev_create["payload"]["state"]["reminders"])
             )
 
-            # DELETE /api/reminders/r149 -> cancels via `agentsec remind --cancel r149` and broadcasts state.updated
+            # DELETE /api/reminders/r149 -> cancels via `curia remind --cancel r149` and broadcasts state.updated
             code, _, del_res = _http_req(
                 f"{self.base}/api/reminders/r149",
                 method="DELETE",
@@ -1848,7 +1848,7 @@ class TestDaemonV1RemindersApi(unittest.TestCase):
 
 class TestDaemonV1MemoryAndInsightsApi(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory(prefix="agentsec-v1-mem-ins-")
+        self.tmp = tempfile.TemporaryDirectory(prefix="curia-v1-mem-ins-")
         self.home = Path(self.tmp.name)
         self.mem_dir = self.home / "memory"
         self.mem_dir.mkdir(parents=True, exist_ok=True)
@@ -1864,7 +1864,7 @@ class TestDaemonV1MemoryAndInsightsApi(unittest.TestCase):
         (self.mem_dir / "INDEX.md").write_text(
             "# Memory Index\n\n"
             "- [前缀缓存铁律](feedback_prefix_cache.md) — 禁止修改 GEMINI.md 以保持前缀缓存\n"
-            "- [AgentSec 桌面端架构](arch_agentsec_desktop.md) — Daemon v1 与 Electron 桌面端通信设计\n"
+            "- [Curia 桌面端架构](arch_curia_desktop.md) — Daemon v1 与 Electron 桌面端通信设计\n"
             "- [XixiTV 发版规则](project_xixitv_deploy.md) — 仅用于 xixitv 项目的发版步骤\n"
             "- [已删除断链](missing_dead_note.md) — 测试断链检测\n",
             encoding="utf-8",
@@ -1879,19 +1879,19 @@ class TestDaemonV1MemoryAndInsightsApi(unittest.TestCase):
             "tags: [cache, agy, memory]\n"
             "---\n\n"
             "# 前缀缓存铁律\n\n"
-            "绝对不要动态修改系统前缀缓存文件。关联设计见 [[arch_agentsec_desktop]]。\n",
+            "绝对不要动态修改系统前缀缓存文件。关联设计见 [[arch_curia_desktop]]。\n",
             encoding="utf-8",
         )
-        (self.mem_dir / "arch_agentsec_desktop.md").write_text(
+        (self.mem_dir / "arch_curia_desktop.md").write_text(
             "---\n"
-            "name: arch_agentsec_desktop\n"
-            "title: AgentSec 桌面端架构\n"
+            "name: arch_curia_desktop\n"
+            "title: Curia 桌面端架构\n"
             "description: Daemon v1 与 Electron 桌面端架构契约\n"
             "type: architecture\n"
-            "scope: agentsec\n"
-            "tags: [agentsec, daemon, desktop]\n"
+            "scope: curia\n"
+            "tags: [curia, daemon, desktop]\n"
             "---\n\n"
-            "# AgentSec 桌面端架构\n\n"
+            "# Curia 桌面端架构\n\n"
             "所有 HTTP/WS 端点绑定 127.0.0.1 并强制 Bearer Token 鉴权。\n",
             encoding="utf-8",
         )
@@ -1947,7 +1947,7 @@ class TestDaemonV1MemoryAndInsightsApi(unittest.TestCase):
             encoding="utf-8",
         )
 
-        self.daemon = AgentSecDaemon(
+        self.daemon = CuriaDaemon(
             self.home,
             host="127.0.0.1",
             port=0,
@@ -1983,7 +1983,7 @@ class TestDaemonV1MemoryAndInsightsApi(unittest.TestCase):
         self.assertIn("categories", data)
         files = [it["file"] for it in data["items"]]
         self.assertIn("feedback_prefix_cache.md", files)
-        self.assertIn("arch_agentsec_desktop.md", files)
+        self.assertIn("arch_curia_desktop.md", files)
         self.assertIn("orphan_note.md", files)
         self.assertNotIn("GEMINI.md", files)
         self.assertNotIn("evil_outside_link.md", files)
@@ -2001,7 +2001,7 @@ class TestDaemonV1MemoryAndInsightsApi(unittest.TestCase):
         code, _, proj_res = _http_req(f"{self.base}/api/memory?{proj_qs}", token=self.token)
         self.assertEqual(code, 200)
         proj_files = [it["file"] for it in proj_res["items"]]
-        self.assertIn("arch_agentsec_desktop.md", proj_files)
+        self.assertIn("arch_curia_desktop.md", proj_files)
         self.assertNotIn("project_xixitv_deploy.md", proj_files)
 
     def test_memory_item_read_and_security_guards(self) -> None:
@@ -2081,7 +2081,7 @@ class TestDaemonV1MemoryAndInsightsApi(unittest.TestCase):
             )
             self.assertEqual(code, 400, f"expected 400 for {bad_body}")
 
-        # Valid brief for claudesec (includes global feedback + agentsec arch, excludes xixitv)
+        # Valid brief for claudesec (includes global feedback + curia arch, excludes xixitv)
         code, _, res = _http_req(
             f"{self.base}/api/memory/brief",
             method="POST",
@@ -2096,7 +2096,7 @@ class TestDaemonV1MemoryAndInsightsApi(unittest.TestCase):
         self.assertEqual(res["project_dir"], "/home/dev/github/claudesec-wt-e4-wire")
         brief_files = [it["file"] for it in res["items"]]
         self.assertIn("feedback_prefix_cache.md", brief_files)
-        self.assertIn("arch_agentsec_desktop.md", brief_files)
+        self.assertIn("arch_curia_desktop.md", brief_files)
         self.assertNotIn("project_xixitv_deploy.md", brief_files)
         self.assertIn("Memory Brief", res["markdown_brief"])
 
@@ -2140,11 +2140,11 @@ class TestDaemonV1MemoryAndInsightsApi(unittest.TestCase):
 
 class TestDaemonV1SimRunApi(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory(prefix="agentsec-v1-sim-")
+        self.tmp = tempfile.TemporaryDirectory(prefix="curia-v1-sim-")
         self.home = Path(self.tmp.name)
-        self.sim_socket = f"agentsec-test-sim-{os.getpid()}-{int(time.time() * 1000) % 100000}"
+        self.sim_socket = f"curia-test-sim-{os.getpid()}-{int(time.time() * 1000) % 100000}"
         (self.home / "config.json").write_text(
-            json.dumps({"tmux_session": "agentsec-test-sim"}),
+            json.dumps({"tmux_session": "curia-test-sim"}),
             encoding="utf-8",
         )
         (self.home / "registry.json").write_text(
@@ -2159,7 +2159,7 @@ class TestDaemonV1SimRunApi(unittest.TestCase):
             }),
             encoding="utf-8",
         )
-        self.daemon = AgentSecDaemon(
+        self.daemon = CuriaDaemon(
             self.home,
             host="127.0.0.1",
             port=0,
@@ -2272,7 +2272,7 @@ class TestDaemonV1SimRunApi(unittest.TestCase):
             self.assertEqual(w_meta["agent"], "claude")
             self.assertEqual(w_meta["sim_scenario"], "normal_lifecycle")
             self.assertEqual(w_meta["tmux_socket"], self.sim_socket)
-            self.assertEqual(w_meta["tmux_session"], "agentsec-test-sim")
+            self.assertEqual(w_meta["tmux_session"], "curia-test-sim")
 
             # Verify WS state.updated broadcast includes the new simulated session
             ev = ws.recv_json(timeout=3.0)
@@ -2312,14 +2312,14 @@ class TestDaemonV1SimRunApi(unittest.TestCase):
 
 class TestCliMemoryInsightsSim(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory(prefix="agentsec-cli-e4-")
+        self.tmp = tempfile.TemporaryDirectory(prefix="curia-cli-e4-")
         self.home = Path(self.tmp.name)
-        self.sim_socket = f"agentsec-cli-sim-{os.getpid()}-{int(time.time() * 1000) % 100000}"
+        self.sim_socket = f"curia-cli-sim-{os.getpid()}-{int(time.time() * 1000) % 100000}"
         (self.home / "config.json").write_text(
             json.dumps({
                 "language": "zh",
                 "secretary_agent": "agy",
-                "tmux_session": "agentsec-cli-sim",
+                "tmux_session": "curia-cli-sim",
             }),
             encoding="utf-8",
         )
@@ -2337,10 +2337,10 @@ class TestCliMemoryInsightsSim(unittest.TestCase):
             "# 前缀缓存铁律\n禁止修改 GEMINI.md 以保持前缀缓存命中。\n",
             encoding="utf-8",
         )
-        (mem / "project_agentsec_wire.md").write_text(
-            "---\nname: project_agentsec_wire\ntitle: AgentSec E4 合龙\ntype: project\nscope: agentsec\n"
-            "description: Daemon 与 CLI 合龙记忆与洞察模块\ntags: [agentsec, daemon]\n---\n\n"
-            "# AgentSec E4 合龙\n这是未入索引的孤儿项目记忆文件。\n",
+        (mem / "project_curia_wire.md").write_text(
+            "---\nname: project_curia_wire\ntitle: Curia E4 合龙\ntype: project\nscope: curia\n"
+            "description: Daemon 与 CLI 合龙记忆与洞察模块\ntags: [curia, daemon]\n---\n\n"
+            "# Curia E4 合龙\n这是未入索引的孤儿项目记忆文件。\n",
             encoding="utf-8",
         )
         hdir = self.home / "history" / "2026-12"
@@ -2348,7 +2348,7 @@ class TestCliMemoryInsightsSim(unittest.TestCase):
         (hdir / "2026-12-22-demo.md").write_text(
             "---\ndate: \"2026-12-22\"\narchived: \"2026-12-22T15:00:00+08:00\"\n"
             "project: \"/home/dev/github/claudesec\"\nworker: \"w-demo\"\nstatus: \"DONE\"\n---\n\n"
-            "## 任务\n跑通 agentsec insights 与 memory doctor\n",
+            "## 任务\n跑通 curia insights 与 memory doctor\n",
             encoding="utf-8",
         )
 
@@ -2370,12 +2370,12 @@ class TestCliMemoryInsightsSim(unittest.TestCase):
     def _run_cli(self, *cli_args: str) -> subprocess.CompletedProcess[str]:
         env: dict[str, str] = {}
         for k, v in os.environ.items():
-            if k.startswith(("ANTIGRAVITY_", "AGENTSEC_")) or k in ("TMUX", "TMUX_PANE"):
+            if k.startswith(("ANTIGRAVITY_", "CURIA_")) or k in ("TMUX", "TMUX_PANE"):
                 continue
             env[k] = v
-        env["AGENTSEC_HOME"] = str(self.home)
+        env["CURIA_HOME"] = str(self.home)
         return subprocess.run(
-            [sys.executable, str(REPO / "bin" / "agentsec"), *cli_args],
+            [sys.executable, str(REPO / "bin" / "curia"), *cli_args],
             capture_output=True,
             text=True,
             env=env,
@@ -2390,12 +2390,12 @@ class TestCliMemoryInsightsSim(unittest.TestCase):
         doc = json.loads(r_doc.stdout)
         self.assertEqual(doc["total"], 2)
         self.assertEqual(doc["indexed"], 1)
-        self.assertEqual(doc["orphans"], ["project_agentsec_wire.md"])
+        self.assertEqual(doc["orphans"], ["project_curia_wire.md"])
         self.assertTrue(any(b["target"] == "broken_target.md" for b in doc["broken_links"]))
 
         r_doc_txt = self._run_cli("memory", "doctor")
         self.assertEqual(r_doc_txt.returncode, 0, r_doc_txt.stderr)
-        self.assertIn("project_agentsec_wire.md", r_doc_txt.stdout)
+        self.assertIn("project_curia_wire.md", r_doc_txt.stdout)
         self.assertIn("broken_target.md", r_doc_txt.stdout)
 
         # 2. memory brief
@@ -2404,7 +2404,7 @@ class TestCliMemoryInsightsSim(unittest.TestCase):
         brief = json.loads(r_brief.stdout)
         brief_files = [it["file"] for it in brief["items"]]
         self.assertIn("feedback_prefix.md", brief_files)
-        self.assertIn("project_agentsec_wire.md", brief_files)
+        self.assertIn("project_curia_wire.md", brief_files)
         self.assertIn("Memory Brief", brief["markdown_brief"])
 
         r_brief_txt = self._run_cli("memory", "brief", "/home/dev/github/claudesec")
@@ -2431,7 +2431,7 @@ class TestCliMemoryInsightsSim(unittest.TestCase):
         self.assertEqual(r_reb.returncode, 0, r_reb.stderr)
         reb = json.loads(r_reb.stdout)
         self.assertFalse(reb["dry_run"])
-        self.assertEqual(reb["added_orphans"], ["project_agentsec_wire.md"])
+        self.assertEqual(reb["added_orphans"], ["project_curia_wire.md"])
         self.assertEqual(reb["removed_broken"], ["broken_target.md"])
         self.assertTrue(reb["backup_path"])
 
@@ -2476,7 +2476,7 @@ class TestCliMemoryInsightsSim(unittest.TestCase):
         reg = json.loads((self.home / "registry.json").read_text(encoding="utf-8"))
         self.assertTrue(reg["workers"]["cli-sim-1"]["simulated"])
         self.assertEqual(reg["workers"]["cli-sim-1"]["tmux_socket"], self.sim_socket)
-        self.assertEqual(reg["workers"]["cli-sim-1"]["tmux_session"], "agentsec-cli-sim")
+        self.assertEqual(reg["workers"]["cli-sim-1"]["tmux_session"], "curia-cli-sim")
 
 
 class TestDaemonV1RegistryLockSocketIsolationAndPtyClose(unittest.TestCase):
@@ -2489,7 +2489,7 @@ class TestDaemonV1RegistryLockSocketIsolationAndPtyClose(unittest.TestCase):
     """
 
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory(prefix="agentsec-v1-rv46-")
+        self.tmp = tempfile.TemporaryDirectory(prefix="curia-v1-rv46-")
         self.root = Path(self.tmp.name)
         self.home = self.root / "state"
         self.home.mkdir(parents=True, exist_ok=True)
@@ -2548,10 +2548,10 @@ class TestDaemonV1RegistryLockSocketIsolationAndPtyClose(unittest.TestCase):
     def _clean_env(self) -> dict[str, str]:
         env: dict[str, str] = {}
         for k, v in os.environ.items():
-            if k.startswith(("ANTIGRAVITY_", "AGENTSEC_")) or k in ("TMUX", "TMUX_PANE"):
+            if k.startswith(("ANTIGRAVITY_", "CURIA_")) or k in ("TMUX", "TMUX_PANE"):
                 continue
             env[k] = v
-        env["AGENTSEC_HOME"] = str(self.home)
+        env["CURIA_HOME"] = str(self.home)
         env["TMUX_TMPDIR"] = str(self.tmux_tmpdir)
         return env
 
@@ -2593,7 +2593,7 @@ class TestDaemonV1RegistryLockSocketIsolationAndPtyClose(unittest.TestCase):
 
             t0 = time.monotonic()
             # Force PTY fallback so this test focuses purely on registry.lock cross-process exclusion
-            daemon = AgentSecDaemon(self.home, host="127.0.0.1", port=0, enable_event_poller=False)
+            daemon = CuriaDaemon(self.home, host="127.0.0.1", port=0, enable_event_poller=False)
             try:
                 with mock.patch("core.daemon.shutil.which", return_value=None):
                     res = launch_simulated_worker(
@@ -2625,9 +2625,9 @@ class TestDaemonV1RegistryLockSocketIsolationAndPtyClose(unittest.TestCase):
         corrupted_payload = '{"focus": null, "workers": {"real-worker": {"status": "WORKING"'  # truncated JSON
         reg_path.write_text(corrupted_payload, encoding="utf-8")
 
-        sim_sock = f"agentsec-corrupt-{os.getpid()}-{int(time.time() * 1000) % 100000}"
+        sim_sock = f"curia-corrupt-{os.getpid()}-{int(time.time() * 1000) % 100000}"
         self._sockets_to_clean.append(sim_sock)
-        daemon = AgentSecDaemon(
+        daemon = CuriaDaemon(
             self.home,
             host="127.0.0.1",
             port=0,
@@ -2681,9 +2681,9 @@ class TestDaemonV1RegistryLockSocketIsolationAndPtyClose(unittest.TestCase):
         os.environ.pop("TMUX_PANE", None)
         env = self._clean_env()
 
-        # Start a default-server tmux session `agentsec-main` with secretary at @0
+        # Start a default-server tmux session `curia-main` with secretary at @0
         r_new = subprocess.run(
-            ["tmux", "new-session", "-d", "-s", "agentsec-main", "-n", "secretary", "sleep 60"],
+            ["tmux", "new-session", "-d", "-s", "curia-main", "-n", "secretary", "sleep 60"],
             capture_output=True,
             text=True,
             env=env,
@@ -2694,7 +2694,7 @@ class TestDaemonV1RegistryLockSocketIsolationAndPtyClose(unittest.TestCase):
         self._default_server_started = True
 
         (self.home / "config.json").write_text(
-            json.dumps({"tmux_session": "agentsec-main"}),
+            json.dumps({"tmux_session": "curia-main"}),
             encoding="utf-8",
         )
 
@@ -2704,16 +2704,16 @@ class TestDaemonV1RegistryLockSocketIsolationAndPtyClose(unittest.TestCase):
             engine="claude",
             scenario="claude_permission_gui_approve",
             name="sim-in-main",
-            tmux_session="agentsec-main",
+            tmux_session="curia-main",
             tmux_socket=None,
         )
         self.assertTrue(res["ok"])
-        self.assertEqual(res["tmux_session"], "agentsec-main")
+        self.assertEqual(res["tmux_session"], "curia-main")
         self.assertEqual(res["tmux_socket"], "")
         self.assertNotEqual(res["window"], "@0")
 
         wins = subprocess.run(
-            ["tmux", "list-windows", "-t", "=agentsec-main", "-F", "#{window_id} #{window_name}"],
+            ["tmux", "list-windows", "-t", "=curia-main", "-F", "#{window_id} #{window_name}"],
             capture_output=True,
             text=True,
             env=env,
@@ -2724,12 +2724,12 @@ class TestDaemonV1RegistryLockSocketIsolationAndPtyClose(unittest.TestCase):
         self.assertTrue(any(w == f"{res['window']} sim-in-main" for w in wins), f"sim window missing: {wins}")
 
         reg = json.loads((self.home / "registry.json").read_text(encoding="utf-8"))
-        self.assertEqual(reg["workers"]["sim-in-main"]["tmux_session"], "agentsec-main")
+        self.assertEqual(reg["workers"]["sim-in-main"]["tmux_session"], "curia-main")
         self.assertNotIn("tmux_socket", reg["workers"]["sim-in-main"])
 
         # Closing sim-in-main kills only its own window and leaves secretary @0 intact
         r_close = subprocess.run(
-            [sys.executable, str(REPO / "bin" / "agentsec"), "close", "sim-in-main"],
+            [sys.executable, str(REPO / "bin" / "curia"), "close", "sim-in-main"],
             capture_output=True,
             text=True,
             env=env,
@@ -2738,7 +2738,7 @@ class TestDaemonV1RegistryLockSocketIsolationAndPtyClose(unittest.TestCase):
         )
         self.assertEqual(r_close.returncode, 0, r_close.stderr)
         wins_after = subprocess.run(
-            ["tmux", "list-windows", "-t", "=agentsec-main", "-F", "#{window_id} #{window_name}"],
+            ["tmux", "list-windows", "-t", "=curia-main", "-F", "#{window_id} #{window_name}"],
             capture_output=True,
             text=True,
             env=env,
@@ -2759,7 +2759,7 @@ class TestDaemonV1RegistryLockSocketIsolationAndPtyClose(unittest.TestCase):
         r_def = subprocess.run(
             [
                 "tmux", "new-session", "-d",
-                "-s", "agentsec",
+                "-s", "curia",
                 "-n", "secretary",
                 "-P", "-F", "#{window_id} #{pane_id} #{pane_pid}",
                 "sleep 120",
@@ -2776,7 +2776,7 @@ class TestDaemonV1RegistryLockSocketIsolationAndPtyClose(unittest.TestCase):
         self.assertEqual(def_win, "@0", f"expected default server window @0, got {def_win}")
 
         (self.home / "config.json").write_text(
-            json.dumps({"tmux_session": "agentsec"}),
+            json.dumps({"tmux_session": "curia"}),
             encoding="utf-8",
         )
 
@@ -2784,11 +2784,11 @@ class TestDaemonV1RegistryLockSocketIsolationAndPtyClose(unittest.TestCase):
         fake_default_bridge = _FakeTmuxBridge()
         fake_default_bridge.panes["%0"] = "SECRETARY_DEFAULT_PANE"
 
-        sock1 = f"agentsec-iso1-{os.getpid()}-{int(time.time() * 1000) % 100000}"
-        sock2 = f"agentsec-iso2-{os.getpid()}-{int(time.time() * 1000) % 100000}"
+        sock1 = f"curia-iso1-{os.getpid()}-{int(time.time() * 1000) % 100000}"
+        sock2 = f"curia-iso2-{os.getpid()}-{int(time.time() * 1000) % 100000}"
         self._sockets_to_clean.extend([sock1, sock2])
 
-        daemon = AgentSecDaemon(
+        daemon = CuriaDaemon(
             self.home,
             host="127.0.0.1",
             port=0,
@@ -2815,7 +2815,7 @@ class TestDaemonV1RegistryLockSocketIsolationAndPtyClose(unittest.TestCase):
 
             reg = json.loads((self.home / "registry.json").read_text(encoding="utf-8"))
             self.assertEqual(reg["workers"]["sim-iso-daemon"]["tmux_socket"], sock1)
-            self.assertEqual(reg["workers"]["sim-iso-daemon"]["tmux_session"], "agentsec")
+            self.assertEqual(reg["workers"]["sim-iso-daemon"]["tmux_session"], "curia")
             self.assertEqual(reg["workers"]["sim-iso-daemon"]["window"], "@0")
 
             # Verify daemon turns/interrupt/tui-action do NOT hit default-server bridge
@@ -2860,7 +2860,7 @@ class TestDaemonV1RegistryLockSocketIsolationAndPtyClose(unittest.TestCase):
 
             # Assert default server's @0 (secretary) is 100% ALIVE and UNTOUCHED!
             def_check1 = subprocess.run(
-                ["tmux", "display-message", "-p", "-t", "=agentsec:@0", "#{window_id} #{window_name} #{pane_pid}"],
+                ["tmux", "display-message", "-p", "-t", "=curia:@0", "#{window_id} #{window_name} #{pane_pid}"],
                 capture_output=True,
                 text=True,
                 env=env,
@@ -2870,10 +2870,10 @@ class TestDaemonV1RegistryLockSocketIsolationAndPtyClose(unittest.TestCase):
             self.assertEqual(def_check1.returncode, 0, f"DEFAULT SERVER @0 WAS KILLED! {def_check1.stderr}")
             self.assertEqual(def_check1.stdout.strip(), f"@0 secretary {def_pid}")
 
-            # 4. Launch sim worker #2 via CLI `agentsec sim --socket sock2` -> gets @0 on sock2
+            # 4. Launch sim worker #2 via CLI `curia sim --socket sock2` -> gets @0 on sock2
             r_sim2 = subprocess.run(
                 [
-                    sys.executable, str(REPO / "bin" / "agentsec"),
+                    sys.executable, str(REPO / "bin" / "curia"),
                     "sim", "claude", "claude_permission_gui_approve",
                     "--name", "sim-iso-cli",
                     "--socket", sock2,
@@ -2890,9 +2890,9 @@ class TestDaemonV1RegistryLockSocketIsolationAndPtyClose(unittest.TestCase):
             self.assertEqual(sim2_out["window"], "@0")
             self.assertEqual(sim2_out["tmux_socket"], sock2)
 
-            # Test CLI `agentsec interrupt sim-iso-cli` targets sock2
+            # Test CLI `curia interrupt sim-iso-cli` targets sock2
             r_int2 = subprocess.run(
-                [sys.executable, str(REPO / "bin" / "agentsec"), "interrupt", "sim-iso-cli"],
+                [sys.executable, str(REPO / "bin" / "curia"), "interrupt", "sim-iso-cli"],
                 capture_output=True,
                 text=True,
                 env=env,
@@ -2901,9 +2901,9 @@ class TestDaemonV1RegistryLockSocketIsolationAndPtyClose(unittest.TestCase):
             )
             self.assertEqual(r_int2.returncode, 0, r_int2.stderr)
 
-            # 5. Close sim worker #2 via CLI `agentsec close sim-iso-cli`
+            # 5. Close sim worker #2 via CLI `curia close sim-iso-cli`
             r_close2 = subprocess.run(
-                [sys.executable, str(REPO / "bin" / "agentsec"), "close", "sim-iso-cli"],
+                [sys.executable, str(REPO / "bin" / "curia"), "close", "sim-iso-cli"],
                 capture_output=True,
                 text=True,
                 env=env,
@@ -2926,7 +2926,7 @@ class TestDaemonV1RegistryLockSocketIsolationAndPtyClose(unittest.TestCase):
 
             # Assert default server's @0 (secretary) is STILL 100% ALIVE and UNTOUCHED!
             def_check2 = subprocess.run(
-                ["tmux", "display-message", "-p", "-t", "=agentsec:@0", "#{window_id} #{window_name} #{pane_pid}"],
+                ["tmux", "display-message", "-p", "-t", "=curia:@0", "#{window_id} #{window_name} #{pane_pid}"],
                 capture_output=True,
                 text=True,
                 env=env,
@@ -2939,7 +2939,7 @@ class TestDaemonV1RegistryLockSocketIsolationAndPtyClose(unittest.TestCase):
             daemon.stop()
 
     def test_pty_fallback_close_removes_registry_broadcasts_and_allows_relaunch(self) -> None:
-        daemon = AgentSecDaemon(self.home, host="127.0.0.1", port=0, enable_event_poller=False)
+        daemon = CuriaDaemon(self.home, host="127.0.0.1", port=0, enable_event_poller=False)
         info = daemon.start(background=True)
         ws = _MiniWsClient("127.0.0.1", daemon.port, f"/ws/events?token={daemon.token}")
         try:
@@ -3052,7 +3052,7 @@ class TestDaemonV1SecretaryLiveAgyResolution(unittest.TestCase):
     """
 
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory(prefix="agentsec-v1-sec-live-")
+        self.tmp = tempfile.TemporaryDirectory(prefix="curia-v1-sec-live-")
         self.root = Path(self.tmp.name)
         self.home = self.root / "state"
         self.agy_dir = self.root / "agy"
@@ -3121,7 +3121,7 @@ class TestDaemonV1SecretaryLiveAgyResolution(unittest.TestCase):
                 "content": (
                     "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n"
                     "<SYSTEM_MESSAGE>\nThe following system message was injected by a SessionStart hook:\n"
-                    "# 你是 AgentSec 秘书\n</SYSTEM_MESSAGE>"
+                    "# 你是 Curia 秘书\n</SYSTEM_MESSAGE>"
                 ),
             },
             {
@@ -3139,7 +3139,7 @@ class TestDaemonV1SecretaryLiveAgyResolution(unittest.TestCase):
                 "content": (
                     "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n"
                     "<SYSTEM_MESSAGE>\nThe following system message was injected by a PreInvocation hook:\n"
-                    "[agentsec 进度] 仅同步进度\n</SYSTEM_MESSAGE>"
+                    "[curia 进度] 仅同步进度\n</SYSTEM_MESSAGE>"
                 ),
             },
             {
@@ -3148,7 +3148,7 @@ class TestDaemonV1SecretaryLiveAgyResolution(unittest.TestCase):
                 "created_at": "2026-12-23T04:20:02Z",
                 "model": "gemini-4-carbon-high",
                 "tool_calls": [
-                    {"id": "tc-silent", "name": "run_command", "args": {"CommandLine": "agentsec silent"}},
+                    {"id": "tc-silent", "name": "run_command", "args": {"CommandLine": "curia silent"}},
                 ],
             },
             {
@@ -3175,7 +3175,7 @@ class TestDaemonV1SecretaryLiveAgyResolution(unittest.TestCase):
             claude_dir=self.root / "default-claude",
             codex_dir=self.root / "codex",
         )
-        self.daemon = AgentSecDaemon(
+        self.daemon = CuriaDaemon(
             self.home,
             host="127.0.0.1",
             port=0,
@@ -3256,7 +3256,7 @@ class TestDaemonV1SecretaryLiveAgyResolution(unittest.TestCase):
 
         # Switch config to Claude secretary with custom `claude_config_dir` + `secretary.session`
         claude_sid = "claude-sec-uuid-99"
-        c_proj = self.claude_custom_dir / "projects" / "-home-mr--agentsec"
+        c_proj = self.claude_custom_dir / "projects" / "-home-mr--curia"
         c_proj.mkdir(parents=True, exist_ok=True)
         (c_proj / f"{claude_sid}.jsonl").write_text(
             json.dumps({"type": "user", "uuid": "u1", "message": {"content": "Claude 秘书你好"}}) + "\n"
@@ -3282,7 +3282,7 @@ class TestDaemonModelsEndpointAndValidation(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        self.home = self.root / "agentsec_home"
+        self.home = self.root / "curia_home"
         self.home.mkdir(parents=True, exist_ok=True)
         self.user_home = self.root / "user_home"
         self.user_home.mkdir(parents=True, exist_ok=True)
@@ -3295,7 +3295,7 @@ class TestDaemonModelsEndpointAndValidation(unittest.TestCase):
         os.environ.pop("CLAUDE_CONFIG_DIR", None)
         os.environ.pop("CODEX_HOME", None)
 
-        self.daemon = AgentSecDaemon(
+        self.daemon = CuriaDaemon(
             self.home,
             host="127.0.0.1",
             port=0,
@@ -3516,7 +3516,7 @@ class TestWorkerSubtasksInspectorAndPolling(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        self.home = self.root / "agentsec"
+        self.home = self.root / "curia"
         self.home.mkdir(parents=True, exist_ok=True)
         self.agy_dir = self.root / "agy"
         self.claude_dir = self.root / "claude"
@@ -3641,7 +3641,7 @@ class TestWorkerSubtasksInspectorAndPolling(unittest.TestCase):
             encoding="utf-8",
         )
 
-        self.daemon = AgentSecDaemon(
+        self.daemon = CuriaDaemon(
             self.home,
             host="127.0.0.1",
             port=0,
@@ -3794,7 +3794,7 @@ class TestWorkerSubtasksInspectorAndPolling(unittest.TestCase):
 
     def test_agy_watch_never_leaks_into_inspector_or_state_subtask_counts(self) -> None:
         # Append real-format agy transcript lines (no tool_call id / no GENERIC tool_call_id):
-        # repeated agentsec watch cycles + 1 genuine background command.
+        # repeated curia watch cycles + 1 genuine background command.
         with open(self.agy_tpath, "a", encoding="utf-8") as fh:
             for item in [
                 {
@@ -3806,8 +3806,8 @@ class TestWorkerSubtasksInspectorAndPolling(unittest.TestCase):
                         {
                             "name": "run_command",
                             "args": {
-                                "CommandLine": '"/home/dev/.agentsec-remote/bin/agentsec watch"',
-                                "toolSummary": '"Background agentsec watch listener"',
+                                "CommandLine": '"/home/dev/.curia-remote/bin/curia watch"',
+                                "toolSummary": '"Background curia watch listener"',
                             },
                         },
                         {
@@ -3827,7 +3827,7 @@ class TestWorkerSubtasksInspectorAndPolling(unittest.TestCase):
                     "content": (
                         "Created At: 2026-12-24T04:05:52Z\n"
                         "Tool is running as a background task with task id: agy-conv-55/task-11\n"
-                        "Task Description: /home/dev/.agentsec-remote/bin/agentsec watch\n"
+                        "Task Description: /home/dev/.curia-remote/bin/curia watch\n"
                         "Task logs are available at: file:///tmp/task-11.log"
                     ),
                 },
@@ -3851,7 +3851,7 @@ class TestWorkerSubtasksInspectorAndPolling(unittest.TestCase):
                     "content": (
                         "<SYSTEM_MESSAGE>\n"
                         '[Message] sender=agy-conv-55/task-11 content=Task id "agy-conv-55/task-11" '
-                        "finished with result:\nCommand exited with code 0.\n\n[agentsec] ping\n</SYSTEM_MESSAGE>"
+                        "finished with result:\nCommand exited with code 0.\n\n[curia] ping\n</SYSTEM_MESSAGE>"
                     ),
                 },
             ]:
@@ -3863,7 +3863,7 @@ class TestWorkerSubtasksInspectorAndPolling(unittest.TestCase):
         self.assertIn("Frontend Auditor", titles)
         self.assertIn("Run desktop verification", titles)
         self.assertNotIn("Background command", titles)
-        self.assertNotIn("Background agentsec watch listener", titles)
+        self.assertNotIn("Background curia watch listener", titles)
         self.assertEqual(len(insp["subtasks"]), 2)
 
         code, _, state = _http_req(f"{self.base}/api/state", token=self.token)
@@ -3957,7 +3957,7 @@ class TestWorkerStatusMapping(unittest.TestCase):
             }),
             encoding="utf-8",
         )
-        daemon = AgentSecDaemon(
+        daemon = CuriaDaemon(
             home,
             host="127.0.0.1",
             port=0,
@@ -4015,8 +4015,8 @@ class TestWsPtyLowLatencyStreaming(unittest.TestCase):
     def test_ws_pty_on_demand_local_tmux_bridge_realtime_echo_and_cleanup(self) -> None:
         import secrets
 
-        sock_name = f"agentsec-pty-lat-{os.getpid()}-{secrets.token_hex(3)}"
-        tmp = tempfile.TemporaryDirectory(prefix="agentsec-pty-lat-")
+        sock_name = f"curia-pty-lat-{os.getpid()}-{secrets.token_hex(3)}"
+        tmp = tempfile.TemporaryDirectory(prefix="curia-pty-lat-")
         self.addCleanup(tmp.cleanup)
         home = Path(tmp.name)
 
@@ -4027,11 +4027,11 @@ class TestWsPtyLowLatencyStreaming(unittest.TestCase):
 
         # Spawn isolated tmux server with interactive `cat` secretary pane + noisy sibling worker pane
         subprocess.run(
-            ["tmux", "-L", sock_name, "new-session", "-d", "-s", "agentsec", "-n", "secretary", "cat"],
+            ["tmux", "-L", sock_name, "new-session", "-d", "-s", "curia", "-n", "secretary", "cat"],
             check=True,
         )
         sec_pane = subprocess.check_output(
-            ["tmux", "-L", sock_name, "display-message", "-p", "-t", "agentsec:secretary", "#{pane_id}"],
+            ["tmux", "-L", sock_name, "display-message", "-p", "-t", "curia:secretary", "#{pane_id}"],
             text=True,
         ).strip()
         subprocess.run(
@@ -4041,14 +4041,14 @@ class TestWsPtyLowLatencyStreaming(unittest.TestCase):
                 sock_name,
                 "new-window",
                 "-t",
-                "agentsec",
+                "curia",
                 "-n",
                 "noisy-worker",
                 "sh -c 'while true; do echo SIBLING_NOISE_999; sleep 0.04; done'",
             ],
             check=True,
         )
-        (home / "config.json").write_text(json.dumps({"tmux_session": "agentsec"}), encoding="utf-8")
+        (home / "config.json").write_text(json.dumps({"tmux_session": "curia"}), encoding="utf-8")
         (home / "registry.json").write_text(
             json.dumps({
                 "focus": None,
@@ -4059,7 +4059,7 @@ class TestWsPtyLowLatencyStreaming(unittest.TestCase):
                         "dir": str(home),
                         "pane": sec_pane,
                         "window": "secretary",
-                        "tmux_session": "agentsec",
+                        "tmux_session": "curia",
                         "tmux_socket": sock_name,
                         "status": "RUNNING",
                     },
@@ -4069,7 +4069,7 @@ class TestWsPtyLowLatencyStreaming(unittest.TestCase):
         )
 
         # Production local daemon config: tmux_bridge=None!
-        daemon = AgentSecDaemon(
+        daemon = CuriaDaemon(
             home,
             host="127.0.0.1",
             port=0,
@@ -4127,8 +4127,8 @@ class TestWsPtyLowLatencyStreaming(unittest.TestCase):
         import secrets
         from unittest.mock import patch
 
-        sock_name = f"agentsec-pty-leak-{os.getpid()}-{secrets.token_hex(3)}"
-        tmp = tempfile.TemporaryDirectory(prefix="agentsec-pty-leak-")
+        sock_name = f"curia-pty-leak-{os.getpid()}-{secrets.token_hex(3)}"
+        tmp = tempfile.TemporaryDirectory(prefix="curia-pty-leak-")
         self.addCleanup(tmp.cleanup)
         home = Path(tmp.name)
         self.addCleanup(
@@ -4136,14 +4136,14 @@ class TestWsPtyLowLatencyStreaming(unittest.TestCase):
         )
 
         subprocess.run(
-            ["tmux", "-L", sock_name, "new-session", "-d", "-s", "agentsec", "-n", "secretary", "cat"],
+            ["tmux", "-L", sock_name, "new-session", "-d", "-s", "curia", "-n", "secretary", "cat"],
             check=True,
         )
         sec_pane = subprocess.check_output(
-            ["tmux", "-L", sock_name, "display-message", "-p", "-t", "agentsec:secretary", "#{pane_id}"],
+            ["tmux", "-L", sock_name, "display-message", "-p", "-t", "curia:secretary", "#{pane_id}"],
             text=True,
         ).strip()
-        (home / "config.json").write_text(json.dumps({"tmux_session": "agentsec"}), encoding="utf-8")
+        (home / "config.json").write_text(json.dumps({"tmux_session": "curia"}), encoding="utf-8")
         (home / "registry.json").write_text(
             json.dumps({
                 "focus": None,
@@ -4154,7 +4154,7 @@ class TestWsPtyLowLatencyStreaming(unittest.TestCase):
                         "dir": str(home),
                         "pane": sec_pane,
                         "window": "secretary",
-                        "tmux_session": "agentsec",
+                        "tmux_session": "curia",
                         "tmux_socket": sock_name,
                         "status": "RUNNING",
                     },
@@ -4163,7 +4163,7 @@ class TestWsPtyLowLatencyStreaming(unittest.TestCase):
             encoding="utf-8",
         )
 
-        daemon = AgentSecDaemon(
+        daemon = CuriaDaemon(
             home,
             host="127.0.0.1",
             port=0,
@@ -4180,11 +4180,6 @@ class TestWsPtyLowLatencyStreaming(unittest.TestCase):
         self.assertEqual(len(daemon._pty_tmux_bridges), 0)
 
         # Case 2: Client disconnects mid-101 handshake (BrokenPipeError inside sendall) -> bridge must be released
-        orig_build = daemon._build_handler_cls
-
-        class _FakeBrokenUpgrade(Exception):
-            pass
-
         def _send_raw_ws_upgrade_and_fail() -> None:
             s = socket.create_connection(("127.0.0.1", daemon.port), timeout=2.0)
             try:
@@ -4208,7 +4203,6 @@ class TestWsPtyLowLatencyStreaming(unittest.TestCase):
         while time.monotonic() < deadline and daemon._pty_tmux_bridges:
             time.sleep(0.02)
         self.assertEqual(len(daemon._pty_tmux_bridges), 0, "bridge leaked after handshake BrokenPipeError")
-        _ = orig_build
 
     def test_ws_pty_pane_gate_lock_prevents_unsubscribe_and_async_mute_races(self) -> None:
         from core.daemon import _mute_pane_quiet
@@ -4235,7 +4229,7 @@ class TestWsPtyLowLatencyStreaming(unittest.TestCase):
                     gate_calls.append((pane_id, bool(enabled)))
                 return super().set_pane_output(pane_id, enabled, pause_after=pause_after, timeout=timeout)
 
-        tmp = tempfile.TemporaryDirectory(prefix="agentsec-pty-race-")
+        tmp = tempfile.TemporaryDirectory(prefix="curia-pty-race-")
         self.addCleanup(tmp.cleanup)
         home = Path(tmp.name)
         (home / "registry.json").write_text(
@@ -4250,7 +4244,7 @@ class TestWsPtyLowLatencyStreaming(unittest.TestCase):
         )
         race_bridge = _RacingBridge()
         race_bridge.panes["%41"] = "race pane"
-        daemon = AgentSecDaemon(
+        daemon = CuriaDaemon(
             home,
             host="127.0.0.1",
             port=0,
@@ -4324,7 +4318,7 @@ class TestWsPtyLowLatencyStreaming(unittest.TestCase):
                 for cb in list(self._disc_cbs):
                     cb(reason)
 
-        tmp = tempfile.TemporaryDirectory(prefix="agentsec-pty-disc-")
+        tmp = tempfile.TemporaryDirectory(prefix="curia-pty-disc-")
         self.addCleanup(tmp.cleanup)
         home = Path(tmp.name)
         (home / "registry.json").write_text(
@@ -4339,7 +4333,7 @@ class TestWsPtyLowLatencyStreaming(unittest.TestCase):
         )
         dbridge = _DisconnectBridge()
         dbridge.panes["%42"] = "disconnect test"
-        daemon = AgentSecDaemon(
+        daemon = CuriaDaemon(
             home,
             host="127.0.0.1",
             port=0,
@@ -4421,10 +4415,10 @@ class TestWsPtyLowLatencyStreaming(unittest.TestCase):
     def test_acquire_pty_bridge_guards_shutdown_and_cli_input_handles_surrogates(self) -> None:
         from unittest.mock import patch
 
-        tmp = tempfile.TemporaryDirectory(prefix="agentsec-pty-stop-")
+        tmp = tempfile.TemporaryDirectory(prefix="curia-pty-stop-")
         self.addCleanup(tmp.cleanup)
         home = Path(tmp.name)
-        daemon = AgentSecDaemon(home, host="127.0.0.1", port=0, enable_event_poller=False)
+        daemon = CuriaDaemon(home, host="127.0.0.1", port=0, enable_event_poller=False)
         daemon._stop_event.set()
         with patch("core.daemon._tmux_cli_run") as mock_cli:
             self.assertIsNone(daemon._acquire_pty_tmux_bridge(None, "%0"))

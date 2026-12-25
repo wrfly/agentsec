@@ -333,7 +333,7 @@ describe('Titlebar & Topbar double-click maximize and Electron window controls',
     });
 
     // Double-clicking child title text inside brand zone also toggles maximize
-    const titleText = within(brandZone).getByText('AgentSec Workbench');
+    const titleText = within(brandZone).getByText('Curia Workbench');
     fireEvent.doubleClick(titleText, { button: 0 });
     await waitFor(() => {
       expect(mock.toggleMaximizeWindow).toHaveBeenCalledTimes(2);

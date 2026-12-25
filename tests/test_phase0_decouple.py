@@ -40,7 +40,7 @@ class SessionHostTests(unittest.TestCase):
             calls.append(args),
             "@42\n" if args[:1] == ("new-window",)
             else "@42\n@99\n" if args[:1] == ("list-windows",)
-            else "%10|worker|0|claude\n%11|worker-sidebar|1|agentsec sidebar show\n" if args[:1] == ("list-panes",)
+            else "%10|worker|0|claude\n%11|worker-sidebar|1|curia sidebar show\n" if args[:1] == ("list-panes",)
             else "line1\nline2\nline3\n" if args[:1] == ("capture-pane",)
             else ""
         )[1]
@@ -123,7 +123,7 @@ class SecretaryRuntimeTests(unittest.TestCase):
         self.assertEqual(rt_agy.ask_user_gate(), "ask_question")
         # Real cs.agy_secretary_env() (0-arg)
         a_env = rt_agy.build_env(cfg)
-        self.assertEqual(a_env.get("AGENTSEC_SECRETARY_AGENT"), "agy")
+        self.assertEqual(a_env.get("CURIA_SECRETARY_AGENT"), "agy")
         # Real cs.agy_secretary_argv(cfg, sid=...) returning (exe, argv)
         orig_which = self.cs.shutil.which
         self.cs.shutil.which = lambda name: "/usr/bin/agy" if name == "agy" else orig_which(name)
@@ -195,7 +195,7 @@ class SecretaryRuntimeTests(unittest.TestCase):
 class UmbAndWatchTests(unittest.TestCase):
     def setUp(self):
         self.saved_env = {k: os.environ.get(k) for k in (
-            "AGENTSEC_WORKER", "AGENTSEC_SECRETARY", "AGENTSEC_SECRETARY_AGENT",
+            "CURIA_WORKER", "CURIA_SECRETARY", "CURIA_SECRETARY_AGENT",
             "ANTIGRAVITY_CONVERSATION_ID", "CURSOR_CONVERSATION_ID",
         )}
         for k in self.saved_env:
@@ -304,17 +304,17 @@ class UmbAndWatchTests(unittest.TestCase):
     def test_stop_hook_missed_watch_self_heal(self):
         def run_stop(payload):
             buf = io.StringIO()
-            old_stdin = os.environ.get("AGENTSEC_SECRETARY")
-            os.environ["AGENTSEC_SECRETARY"] = "1"
+            old_stdin = os.environ.get("CURIA_SECRETARY")
+            os.environ["CURIA_SECRETARY"] = "1"
             self.cs.hook_input = lambda: payload
             try:
                 with contextlib.redirect_stdout(buf):
                     self.cs.hook_agy_secretary_stop()
             finally:
                 if old_stdin is None:
-                    os.environ.pop("AGENTSEC_SECRETARY", None)
+                    os.environ.pop("CURIA_SECRETARY", None)
                 else:
-                    os.environ["AGENTSEC_SECRETARY"] = old_stdin
+                    os.environ["CURIA_SECRETARY"] = old_stdin
             return json.loads(buf.getvalue())
 
         # Watch not armed, first stop -> continue to arm watch immediately

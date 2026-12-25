@@ -224,13 +224,13 @@ class TuiStateProjectorTests(unittest.TestCase):
         self.assertEqual(st["stream_tokens"], "18.4k")
         self.assertFalse(st["has_user_draft"])
 
-        # agy with agentsec watch in background strip is idle, not tool_running
+        # agy with curia watch in background strip is idle, not tool_running
         agy_watch_idle = (
             "● Finished all checks.\n"
             "────────────────────────────────────────\n"
             "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
             "────────────────────────────────────────\n"
-            "  ● [22:56:16] agentsec watch running\n"
+            "  ● [22:56:16] curia watch running\n"
             "────────────────────────────────────────\n"
             "? for shortcuts\n"
         )
@@ -415,7 +415,7 @@ class TuiStateProjectorTests(unittest.TestCase):
     def test_agy_trust_dialog_with_custom_statusline_and_anti_false_positives(self) -> None:
         gvfs_trust = (
             "Accessing workspace:\n"
-            "/home/mr/.agentsec/work/gvfs-gdrive-eval\n"
+            "/home/mr/.curia/work/gvfs-gdrive-eval\n"
             "Do you trust the contents of this project?\n"
             "Antigravity CLI requires permission to read, edit, and execute files here.\n"
             "> Yes, I trust this folder\n"
@@ -442,7 +442,7 @@ class TuiStateProjectorTests(unittest.TestCase):
         framed_trust = (
             "────────────────────────────────────────\n"
             "Accessing workspace:\n"
-            "/home/mr/.agentsec/work/vultr-phase0\n"
+            "/home/mr/.curia/work/vultr-phase0\n"
             "Do you trust the contents of this project?\n"
             "> Yes, I trust this folder\n"
             "  No, exit\n"
@@ -557,7 +557,7 @@ class TuiStateProjectorTests(unittest.TestCase):
             "\n"
             "  ↑/↓ Navigate · → Next · enter Select · esc Skip\n"
             "────────────────────────────────────────────────────────────────────────────────\n"
-            "  ● [15:40:01] agentsec watch running\n"
+            "  ● [15:40:01] curia watch running\n"
             "────────────────────────────────────────────────────────────────────────────────\n"
             "esc to cancel                  Gemini Neon · high · ⚑ 1 needs you · alt+[ agents\n"
         )
@@ -731,7 +731,7 @@ class TuiStateProjectorTests(unittest.TestCase):
             "\n"
             "  enter Submit · esc Back\n"
             "────────────────────────────────────────────────────────────────────────────────\n"
-            "  ● [15:40:01] agentsec watch running\n"
+            "  ● [15:40:01] curia watch running\n"
             "  ● [15:41:05] gh run watch running\n"
             "────────────────────────────────────────────────────────────────────────────────\n"
             "esc to cancel                  Gemini Neon · high\n"

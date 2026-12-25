@@ -54,7 +54,7 @@ _TYPE_DISPLAY_HEADINGS: dict[str, str] = {
     "reference": "References",
 }
 
-# Compatible with bin/agentsec's MEMORY_LINK_RE plus `* ` bullets.
+# Compatible with bin/curia's MEMORY_LINK_RE plus `* ` bullets.
 MEMORY_LINK_RE = re.compile(
     r"^[-*]\s+\[([^\]]+)\]\(([^)]+)\)(?:\s*[—\-–:：]\s*(.*))?$"
 )
@@ -67,10 +67,11 @@ _CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _SLUG_SAFE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _WORKTREE_SUFFIX_RE = re.compile(r"(?:-wt-[A-Za-z0-9._-]+|\.worktree-[A-Za-z0-9._-]+)$", re.I)
 
-# Known cross-name aliases for projects in the AgentSec ecosystem.
+# Known cross-name aliases for projects in the Curia ecosystem (including historical names).
 DEFAULT_PROJECT_ALIASES: dict[str, tuple[str, ...]] = {
-    "agentsec": ("claudesec", "agentsec"),
-    "claudesec": ("claudesec", "agentsec"),
+    "curia": ("claudesec", "agentsec", "curia"),
+    "agentsec": ("claudesec", "agentsec", "curia"),
+    "claudesec": ("claudesec", "agentsec", "curia"),
     "agentlodge": ("agentlodge", "agent-lodge", "lodge"),
     "agent-lodge": ("agentlodge", "agent-lodge", "lodge"),
     "kfd": ("kfd",),
@@ -188,7 +189,7 @@ def _sanitize_index_title(title: str, fallback: str = "") -> str:
 
     Collapses CR/LF and runs of whitespace to single spaces and replaces
     square brackets so `[title](file.md)` stays parseable by `MEMORY_LINK_RE`
-    in both `MemoryEngine` and `bin/agentsec`.
+    in both `MemoryEngine` and `bin/curia`.
     """
     cleaned = " ".join(str(title or "").split())
     cleaned = cleaned.replace("[", "(").replace("]", ")")

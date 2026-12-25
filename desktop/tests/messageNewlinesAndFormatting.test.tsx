@@ -15,7 +15,7 @@ import {
 const SCREENSHOT_REPORT = [
   'TYPE: PROGRESS',
   'DID: 已阅读任务书并挂起消息监听，准备开始全仓更名任务。',
-  'NEXT: 1) fetch origin 并创建独立 worktree /tmp/curia-rename-wt (分支 feat/rename-to-curia); 2) 调研全仓结构及历史 claudesec->agentsec 更名提交; 3) 执行全仓 agentsec->curia 更名（CLI、状态目录、env、desktop、文档、脚本）; 4) 实现幂等迁移脚本 scripts/migrate-from-agentsec.sh 与全隔离单测; 5) 运行全量 Python 与 desktop 验证及残留核查; 6) 推分支提 PR 并清理临时 worktree。',
+  'NEXT: 1) fetch origin 并创建独立 worktree /tmp/curia-rename-wt (分支 feat/rename-to-curia); 2) 调研全仓结构及历史 claudesec->curia 更名提交; 3) 执行全仓 curia->curia 更名（CLI、状态目录、env、desktop、文档、脚本）; 4) 实现幂等迁移脚本 scripts/migrate-from-curia.sh 与全隔离单测; 5) 运行全量 Python 与 desktop 验证及残留核查; 6) 推分支提 PR 并清理临时 worktree。',
 ].join('\n');
 
 describe('Desktop message newlines, structured reports, and inline numbered steps', () => {
@@ -81,9 +81,9 @@ describe('Desktop message newlines, structured reports, and inline numbered step
       );
       expect(listItems).toEqual([
         'fetch origin 并创建独立 worktree /tmp/curia-rename-wt (分支 feat/rename-to-curia)',
-        '调研全仓结构及历史 claudesec->agentsec 更名提交',
-        '执行全仓 agentsec->curia 更名（CLI、状态目录、env、desktop、文档、脚本）',
-        '实现幂等迁移脚本 scripts/migrate-from-agentsec.sh 与全隔离单测',
+        '调研全仓结构及历史 claudesec->curia 更名提交',
+        '执行全仓 curia->curia 更名（CLI、状态目录、env、desktop、文档、脚本）',
+        '实现幂等迁移脚本 scripts/migrate-from-curia.sh 与全隔离单测',
         '运行全量 Python 与 desktop 验证及残留核查',
         '推分支提 PR 并清理临时 worktree。',
       ]);

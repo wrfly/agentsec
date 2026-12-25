@@ -13,22 +13,22 @@ import {
 } from '../electron/sshTunnelManager';
 
 describe('SshTunnelManager remote daemon probe escaping & socket lifecycle', () => {
-  it('quotes default $HOME/.agentsec, ~/.agentsec, absolute paths, and embedded single quotes safely', () => {
-    expect(posixSingleQuote(".agentsec")).toBe("'.agentsec'");
+  it('quotes default $HOME/.curia, ~/.curia, absolute paths, and embedded single quotes safely', () => {
+    expect(posixSingleQuote(".curia")).toBe("'.curia'");
     expect(posixSingleQuote("a'b")).toBe("'a'\\''b'");
 
-    expect(buildRemoteHomeShellExpr(undefined)).toBe('"$HOME"/\'.agentsec\'');
-    expect(buildRemoteHomeShellExpr('$HOME/.agentsec')).toBe('"$HOME"/\'.agentsec\'');
-    expect(buildRemoteHomeShellExpr('~/.agentsec')).toBe('"$HOME"/\'.agentsec\'');
-    expect(buildRemoteHomeShellExpr('${HOME}/.agentsec/sub')).toBe('"$HOME"/\'.agentsec/sub\'');
+    expect(buildRemoteHomeShellExpr(undefined)).toBe('"$HOME"/\'.curia\'');
+    expect(buildRemoteHomeShellExpr('$HOME/.curia')).toBe('"$HOME"/\'.curia\'');
+    expect(buildRemoteHomeShellExpr('~/.curia')).toBe('"$HOME"/\'.curia\'');
+    expect(buildRemoteHomeShellExpr('${HOME}/.curia/sub')).toBe('"$HOME"/\'.curia/sub\'');
     expect(buildRemoteHomeShellExpr('~')).toBe('"$HOME"');
     expect(buildRemoteHomeShellExpr('$HOME')).toBe('"$HOME"');
-    expect(buildRemoteHomeShellExpr('/srv/agentsec')).toBe("'/srv/agentsec'");
-    expect(buildRemoteHomeShellExpr("/opt/dev's/.agentsec")).toBe("'/opt/dev'\\''s/.agentsec'");
+    expect(buildRemoteHomeShellExpr('/srv/curia')).toBe("'/srv/curia'");
+    expect(buildRemoteHomeShellExpr("/opt/dev's/.curia")).toBe("'/opt/dev'\\''s/.curia'");
   });
 
-  it('rejects control characters (NUL, CR, LF) in remoteAgentSecHome', () => {
-    expect(() => buildRemoteHomeShellExpr('$HOME/.agentsec\nrm -rf /')).toThrow(/control characters/i);
+  it('rejects control characters (NUL, CR, LF) in remoteCuriaHome', () => {
+    expect(() => buildRemoteHomeShellExpr('$HOME/.curia\nrm -rf /')).toThrow(/control characters/i);
     expect(() => buildRemoteHomeShellExpr('/tmp/foo\rid')).toThrow(/control characters/i);
     expect(() => buildRemoteHomeShellExpr('/tmp/foo\0bar')).toThrow(/control characters/i);
   });
@@ -36,25 +36,25 @@ describe('SshTunnelManager remote daemon probe escaping & socket lifecycle', () 
   it('neutralizes shell metacharacters and discovers real daemon.json & daemon.token in POSIX sh', () => {
     if (process.platform === 'win32') return;
 
-    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agentsec-probe-test-'));
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'curia-probe-test-'));
     const homeDir = path.join(tmpRoot, 'my home');
-    const secDir = path.join(homeDir, '.agentsec');
+    const secDir = path.join(homeDir, '.curia');
     const markerFile = path.join(tmpRoot, 'pwned');
     fs.mkdirSync(secDir, { recursive: true });
     fs.writeFileSync(path.join(secDir, 'daemon.json'), JSON.stringify({ port: 18999 }), 'utf8');
     fs.writeFileSync(path.join(secDir, 'daemon.token'), 'tok-secret-42\n', 'utf8');
 
     try {
-      // 1. Default $HOME/.agentsec works (even when $HOME contains spaces!)
-      const defaultCmd = buildRemoteDaemonProbeCommand('$HOME/.agentsec', false);
+      // 1. Default $HOME/.curia works (even when $HOME contains spaces!)
+      const defaultCmd = buildRemoteDaemonProbeCommand('$HOME/.curia', false);
       const out1 = execFileSync('/bin/sh', ['-c', defaultCmd], {
         env: { ...process.env, HOME: homeDir },
         encoding: 'utf8',
       });
       expect(out1.split('\n').slice(0, 2)).toEqual(['18999', 'tok-secret-42']);
 
-      // 2. ~/.agentsec works identically
-      const tildeCmd = buildRemoteDaemonProbeCommand('~/.agentsec', false);
+      // 2. ~/.curia works identically
+      const tildeCmd = buildRemoteDaemonProbeCommand('~/.curia', false);
       const out2 = execFileSync('/bin/sh', ['-c', tildeCmd], {
         env: { ...process.env, HOME: homeDir },
         encoding: 'utf8',

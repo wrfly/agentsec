@@ -42,7 +42,7 @@ describe('Gemini-Style Capsule Composer, Slash Commands, Background Event Filter
               hostname: 'local-box',
               platform: 'linux',
               version: 'v1',
-              home: '/home/dev/.agentsec',
+              home: '/home/dev/.curia',
             },
             sessions: [
               {
@@ -82,7 +82,7 @@ describe('Gemini-Style Capsule Composer, Slash Commands, Background Event Filter
               hostname: 'prod-gpu',
               platform: 'linux',
               version: 'v1',
-              home: '/home/dev/.agentsec',
+              home: '/home/dev/.curia',
             },
             sessions: [
               {
@@ -121,7 +121,7 @@ describe('Gemini-Style Capsule Composer, Slash Commands, Background Event Filter
     vi.restoreAllMocks();
   });
 
-  it('filters out redundant [后台事件] and [agentsec 通知]/[agentsec 进度] system cards in StreamView while preserving normal dialogue and real system notices', () => {
+  it('filters out redundant [后台事件] and [curia 通知]/[curia 进度] system cards in StreamView while preserving normal dialogue and real system notices', () => {
     const turns: Turn[] = [
       {
         turn_id: 'sys-bg-1',
@@ -143,7 +143,7 @@ describe('Gemini-Style Capsule Composer, Slash Commands, Background Event Filter
           {
             block_index: 0,
             type: 'markdown',
-            raw_markdown: '[agentsec 通知] worker 汇报已到达',
+            raw_markdown: '[curia 通知] worker 汇报已到达',
           },
         ],
       },
@@ -155,7 +155,7 @@ describe('Gemini-Style Capsule Composer, Slash Commands, Background Event Filter
           {
             block_index: 0,
             type: 'markdown',
-            raw_markdown: '[agentsec 进度] 后台同步进度',
+            raw_markdown: '[curia 进度] 后台同步进度',
           },
         ],
       },
@@ -182,8 +182,8 @@ describe('Gemini-Style Capsule Composer, Slash Commands, Background Event Filter
     render(<StreamView serverId="local" sessionName="secretary" turns={turns} />);
 
     expect(screen.queryByText(/收到 worker 汇报/)).not.toBeInTheDocument();
-    expect(screen.queryByText(/\[agentsec 通知\]/)).not.toBeInTheDocument();
-    expect(screen.queryByText(/\[agentsec 进度\]/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/\[curia 通知\]/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/\[curia 进度\]/)).not.toBeInTheDocument();
     expect(screen.getByText('帮我看下构建状态')).toBeInTheDocument();
     expect(screen.getByText('构建已全部通过。')).toBeInTheDocument();
     expect(screen.getByText('会话已重新连接')).toBeInTheDocument();

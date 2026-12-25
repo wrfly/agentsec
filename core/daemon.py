@@ -1,6 +1,6 @@
 """Local Persistent Daemon with Unified v1 HTTP + WebSocket API & Cockpit Server.
 
-Implements AgentSec Desktop Daemon v1 (Battlefront D) while maintaining 100%
+Implements Curia Workbench Daemon v1 (Battlefront D) while maintaining 100%
 backwards compatibility with Phase 1 Cockpit & tests:
 - Binds strictly to `127.0.0.1` with per-user Bearer token (`<home>/daemon.token`, mode 0600)
 - Zero external dependencies: stdlib `ThreadingHTTPServer` + minimal RFC 6455 WebSocket
@@ -408,7 +408,7 @@ def _run_model_probe(argv: Sequence[str], *, timeout: float = 5.0) -> tuple[int,
     env = {
         k: v
         for k, v in os.environ.items()
-        if k != "AGENTSEC_WORKER" and not k.startswith("ANTIGRAVITY_")
+        if k != "CURIA_WORKER" and not k.startswith("ANTIGRAVITY_")
     }
     env.setdefault("HOME", str(_effective_user_home()))
     try:
@@ -523,7 +523,7 @@ _AUXILIARY_PANE_ROLES = frozenset({
     "worker-sidebar",
     "dashboard",
 })
-_PANE_HOME_ENV_RE = re.compile(r"""(?:^|\s)AGENTSEC_HOME=(?:"([^"]+)"|'([^']+)'|(\S+))""")
+_PANE_HOME_ENV_RE = re.compile(r"""(?:^|\s)CURIA_HOME=(?:"([^"]+)"|'([^']+)'|(\S+))""")
 
 
 def _pick_agent_pane(
@@ -532,7 +532,7 @@ def _pick_agent_pane(
     role_hint: str,
     fallback_win_id: str = "",
 ) -> tuple[Optional[str], str]:
-    """Select `(pane_id, window_id)` preferring `@agentsec-role == role_hint` and skipping
+    """Select `(pane_id, window_id)` preferring `@curia-role == role_hint` and skipping
     dashboard/sidebar panes (`notices`, `queue`, `status`, `reminders`, `worker-sidebar`)."""
     parsed: list[tuple[str, str, str]] = []
     for raw_line in lines:
@@ -1589,7 +1589,7 @@ def _locked_registry(state_dir: Path, *, write: bool = True):
     """Exclusive cross-process (`<state_dir>/registry.lock` via `fcntl.flock(LOCK_EX)`)
     and in-process (`_STATE_FILE_LOCK`) lock for `registry.json` read-modify-write.
 
-    Aligns lock path and semantics with `bin/agentsec:registry()`.
+    Aligns lock path and semantics with `bin/curia:registry()`.
     """
     sdir = Path(state_dir)
     sdir.mkdir(parents=True, exist_ok=True)
@@ -2288,7 +2288,7 @@ def _validate_sim_socket_name(socket_name: Optional[str]) -> Optional[str]:
 
 
 def _validate_tmux_session_name(session_name: str) -> str:
-    s = str(session_name or "").strip() or "agentsec"
+    s = str(session_name or "").strip() or "curia"
     if s.startswith("-") or any(c in s for c in ("\n", "\r", "\x00", ":")):
         raise ValueError(f"invalid tmux session name: {session_name!r}")
     return s
@@ -2399,7 +2399,7 @@ def launch_simulated_worker(
     """Validate and launch a zero-subscription simulated worker in tmux (or PTY fallback),
     registering it atomically in `<home>/registry.json` with `"simulated": True`.
 
-    Shared by `POST /api/sim/run` and `agentsec sim`.
+    Shared by `POST /api/sim/run` and `curia sim`.
     """
     state_dir = Path(home)
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -2419,7 +2419,7 @@ def launch_simulated_worker(
     if not isinstance(cfg, dict):
         cfg = {}
     resolved_tmux_session = _validate_tmux_session_name(
-        tmux_session if tmux_session is not None else str(cfg.get("tmux_session") or "agentsec")
+        tmux_session if tmux_session is not None else str(cfg.get("tmux_session") or "curia")
     )
     resolved_socket = _validate_sim_socket_name(
         tmux_socket if tmux_socket is not None else cfg.get("tmux_socket")
@@ -2484,7 +2484,7 @@ def launch_simulated_worker(
             "-u", "TMUX",
             "-u", "TMUX_PANE",
             "-u", "ANTIGRAVITY_CONVERSATION_ID",
-            "-u", "AGENTSEC_HOME",
+            "-u", "CURIA_HOME",
             f"PYTHONPATH={repo_root}",
             "TERM=xterm-256color",
             sys.executable,
@@ -2665,7 +2665,7 @@ def launch_simulated_worker(
 # ---------- Daemon Core ----------
 
 
-class AgentSecDaemon:
+class CuriaDaemon:
     """Local persistent Agent Secretary Daemon (v1 HTTP + WebSocket + 6 Core Modules)."""
 
     def __init__(
@@ -2678,7 +2678,7 @@ class AgentSecDaemon:
         pty_host: Optional[PtyDaemonHost] = None,
         umb_store: Optional[UmbSqliteStore] = None,
         secretary: Optional[DirectApiSecretaryRuntime] = None,
-        agentsec_bin: Optional[Path] = None,
+        curia_bin: Optional[Path] = None,
         queue_store: Optional[QueueStore] = None,
         transcript_streamer: Optional[TranscriptStreamer] = None,
         inspector: Optional[SessionInspector] = None,
@@ -2700,8 +2700,8 @@ class AgentSecDaemon:
         self.host = host
         self.port = int(port)
         self.token = token or self._load_or_create_token()
-        self.agentsec_bin = Path(agentsec_bin) if agentsec_bin else (
-            Path(__file__).resolve().parent.parent / "bin" / "agentsec"
+        self.curia_bin = Path(curia_bin) if curia_bin else (
+            Path(__file__).resolve().parent.parent / "bin" / "curia"
         )
 
         # Six Battlefront A & B core services
@@ -2951,7 +2951,7 @@ class AgentSecDaemon:
         reg = self._read_registry()
         hostname = socket.gethostname()
         server_id = str(cfg.get("server_id") or hostname or "local")
-        session_name = str(cfg.get("tmux_session") or "agentsec")
+        session_name = str(cfg.get("tmux_session") or "curia")
         remote_hosts = self._collect_remote_hosts(reg)
         return {
             "server_id": server_id,
@@ -3721,7 +3721,7 @@ class AgentSecDaemon:
 
     def _allowed_image_roots(self) -> list[Path]:
         """Strictly allowlist raster image preview directories (`agy/brain`, `<home>/attachments`,
-        `<home>/work`, `<home>/reports`, `<home>/scratch`, `~/.claudesec/*`, and worker dirs)."""
+        `<home>/work`, `<home>/reports`, `<home>/scratch`, legacy `~/.agentsec/*` & `~/.claudesec/*`, and worker dirs)."""
         roots: list[Path] = [
             self.transcripts.agy_dir / "brain",
             self.home / "attachments",
@@ -3730,9 +3730,11 @@ class AgentSecDaemon:
             self.home / "scratch",
             *self._allowed_file_roots(),
         ]
-        legacy_home = _effective_user_home() / ".claudesec"
-        for sub in ("attachments", "work", "reports", "scratch"):
-            roots.append(legacy_home / sub)
+        user_home = _effective_user_home()
+        for legacy_dir in (".agentsec", ".claudesec"):
+            legacy_home = user_home / legacy_dir
+            for sub in ("attachments", "work", "reports", "scratch"):
+                roots.append(legacy_home / sub)
         return roots
 
     def _bridge_matches_meta(self, meta: Mapping[str, Any]) -> bool:
@@ -3804,7 +3806,7 @@ class AgentSecDaemon:
                 "-t",
                 f"={tmux_sess}:secretary",
                 "-F",
-                "#{pane_id}\t#{window_id}\t#{@agentsec-role}\t#{pane_current_path}\t#{pane_start_command}",
+                "#{pane_id}\t#{window_id}\t#{@curia-role}\t#{pane_current_path}\t#{pane_start_command}",
                 timeout=2.0,
             )
             if sec_probe.returncode == 0 and sec_probe.stdout.strip():
@@ -3813,11 +3815,11 @@ class AgentSecDaemon:
                     return sec_verdict
 
         with contextlib.suppress(OSError):
-            return home_real == (_effective_user_home() / ".agentsec").resolve()
+            return home_real == (_effective_user_home() / ".curia").resolve()
         return False
 
     _TMUX_ALL_PANES_FMT = (
-        "#{session_name}\t#{window_id}\t#{window_name}\t#{pane_id}\t#{@agentsec-role}\t#{pane_current_path}\t#{pane_start_command}"
+        "#{session_name}\t#{window_id}\t#{window_name}\t#{pane_id}\t#{@curia-role}\t#{pane_current_path}\t#{pane_start_command}"
     )
 
     def _list_cli_tmux_panes_all(self, sock: Optional[str]) -> Optional[list[dict[str, str]]]:
@@ -3870,7 +3872,7 @@ class AgentSecDaemon:
         if not panes:
             return None, "", sock
         cfg = self._read_config()
-        tmux_sess = str(meta.get("tmux_session") or cfg.get("tmux_session") or "agentsec").strip()
+        tmux_sess = str(meta.get("tmux_session") or cfg.get("tmux_session") or "curia").strip()
         has_explicit_sess = bool(str(meta.get("tmux_session") or "").strip())
         is_sec = name == "secretary" or str(meta.get("role") or "") == "secretary"
         role_hint = "secretary" if is_sec else "worker"
@@ -4012,11 +4014,11 @@ class AgentSecDaemon:
                 return self._resolve_cli_tmux_target_from_index(name, meta, sock, batch_panes)
 
         cfg = self._read_config()
-        tmux_sess = str(meta.get("tmux_session") or cfg.get("tmux_session") or "agentsec").strip()
+        tmux_sess = str(meta.get("tmux_session") or cfg.get("tmux_session") or "curia").strip()
         has_explicit_sess = bool(str(meta.get("tmux_session") or "").strip())
         is_sec = name == "secretary" or str(meta.get("role") or "") == "secretary"
         role_hint = "secretary" if is_sec else "worker"
-        fmt = "#{session_name}\t#{pane_id}\t#{window_id}\t#{@agentsec-role}\t#{pane_current_path}\t#{pane_start_command}"
+        fmt = "#{session_name}\t#{pane_id}\t#{window_id}\t#{@curia-role}\t#{pane_current_path}\t#{pane_start_command}"
 
         direct_pane = name if name.startswith("%") else str(meta.get("pane_id") or meta.get("pane") or "").strip()
         win_id = str(meta.get("local_window") or ("" if meta.get("host") else meta.get("window")) or "").strip()
@@ -4060,7 +4062,7 @@ class AgentSecDaemon:
             candidates.append(f"={tmux_sess}:{name}@{host_alias}")
         candidates.append(f"={tmux_sess}:{name}")
 
-        pane_fmt = "#{session_name}\t#{pane_id}\t#{window_id}\t#{@agentsec-role}\t#{pane_current_path}\t#{pane_start_command}"
+        pane_fmt = "#{session_name}\t#{pane_id}\t#{window_id}\t#{@curia-role}\t#{pane_current_path}\t#{pane_start_command}"
         seen_cands: set[str] = set()
         for cand in candidates:
             if not cand or cand in seen_cands:
@@ -4120,7 +4122,7 @@ class AgentSecDaemon:
                 if isinstance(cand_entry, Mapping) and str(cand_entry.get("target") or "").strip() == host:
                     h_entry = cand_entry
                     break
-        remote_sess = str(meta.get("remote_session") or h_entry.get("remote_session") or "agentsec-remote").strip()
+        remote_sess = str(meta.get("remote_session") or h_entry.get("remote_session") or "curia-remote").strip()
         raw_opts = h_entry.get("ssh_options")
         ssh_opts = [str(o) for o in raw_opts] if isinstance(raw_opts, (list, tuple)) else ()
         port_val = h_entry.get("port")
@@ -4219,7 +4221,7 @@ class AgentSecDaemon:
         raw_opts = matched_entry.get("ssh_options")
         ssh_opts = [str(o) for o in raw_opts] if isinstance(raw_opts, (list, tuple)) else ()
         port_val = matched_entry.get("port")
-        remote_sess = str(matched_entry.get("remote_session") or "agentsec-remote").strip()
+        remote_sess = str(matched_entry.get("remote_session") or "curia-remote").strip()
         rhost = RemoteSessionHost(
             safe_target,
             remote_session=remote_sess,
@@ -4332,7 +4334,7 @@ class AgentSecDaemon:
             return (pane_id or win_id or raw_win or None), (win_id or raw_win)
 
         cfg = self._read_config()
-        tmux_sess = str(meta.get("tmux_session") or cfg.get("tmux_session") or "agentsec")
+        tmux_sess = str(meta.get("tmux_session") or cfg.get("tmux_session") or "curia")
         is_sec = name == "secretary" or str(meta.get("role") or "") == "secretary"
         role_hint = "secretary" if is_sec else "worker"
         candidates: list[str] = []
@@ -4351,7 +4353,7 @@ class AgentSecDaemon:
         for cand in candidates:
             with contextlib.suppress(TmuxControlError, ValueError):
                 raw = self.tmux_bridge.send_command(
-                    f'list-panes -t "{cand}" -F "#{{pane_id}}\t#{{window_id}}\t#{{@agentsec-role}}"',
+                    f'list-panes -t "{cand}" -F "#{{pane_id}}\t#{{window_id}}\t#{{@curia-role}}"',
                     timeout=2.0,
                 )
                 if raw.strip():
@@ -4535,7 +4537,7 @@ class AgentSecDaemon:
         """Build unified Daemon v1 `SessionSummary[]` (secretary + active + shelved + PTY)."""
         cfg = cfg if cfg is not None else self._read_config()
         reg = reg if reg is not None else self._read_registry()
-        tmux_sess = str(cfg.get("tmux_session") or "agentsec")
+        tmux_sess = str(cfg.get("tmux_session") or "curia")
         reg_workers = reg.get("workers") if isinstance(reg.get("workers"), dict) else {}
 
         # Compute children mapping from delegated_by / for / parent
@@ -4576,7 +4578,7 @@ class AgentSecDaemon:
             "model": sec_model,
             "status": "waiting_permission" if sec_has_dialog else ("running" if sec_busy else "idle"),
             "dir": str(sec_meta.get("dir") or self.home),
-            "repo_name": _infer_repo_name(str(sec_meta.get("dir") or self.home)) or "agentsec",
+            "repo_name": _infer_repo_name(str(sec_meta.get("dir") or self.home)) or "curia",
             "children": children_map.get("secretary", []),
             "has_pty": sec_has_pty,
             "pending_dialog": sec_has_dialog,
@@ -4723,7 +4725,7 @@ class AgentSecDaemon:
         target_addr: str,
     ) -> int:
         """Atomically persist an `events/NNNNNN.json` envelope under `events.lock` + `events-state.json`
-        and ring the AF_UNIX doorbell so `agentsec watch` / PreInvocation hooks wake immediately."""
+        and ring the AF_UNIX doorbell so `curia watch` / PreInvocation hooks wake immediately."""
         is_sec = session_name == "secretary"
         ev_home = self.home if is_sec else (self.home / "workers" / session_name)
         ev_home.mkdir(parents=True, exist_ok=True)
@@ -4789,7 +4791,7 @@ class AgentSecDaemon:
         meta: Optional[Mapping[str, Any]] = None,
     ) -> dict[str, Any]:
         """Enqueue a message into BOTH `UmbSqliteStore` (`umb.db`) AND the session's file-backed
-        `events/NNNNNN.json` (plus `alerts/` for Claude Code secretary) so running `agentsec watch`
+        `events/NNNNNN.json` (plus `alerts/` for Claude Code secretary) so running `curia watch`
         listeners and PreInvocation hooks always receive it immediately without orphaned `umb.db` rows."""
         safe_name = _validate_worker_name(session_name)
         is_sec = safe_name == "secretary"
@@ -4799,10 +4801,10 @@ class AgentSecDaemon:
         ev_kind = kind or ("user_message" if is_sec else "send")
 
         if source.startswith("user:"):
-            watch_text = f"[agentsec] 用户从桌面端发来的消息：\n{text}"
+            watch_text = f"[curia] 用户从桌面端发来的消息：\n{text}"
             watch_kind = "message"
         elif not is_sec:
-            watch_text = f"[agentsec] 秘书转来的消息（不是用户在你窗口里打的字）：\n{text}"
+            watch_text = f"[curia] 秘书转来的消息（不是用户在你窗口里打的字）：\n{text}"
             watch_kind = "message"
         else:
             watch_text = text
@@ -4842,7 +4844,7 @@ class AgentSecDaemon:
         session_name: str,
         meta: Optional[Mapping[str, Any]] = None,
     ) -> bool:
-        """Return True iff an active `agentsec watch` process holds `events-watch.lock` for
+        """Return True iff an active `curia watch` process holds `events-watch.lock` for
         `session_name` (matching the active conversation ID when recorded)."""
         ev_home = self.home if session_name == "secretary" else (self.home / "workers" / session_name)
         lock_path = ev_home / "events-watch.lock"
@@ -5079,7 +5081,7 @@ class AgentSecDaemon:
                         ev = self._enqueue_watch_event(safe_name, text, source=source, kind=kind, meta=meta)
                         return {"ok": True, "via": "watch_queue", "session": safe_name, "event": ev}
                     return blocked
-                buf_name = f"agentsec-send-{secrets.token_hex(4)}"
+                buf_name = f"curia-send-{secrets.token_hex(4)}"
                 load_r = _tmux_cli_run(eff_sock, "load-buffer", "-b", buf_name, "-", input_text=text, timeout=5.0)
                 if load_r.returncode == 0:
                     paste_r = _tmux_cli_run(
@@ -5329,7 +5331,7 @@ class AgentSecDaemon:
         engine = str(meta.get("engine") or meta.get("agent") or "").lower()
         tpath = str(meta.get("transcript_path") or "").strip()
         if tpath:
-            src = engine if engine in ("agy", "claude", "codex") else "agentsec"
+            src = engine if engine in ("agy", "claude", "codex") else "curia"
             p = Path(tpath)
             if p.is_file():
                 return src, p
@@ -5364,10 +5366,10 @@ class AgentSecDaemon:
         if name == "secretary" or str(meta.get("role") or "") == "secretary":
             return None, None
 
-        # Fallback for workers without JSONL transcripts: agentsec canonical `reports/<name>.log`
+        # Fallback for workers without JSONL transcripts: curia canonical `reports/<name>.log`
         rep = self.home / "reports" / f"{name}.log"
         if rep.is_file():
-            return "agentsec", rep
+            return "curia", rep
 
         return None, None
 
@@ -5524,7 +5526,7 @@ class AgentSecDaemon:
         Recognizes canonical report filenames produced for a session:
         - `<session_name>.md`
         - `<session_name>-report.md`
-        - `<session_name>-report-<suffix>.md` (canonical `bin/agentsec` report digest format)
+        - `<session_name>-report-<suffix>.md` (canonical `bin/curia` report digest format)
         Explicitly rejects other workers' reports (including prefix collisions like
         `w1-sub-report-*.md` when querying `w1`, or `fix-report-bug-report-*.md` when querying
         `fix`), handles worker names containing `-report` / `-report-`, and rejects empty suffixes
@@ -5688,7 +5690,7 @@ class AgentSecDaemon:
         is_sec = safe_name == "secretary" or str(meta.get("role") or "") == "secretary"
         cfg = self._read_config()
         reg = self._read_registry()
-        tmux_sess = str(cfg.get("tmux_session") or "agentsec")
+        tmux_sess = str(cfg.get("tmux_session") or "curia")
 
         workdir = str(meta.get("dir") or "").strip()
         if not workdir and safe_name == "secretary":
@@ -6204,7 +6206,7 @@ class AgentSecDaemon:
         force: bool = False,
     ) -> dict[str, Any]:
         """Deliver a CLI slash command directly to the target session's live TUI pane
-        without wrapping in `[agentsec]` text or falling back to `watch_queue`."""
+        without wrapping in `[curia]` text or falling back to `watch_queue`."""
         safe_name = _validate_worker_name(session_name)
         if not command_line or _contains_forbidden_control_chars(command_line):
             raise ValueError("slash command must be single-line printable text without control characters")
@@ -6590,7 +6592,7 @@ class AgentSecDaemon:
                 worker_sock = _validate_sim_socket_name(meta.get("tmux_socket"))
                 if not worker_sock:
                     cfg = self._read_config()
-                    tmux_sess = str(meta.get("tmux_session") or cfg.get("tmux_session") or "agentsec")
+                    tmux_sess = str(meta.get("tmux_session") or cfg.get("tmux_session") or "curia")
                     win_id = str(meta.get("window") or "").strip()
                     pane_id = str(meta.get("pane_id") or "").strip()
                     if pane_id.startswith("%"):
@@ -6641,7 +6643,7 @@ class AgentSecDaemon:
             pane_target, _, eff_sock = self._resolve_cli_tmux_target(safe_name, meta)
             if not pane_target and not _validate_sim_socket_name(meta.get("tmux_socket")):
                 cfg = self._read_config()
-                tmux_sess = str(meta.get("tmux_session") or cfg.get("tmux_session") or "agentsec")
+                tmux_sess = str(meta.get("tmux_session") or cfg.get("tmux_session") or "curia")
                 win_id = str(meta.get("window") or "").strip()
                 pane_id = str(meta.get("pane_id") or "").strip()
                 if pane_id.startswith("%"):
@@ -7327,7 +7329,7 @@ class AgentSecDaemon:
 
         raise ValueError(f"invalid reminder id: {rid!r} (expected r<number>)")
 
-    # ---------- Custom Desktop Locale Packs (`~/.agentsec/locales/*.json`) ----------
+    # ---------- Custom Desktop Locale Packs (`~/.curia/locales/*.json`) ----------
 
     @staticmethod
     def _validate_locale_id(locale_id: str) -> str:
@@ -7860,7 +7862,7 @@ class AgentSecDaemon:
 
     def _run_cli_action(self, cli_args: list[str], *, stdin_text: Optional[str] = None) -> dict[str, Any]:
         env = os.environ.copy()
-        env["AGENTSEC_HOME"] = str(self.home)
+        env["CURIA_HOME"] = str(self.home)
         kwargs: dict[str, Any] = {
             "capture_output": True,
             "text": True,
@@ -7872,7 +7874,7 @@ class AgentSecDaemon:
         else:
             kwargs["stdin"] = subprocess.DEVNULL
         proc = subprocess.run(
-            [sys.executable, str(self.agentsec_bin), *cli_args],
+            [sys.executable, str(self.curia_bin), *cli_args],
             **kwargs,
         )
         return {
@@ -7928,8 +7930,12 @@ class AgentSecDaemon:
 
     @staticmethod
     def _state_snapshot_digest(snap: Mapping[str, Any]) -> str:
-        """Return a deterministic semantic digest of `state_snapshot()` excluding volatile `updated_at`."""
+        """Return a deterministic semantic digest of `state_snapshot()` excluding volatile
+        `updated_at` and per-second `server.uptime_sec`."""
         stable = {k: v for k, v in snap.items() if k != "updated_at"}
+        srv = stable.get("server")
+        if isinstance(srv, Mapping) and "uptime_sec" in srv:
+            stable["server"] = {k: v for k, v in srv.items() if k != "uptime_sec"}
         return hashlib.sha256(
             json.dumps(stable, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
         ).hexdigest()
@@ -8526,7 +8532,7 @@ class AgentSecDaemon:
             if len(body) <= 64 and "\n" not in body and "\r" not in body and "\x1b" not in body:
                 _tmux_cli_run(sock, "send-keys", "-t", pane_id, "-l", "--", body, timeout=3.0)
             else:
-                buf_name = f"agentsec-pty-{secrets.token_hex(4)}"
+                buf_name = f"curia-pty-{secrets.token_hex(4)}"
                 lr = _tmux_cli_run(sock, "load-buffer", "-b", buf_name, "-", input_text=body, timeout=3.0)
                 if lr.returncode == 0:
                     _tmux_cli_run(sock, "paste-buffer", "-p", "-d", "-b", buf_name, "-t", pane_id, timeout=3.0)
@@ -9926,13 +9932,13 @@ class AgentSecDaemon:
         if self._enable_event_poller:
             self._poller_thread = threading.Thread(
                 target=self._event_poller_loop,
-                name="agentsec-daemon-poller",
+                name="curia-daemon-poller",
                 daemon=True,
             )
             self._poller_thread.start()
             threading.Thread(
                 target=self._prewarm_models_cache,
-                name="agentsec-daemon-models-prewarm",
+                name="curia-daemon-models-prewarm",
                 daemon=True,
             ).start()
 
@@ -9940,7 +9946,7 @@ class AgentSecDaemon:
             self._server_thread = threading.Thread(
                 target=self._httpd.serve_forever,
                 kwargs={"poll_interval": 0.2},
-                name="agentsec-daemon-http",
+                name="curia-daemon-http",
                 daemon=True,
             )
             self._server_thread.start()

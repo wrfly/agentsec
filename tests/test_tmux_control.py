@@ -195,12 +195,12 @@ class TmuxProtocolUnitTests(unittest.TestCase):
         self.assertEqual(res["output"], "line one\n%end 999 888 1\n%output %0 fake")
 
     def test_build_control_command_local_and_ssh(self) -> None:
-        local_cmd = build_control_command("agentsec", socket_name="sock1")
-        self.assertEqual(local_cmd, ["tmux", "-L", "sock1", "-CC", "-u", "attach-session", "-t", "agentsec"])
+        local_cmd = build_control_command("curia", socket_name="sock1")
+        self.assertEqual(local_cmd, ["tmux", "-L", "sock1", "-CC", "-u", "attach-session", "-t", "curia"])
 
-        ssh_cmd = build_control_command("agentsec-remote", ssh_host="dev@box", create_if_missing=True)
+        ssh_cmd = build_control_command("curia-remote", ssh_host="dev@box", create_if_missing=True)
         self.assertEqual(ssh_cmd[:4], ["ssh", "-T", "--", "dev@box"])
-        self.assertIn("tmux -CC -u new-session -A -s agentsec-remote", ssh_cmd[-1])
+        self.assertIn("tmux -CC -u new-session -A -s curia-remote", ssh_cmd[-1])
 
         # TmuxControlBridge normalizes -CC -> -C when running over pipes
         b_local = TmuxControlBridge(cmd=local_cmd)
@@ -467,7 +467,7 @@ class TmuxBridgeLiveIntegrationTests(unittest.TestCase):
     """Real tmux integration tests on an isolated temporary `-L` socket."""
 
     def setUp(self) -> None:
-        self.sock = f"agentsec-test-{os.getpid()}-{int(time.time() * 1000) % 100000}"
+        self.sock = f"curia-test-{os.getpid()}-{int(time.time() * 1000) % 100000}"
         self.session = "it-sess"
         subprocess.run(
             ["tmux", "-L", self.sock, "new-session", "-d", "-s", self.session, "-x", "100", "-y", "30", "cat"],
@@ -512,9 +512,9 @@ class TmuxBridgeLiveIntegrationTests(unittest.TestCase):
             # Window resize
             self.assertTrue(bridge.set_window_size(win_id, 110, 32))
 
-            # Subscribe to @agentsec-role and trigger a real change
-            self.assertTrue(bridge.subscribe_state("as-test", "%*", "#{window_name}|#{@agentsec-role}"))
-            bridge.send_command(f"set-option -p -t {tmux_quote(pane_id)} @agentsec-role worker")
+            # Subscribe to @curia-role and trigger a real change
+            self.assertTrue(bridge.subscribe_state("as-test", "%*", "#{window_name}|#{@curia-role}"))
+            bridge.send_command(f"set-option -p -t {tmux_quote(pane_id)} @curia-role worker")
             self.assertTrue(sub_got.wait(timeout=3.0), "expected %subscription-changed notification")
             self.assertTrue(any("worker" in ev["value"] for ev in sub_events))
 

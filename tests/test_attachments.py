@@ -126,7 +126,7 @@ class TestAttachmentService(unittest.TestCase):
                 return subprocess.CompletedProcess(
                     argv,
                     0,
-                    stdout=f"/home/remoteuser/.agentsec/attachments/{ym}\n".encode("utf-8"),
+                    stdout=f"/home/remoteuser/.curia/attachments/{ym}\n".encode("utf-8"),
                     stderr=b"",
                 )
             raise AssertionError(f"unexpected command (scp must not be invoked): {argv}")
@@ -134,13 +134,13 @@ class TestAttachmentService(unittest.TestCase):
         sync_res = self.svc.sync_to_remote(
             rec["id"],
             ssh_host="remoteuser@gpu-box-1",
-            remote_state_dir="~/.agentsec",
+            remote_state_dir="~/.curia",
             runner=fake_runner,
         )
 
         self.assertTrue(sync_res["synced"])
         self.assertEqual(sync_res["ssh_host"], "remoteuser@gpu-box-1")
-        self.assertTrue(sync_res["remote_path"].startswith("/home/remoteuser/.agentsec/attachments/"))
+        self.assertTrue(sync_res["remote_path"].startswith("/home/remoteuser/.curia/attachments/"))
         self.assertTrue(sync_res["remote_path"].endswith(Path(rec["path"]).name))
         self.assertEqual(len(calls), 1)
         argv, stdin_bytes = calls[0]
@@ -148,7 +148,7 @@ class TestAttachmentService(unittest.TestCase):
         self.assertIn("--", argv)
         self.assertEqual(stdin_bytes, PNG_1X1)
         remote_cmd = argv[-1]
-        self.assertIn('"$HOME"/.agentsec', remote_cmd)
+        self.assertIn('"$HOME"/.curia', remote_cmd)
         self.assertIn("mkdir -p --", remote_cmd)
         self.assertIn("chmod 700 --", remote_cmd)
         self.assertIn("cd --", remote_cmd)
@@ -183,7 +183,7 @@ class TestAttachmentService(unittest.TestCase):
         sync_res = self.svc.sync_to_remote(
             rec["id"],
             ssh_host="dev@[::1]",
-            remote_state_dir="~/.agentsec",
+            remote_state_dir="~/.curia",
             runner=local_sh_runner,
         )
         remote_file = Path(sync_res["remote_path"])
@@ -240,10 +240,10 @@ class TestAttachmentService(unittest.TestCase):
         for good_dir, expected in (
             ("~", "~"),
             ("~/", "~"),
-            ("~/.agentsec", "~/.agentsec"),
+            ("~/.curia", "~/.curia"),
             ("~/state/dir_1+2@x-y/", "~/state/dir_1+2@x-y"),
             ("/", "/"),
-            ("/var/lib/agentsec", "/var/lib/agentsec"),
+            ("/var/lib/curia", "/var/lib/curia"),
             ("/opt/app+1/user@node/.agent-sec/", "/opt/app+1/user@node/.agent-sec"),
         ):
             with self.subTest(good_dir=good_dir):
@@ -255,8 +255,8 @@ class TestAttachmentService(unittest.TestCase):
             "-rf",
             "--evil",
             "relative/path",
-            ".agentsec",
-            "~other/.agentsec",
+            ".curia",
+            "~other/.curia",
             "/tmp/../etc",
             "~/../etc",
             "/tmp/a/..",
@@ -290,7 +290,7 @@ class TestAttachmentService(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.svc.sync_to_remote(rec["id"], bad_host, runner=lambda *a, **kw: None)
 
-        for bad_dir in ("/tmp/../etc", "-evil", "/tmp/a;id", "/tmp/a b", "~other/.agentsec"):
+        for bad_dir in ("/tmp/../etc", "-evil", "/tmp/a;id", "/tmp/a b", "~other/.curia"):
             with self.assertRaises(ValueError):
                 self.svc.sync_to_remote(rec["id"], "good-host", remote_state_dir=bad_dir, runner=lambda *a, **kw: None)
 
@@ -304,7 +304,7 @@ class TestAttachmentService(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, stdout=b"relative/not-abs\n", stderr=b"")
 
         with self.assertRaises(RuntimeError):
-            self.svc.sync_to_remote(rec["id"], "good-host", remote_state_dir="/var/lib/agentsec", runner=bad_stdout_ssh)
+            self.svc.sync_to_remote(rec["id"], "good-host", remote_state_dir="/var/lib/curia", runner=bad_stdout_ssh)
 
     def test_glob_fallback_when_index_deleted_and_pe_rejection(self):
         rec = self.svc.save_attachment(PNG_1X1, filename="fallback.png", content_type="image/png")

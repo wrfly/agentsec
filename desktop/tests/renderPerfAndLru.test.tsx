@@ -226,7 +226,7 @@ describe('Frontend Render Performance, Zustand Selectors, GPU Pause & LRU Cache'
               hostname: 'devbox',
               platform: 'linux',
               version: '2.0.0',
-              home: '/home/dev/.agentsec',
+              home: '/home/dev/.curia',
             },
             sessions: [
               makeSession('secretary', { status: 'idle' }),
@@ -963,7 +963,7 @@ describe('Frontend Render Performance, Zustand Selectors, GPU Pause & LRU Cache'
         hostname: 'devbox',
         platform: 'linux',
         version: '2.0.0',
-        home: '/home/dev/.agentsec',
+        home: '/home/dev/.curia',
       },
       sessions: [
         makeSession('secretary', { status: 'idle' }),

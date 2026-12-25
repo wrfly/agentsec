@@ -12,7 +12,7 @@ import type {
   UploadedAttachment,
 } from '../types/protocol';
 
-const LOCAL_STORAGE_KEY = 'agentsec.review.drafts.v1';
+const LOCAL_STORAGE_KEY = 'curia.review.drafts.v1';
 
 const CIRCLED_NUMBERS = [
   '①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨', '⑩',

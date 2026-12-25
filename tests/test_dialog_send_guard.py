@@ -19,7 +19,7 @@ from types import SimpleNamespace
 from typing import Any, Optional
 from unittest import mock
 
-from core.daemon import AgentSecDaemon
+from core.daemon import CuriaDaemon
 
 REAL_AGY_ASK_SCREEN = """? #119 定时任务自然语言解析：是否接入轻量模型兜底？
 
@@ -160,7 +160,7 @@ class _RecordingRemoteHost:
 
 class DialogSendGuardTests(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory(prefix="agentsec-dlg-guard-")
+        self._tmp = tempfile.TemporaryDirectory(prefix="curia-dlg-guard-")
         self.home = Path(self._tmp.name) / "home"
         self.home.mkdir(parents=True)
         self.agy_dir = Path(self._tmp.name) / "agy"
@@ -180,7 +180,7 @@ class DialogSendGuardTests(unittest.TestCase):
         (self.home / "config.json").write_text(
             json.dumps({
                 "secretary_agent": "agy",
-                "tmux_session": "agentsec-guard",
+                "tmux_session": "curia-guard",
             }),
             encoding="utf-8",
         )
@@ -213,7 +213,7 @@ class DialogSendGuardTests(unittest.TestCase):
         )
         (self.home / "workers" / "w-claude").mkdir(parents=True, exist_ok=True)
 
-        self.daemon = AgentSecDaemon(
+        self.daemon = CuriaDaemon(
             home=self.home,
             host="127.0.0.1",
             port=0,

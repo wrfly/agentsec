@@ -20,7 +20,7 @@ function createMockDaemonFetch(tokenExpected: string) {
             hostname: 'devbox',
             platform: 'linux',
             version: '1.0',
-            home: '/home/dev/.agentsec',
+            home: '/home/dev/.curia',
           },
           sessions: [
             {
@@ -36,7 +36,7 @@ function createMockDaemonFetch(tokenExpected: string) {
               role: 'secretary',
               engine: 'agy',
               status: 'idle',
-              dir: '/home/dev/.agentsec',
+              dir: '/home/dev/.curia',
               has_pty: true,
             },
           ],
@@ -276,8 +276,8 @@ describe('Desktop auto-bootstrap zero-friction renderer UX', () => {
             daemonUrl: 'http://127.0.0.1:17830',
             daemonPort: 17830,
             token: '',
-            error: 'Could not locate the `agentsec` CLI binary.',
-            detail: 'Checked ~/.local/bin/agentsec and PATH.',
+            error: 'Could not locate the `curia` CLI binary.',
+            detail: 'Checked ~/.local/bin/curia and PATH.',
             updatedAt: Date.now(),
           };
         }
@@ -315,8 +315,8 @@ describe('Desktop auto-bootstrap zero-friction renderer UX', () => {
 
     await waitFor(() => {
       expect(screen.getByText('本机服务启动失败')).toBeInTheDocument();
-      expect(screen.getByText('Could not locate the `agentsec` CLI binary.')).toBeInTheDocument();
-      expect(screen.getByText('Checked ~/.local/bin/agentsec and PATH.')).toBeInTheDocument();
+      expect(screen.getByText('Could not locate the `curia` CLI binary.')).toBeInTheDocument();
+      expect(screen.getByText('Checked ~/.local/bin/curia and PATH.')).toBeInTheDocument();
     });
 
     // Click "重试启动"

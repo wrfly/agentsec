@@ -11,9 +11,9 @@ export interface ResolvedHighlightEntry {
   range: Range | null;
 }
 
-const HIGHLIGHT_NAME = 'agentsec-review';
-const HIGHLIGHT_ACTIVE_NAME = 'agentsec-review-active';
-const PENDING_SELECTION_HIGHLIGHT_NAME = 'agentsec-selection-pending';
+const HIGHLIGHT_NAME = 'curia-review';
+const HIGHLIGHT_ACTIVE_NAME = 'curia-review-active';
+const PENDING_SELECTION_HIGHLIGHT_NAME = 'curia-selection-pending';
 
 export function supportsCssCustomHighlights(): boolean {
   if (typeof globalThis === 'undefined' || typeof CSS === 'undefined') {

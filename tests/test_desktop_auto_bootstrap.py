@@ -1,6 +1,6 @@
 """End-to-end tests verifying bidirectional idempotency and smooth tmux attach between:
-1. Desktop no-TTY detached auto-bootstrap (`agentsec daemon start` + `agentsec start -d`) -> Terminal `agentsec`
-2. Terminal `agentsec` first -> Desktop auto-bootstrap detection & idempotency
+1. Desktop no-TTY detached auto-bootstrap (`curia daemon start` + `curia start -d`) -> Terminal `curia`
+2. Terminal `curia` first -> Desktop auto-bootstrap detection & idempotency
 """
 
 import importlib.machinery
@@ -19,7 +19,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-AGENTSEC_BIN = REPO_ROOT / "bin" / "agentsec"
+CURIA_BIN = REPO_ROOT / "bin" / "curia"
 
 
 def _free_port() -> int:
@@ -28,12 +28,12 @@ def _free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def _load_agentsec_module(home: Path):
-    loader = importlib.machinery.SourceFileLoader("agentsec_boot_mod", str(AGENTSEC_BIN))
+def _load_curia_module(home: Path):
+    loader = importlib.machinery.SourceFileLoader("curia_boot_mod", str(CURIA_BIN))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     assert spec is not None
     mod = importlib.util.module_from_spec(spec)
-    with mock.patch.dict(os.environ, {"AGENTSEC_HOME": str(home)}):
+    with mock.patch.dict(os.environ, {"CURIA_HOME": str(home)}):
         loader.exec_module(mod)
     mod.HOME = home
     return mod
@@ -42,7 +42,7 @@ def _load_agentsec_module(home: Path):
 @unittest.skipUnless(shutil.which("tmux"), "tmux is required for desktop auto-bootstrap integration tests")
 class TestDesktopAutoBootstrapIntegration(unittest.TestCase):
     def setUp(self) -> None:
-        self.root = Path(tempfile.mkdtemp(prefix="agentsec-desktop-boot-test-"))
+        self.root = Path(tempfile.mkdtemp(prefix="curia-desktop-boot-test-"))
         self.home = self.root / "home"
         self.home.mkdir()
         self.cdir = self.root / "claude"
@@ -58,7 +58,7 @@ class TestDesktopAutoBootstrapIntegration(unittest.TestCase):
         fake_claude.chmod(0o755)
 
         self.port = _free_port()
-        self.tmux_session = f"agentsec-boot-{os.getpid()}-{self.port}"
+        self.tmux_session = f"curia-boot-{os.getpid()}-{self.port}"
         (self.home / "config.json").write_text(
             json.dumps(
                 {
@@ -78,12 +78,12 @@ class TestDesktopAutoBootstrapIntegration(unittest.TestCase):
             "HOME": os.environ.get("HOME", str(self.root)),
             "USER": os.environ.get("USER", "dev"),
             "PATH": f"{self.fake_bin}:{os.environ.get('PATH', '/usr/local/bin:/usr/bin:/bin')}",
-            "AGENTSEC_HOME": str(self.home),
+            "CURIA_HOME": str(self.home),
             "TMUX_TMPDIR": str(self.tmux_tmp),
         }
 
     def tearDown(self) -> None:
-        subprocess.run([str(AGENTSEC_BIN), "daemon", "stop"], env=self.env, capture_output=True, timeout=10)
+        subprocess.run([str(CURIA_BIN), "daemon", "stop"], env=self.env, capture_output=True, timeout=10)
         subprocess.run(["tmux", "kill-server"], env=self.env, capture_output=True, timeout=10)
         shutil.rmtree(self.root, ignore_errors=True)
 
@@ -105,7 +105,7 @@ class TestDesktopAutoBootstrapIntegration(unittest.TestCase):
                 "-t",
                 f"={self.tmux_session}:secretary",
                 "-F",
-                "#{pane_id}|#{@agentsec-role}|#{pane_dead}|#{pane_pid}",
+                "#{pane_id}|#{@curia-role}|#{pane_dead}|#{pane_pid}",
             ],
             env=self.env,
             capture_output=True,
@@ -116,11 +116,11 @@ class TestDesktopAutoBootstrapIntegration(unittest.TestCase):
         return res.stdout.strip()
 
     def test_desktop_detached_no_tty_then_terminal_smooth_attach(self) -> None:
-        """Desktop launches daemon + secretary with no TTY -> terminal `agentsec` attaches smoothly
+        """Desktop launches daemon + secretary with no TTY -> terminal `curia` attaches smoothly
         to the exact same tmux pane/PID without respawning or creating a parallel session."""
         # 1. Desktop launches daemon detached with no TTY
         p_daemon = subprocess.run(
-            [str(AGENTSEC_BIN), "daemon", "start"],
+            [str(CURIA_BIN), "daemon", "start"],
             env=self.env,
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -137,7 +137,7 @@ class TestDesktopAutoBootstrapIntegration(unittest.TestCase):
 
         # 2. Desktop launches secretary detached with no TTY
         p_sec = subprocess.run(
-            [str(AGENTSEC_BIN), "start", "-d"],
+            [str(CURIA_BIN), "start", "-d"],
             env=self.env,
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -147,7 +147,7 @@ class TestDesktopAutoBootstrapIntegration(unittest.TestCase):
         )
         self.assertEqual(p_sec.returncode, 0, p_sec.stdout + p_sec.stderr)
 
-        # Wait briefly for daemon to observe secretary pane and agentsec run to claim run.pid
+        # Wait briefly for daemon to observe secretary pane and curia run to claim run.pid
         deadline = time.monotonic() + 5.0
         sec_ready = False
         while time.monotonic() < deadline:
@@ -162,8 +162,8 @@ class TestDesktopAutoBootstrapIntegration(unittest.TestCase):
         pane_before = self._secretary_pane_info()
         self.assertIn("|secretary|0|", pane_before)
 
-        # 3. User opens a terminal and runs `agentsec` (cmd_start with detach=False)
-        cs = _load_agentsec_module(self.home)
+        # 3. User opens a terminal and runs `curia` (cmd_start with detach=False)
+        cs = _load_curia_module(self.home)
         exec_calls = []
         with mock.patch.dict(os.environ, self.env, clear=True), mock.patch.object(
             cs.os, "execvp", side_effect=lambda prog, argv: exec_calls.append((prog, argv))
@@ -200,7 +200,7 @@ class TestDesktopAutoBootstrapIntegration(unittest.TestCase):
         running via /api/state has_pty=True, and even repeated `start -d` leaves pane untouched."""
         # 1. Terminal starts secretary first
         p_term = subprocess.run(
-            [str(AGENTSEC_BIN), "start", "-d"],
+            [str(CURIA_BIN), "start", "-d"],
             env=self.env,
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -217,7 +217,7 @@ class TestDesktopAutoBootstrapIntegration(unittest.TestCase):
 
         # 2. Desktop starts daemon (since daemon was not running yet)
         p_daemon = subprocess.run(
-            [str(AGENTSEC_BIN), "daemon", "start"],
+            [str(CURIA_BIN), "daemon", "start"],
             env=self.env,
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -234,7 +234,7 @@ class TestDesktopAutoBootstrapIntegration(unittest.TestCase):
 
         # 4. Even if `start -d` is called again, it is strictly idempotent (same pane & PID)
         p_again = subprocess.run(
-            [str(AGENTSEC_BIN), "start", "-d"],
+            [str(CURIA_BIN), "start", "-d"],
             env=self.env,
             stdin=subprocess.DEVNULL,
             capture_output=True,

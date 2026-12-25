@@ -94,7 +94,7 @@ function seedStoreWithSessions(sessions: SessionSummary[]): void {
       hostname: 'localhost',
       platform: 'linux',
       version: '1.0.0',
-      home: '/home/mr/.agentsec',
+      home: '/home/mr/.curia',
     },
     sessions,
     decisions: [],
@@ -122,7 +122,7 @@ function seedStoreWithSessions(sessions: SessionSummary[]): void {
 const OWN_WORK_TRUST_DIALOG: TuiPromptDialog = {
   kind: 'trust',
   title: 'Do you trust the contents of this project?',
-  command_or_detail: 'Accessing workspace: /home/mr/.agentsec/work/c1aud3-launch-check',
+  command_or_detail: 'Accessing workspace: /home/mr/.curia/work/c1aud3-launch-check',
   options: [
     { label: 'Yes, I trust this folder', keys: ['Enter'], style: 'primary' },
     { label: 'No, exit', keys: ['Down', 'Enter'], style: 'danger' },
@@ -179,7 +179,7 @@ describe('workspace trust filtering & OS notification debounce', () => {
 
   it('accurately identifies own-workspace trust dialogs and rejects dangerous/unexpected paths', () => {
     expect(extractWorkspaceTrustPath(OWN_WORK_TRUST_DIALOG)).toBe(
-      '/home/mr/.agentsec/work/c1aud3-launch-check',
+      '/home/mr/.curia/work/c1aud3-launch-check',
     );
     expect(isWorkspaceTrustDialog(OWN_WORK_TRUST_DIALOG)).toBe(true);
     expect(isWorkspaceTrustDialog(REAL_BASH_PERMISSION_DIALOG)).toBe(false);
@@ -190,21 +190,21 @@ describe('workspace trust filtering & OS notification debounce', () => {
       isWorkspaceTrustDialog({
         kind: 'trust',
         title: 'Hooks need review before enabling',
-        command_or_detail: 'Accessing workspace:\n/home/mr/.agentsec/work/c1aud3-launch-check',
+        command_or_detail: 'Accessing workspace:\n/home/mr/.curia/work/c1aud3-launch-check',
         options: [{ label: 'Review', keys: ['Enter'] }],
       }),
     ).toBe(false);
 
     expect(
       isOwnWorkspacePath(
-        '/home/mr/.agentsec/work/c1aud3-launch-check',
+        '/home/mr/.curia/work/c1aud3-launch-check',
         'c1aud3-launch-check',
         '',
       ),
     ).toBe(true);
     expect(
       isOwnWorkspacePath(
-        '/home/mr/.agentsec/work/c1aud3-launch-ch...',
+        '/home/mr/.curia/work/c1aud3-launch-ch...',
         'c1aud3-launch-check',
         '',
       ),
@@ -227,11 +227,11 @@ describe('workspace trust filtering & OS notification debounce', () => {
     // Dangerous paths & traversal must never match
     expect(isOwnWorkspacePath('/etc', 'c1aud3-launch-check', '/home/mr/repo')).toBe(false);
     expect(
-      isOwnWorkspacePath('/home/mr/.agentsec/work/other-worker', 'c1aud3-launch-check', ''),
+      isOwnWorkspacePath('/home/mr/.curia/work/other-worker', 'c1aud3-launch-check', ''),
     ).toBe(false);
     expect(
       isOwnWorkspacePath(
-        '/home/mr/.agentsec/work/c1aud3-launch-check/../../etc',
+        '/home/mr/.curia/work/c1aud3-launch-check/../../etc',
         'c1aud3-launch-check',
         '',
       ),
@@ -239,10 +239,10 @@ describe('workspace trust filtering & OS notification debounce', () => {
     expect(
       isOwnWorkspacePath('/home/mr/github/claudesec-evil', 'repo-worker', '/home/mr/github/claudesec'),
     ).toBe(false);
-    expect(isOwnWorkspacePath('/home/mr/.agentsec/work/foo-bar', 'foo', '')).toBe(false);
-    expect(isOwnWorkspacePath('/home/mr/.agentsec/work/foo...', 'foo', '')).toBe(false);
+    expect(isOwnWorkspacePath('/home/mr/.curia/work/foo-bar', 'foo', '')).toBe(false);
+    expect(isOwnWorkspacePath('/home/mr/.curia/work/foo...', 'foo', '')).toBe(false);
     expect(
-      isOwnWorkspacePath('/home/mr/.agentsec/work/c...', 'c1aud3-launch-check', ''),
+      isOwnWorkspacePath('/home/mr/.curia/work/c...', 'c1aud3-launch-check', ''),
     ).toBe(false);
     expect(
       isOwnWorkspacePath('/home/mr/github/claudesec...', 'repo-worker', '/home/mr/github/claudesec'),
@@ -280,7 +280,7 @@ describe('workspace trust filtering & OS notification debounce', () => {
     expect(
       shouldSuppressOwnWorkspaceTrustNotification({
         title: '需要审批：c1aud3-launch-check',
-        body: 'Accessing workspace: /home/mr/.agentsec/work/c1aud3-launch-ch...',
+        body: 'Accessing workspace: /home/mr/.curia/work/c1aud3-launch-ch...',
         serverId: 'srv-1',
         sessionName: 'c1aud3-launch-check',
       }),
@@ -304,7 +304,7 @@ describe('workspace trust filtering & OS notification debounce', () => {
     expect(
       shouldSuppressOwnWorkspaceTrustNotification({
         title: '需要审批：foo',
-        body: 'Accessing workspace: /home/mr/.agentsec/work/foo-bar',
+        body: 'Accessing workspace: /home/mr/.curia/work/foo-bar',
         serverId: 'srv-1',
         sessionName: 'foo',
       }),
@@ -312,7 +312,7 @@ describe('workspace trust filtering & OS notification debounce', () => {
     expect(
       shouldSuppressOwnWorkspaceTrustNotification({
         title: '需要审批：foo',
-        body: 'Accessing workspace: /home/mr/.agentsec/work/foo...',
+        body: 'Accessing workspace: /home/mr/.curia/work/foo...',
         serverId: 'srv-1',
         sessionName: 'foo',
       }),
@@ -320,7 +320,7 @@ describe('workspace trust filtering & OS notification debounce', () => {
     expect(
       shouldSuppressOwnWorkspaceTrustNotification({
         title: '需要审批：c1aud3-launch-check',
-        body: 'echo hi\nAccessing workspace: /home/mr/.agentsec/work/c1aud3-launch-check\nrm -rf / && echo done',
+        body: 'echo hi\nAccessing workspace: /home/mr/.curia/work/c1aud3-launch-check\nrm -rf / && echo done',
         serverId: 'srv-1',
         sessionName: 'c1aud3-launch-check',
       }),
@@ -328,7 +328,7 @@ describe('workspace trust filtering & OS notification debounce', () => {
     expect(
       shouldSuppressOwnWorkspaceTrustNotification({
         title: '需要决策：c1aud3-launch-check',
-        body: 'Accessing workspace: /home/mr/.agentsec/work/c1aud3-launch-check',
+        body: 'Accessing workspace: /home/mr/.curia/work/c1aud3-launch-check',
         serverId: 'srv-1',
         sessionName: 'c1aud3-launch-check',
         decisionId: 'dec-42',
@@ -351,7 +351,7 @@ describe('workspace trust filtering & OS notification debounce', () => {
       engine: 'agy',
       status: 'running',
       raw_state: 'STARTING',
-      dir: '/home/mr/.agentsec/work/c1aud3-launch-check',
+      dir: '/home/mr/.curia/work/c1aud3-launch-check',
       children: [],
       has_pty: true,
     };
@@ -474,7 +474,7 @@ describe('workspace trust filtering & OS notification debounce', () => {
         engine: 'agy',
         status: 'running',
         raw_state: 'STARTING',
-        dir: '/home/mr/.agentsec/work/c1aud3-launch-check',
+        dir: '/home/mr/.curia/work/c1aud3-launch-check',
         children: [],
         has_pty: true,
       },
@@ -530,7 +530,7 @@ describe('workspace trust filtering & OS notification debounce', () => {
       role: 'worker',
       engine: 'agy',
       status: 'running',
-      dir: '/home/mr/.agentsec/work/sim-agy-trust',
+      dir: '/home/mr/.curia/work/sim-agy-trust',
       simulated: true,
       sim_scenario: 'agy_trust_dialog',
       children: [],
@@ -542,7 +542,7 @@ describe('workspace trust filtering & OS notification debounce', () => {
         role: 'secretary',
         engine: 'agy',
         status: 'running',
-        dir: '/home/mr/.agentsec',
+        dir: '/home/mr/.curia',
         children: [],
         has_pty: true,
       },

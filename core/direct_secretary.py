@@ -6,7 +6,7 @@ Implements design.md §6.3:
   - `AnthropicProvider` (`ANTHROPIC_API_KEY`, with ephemeral prompt caching)
   - `OpenAICompatibleProvider` (`OPENAI_API_KEY` / DeepSeek / Ark / custom base_url)
 - Hot-switchable model & provider (`switch_model`) without losing conversation state
-- Minimal Secretary Control Toolset (`exec_agentsec`, `read_state_file`, `write_memory`,
+- Minimal Secretary Control Toolset (`exec_curia`, `read_state_file`, `write_memory`,
   `ask_user`, `search_history`) strictly enforcing the Secretary iron rule
 - 0ms UMB event-driven wakeup loop (subscribes directly to `UmbSqliteStore`, zero watch/paste)
 - Atomic conversation & decision persistence/recovery under `<home>/direct-secretary/`
@@ -41,7 +41,7 @@ from core.umb_store import UmbSqliteStore
 HttpClient = Callable[[str, str, Mapping[str, str], Optional[dict[str, Any]], float], dict[str, Any]]
 UiListener = Callable[[str, dict[str, Any]], None]
 
-ALLOWED_AGENTSEC_SUBCOMMANDS = frozenset({
+ALLOWED_CURIA_SUBCOMMANDS = frozenset({
     "spawn", "send", "status", "log", "peek", "queue", "notice", "remind",
     "shelve", "wake", "close", "interrupt", "model", "cost", "budget",
     "show", "stale", "dnd", "discuss", "sessions", "leftovers",
@@ -51,7 +51,7 @@ DEFAULT_SYSTEM_PROMPT = (
     "You are the Agent Secretary (Path B Direct API Engine). "
     "You manage coding workers on behalf of the user, protect the user's attention, "
     "compress worker reports, route tasks, and present crisp structured decisions via `ask_user`. "
-    "Never read or edit project source code directly; delegate coding work to workers via `exec_agentsec`."
+    "Never read or edit project source code directly; delegate coding work to workers via `exec_curia`."
 )
 
 
@@ -664,8 +664,8 @@ def create_provider(
 def secretary_tool_specs() -> list[ToolSpec]:
     return [
         ToolSpec(
-            name="exec_agentsec",
-            description="Run a agentsec control-plane CLI subcommand (status, spawn, send, log, peek, queue, notice, remind, shelve, wake, close, interrupt, model, cost, budget).",
+            name="exec_curia",
+            description="Run a curia control-plane CLI subcommand (status, spawn, send, log, peek, queue, notice, remind, shelve, wake, close, interrupt, model, cost, budget).",
             parameters={
                 "type": "object",
                 "properties": {
@@ -680,11 +680,11 @@ def secretary_tool_specs() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="read_state_file",
-            description="Read a state, memory, queue, or report file strictly inside AGENTSEC_HOME (never project source code).",
+            description="Read a state, memory, queue, or report file strictly inside CURIA_HOME (never project source code).",
             parameters={
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Relative path under AGENTSEC_HOME (e.g. 'queue.md', 'memory/notes.md')"},
+                    "path": {"type": "string", "description": "Relative path under CURIA_HOME (e.g. 'queue.md', 'memory/notes.md')"},
                     "max_chars": {"type": "integer", "description": "Maximum characters to return (default 16000)"},
                 },
                 "required": ["path"],
@@ -692,11 +692,11 @@ def secretary_tool_specs() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="write_memory",
-            description="Write or append to a note/memory file strictly inside AGENTSEC_HOME.",
+            description="Write or append to a note/memory file strictly inside CURIA_HOME.",
             parameters={
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Relative path under AGENTSEC_HOME (e.g. 'memory/prefs.md')"},
+                    "path": {"type": "string", "description": "Relative path under CURIA_HOME (e.g. 'memory/prefs.md')"},
                     "content": {"type": "string", "description": "Text content to write"},
                     "append": {"type": "boolean", "description": "Append instead of overwrite (default false)"},
                 },
@@ -729,7 +729,7 @@ def secretary_tool_specs() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="search_history",
-            description="Read-only search across AGENTSEC_HOME history, worker report logs, queue.md, notices.md, and lessons.md.",
+            description="Read-only search across CURIA_HOME history, worker report logs, queue.md, notices.md, and lessons.md.",
             parameters={
                 "type": "object",
                 "properties": {
@@ -763,7 +763,7 @@ class DirectApiSecretaryRuntime(DirectApiSecretaryRuntimeBase):
         context_cache: bool = True,
         system_prompt: Optional[str] = None,
         umb_store: Optional[UmbSqliteStore] = None,
-        agentsec_bin: Optional[Path] = None,
+        curia_bin: Optional[Path] = None,
         cmd_runner: Optional[Callable[[list[str]], dict[str, Any]]] = None,
         http_client: Optional[HttpClient] = None,
         on_event: Optional[Callable[[dict[str, Any]], None]] = None,
@@ -775,12 +775,12 @@ class DirectApiSecretaryRuntime(DirectApiSecretaryRuntimeBase):
         elif cs is not None and hasattr(cs, "HOME"):
             self.home = Path(cs.HOME)
         else:
-            self.home = Path(os.environ.get("AGENTSEC_HOME") or (Path.home() / ".agentsec"))
+            self.home = Path(os.environ.get("CURIA_HOME") or (Path.home() / ".curia"))
 
         self.state_dir = self.home / "direct-secretary"
         self.state_path = self.state_dir / "state.json"
-        self.agentsec_bin = Path(agentsec_bin) if agentsec_bin else (
-            Path(cs.SELF) if (cs is not None and hasattr(cs, "SELF")) else (Path(__file__).resolve().parent.parent / "bin" / "agentsec")
+        self.curia_bin = Path(curia_bin) if curia_bin else (
+            Path(cs.SELF) if (cs is not None and hasattr(cs, "SELF")) else (Path(__file__).resolve().parent.parent / "bin" / "curia")
         )
         self._cmd_runner = cmd_runner
         self._http_client = http_client
@@ -1032,7 +1032,7 @@ class DirectApiSecretaryRuntime(DirectApiSecretaryRuntimeBase):
                 ev_id = ev.get("id")
                 src = ev.get("from") or "system"
                 body = str(ev.get("text") or "")
-                prompt = f"[agentsec UMB event from {src}]\n{body}"
+                prompt = f"[curia UMB event from {src}]\n{body}"
                 if self.umb_store is not None and isinstance(ev_id, int):
                     self.umb_store.mark_delivered([ev_id])
                 try:
@@ -1070,7 +1070,7 @@ class DirectApiSecretaryRuntime(DirectApiSecretaryRuntimeBase):
         base = self.home.resolve()
         candidate = (base / raw).resolve() if not Path(raw).is_absolute() else Path(raw).resolve()
         if candidate != base and base not in candidate.parents:
-            raise PermissionError(f"access denied: {rel_path!r} is outside AGENTSEC_HOME ({base})")
+            raise PermissionError(f"access denied: {rel_path!r} is outside CURIA_HOME ({base})")
         return candidate
 
     def _check_readable_state_path(self, target: Path) -> None:
@@ -1095,7 +1095,7 @@ class DirectApiSecretaryRuntime(DirectApiSecretaryRuntimeBase):
         rel = target.relative_to(base)
         parts = rel.parts
         if not parts:
-            raise PermissionError("access denied: cannot write to AGENTSEC_HOME root")
+            raise PermissionError("access denied: cannot write to CURIA_HOME root")
         if len(parts) == 1:
             if parts[0] in self._WRITE_MEMORY_ALLOWED_TOP_MD:
                 return
@@ -1115,19 +1115,19 @@ class DirectApiSecretaryRuntime(DirectApiSecretaryRuntimeBase):
         name = call.name
         args = call.arguments or {}
         try:
-            if name == "exec_agentsec":
+            if name == "exec_curia":
                 cli_args = [str(a) for a in (args.get("args") or [])]
                 if not cli_args:
                     return {"ok": False, "error": "args must be a non-empty list"}
                 sub = cli_args[0]
-                if sub not in ALLOWED_AGENTSEC_SUBCOMMANDS:
+                if sub not in ALLOWED_CURIA_SUBCOMMANDS:
                     return {"ok": False, "error": f"subcommand {sub!r} is not allowed"}
                 if self._cmd_runner is not None:
                     return self._cmd_runner(cli_args)
                 env = os.environ.copy()
-                env["AGENTSEC_HOME"] = str(self.home)
+                env["CURIA_HOME"] = str(self.home)
                 proc = subprocess.run(
-                    [sys.executable, str(self.agentsec_bin), *cli_args],
+                    [sys.executable, str(self.curia_bin), *cli_args],
                     capture_output=True,
                     text=True,
                     env=env,
@@ -1236,7 +1236,7 @@ class DirectApiSecretaryRuntime(DirectApiSecretaryRuntimeBase):
                 content = str(user_or_event_text)
                 if progress_notes:
                     joined = "\n".join(f"- {p}" for p in progress_notes[-20:])
-                    content = f"[agentsec PROGRESS batch]\n{joined}\n\n{content}"
+                    content = f"[curia PROGRESS batch]\n{joined}\n\n{content}"
 
                 with self._lock:
                     self._messages.append({

@@ -147,7 +147,7 @@ class TestReviewBundleService(unittest.TestCase):
             [item1, item2],
             summary_note="修完后补两个单测",
             attachments_map={
-                "att-20261222-111122223333": {"remote_path": "/remote/.agentsec/attachments/2026-12/att-shot.png"}
+                "att-20261222-111122223333": {"remote_path": "/remote/.curia/attachments/2026-12/att-shot.png"}
             },
             deliver_fn=fake_deliver,
         )
@@ -167,7 +167,7 @@ class TestReviewBundleService(unittest.TestCase):
         self.assertIn("> TTL = 3600\n\n**批注/指令**：TTL 太长，改成 300s", body)
         self.assertIn("**批注/指令**：TTL 太长，改成 300s\n\n**附图/附件**：", body)
         self.assertIn("> os.system(cmd)\n\n**批注/指令**：禁止 os.system，必须用 subprocess.run 列表参数", body)
-        self.assertIn("/remote/.agentsec/attachments/2026-12/att-shot.png", body)
+        self.assertIn("/remote/.curia/attachments/2026-12/att-shot.png", body)
         self.assertIn("/repo/core/daemon.py` L45-L50", body)
         self.assertIn("修完后补两个单测", body)
 

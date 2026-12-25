@@ -1,6 +1,6 @@
 """Batch Inline Review Bundle Service (`BatchReviewBundle v1`).
 
-Implements Battlefront B §2 for AgentSec Desktop:
+Implements Battlefront B §2 for Curia Workbench:
 - Persistent Draft Box per target session at `<state_dir>/drafts/<safe_target>.json`
   (atomic 0600 write, directory 0700) with `get_draft`, `save_draft`, `clear_draft`.
 - Three-layer compound anchor (`ReviewItem.anchor`) supporting `turn`, `report_file`,

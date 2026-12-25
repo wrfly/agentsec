@@ -1041,13 +1041,13 @@ class TmuxControlBridge:
 
     def subscribe_state(
         self,
-        name: str = "agentsec-state",
+        name: str = "curia-state",
         target: str = "%*",
-        fmt: str = "#{session_id}|#{window_id}|#{window_name}|#{pane_id}|#{pane_current_command}|#{@agentsec-role}|#{@agentsec-worker}",
+        fmt: str = "#{session_id}|#{window_id}|#{window_name}|#{pane_id}|#{pane_current_command}|#{@curia-role}|#{@curia-worker}",
         *,
         timeout: float = 5.0,
     ) -> bool:
-        """Subscribe to pane/window format changes & `@agentsec-*` options via `refresh-client -B`."""
+        """Subscribe to pane/window format changes & `@curia-*` options via `refresh-client -B`."""
         sub_name = str(name or "").strip()
         if not sub_name or ":" in sub_name:
             raise ValueError(f"invalid subscription name: {name!r}")
@@ -1058,7 +1058,7 @@ class TmuxControlBridge:
         except TmuxCommandError:
             return False
 
-    def unsubscribe_state(self, name: str = "agentsec-state", *, timeout: float = 5.0) -> bool:
+    def unsubscribe_state(self, name: str = "curia-state", *, timeout: float = 5.0) -> bool:
         """Remove an active `refresh-client -B` subscription."""
         sub_name = str(name or "").strip()
         if not sub_name or ":" in sub_name:
@@ -1267,7 +1267,7 @@ class TmuxControlBridge:
             if has_draft:
                 return {"ok": False, "reason": "user_draft_present", "draft": draft_text}
 
-        buf_name = f"agentsec-cc-{secrets.token_hex(6)}"
+        buf_name = f"curia-cc-{secrets.token_hex(6)}"
         if text:
             self._set_buffer_chunked(buf_name, text, timeout=timeout)
             try:

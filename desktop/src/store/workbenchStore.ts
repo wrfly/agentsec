@@ -383,7 +383,15 @@ function reconcileDaemonState(
     return ns;
   });
 
-  const serverSame = areJsonValuesEqual(prev.server, next.server);
+  const stripVolatileServer = (srv: DaemonState['server']) => {
+    if (!srv) return srv;
+    const { uptime_sec: _ignored, ...rest } = srv;
+    return rest;
+  };
+  const serverSame = areJsonValuesEqual(
+    stripVolatileServer(prev.server),
+    stripVolatileServer(next.server),
+  );
   const costSame = areJsonValuesEqual(prev.cost, next.cost);
   const costTodaySame = areJsonValuesEqual(prev.cost_today, next.cost_today);
   const remoteHostsSame = areJsonValuesEqual(prev.remote_hosts, next.remote_hosts);
@@ -761,7 +769,7 @@ export function isPureSlashControlCommand(
 export function normalizeOutgoingComparisonText(raw: string): string {
   let text = String(raw || '').replace(/\r\n/g, '\n');
   text = text.replace(
-    /^\s*\[(?:BatchReview\s+[^\]]+|agentsec\s+划词批注[^\]]*)\][^\n]*\n?/im,
+    /^\s*\[(?:BatchReview\s+[^\]]+|curia\s+划词批注[^\]]*)\][^\n]*\n?/im,
     '',
   );
   text = text.replace(
@@ -1129,7 +1137,7 @@ export function isRemoteServerProfile(profile?: ServerProfile | null): boolean {
   return Boolean(profile && (profile.kind === 'ssh' || profile.kind === 'direct_url'));
 }
 
-export const ACTIVE_SERVER_STORAGE_KEY = 'agentsec.desktop.active_server_id';
+export const ACTIVE_SERVER_STORAGE_KEY = 'curia.desktop.active_server_id';
 
 export function loadSavedActiveServerId(): string | null {
   try {
@@ -1202,8 +1210,8 @@ export function modelCatalogCacheKey(serverId: string, engine?: string): string 
   return `${serverId}::${normalizeCatalogEngine(engine)}`;
 }
 
-export const SERVER_ALIASES_STORAGE_KEY = 'agentsec.desktop.server_aliases';
-export const SEND_SHORTCUT_STORAGE_KEY = 'agentsec.desktop.send_shortcut';
+export const SERVER_ALIASES_STORAGE_KEY = 'curia.desktop.server_aliases';
+export const SEND_SHORTCUT_STORAGE_KEY = 'curia.desktop.send_shortcut';
 
 export function loadServerAliases(): Record<string, string> {
   try {
@@ -1286,7 +1294,7 @@ function detectSystemTheme(): ThemeMode {
 
 function getInitialThemePreference(): ThemePreference {
   try {
-    const saved = localStorage.getItem('agentsec.desktop.theme');
+    const saved = localStorage.getItem('curia.desktop.theme');
     if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
   } catch {
     // ignore
@@ -1319,7 +1327,7 @@ function writePref(key: string, val: string): void {
 
 function getInitialPreferredTerminalMode(): 'bottom' | 'split' {
   try {
-    const saved = localStorage.getItem('agentsec.desktop.terminal_pref');
+    const saved = localStorage.getItem('curia.desktop.terminal_pref');
     if (saved === 'split' || saved === 'bottom') return saved;
   } catch {
     // ignore
@@ -1611,9 +1619,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   sendShortcut: getInitialSendShortcut(),
   themePreference: getInitialThemePreference(),
   theme: resolveTheme(getInitialThemePreference()),
-  outlineOpen: readBoolPref('agentsec.desktop.outline', true),
-  leftSidebarOpen: readBoolPref('agentsec.desktop.left_sidebar', true),
-  rightInspectorOpen: readBoolPref('agentsec.desktop.right_inspector', true),
+  outlineOpen: readBoolPref('curia.desktop.outline', true),
+  leftSidebarOpen: readBoolPref('curia.desktop.left_sidebar', true),
+  rightInspectorOpen: readBoolPref('curia.desktop.right_inspector', true),
   focusOnly: false,
   memoryInsightsOpen: false,
   memoryInsightsTab: 'memory',
@@ -2853,7 +2861,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   setPreferredTerminalMode(mode) {
-    writePref('agentsec.desktop.terminal_pref', mode);
+    writePref('curia.desktop.terminal_pref', mode);
     set((state) => ({
       preferredTerminalMode: mode,
       terminalMode: state.terminalMode === 'closed' ? 'closed' : mode,
@@ -3016,13 +3024,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   toggleTheme() {
     set((state) => {
       const next: ThemeMode = state.theme === 'dark' ? 'light' : 'dark';
-      writePref('agentsec.desktop.theme', next);
+      writePref('curia.desktop.theme', next);
       return { theme: next, themePreference: next };
     });
   },
 
   setThemePreference(pref) {
-    writePref('agentsec.desktop.theme', pref);
+    writePref('curia.desktop.theme', pref);
     set({
       themePreference: pref,
       theme: resolveTheme(pref),
@@ -3032,39 +3040,39 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   toggleOutline() {
     set((state) => {
       const next = !state.outlineOpen;
-      writePref('agentsec.desktop.outline', String(next));
+      writePref('curia.desktop.outline', String(next));
       return { outlineOpen: next };
     });
   },
 
   setOutlineOpen(open) {
-    writePref('agentsec.desktop.outline', String(open));
+    writePref('curia.desktop.outline', String(open));
     set({ outlineOpen: open });
   },
 
   toggleLeftSidebar() {
     set((state) => {
       const next = !state.leftSidebarOpen;
-      writePref('agentsec.desktop.left_sidebar', String(next));
+      writePref('curia.desktop.left_sidebar', String(next));
       return { leftSidebarOpen: next };
     });
   },
 
   setLeftSidebarOpen(open) {
-    writePref('agentsec.desktop.left_sidebar', String(open));
+    writePref('curia.desktop.left_sidebar', String(open));
     set({ leftSidebarOpen: open });
   },
 
   toggleRightInspector() {
     set((state) => {
       const next = !state.rightInspectorOpen;
-      writePref('agentsec.desktop.right_inspector', String(next));
+      writePref('curia.desktop.right_inspector', String(next));
       return { rightInspectorOpen: next };
     });
   },
 
   setRightInspectorOpen(open) {
-    writePref('agentsec.desktop.right_inspector', String(open));
+    writePref('curia.desktop.right_inspector', String(open));
     set({ rightInspectorOpen: open });
   },
 

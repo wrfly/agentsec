@@ -3,9 +3,9 @@
   bounded `_history_cache`, and cached safe-path checks without breaking symlink safety.
 - `UmbSqliteStore.sync_from_legacy_events`: O(1) skip when unchanged, in-place status
   transition detection, and incremental new-file import.
-- `AgentSecDaemon.state_snapshot`: slimmed `queue.done` / `notices.done` / `recent_events`
+- `CuriaDaemon.state_snapshot`: slimmed `queue.done` / `notices.done` / `recent_events`
   with `done_total` + `?full=1` full history + no duplicate `load_queue` reads.
-- `AgentSecDaemon._poll_once`: `spinner_text` visual-frame debounce, `state.updated`
+- `CuriaDaemon._poll_once`: `spinner_text` visual-frame debounce, `state.updated`
   2s coalescing throttle with immediate push for `prompt_dialog` / `status` transitions,
   and single-fork `tmux list-panes -a` batching (preserving `tmux -CC` compatibility).
 """
@@ -23,7 +23,7 @@ from unittest import mock
 import urllib.request
 
 from core.daemon import (
-    AgentSecDaemon,
+    CuriaDaemon,
     STATE_EVENT_TEXT_MAX_CHARS,
     STATE_NOTICES_DONE_LIMIT,
     STATE_QUEUE_DONE_LIMIT,
@@ -44,7 +44,7 @@ def _http_get_json(url: str, token: str) -> dict:
 
 class UsageMetricsPerfTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory(prefix="agentsec-perf-usage-")
+        self.tmp = tempfile.TemporaryDirectory(prefix="curia-perf-usage-")
         self.root = Path(self.tmp.name)
         self.home = self.root / "home"
         self.agy_dir = self.root / "agy"
@@ -356,7 +356,7 @@ class UsageMetricsPerfTest(unittest.TestCase):
 
 class UmbLegacySyncIncrementalTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory(prefix="agentsec-perf-umb-")
+        self.tmp = tempfile.TemporaryDirectory(prefix="curia-perf-umb-")
         self.home = Path(self.tmp.name)
         self.store = UmbSqliteStore(self.home)
 
@@ -530,7 +530,7 @@ class UmbLegacySyncIncrementalTest(unittest.TestCase):
 
 class DaemonStateSlimAndPollingPerfTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory(prefix="agentsec-perf-daemon-")
+        self.tmp = tempfile.TemporaryDirectory(prefix="curia-perf-daemon-")
         self.root = Path(self.tmp.name)
         self.home = self.root / "home"
         self.home.mkdir(parents=True, exist_ok=True)
@@ -540,7 +540,7 @@ class DaemonStateSlimAndPollingPerfTest(unittest.TestCase):
             claude_dir=self.root / "claude",
             codex_dir=self.root / "codex",
         )
-        self.daemon = AgentSecDaemon(
+        self.daemon = CuriaDaemon(
             self.home,
             host="127.0.0.1",
             port=0,
@@ -742,7 +742,7 @@ class DaemonStateSlimAndPollingPerfTest(unittest.TestCase):
             f"w-{i}": {"agent": "claude", "status": "WORKING", "dir": str(self.root), "window": f"w-{i}"}
             for i in range(5)
         }
-        (self.home / "config.json").write_text(json.dumps({"tmux_session": "agentsec"}), encoding="utf-8")
+        (self.home / "config.json").write_text(json.dumps({"tmux_session": "curia"}), encoding="utf-8")
         (self.home / "registry.json").write_text(json.dumps({"workers": workers}), encoding="utf-8")
 
         tmux_calls: list[tuple[str, ...]] = []
@@ -751,9 +751,9 @@ class DaemonStateSlimAndPollingPerfTest(unittest.TestCase):
             tmux_calls.append(args)
             cmd = args[0] if args else ""
             if cmd == "list-panes" and "-a" in args:
-                lines = [f"agentsec\t@0\tsecretary\t%0\tsecretary\t{self.home}\tAGENTSEC_HOME={self.home} agentsec"]
+                lines = [f"curia\t@0\tsecretary\t%0\tsecretary\t{self.home}\tCURIA_HOME={self.home} curia"]
                 for i in range(5):
-                    lines.append(f"agentsec\t@{i+1}\tw-{i}\t%{i+1}\tworker\t{self.root}\tclaude")
+                    lines.append(f"curia\t@{i+1}\tw-{i}\t%{i+1}\tworker\t{self.root}\tclaude")
                 return subprocess.CompletedProcess(["tmux", *args], 0, "\n".join(lines) + "\n", "")
             if cmd == "capture-pane":
                 return subprocess.CompletedProcess(["tmux", *args], 0, "────────\n> \n────────\n", "")
@@ -845,7 +845,7 @@ class DaemonStateSlimAndPollingPerfTest(unittest.TestCase):
             f"w-{i}": {"agent": "claude", "status": "WORKING", "dir": str(self.root), "window": f"w-{i}"}
             for i in range(5)
         }
-        (self.home / "config.json").write_text(json.dumps({"tmux_session": "agentsec"}), encoding="utf-8")
+        (self.home / "config.json").write_text(json.dumps({"tmux_session": "curia"}), encoding="utf-8")
         (self.home / "registry.json").write_text(json.dumps({"workers": workers}), encoding="utf-8")
 
         tmux_calls: list[tuple[str, ...]] = []
@@ -855,9 +855,9 @@ class DaemonStateSlimAndPollingPerfTest(unittest.TestCase):
             tmux_calls.append(args)
             cmd = args[0] if args else ""
             if cmd == "list-panes" and "-a" in args:
-                lines = [f"agentsec\t@0\tsecretary\t%0\tsecretary\t{self.home}\tAGENTSEC_HOME={self.home} agentsec"]
+                lines = [f"curia\t@0\tsecretary\t%0\tsecretary\t{self.home}\tCURIA_HOME={self.home} curia"]
                 for i in range(5):
-                    lines.append(f"agentsec\t@{i+1}\tw-{i}\t%{i+1}\tworker\t{self.root}\tclaude")
+                    lines.append(f"curia\t@{i+1}\tw-{i}\t%{i+1}\tworker\t{self.root}\tclaude")
                 return subprocess.CompletedProcess(["tmux", *args], 0, "\n".join(lines) + "\n", "")
             if cmd == "capture-pane":
                 return subprocess.CompletedProcess(["tmux", *args], 0, "────────\n> \n────────\n", "")

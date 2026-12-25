@@ -48,7 +48,7 @@ export function getCacheHitSeverity(pct: number): CacheHitSeverity {
 
 /**
  * Convert backend `agy_*_used_pct` (0–100 used percentage from `core/daemon.py`)
- * into remaining percentage (0–100, 1-decimal precision) matching `agy` CLI & `agentsec status`.
+ * into remaining percentage (0–100, 1-decimal precision) matching `agy` CLI & `curia status`.
  */
 export function computeQuotaRemainingPct(usedPct: number | null | undefined): number | null {
   if (typeof usedPct !== 'number' || !Number.isFinite(usedPct)) return null;

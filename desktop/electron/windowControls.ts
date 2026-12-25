@@ -53,7 +53,7 @@ export function buildMainWindowOptions(
     hasShadow: true,
     roundedCorners: true,
     autoHideMenuBar: true,
-    title: 'AgentSec Workbench',
+    title: 'Curia Workbench',
     backgroundColor: '#0c0e13',
     ...frameOptions,
     show: false,

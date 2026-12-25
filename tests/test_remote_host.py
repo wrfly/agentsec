@@ -1,5 +1,5 @@
 """Tests for RemoteSessionHost, SSH -R UDS RPC bridge & remote Python3 stdlib shim,
-bin/agentsec `--host` / `host_for(w)` integration, `host-check`, and `spawn_default_agent` fix.
+bin/curia `--host` / `host_for(w)` integration, `host-check`, and `spawn_default_agent` fix.
 
     python3 -m unittest tests/test_remote_host.py
 """
@@ -64,7 +64,7 @@ class TestRemoteSessionHost(unittest.TestCase):
         self.control_dir = Path(self.tmp.name) / "ssh"
         self.host = RemoteSessionHost(
             "coder@51.161.160.169",
-            remote_session="agentsec-remote",
+            remote_session="curia-remote",
             control_dir=self.control_dir,
         )
 
@@ -111,9 +111,9 @@ class TestRemoteSessionHost(unittest.TestCase):
         self.assertEqual(handle.backend, "ssh-tmux")
         self.assertEqual(handle.meta["host"], "coder@51.161.160.169")
         remote_script = calls[0][0][-1]
-        self.assertIn("tmux has-session -t =agentsec-remote", remote_script)
-        self.assertIn("tmux new-window -d -t =agentsec-remote:", remote_script)
-        self.assertIn("tmux new-session -d -s agentsec-remote", remote_script)
+        self.assertIn("tmux has-session -t =curia-remote", remote_script)
+        self.assertIn("tmux new-window -d -t =curia-remote:", remote_script)
+        self.assertIn("tmux new-session -d -s curia-remote", remote_script)
         # Dangerous directory and env must be strictly shlex.quote'd
         self.assertIn("'/srv/dir with space; rm -rf /'", remote_script)
         self.assertIn("bar;baz", remote_script)
@@ -138,8 +138,8 @@ class TestRemoteSessionHost(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         paste_argv, paste_kw = calls[1]
         self.assertEqual(paste_kw.get("input"), payload)
-        self.assertRegex(paste_argv[-1], r"tmux load-buffer -b agentsec-[0-9a-f]{12} -")
-        self.assertRegex(paste_argv[-1], r"tmux paste-buffer -p -d -b agentsec-[0-9a-f]{12} -t %9")
+        self.assertRegex(paste_argv[-1], r"tmux load-buffer -b curia-[0-9a-f]{12} -")
+        self.assertRegex(paste_argv[-1], r"tmux paste-buffer -p -d -b curia-[0-9a-f]{12} -t %9")
         # The payload itself must NEVER appear in the remote shell command string
         self.assertNotIn("你好世界", paste_argv[-1])
         self.assertNotIn("uname -a", paste_argv[-1])
@@ -275,8 +275,8 @@ class TestRemoteSessionHost(unittest.TestCase):
             return _cp()
 
         with mock.patch("core.host.subprocess.run", side_effect=fake_run):
-            self.host.upload_text("/home/coder/.agentsec-remote/w/initial.md", "任务：测试\n$(bad)", mode="0600")
-            self.host.upload_text("/home/coder/.agentsec-remote/w/initial.md", "second", mode="0600")
+            self.host.upload_text("/home/coder/.curia-remote/w/initial.md", "任务：测试\n$(bad)", mode="0600")
+            self.host.upload_text("/home/coder/.curia-remote/w/initial.md", "second", mode="0600")
         self.assertEqual(calls[0][1]["input"], "任务：测试\n$(bad)")
         self.assertNotIn("$(bad)", calls[0][0][-1])
         self.assertIn("umask 077", calls[0][0][-1])
@@ -446,7 +446,7 @@ class TestRemoteSessionHost(unittest.TestCase):
             "  new-session)\n"
             "    if [ \"$FAKE_MODE\" = 'race-create' ]; then\n"
             "      touch \"$FAKE_SESSION\"\n"
-            "      echo 'duplicate session: agentsec-remote' >&2\n"
+            "      echo 'duplicate session: curia-remote' >&2\n"
             "      exit 1\n"
             "    elif [ \"$FAKE_MODE\" = 'fail-create' ]; then\n"
             "      echo 'bad dir' >&2\n"
@@ -510,7 +510,7 @@ class TestRemoteBridgeAndShimE2E(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        self.home = self.root / "agentsec-home"
+        self.home = self.root / "curia-home"
         self.home.mkdir()
         (self.home / "config.json").write_text(json.dumps({"language": "en"}))
         (self.home / "registry.json").write_text(json.dumps({
@@ -536,7 +536,7 @@ class TestRemoteBridgeAndShimE2E(unittest.TestCase):
         }))
         wdir = self.home / "workers" / "r1"
         wdir.mkdir(parents=True)
-        (wdir / "prompt.md").write_text("Worker rules with agentsec watch\n")
+        (wdir / "prompt.md").write_text("Worker rules with curia watch\n")
         (wdir / "mode").write_text("task")
 
         self.sock_path = self.root / "b" / "r1.sock"
@@ -550,7 +550,7 @@ class TestRemoteBridgeAndShimE2E(unittest.TestCase):
             self.sock_path,
             self.token,
             home=self.home,
-            agentsec_bin=REPO / "bin" / "agentsec",
+            curia_bin=REPO / "bin" / "curia",
         )
         self.bridge.start(background=True)
 
@@ -561,9 +561,9 @@ class TestRemoteBridgeAndShimE2E(unittest.TestCase):
     def _run_shim(self, args, *, stdin_text="", extra_env=None, token=None):
         env = dict(os.environ)
         env.pop("ANTIGRAVITY_CONVERSATION_ID", None)
-        env["AGENTSEC_WORKER"] = "r1"
-        env["AGENTSEC_BRIDGE_SOCK"] = str(self.sock_path)
-        env["AGENTSEC_BRIDGE_TOKEN"] = self.token if token is None else token
+        env["CURIA_WORKER"] = "r1"
+        env["CURIA_BRIDGE_SOCK"] = str(self.sock_path)
+        env["CURIA_BRIDGE_TOKEN"] = self.token if token is None else token
         if extra_env:
             env.update(extra_env)
         return subprocess.run(
@@ -627,7 +627,7 @@ class TestRemoteBridgeAndShimE2E(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         reply = json.loads(proc.stdout)
         self.assertIn("injectSteps", reply)
-        self.assertIn("Worker rules with agentsec watch", reply["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertIn("Worker rules with curia watch", reply["injectSteps"][0]["systemMessage"]["systemMessage"])
         reg = json.loads((self.home / "registry.json").read_text())
         self.assertEqual(reg["workers"]["r1"]["session"], "conv-remote-1")
 
@@ -655,8 +655,8 @@ class TestRemoteBridgeAndShimE2E(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("hello from secretary over UDS bridge", proc.stdout)
 
-        # 5. Hook agent-exit with non-zero AGENTSEC_RC marks worker FAILED
-        proc = self._run_shim(["hook", "agent-exit", "r1"], extra_env={"AGENTSEC_RC": "137"})
+        # 5. Hook agent-exit with non-zero CURIA_RC marks worker FAILED
+        proc = self._run_shim(["hook", "agent-exit", "r1"], extra_env={"CURIA_RC": "137"})
         self.assertEqual(proc.returncode, 0, proc.stderr)
         reg = json.loads((self.home / "registry.json").read_text())
         self.assertEqual(reg["workers"]["r1"]["status"], "FAILED")
@@ -667,25 +667,25 @@ class TestRemoteBridgeAndShimE2E(unittest.TestCase):
         reg = json.loads((self.home / "registry.json").read_text())
         reg["workers"]["r1"]["delegated_by"] = "boss"
         (self.home / "registry.json").write_text(json.dumps(reg))
-        host_self = str((REPO / "bin" / "agentsec").resolve())
+        host_self = str((REPO / "bin" / "curia").resolve())
 
-        # Case 1: legacy remote worker without recorded remote_agentsec_bin -> ~/.agentsec-remote/bin/agentsec
+        # Case 1: legacy remote worker without recorded remote_curia_bin -> ~/.curia-remote/bin/curia
         stop_payload = json.dumps({"conversationId": "conv-r1", "terminationReason": "NO_TOOL_CALL"})
         proc = self._run_shim(["hook", "agent-stop", "agy"], stdin_text=stop_payload)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         reply = json.loads(proc.stdout)
         self.assertEqual(reply.get("decision"), "continue")
-        self.assertIn("~/.agentsec-remote/bin/agentsec report r1", reply.get("reason", ""))
+        self.assertIn("~/.curia-remote/bin/curia report r1", reply.get("reason", ""))
         self.assertNotIn(host_self, reply.get("reason", ""))
 
-        # Case 2: remote worker with recorded remote_agentsec_bin -> uses exact remote shim path
-        reg["workers"]["r1"]["remote_agentsec_bin"] = "/home/ubuntu/.agentsec-remote/bin/agentsec"
+        # Case 2: remote worker with recorded remote_curia_bin -> uses exact remote shim path
+        reg["workers"]["r1"]["remote_curia_bin"] = "/home/ubuntu/.curia-remote/bin/curia"
         (self.home / "registry.json").write_text(json.dumps(reg))
         proc2 = self._run_shim(["hook", "agent-stop", "agy"], stdin_text=stop_payload)
         self.assertEqual(proc2.returncode, 0, proc2.stderr)
         reply2 = json.loads(proc2.stdout)
         self.assertEqual(reply2.get("decision"), "continue")
-        self.assertIn("/home/ubuntu/.agentsec-remote/bin/agentsec report r1", reply2.get("reason", ""))
+        self.assertIn("/home/ubuntu/.curia-remote/bin/curia report r1", reply2.get("reason", ""))
         self.assertNotIn(host_self, reply2.get("reason", ""))
 
     def test_remote_hooks_installer_preserves_existing_hooks(self):
@@ -697,7 +697,7 @@ class TestRemoteBridgeAndShimE2E(unittest.TestCase):
         }))
         env = dict(os.environ, AGY_CONFIG_DIR=str(fake_cfg))
         proc = subprocess.run(
-            [sys.executable, "-", "/home/coder/.agentsec-remote/bin/agentsec"],
+            [sys.executable, "-", "/home/coder/.curia-remote/bin/curia"],
             input=_REMOTE_HOOKS_INSTALLER,
             capture_output=True,
             text=True,
@@ -707,11 +707,11 @@ class TestRemoteBridgeAndShimE2E(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         data = json.loads(hooks_path.read_text())
         self.assertIn("user-custom", data)
-        self.assertIn("agentsec-worker", data)
-        self.assertIn("/home/coder/.agentsec-remote/bin/agentsec hook agent-start agy",
-                      data["agentsec-worker"]["SessionStart"][0]["command"])
+        self.assertIn("curia-worker", data)
+        self.assertIn("/home/coder/.curia-remote/bin/curia hook agent-start agy",
+                      data["curia-worker"]["SessionStart"][0]["command"])
         # Backup was created
-        baks = list(fake_cfg.glob("hooks.json.bak-agentsec-*"))
+        baks = list(fake_cfg.glob("hooks.json.bak-curia-*"))
         self.assertEqual(len(baks), 1)
 
     def test_worker_name_path_traversal_rejected(self):
@@ -774,18 +774,18 @@ class TestRemoteBridgeAndShimE2E(unittest.TestCase):
             gate.set()
             srv2.stop()
 
-        # 3. Shim reads 0600 token from ~/.agentsec-remote/<worker>/token when env var is unset
+        # 3. Shim reads 0600 token from ~/.curia-remote/<worker>/token when env var is unset
         fake_home = self.root / "fake-remote-home"
-        tok_dir = fake_home / ".agentsec-remote" / "r1"
+        tok_dir = fake_home / ".curia-remote" / "r1"
         tok_dir.mkdir(parents=True)
         (tok_dir / "token").write_text(self.token + "\n", encoding="utf-8")
         os.chmod(tok_dir / "token", 0o600)
         env = dict(os.environ)
         env.pop("ANTIGRAVITY_CONVERSATION_ID", None)
-        env.pop("AGENTSEC_BRIDGE_TOKEN", None)
+        env.pop("CURIA_BRIDGE_TOKEN", None)
         env["HOME"] = str(fake_home)
-        env["AGENTSEC_WORKER"] = "r1"
-        env["AGENTSEC_BRIDGE_SOCK"] = str(self.sock_path)
+        env["CURIA_WORKER"] = "r1"
+        env["CURIA_BRIDGE_SOCK"] = str(self.sock_path)
         proc = subprocess.run(
             [sys.executable, str(self.shim_path), "report", "r1"],
             input="TYPE: PROGRESS\nDID: from token file\nNEXT: keep going\n",
@@ -801,7 +801,7 @@ class TestRemoteBridgeAndShimE2E(unittest.TestCase):
         env = dict(os.environ, AGY_CONFIG_DIR=str(fake_cfg))
         procs = [
             subprocess.Popen(
-                [sys.executable, "-", "/home/coder/.agentsec-remote/bin/agentsec"],
+                [sys.executable, "-", "/home/coder/.curia-remote/bin/curia"],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
             )
             for _ in range(4)
@@ -811,7 +811,7 @@ class TestRemoteBridgeAndShimE2E(unittest.TestCase):
             self.assertEqual(p.returncode, 0, err)
         data = json.loads(hooks_path.read_text())
         self.assertIn("user-keep", data)
-        self.assertIn("agentsec-worker", data)
+        self.assertIn("curia-worker", data)
 
         # _HOST_CHECK_SCRIPT discovers agy inside ~/.local/bin even when PATH excludes it
         fake_home = self.root / "hc-home"
@@ -851,7 +851,7 @@ class TestRemoteBridgeAndShimE2E(unittest.TestCase):
         with mock.patch("core.remote_bridge.subprocess.Popen", side_effect=fake_popen), \
              mock.patch.object(host, "run_remote", return_value=_cp()), \
              mock.patch("core.remote_bridge.time.sleep", return_value=None):
-            start_remote_bridge(self.home, REPO / "bin" / "agentsec", host, "r2", "/home/u/.agentsec-remote/r2/bridge.sock", "tok")
+            start_remote_bridge(self.home, REPO / "bin" / "curia", host, "r2", "/home/u/.curia-remote/r2/bridge.sock", "tok")
 
         self.assertEqual(len(popens), 2)
         tunnel_argv = popens[1]
@@ -895,13 +895,13 @@ class TestRemoteBridgeAndShimE2E(unittest.TestCase):
 
     def test_remote_shim_watch_holds_lock_file_for_statusline(self):
         # Launch the real remote shim `watch` against RemoteBridgeServer and verify it holds
-        # events-watch.lock beside bridge.sock so agentsec-agy-statusline subtracts the watch task.
+        # events-watch.lock beside bridge.sock so curia-agy-statusline subtracts the watch task.
         env = dict(os.environ)
         env.pop("ANTIGRAVITY_CONVERSATION_ID", None)
-        env.pop("AGENTSEC_HOME", None)
-        env["AGENTSEC_WORKER"] = "r1"
-        env["AGENTSEC_BRIDGE_SOCK"] = str(self.sock_path)
-        env["AGENTSEC_BRIDGE_TOKEN"] = self.token
+        env.pop("CURIA_HOME", None)
+        env["CURIA_WORKER"] = "r1"
+        env["CURIA_BRIDGE_SOCK"] = str(self.sock_path)
+        env["CURIA_BRIDGE_TOKEN"] = self.token
         env["NO_COLOR"] = "1"
         proc = subprocess.Popen(
             [sys.executable, str(self.shim_path), "watch", "--timeout", "10", "--once"],
@@ -923,7 +923,7 @@ class TestRemoteBridgeAndShimE2E(unittest.TestCase):
                 "terminal_width": 120,
             })
             sl = subprocess.run(
-                [sys.executable, str(REPO / "bin" / "agentsec-agy-statusline")],
+                [sys.executable, str(REPO / "bin" / "curia-agy-statusline")],
                 input=payload, capture_output=True, text=True, env=env, check=True,
             )
             self.assertNotIn("1 task", sl.stdout)
@@ -932,7 +932,7 @@ class TestRemoteBridgeAndShimE2E(unittest.TestCase):
             proc.communicate(timeout=5)
 
 
-class TestAgentSecRemoteIntegration(unittest.TestCase):
+class TestCuriaRemoteIntegration(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name) / "state"
@@ -1007,11 +1007,11 @@ class TestAgentSecRemoteIntegration(unittest.TestCase):
         def fake_deploy(h, name, initial, tok, **kw):
             deployed_calls.append(kw)
             return {
-                "agentsec_bin": "/home/ubuntu/.agentsec-remote/bin/agentsec",
-                "statusline_bin": "/home/ubuntu/.agentsec-remote/bin/agentsec-agy-statusline",
-                "bridge_sock": f"/home/ubuntu/.agentsec-remote/{name}/bridge.sock",
-                "initial_md": f"/home/ubuntu/.agentsec-remote/{name}/initial.md",
-                "agy_settings": f"/home/ubuntu/.agentsec-remote/{name}/agy-settings.json",
+                "curia_bin": "/home/ubuntu/.curia-remote/bin/curia",
+                "statusline_bin": "/home/ubuntu/.curia-remote/bin/curia-agy-statusline",
+                "bridge_sock": f"/home/ubuntu/.curia-remote/{name}/bridge.sock",
+                "initial_md": f"/home/ubuntu/.curia-remote/{name}/initial.md",
+                "agy_settings": f"/home/ubuntu/.curia-remote/{name}/agy-settings.json",
             }
 
         self.cs.deploy_remote_worker_files = fake_deploy
@@ -1041,19 +1041,19 @@ class TestAgentSecRemoteIntegration(unittest.TestCase):
         self.assertTrue(deployed_calls[0].get("statusline_script"))
         self.assertEqual(
             deployed_calls[0]["agy_settings"]["statusLine"]["command"],
-            "/home/ubuntu/.agentsec-remote/bin/agentsec-agy-statusline",
+            "/home/ubuntu/.curia-remote/bin/curia-agy-statusline",
         )
         _, cwd, cmd = spawned_cmds[0]
         self.assertEqual(cwd, "/srv/remote-repo")
-        self.assertIn("--settings /home/ubuntu/.agentsec-remote/rw/agy-settings.json", cmd)
-        self.assertIn("/home/ubuntu/.agentsec-remote/rw/initial.md", cmd)
-        self.assertIn("AGENTSEC_BRIDGE_SOCK=/home/ubuntu/.agentsec-remote/rw/bridge.sock", cmd)
-        self.assertNotIn("AGENTSEC_BRIDGE_TOKEN", cmd)
-        self.assertIn("/home/ubuntu/.agentsec-remote/bin/agentsec hook agent-exit rw", cmd)
+        self.assertIn("--settings /home/ubuntu/.curia-remote/rw/agy-settings.json", cmd)
+        self.assertIn("/home/ubuntu/.curia-remote/rw/initial.md", cmd)
+        self.assertIn("CURIA_BRIDGE_SOCK=/home/ubuntu/.curia-remote/rw/bridge.sock", cmd)
+        self.assertNotIn("CURIA_BRIDGE_TOKEN", cmd)
+        self.assertIn("/home/ubuntu/.curia-remote/bin/curia hook agent-exit rw", cmd)
 
         # Prompt tells the remote worker to invoke the remote shim
         prompt_text = (self.home / "workers" / "rw" / "prompt.md").read_text()
-        self.assertIn("/home/ubuntu/.agentsec-remote/bin/agentsec", prompt_text)
+        self.assertIn("/home/ubuntu/.curia-remote/bin/curia", prompt_text)
 
         # Registry records resolved host + alias
         reg = json.loads((self.home / "registry.json").read_text())
@@ -1211,11 +1211,11 @@ class TestAgentSecRemoteIntegration(unittest.TestCase):
         fake_host = FakeRemoteHost("ubuntu@51.161.160.169", control_dir=self.home / "ssh")
         self.cs.host_for = lambda w, cfg=None: fake_host if (isinstance(w, dict) and w.get("host")) else self.cs.session_host(cfg)
         self.cs.deploy_remote_worker_files = lambda h, name, initial, tok, **kw: {
-            "agentsec_bin": "/home/ubuntu/.agentsec-remote/bin/agentsec",
-            "statusline_bin": "/home/ubuntu/.agentsec-remote/bin/agentsec-agy-statusline",
-            "bridge_sock": f"/home/ubuntu/.agentsec-remote/{name}/bridge.sock",
-            "initial_md": f"/home/ubuntu/.agentsec-remote/{name}/initial.md",
-            "agy_settings": f"/home/ubuntu/.agentsec-remote/{name}/agy-settings.json",
+            "curia_bin": "/home/ubuntu/.curia-remote/bin/curia",
+            "statusline_bin": "/home/ubuntu/.curia-remote/bin/curia-agy-statusline",
+            "bridge_sock": f"/home/ubuntu/.curia-remote/{name}/bridge.sock",
+            "initial_md": f"/home/ubuntu/.curia-remote/{name}/initial.md",
+            "agy_settings": f"/home/ubuntu/.curia-remote/{name}/agy-settings.json",
         }
         self.cs.start_remote_bridge = lambda home, bin_p, h, name, rsock, tok: self.home / "remote-bridge" / f"{name}.sock"
         self.cs.stop_remote_bridge = lambda home, name: actions.append(("stop_bridge", name))
@@ -1253,7 +1253,7 @@ class TestAgentSecRemoteIntegration(unittest.TestCase):
         self.assertIn(("stop_bridge", "rw2"), actions)
         self.assertIn(("cleanup_remote", "rw2"), actions)
 
-        # Wake respawns on remote host with --resume conv-90 and records remote_agentsec_bin
+        # Wake respawns on remote host with --resume conv-90 and records remote_curia_bin
         with contextlib.redirect_stdout(io.StringIO()):
             self.cs.cmd_wake(SimpleNamespace(
                 name="rw2", model=None, dir=None, brief=None, effort=None, quiet=True, instruction=""
@@ -1261,12 +1261,12 @@ class TestAgentSecRemoteIntegration(unittest.TestCase):
         spawns = [a for a in actions if a[0] == "spawn"]
         self.assertEqual(len(spawns), 1)
         self.assertIn("--resume conv-90", spawns[0][3])
-        self.assertIn("--settings /home/ubuntu/.agentsec-remote/rw2/agy-settings.json", spawns[0][3])
-        self.assertNotIn("AGENTSEC_BRIDGE_TOKEN", spawns[0][3])
+        self.assertIn("--settings /home/ubuntu/.curia-remote/rw2/agy-settings.json", spawns[0][3])
+        self.assertNotIn("CURIA_BRIDGE_TOKEN", spawns[0][3])
         reg_after_wake = json.loads((self.home / "registry.json").read_text())
         self.assertEqual(
-            reg_after_wake["workers"]["rw2"].get("remote_agentsec_bin"),
-            "/home/ubuntu/.agentsec-remote/bin/agentsec",
+            reg_after_wake["workers"]["rw2"].get("remote_curia_bin"),
+            "/home/ubuntu/.curia-remote/bin/curia",
         )
 
         # Rename refuses remote worker cleanly
@@ -1290,11 +1290,11 @@ class TestAgentSecRemoteIntegration(unittest.TestCase):
         fake_host = FailingRemoteHost("ubuntu@51.161.160.169", control_dir=self.home / "ssh")
         self.cs.host_for = lambda w, cfg=None: fake_host if (isinstance(w, dict) and w.get("host")) else self.cs.session_host(cfg)
         self.cs.deploy_remote_worker_files = lambda h, name, initial, tok, **kw: {
-            "agentsec_bin": "/home/ubuntu/.agentsec-remote/bin/agentsec",
-            "statusline_bin": "/home/ubuntu/.agentsec-remote/bin/agentsec-agy-statusline",
-            "bridge_sock": f"/home/ubuntu/.agentsec-remote/{name}/bridge.sock",
-            "initial_md": f"/home/ubuntu/.agentsec-remote/{name}/initial.md",
-            "agy_settings": f"/home/ubuntu/.agentsec-remote/{name}/agy-settings.json",
+            "curia_bin": "/home/ubuntu/.curia-remote/bin/curia",
+            "statusline_bin": "/home/ubuntu/.curia-remote/bin/curia-agy-statusline",
+            "bridge_sock": f"/home/ubuntu/.curia-remote/{name}/bridge.sock",
+            "initial_md": f"/home/ubuntu/.curia-remote/{name}/initial.md",
+            "agy_settings": f"/home/ubuntu/.curia-remote/{name}/agy-settings.json",
         }
         self.cs.start_remote_bridge = lambda home, bin_p, h, name, rsock, tok: self.home / "remote-bridge" / f"{name}.sock"
         self.cs.stop_remote_bridge = lambda home, name: rolled_back.append(("stop_bridge", name))
@@ -1315,7 +1315,7 @@ class TestAgentSecRemoteIntegration(unittest.TestCase):
     def test_attach_command_uses_grouped_view_session_and_security_flags(self):
         h = RemoteSessionHost(
             "ubuntu@51.161.160.169",
-            remote_session="agentsec-remote",
+            remote_session="curia-remote",
             control_dir=self.home / "ssh",
             identity_file="~/.ssh/id_rsa_4096",
             port=2222,
@@ -1332,7 +1332,7 @@ class TestAgentSecRemoteIntegration(unittest.TestCase):
         idx = argv.index("ubuntu@51.161.160.169")
         self.assertEqual(argv[idx - 1], "--")
         remote_cmd = argv[-1]
-        self.assertIn("tmux new-session -t agentsec-remote", remote_cmd)
+        self.assertIn("tmux new-session -t curia-remote", remote_cmd)
         self.assertIn("set-option destroy-unattached on", remote_cmd)
         self.assertIn("set-option status off", remote_cmd)
         self.assertIn("set-window-option aggressive-resize on", remote_cmd)
@@ -1377,11 +1377,11 @@ class TestAgentSecRemoteIntegration(unittest.TestCase):
         fake_host = FakeRemoteHost("ubuntu@51.161.160.169", control_dir=self.home / "ssh")
         self.cs.host_for = lambda w, cfg=None: fake_host if (isinstance(w, dict) and w.get("host")) else self.cs.session_host(cfg)
         self.cs.deploy_remote_worker_files = lambda h, name, initial, tok, **kw: {
-            "agentsec_bin": "/home/ubuntu/.agentsec-remote/bin/agentsec",
-            "statusline_bin": "/home/ubuntu/.agentsec-remote/bin/agentsec-agy-statusline",
-            "bridge_sock": f"/home/ubuntu/.agentsec-remote/{name}/bridge.sock",
-            "initial_md": f"/home/ubuntu/.agentsec-remote/{name}/initial.md",
-            "agy_settings": f"/home/ubuntu/.agentsec-remote/{name}/agy-settings.json",
+            "curia_bin": "/home/ubuntu/.curia-remote/bin/curia",
+            "statusline_bin": "/home/ubuntu/.curia-remote/bin/curia-agy-statusline",
+            "bridge_sock": f"/home/ubuntu/.curia-remote/{name}/bridge.sock",
+            "initial_md": f"/home/ubuntu/.curia-remote/{name}/initial.md",
+            "agy_settings": f"/home/ubuntu/.curia-remote/{name}/agy-settings.json",
         }
         self.cs.start_remote_bridge = lambda home, bin_p, h, name, rsock, tok: self.home / "remote-bridge" / f"{name}.sock"
         self.cs.stop_remote_bridge = lambda home, name: None
@@ -1422,7 +1422,7 @@ class TestAgentSecRemoteIntegration(unittest.TestCase):
         self.assertTrue(self.cs._worker_alive(w_now))
         self.assertTrue(self.cs.agent_running(w_now))
 
-        # 4. `agentsec view rm1` reopens mirror tab and selects it
+        # 4. `curia view rm1` reopens mirror tab and selects it
         tmux_calls.clear()
         with contextlib.redirect_stdout(io.StringIO()):
             self.cs.cmd_view(SimpleNamespace(name="rm1"))
@@ -1462,9 +1462,9 @@ class TestAgentSecRemoteIntegration(unittest.TestCase):
                     "target": "ubuntu@51.161.160.169",
                     "env": {
                         "GODEBUG": "netdns=cgo",
-                        "AGENTSEC_WORKER": "hijack-worker",
-                        "AGENTSEC_BRIDGE_SOCK": "/tmp/hijack.sock",
-                        "AGENTSEC_HOME": "/tmp/hijack-home",
+                        "CURIA_WORKER": "hijack-worker",
+                        "CURIA_BRIDGE_SOCK": "/tmp/hijack.sock",
+                        "CURIA_HOME": "/tmp/hijack-home",
                     },
                 },
             },
@@ -1498,18 +1498,18 @@ class TestAgentSecRemoteIntegration(unittest.TestCase):
         fake_host = FakeRemoteHost("ubuntu@51.161.160.169", control_dir=self.home / "ssh")
         self.cs.host_for = lambda w, cfg=None: fake_host if (isinstance(w, dict) and w.get("host")) else self.cs.session_host(cfg)
         self.cs.deploy_remote_worker_files = lambda h, name, initial, tok, **kw: {
-            "agentsec_bin": "/home/ubuntu/.agentsec-remote/bin/agentsec",
-            "statusline_bin": "/home/ubuntu/.agentsec-remote/bin/agentsec-agy-statusline",
-            "bridge_sock": f"/home/ubuntu/.agentsec-remote/{name}/bridge.sock",
-            "initial_md": f"/home/ubuntu/.agentsec-remote/{name}/initial.md",
-            "agy_settings": f"/home/ubuntu/.agentsec-remote/{name}/agy-settings.json",
+            "curia_bin": "/home/ubuntu/.curia-remote/bin/curia",
+            "statusline_bin": "/home/ubuntu/.curia-remote/bin/curia-agy-statusline",
+            "bridge_sock": f"/home/ubuntu/.curia-remote/{name}/bridge.sock",
+            "initial_md": f"/home/ubuntu/.curia-remote/{name}/initial.md",
+            "agy_settings": f"/home/ubuntu/.curia-remote/{name}/agy-settings.json",
         }
         self.cs.start_remote_bridge = lambda home, bin_p, h, name, rsock, tok: self.home / "remote-bridge" / f"{name}.sock"
         self.cs.stop_remote_bridge = lambda home, name: None
         self.cs.cleanup_remote_worker_files = lambda h, name: None
         self.cs.stuck_on_dialog = lambda name, win, agent, wait=8, host=None: False
 
-        # 1. spawn passes host.env while protecting AGENTSEC_WORKER / AGENTSEC_BRIDGE_SOCK
+        # 1. spawn passes host.env while protecting CURIA_WORKER / CURIA_BRIDGE_SOCK
         with contextlib.redirect_stdout(io.StringIO()):
             self.cs.cmd_spawn(SimpleNamespace(
                 name="rw-env", dir="/srv/app", host="syd-env", model="gemini-3.1-pro",
@@ -1519,9 +1519,9 @@ class TestAgentSecRemoteIntegration(unittest.TestCase):
         self.assertEqual(len(spawns), 1)
         _, _, _, spawn_env, formatted_spawn = spawns[0]
         self.assertEqual(spawn_env["GODEBUG"], "netdns=cgo")
-        self.assertEqual(spawn_env["AGENTSEC_WORKER"], "rw-env")
-        self.assertEqual(spawn_env["AGENTSEC_BRIDGE_SOCK"], "/home/ubuntu/.agentsec-remote/rw-env/bridge.sock")
-        self.assertNotIn("AGENTSEC_HOME", spawn_env)
+        self.assertEqual(spawn_env["CURIA_WORKER"], "rw-env")
+        self.assertEqual(spawn_env["CURIA_BRIDGE_SOCK"], "/home/ubuntu/.curia-remote/rw-env/bridge.sock")
+        self.assertNotIn("CURIA_HOME", spawn_env)
         self.assertIn("GODEBUG=netdns=cgo", formatted_spawn)
         self.assertNotIn("hijack-worker", formatted_spawn)
         self.assertNotIn("/tmp/hijack.sock", formatted_spawn)
@@ -1546,8 +1546,8 @@ class TestAgentSecRemoteIntegration(unittest.TestCase):
         self.assertEqual(len(spawns), 2)
         _, _, _, wake_env, formatted_wake = spawns[1]
         self.assertEqual(wake_env["GODEBUG"], "netdns=cgo")
-        self.assertEqual(wake_env["AGENTSEC_WORKER"], "rw-env")
-        self.assertEqual(wake_env["AGENTSEC_BRIDGE_SOCK"], "/home/ubuntu/.agentsec-remote/rw-env/bridge.sock")
+        self.assertEqual(wake_env["CURIA_WORKER"], "rw-env")
+        self.assertEqual(wake_env["CURIA_BRIDGE_SOCK"], "/home/ubuntu/.curia-remote/rw-env/bridge.sock")
         self.assertIn("GODEBUG=netdns=cgo", formatted_wake)
         self.assertIn("--resume conv-env", formatted_wake)
 
@@ -1603,7 +1603,7 @@ class TestAgentSecRemoteIntegration(unittest.TestCase):
             "altScreenMode": "always",
             "statusLine": {
                 "type": "command",
-                "command": "/home/dev/.agentsec-remote/bin/agentsec-agy-statusline",
+                "command": "/home/dev/.curia-remote/bin/curia-agy-statusline",
                 "enabled": True,
                 "stack_with_default": False,
             },
@@ -1651,11 +1651,11 @@ class TestAgentSecRemoteIntegration(unittest.TestCase):
         self.cs.deploy_remote_worker_files = lambda h, name, initial, tok, **kw: (
             deployed.append(kw),
             {
-                "agentsec_bin": "/home/dev/.agentsec-remote/bin/agentsec",
-                "statusline_bin": "/home/dev/.agentsec-remote/bin/agentsec-agy-statusline",
-                "bridge_sock": f"/home/dev/.agentsec-remote/{name}/bridge.sock",
-                "initial_md": f"/home/dev/.agentsec-remote/{name}/initial.md",
-                "agy_settings": f"/home/dev/.agentsec-remote/{name}/agy-settings.json",
+                "curia_bin": "/home/dev/.curia-remote/bin/curia",
+                "statusline_bin": "/home/dev/.curia-remote/bin/curia-agy-statusline",
+                "bridge_sock": f"/home/dev/.curia-remote/{name}/bridge.sock",
+                "initial_md": f"/home/dev/.curia-remote/{name}/initial.md",
+                "agy_settings": f"/home/dev/.curia-remote/{name}/agy-settings.json",
             },
         )[1]
         self.cs.start_remote_bridge = lambda home, bin_p, h, name, rsock, tok: self.home / "remote-bridge" / f"{name}.sock"
@@ -1695,7 +1695,7 @@ class TestAgentSecRemoteIntegration(unittest.TestCase):
             ))
         self.assertEqual(spawned[-1][1].count("--settings"), 1)
         self.assertIn("/etc/custom-agy.json", spawned[-1][1])
-        self.assertEqual(spawned[-1][2]["AGENTSEC_CTX_WARN_TOKENS"], "150000")
+        self.assertEqual(spawned[-1][2]["CURIA_CTX_WARN_TOKENS"], "150000")
 
     def test_remote_mirror_tab_arranges_sidebar_and_arrange_all_uses_local_window(self):
         sidebar_calls = []
@@ -1785,7 +1785,7 @@ class TestAgentSecRemoteIntegration(unittest.TestCase):
                         {"status": "done", "title": "Fetch origin"},
                         {"status": "in_progress", "title": "Fix remote sidebar"},
                     ])}},
-                    {"name": "read_file", "args": {"Path": '"/srv/app/bin/agentsec"'}},
+                    {"name": "read_file", "args": {"Path": '"/srv/app/bin/curia"'}},
                 ],
             }),
             json.dumps({"step_index": 2, "type": "GENERIC", "status": "RUNNING", "content": "running"}),
@@ -1841,10 +1841,10 @@ class TestAgentSecRemoteIntegration(unittest.TestCase):
             "PATH": os.environ.get("PATH", ""),
             "HOME": str(Path(self.tmp.name)),
             "NO_COLOR": "1",
-            "AGENTSEC_WORKER": "rw-sl",
-            "AGENTSEC_BRIDGE_SOCK": str(sock_path),
+            "CURIA_WORKER": "rw-sl",
+            "CURIA_BRIDGE_SOCK": str(sock_path),
         }
-        sl_bin = str(REPO / "bin" / "agentsec-agy-statusline")
+        sl_bin = str(REPO / "bin" / "curia-agy-statusline")
 
         # 1) Without active watch lock -> task_count=1 renders "1 task"
         r1 = subprocess.run([sys.executable, sl_bin], input=payload, capture_output=True, text=True, env=base_env, check=True)
@@ -1856,8 +1856,8 @@ class TestAgentSecRemoteIntegration(unittest.TestCase):
             _fcntl.flock(fd, _fcntl.LOCK_SH)
             r2 = subprocess.run([sys.executable, sl_bin], input=payload, capture_output=True, text=True, env=base_env, check=True)
             self.assertNotIn("1 task", r2.stdout)
-            # Even if AGENTSEC_HOME is also exported on the remote host, AGENTSEC_BRIDGE_SOCK wins
-            env_with_home = {**base_env, "AGENTSEC_HOME": str(Path(self.tmp.name) / "empty-agentsec-home")}
+            # Even if CURIA_HOME is also exported on the remote host, CURIA_BRIDGE_SOCK wins
+            env_with_home = {**base_env, "CURIA_HOME": str(Path(self.tmp.name) / "empty-curia-home")}
             r2b = subprocess.run([sys.executable, sl_bin], input=payload, capture_output=True, text=True, env=env_with_home, check=True)
             self.assertNotIn("1 task", r2b.stdout)
             payload2 = json.dumps({**json.loads(payload), "task_count": 2})
@@ -1906,10 +1906,10 @@ class TestAgentSecRemoteIntegration(unittest.TestCase):
 
     def test_deploy_remote_worker_files_batches_into_single_ssh_round_trip(self):
         import shutil
-        fake_home = Path(tempfile.mkdtemp(prefix="agentsec-rhome-"))
+        fake_home = Path(tempfile.mkdtemp(prefix="curia-rhome-"))
         self.addCleanup(shutil.rmtree, fake_home, True)
         # Seed a stale bridge socket and an existing user hook to confirm cleanup + preservation
-        stale_sock = fake_home / ".agentsec-remote" / "rw-fast" / "bridge.sock"
+        stale_sock = fake_home / ".curia-remote" / "rw-fast" / "bridge.sock"
         stale_sock.parent.mkdir(parents=True, exist_ok=True)
         stale_sock.write_text("stale")
         cfg_dir = fake_home / ".gemini" / "config"
@@ -1957,15 +1957,15 @@ class TestAgentSecRemoteIntegration(unittest.TestCase):
         self.assertEqual(Path(paths["initial_md"]).read_text(), "task body\n")
         self.assertEqual(Path(paths["token_file"]).read_text(), "secret-tok\n")
         self.assertEqual(os.stat(paths["token_file"]).st_mode & 0o777, 0o600)
-        self.assertEqual(os.stat(paths["agentsec_bin"]).st_mode & 0o777, 0o755)
+        self.assertEqual(os.stat(paths["curia_bin"]).st_mode & 0o777, 0o755)
         self.assertEqual(os.stat(paths["statusline_bin"]).st_mode & 0o777, 0o755)
         self.assertEqual(json.loads(Path(paths["agy_settings"]).read_text()), {"copyOnSelect": True})
         hooks = json.loads((cfg_dir / "hooks.json").read_text())
         self.assertIn("user-hook", hooks)
-        self.assertIn("agentsec-worker", hooks)
-        # Lock file name unified with _REMOTE_HOOKS_INSTALLER (.hooks.json.agentsec.lock)
-        self.assertTrue((cfg_dir / ".hooks.json.agentsec.lock").exists())
-        self.assertFalse((cfg_dir / ".hooks.agentsec.lock").exists())
+        self.assertIn("curia-worker", hooks)
+        # Lock file name unified with _REMOTE_HOOKS_INSTALLER (.hooks.json.curia.lock)
+        self.assertTrue((cfg_dir / ".hooks.json.curia.lock").exists())
+        self.assertFalse((cfg_dir / ".hooks.curia.lock").exists())
         self.assertIn(paths["bridge_sock"], getattr(host, "_cleaned_socks", set()))
 
         # 3) start_remote_bridge skips the redundant `rm -f bridge.sock` SSH hop
@@ -1989,7 +1989,7 @@ class TestAgentSecRemoteIntegration(unittest.TestCase):
         with mock.patch("core.remote_bridge.subprocess.Popen", side_effect=_fake_popen), \
                 mock.patch("core.remote_bridge.stop_remote_bridge"), \
                 mock.patch("core.remote_bridge.time.sleep"):
-            start_remote_bridge(self.home, REPO / "bin" / "agentsec", host, "rw-fast", paths["bridge_sock"], "secret-tok")
+            start_remote_bridge(self.home, REPO / "bin" / "curia", host, "rw-fast", paths["bridge_sock"], "secret-tok")
         self.assertEqual(len(ssh_calls), ssh_before_bridge)  # 0 extra ControlMaster SSH calls
 
     def test_deploy_remote_worker_files_respects_instance_monkeypatched_upload_and_unified_lock(self):
@@ -1998,9 +1998,9 @@ class TestAgentSecRemoteIntegration(unittest.TestCase):
             _REMOTE_HOOKS_INSTALLER,
             _host_uses_default_upload,
         )
-        self.assertIn(".hooks.json.agentsec.lock", _REMOTE_HOOKS_INSTALLER)
-        self.assertIn(".hooks.json.agentsec.lock", _REMOTE_DEPLOY_BUNDLE_SCRIPT)
-        self.assertNotIn("'.hooks.agentsec.lock'", _REMOTE_DEPLOY_BUNDLE_SCRIPT)
+        self.assertIn(".hooks.json.curia.lock", _REMOTE_HOOKS_INSTALLER)
+        self.assertIn(".hooks.json.curia.lock", _REMOTE_DEPLOY_BUNDLE_SCRIPT)
+        self.assertNotIn("'.hooks.curia.lock'", _REMOTE_DEPLOY_BUNDLE_SCRIPT)
 
         host = RemoteSessionHost("dev@51.161.160.169", control_dir=self.home / "ssh")
         host._remote_home_cache = "/home/dev"
@@ -2059,7 +2059,7 @@ class TestRemoteHookHints(unittest.TestCase):
         old_in = sys.stdin
         old_env = {}
         env = env or {}
-        for k in set(env) | {"AGENTSEC_WORKER", "AGENTSEC_REMOTE_BRIDGE"}:
+        for k in set(env) | {"CURIA_WORKER", "CURIA_REMOTE_BRIDGE"}:
             old_env[k] = os.environ.get(k)
             if k in env:
                 os.environ[k] = env[k]
@@ -2079,11 +2079,11 @@ class TestRemoteHookHints(unittest.TestCase):
         return buf.getvalue().strip()
 
     def test_remote_shim_bin_single_source_of_truth(self):
-        self.assertEqual(remote_shim_bin(), "~/.agentsec-remote/bin/agentsec")
-        self.assertEqual(remote_shim_bin("/home/dev"), "/home/dev/.agentsec-remote/bin/agentsec")
-        self.assertEqual(remote_shim_bin("/home/dev/"), "/home/dev/.agentsec-remote/bin/agentsec")
+        self.assertEqual(remote_shim_bin(), "~/.curia-remote/bin/curia")
+        self.assertEqual(remote_shim_bin("/home/dev"), "/home/dev/.curia-remote/bin/curia")
+        self.assertEqual(remote_shim_bin("/home/dev/"), "/home/dev/.curia-remote/bin/curia")
         self.assertEqual(
-            remote_worker_paths("/home/dev", "w1")["agentsec_bin"],
+            remote_worker_paths("/home/dev", "w1")["curia_bin"],
             remote_shim_bin("/home/dev"),
         )
 
@@ -2103,7 +2103,7 @@ class TestRemoteHookHints(unittest.TestCase):
                 "status": "PROGRESS", "agent": "agy", "window": "@3",
                 "dir": "/srv/app", "task": "t", "session": "c-r2",
                 "host": "dev@gce-dev",
-                "remote_agentsec_bin": "/home/dev/.agentsec-remote/bin/agentsec",
+                "remote_curia_bin": "/home/dev/.curia-remote/bin/curia",
             },
             "rem-bridge-only": {
                 "status": "PROGRESS", "agent": "agy", "window": "@4",
@@ -2111,7 +2111,7 @@ class TestRemoteHookHints(unittest.TestCase):
             },
         })
         for n in ("loc-agy", "rem-host-only", "rem-recorded", "rem-bridge-only"):
-            (self.cs.worker_dir(n) / "prompt.md").write_text("rules with agentsec watch\n")
+            (self.cs.worker_dir(n) / "prompt.md").write_text("rules with curia watch\n")
 
         for lang_code in ("zh", "en"):
             self._set_lang(lang_code)
@@ -2119,7 +2119,7 @@ class TestRemoteHookHints(unittest.TestCase):
             loc_out = json.loads(self._run_hook(
                 lambda: self.cs.hook_agent_stop("agy"),
                 {"conversationId": "c-loc", "terminationReason": "NO_TOOL_CALL"},
-                {"AGENTSEC_WORKER": "loc-agy"},
+                {"CURIA_WORKER": "loc-agy"},
             ))
             self.assertEqual(loc_out["decision"], "continue")
             self.assertIn(f"`{host_self} report loc-agy`", loc_out["reason"])
@@ -2127,42 +2127,42 @@ class TestRemoteHookHints(unittest.TestCase):
             r1_out = json.loads(self._run_hook(
                 lambda: self.cs.hook_agent_stop("agy"),
                 {"conversationId": "c-r1", "terminationReason": "NO_TOOL_CALL"},
-                {"AGENTSEC_WORKER": "rem-host-only"},
+                {"CURIA_WORKER": "rem-host-only"},
             ))
             self.assertEqual(r1_out["decision"], "continue")
-            self.assertIn("`~/.agentsec-remote/bin/agentsec report rem-host-only`", r1_out["reason"])
+            self.assertIn("`~/.curia-remote/bin/curia report rem-host-only`", r1_out["reason"])
             self.assertNotIn(host_self, r1_out["reason"])
 
             r2_out = json.loads(self._run_hook(
                 lambda: self.cs.hook_agent_stop("agy"),
                 {"conversationId": "c-r2", "terminationReason": "NO_TOOL_CALL"},
-                {"AGENTSEC_WORKER": "rem-recorded"},
+                {"CURIA_WORKER": "rem-recorded"},
             ))
             self.assertEqual(r2_out["decision"], "continue")
-            self.assertIn("`/home/dev/.agentsec-remote/bin/agentsec report rem-recorded`", r2_out["reason"])
+            self.assertIn("`/home/dev/.curia-remote/bin/curia report rem-recorded`", r2_out["reason"])
             self.assertNotIn(host_self, r2_out["reason"])
 
             r3_out = json.loads(self._run_hook(
                 lambda: self.cs.hook_agent_stop("agy"),
                 {"conversationId": "c-r3", "terminationReason": "NO_TOOL_CALL"},
-                {"AGENTSEC_WORKER": "rem-bridge-only", "AGENTSEC_REMOTE_BRIDGE": "1"},
+                {"CURIA_WORKER": "rem-bridge-only", "CURIA_REMOTE_BRIDGE": "1"},
             ))
             self.assertEqual(r3_out["decision"], "continue")
-            self.assertIn("`~/.agentsec-remote/bin/agentsec report rem-bridge-only`", r3_out["reason"])
+            self.assertIn("`~/.curia-remote/bin/curia report rem-bridge-only`", r3_out["reason"])
             self.assertNotIn(host_self, r3_out["reason"])
 
             # 2. Reported turn with unarmed watch -> watch self-heal hint
             self.cs._watcher_armed_for = lambda who, conv=None: False
             for n, cid, expected_cmd, should_contain_host in (
                 ("loc-agy", "c-loc", host_self, True),
-                ("rem-host-only", "c-r1", "~/.agentsec-remote/bin/agentsec", False),
-                ("rem-recorded", "c-r2", "/home/dev/.agentsec-remote/bin/agentsec", False),
+                ("rem-host-only", "c-r1", "~/.curia-remote/bin/curia", False),
+                ("rem-recorded", "c-r2", "/home/dev/.curia-remote/bin/curia", False),
             ):
                 (self.cs.worker_dir(n) / "reported").write_text("DONE")
                 out = json.loads(self._run_hook(
                     lambda: self.cs.hook_agent_stop("agy"),
                     {"conversationId": cid, "terminationReason": "NO_TOOL_CALL"},
-                    {"AGENTSEC_WORKER": n},
+                    {"CURIA_WORKER": n},
                 ))
                 (self.cs.worker_dir(n) / "reported").unlink(missing_ok=True)
                 self.assertEqual(out["decision"], "continue", (lang_code, n))
@@ -2185,7 +2185,7 @@ class TestRemoteHookHints(unittest.TestCase):
                 "status": "PROGRESS", "model": "claude-opus-5-5",
                 "delegated_by": "boss", "window": "@3", "dir": "/srv/app", "task": "t",
                 "host": "ubuntu@51.161.160.169",
-                "remote_agentsec_bin": "/home/ubuntu/.agentsec-remote/bin/agentsec",
+                "remote_curia_bin": "/home/ubuntu/.curia-remote/bin/curia",
             },
             "rem-cc": {
                 "status": "PROGRESS", "model": "claude-opus-5-5",
@@ -2206,12 +2206,12 @@ class TestRemoteHookHints(unittest.TestCase):
 
             rem_sub = json.loads(self._run_hook(lambda: self.cs.hook_worker_stop("rem-sub"), {}))
             self.assertEqual(rem_sub["decision"], "block")
-            self.assertIn("`/home/ubuntu/.agentsec-remote/bin/agentsec report rem-sub`", rem_sub["reason"])
+            self.assertIn("`/home/ubuntu/.curia-remote/bin/curia report rem-sub`", rem_sub["reason"])
             self.assertNotIn(host_self, rem_sub["reason"])
 
             rem_cc = json.loads(self._run_hook(lambda: self.cs.hook_worker_stop("rem-cc"), {}))
             self.assertEqual(rem_cc["decision"], "block")
-            self.assertIn("`~/.agentsec-remote/bin/agentsec report rem-cc`", rem_cc["reason"])
+            self.assertIn("`~/.curia-remote/bin/curia report rem-cc`", rem_cc["reason"])
             self.assertNotIn(host_self, rem_cc["reason"])
 
     def test_hook_worker_send_watch_parts_compact_and_handoff_no_host_leak(self):
@@ -2226,7 +2226,7 @@ class TestRemoteHookHints(unittest.TestCase):
                 "status": "PROGRESS", "agent": "agy", "model": "claude-opus-5-5",
                 "delegated_by": "boss", "window": "@2", "dir": "/srv/app", "task": "t",
                 "host": "dev@gce-dev",
-                "remote_agentsec_bin": "/home/dev/.agentsec-remote/bin/agentsec",
+                "remote_curia_bin": "/home/dev/.curia-remote/bin/curia",
             },
         })
 
@@ -2237,21 +2237,21 @@ class TestRemoteHookHints(unittest.TestCase):
 
         rem_send = json.loads(self._run_hook(lambda: self.cs.hook_worker_send("rem-w"), send_payload))
         rem_reason = rem_send["hookSpecificOutput"]["permissionDecisionReason"]
-        self.assertIn("/home/dev/.agentsec-remote/bin/agentsec report rem-w", rem_reason)
+        self.assertIn("/home/dev/.curia-remote/bin/curia report rem-w", rem_reason)
         self.assertNotIn(host_self, rem_reason)
         self.assertNotIn(host_home, rem_reason)
 
         # 2. agy_worker_watch_parts (first_turn unarmed & leaked events)
         loc_parts = self.cs.agy_worker_watch_parts("loc-w", first_turn=True)
-        self.assertTrue(loc_parts and "`agentsec watch`" in loc_parts[0])
+        self.assertTrue(loc_parts and "`curia watch`" in loc_parts[0])
 
         rem_parts = self.cs.agy_worker_watch_parts("rem-w", first_turn=True)
-        self.assertTrue(rem_parts and "`/home/dev/.agentsec-remote/bin/agentsec watch`" in rem_parts[0])
+        self.assertTrue(rem_parts and "`/home/dev/.curia-remote/bin/curia watch`" in rem_parts[0])
         self.assertNotIn(host_self, rem_parts[0])
 
         self.cs.record_event("ping remote", kind=self.cs.MESSAGE_KIND, who="rem-w")
         rem_leaked = self.cs.agy_worker_watch_parts("rem-w", first_turn=True)
-        self.assertTrue(rem_leaked and "`/home/dev/.agentsec-remote/bin/agentsec watch`" in rem_leaked[0])
+        self.assertTrue(rem_leaked and "`/home/dev/.curia-remote/bin/curia watch`" in rem_leaked[0])
         self.assertNotIn(host_self, rem_leaked[0])
 
         # 3. after_compact
@@ -2259,8 +2259,8 @@ class TestRemoteHookHints(unittest.TestCase):
         self.assertIn(host_self, loc_compact)
 
         rem_compact = self.cs.after_compact("rem-w")
-        self.assertIn("/home/dev/.agentsec-remote/bin/agentsec report rem-w", rem_compact)
-        self.assertIn("/home/dev/.agentsec-remote/rem-w/initial.md", rem_compact)
+        self.assertIn("/home/dev/.curia-remote/bin/curia report rem-w", rem_compact)
+        self.assertIn("/home/dev/.curia-remote/rem-w/initial.md", rem_compact)
         self.assertNotIn(host_self, rem_compact)
         self.assertNotIn(host_home, rem_compact)
 

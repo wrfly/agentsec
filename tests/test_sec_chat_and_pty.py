@@ -25,7 +25,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from core.attachments import AttachmentService
-from core.daemon import AgentSecDaemon
+from core.daemon import CuriaDaemon
 from core.transcript_streamer import TranscriptStreamer
 
 _MINIMAL_PNG = base64.b64decode(
@@ -144,8 +144,8 @@ class _MiniWs:
 
 class TestSecretaryChatAndPtyFixes(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory(prefix="agentsec-sec-chat-")
-        self.home = Path(self.tmp.name) / "agentsec-home"
+        self.tmp = tempfile.TemporaryDirectory(prefix="curia-sec-chat-")
+        self.home = Path(self.tmp.name) / "curia-home"
         self.agy_dir = Path(self.tmp.name) / "agy-data"
         self.home.mkdir(parents=True, exist_ok=True)
         self.agy_dir.mkdir(parents=True, exist_ok=True)
@@ -155,7 +155,7 @@ class TestSecretaryChatAndPtyFixes(unittest.TestCase):
                 "secretary_name": "secretary",
                 "secretary_agent": "agy",
                 "agy_secretary_model": "gemini-4-neon-high",
-                "tmux_session": "agentsec",
+                "tmux_session": "curia",
             }),
             encoding="utf-8",
         )
@@ -181,7 +181,7 @@ class TestSecretaryChatAndPtyFixes(unittest.TestCase):
                         "local_window": "@169",
                         "host": "dev@51.161.160.169",
                         "host_alias": "syd",
-                        "remote_session": "agentsec-remote",
+                        "remote_session": "curia-remote",
                         "status": "WAITING",
                     },
                     "my-agy-worker": {
@@ -197,13 +197,13 @@ class TestSecretaryChatAndPtyFixes(unittest.TestCase):
         (self.home / "workers" / "my-agy-worker").mkdir(parents=True, exist_ok=True)
 
         self.streamer = TranscriptStreamer(state_dir=self.home, agy_dir=self.agy_dir)
-        self.daemon = AgentSecDaemon(
+        self.daemon = CuriaDaemon(
             self.home,
             host="127.0.0.1",
             port=0,
             transcript_streamer=self.streamer,
             attachment_service=AttachmentService(self.home),
-            tmux_bridge=None,  # Exact production `agentsec daemon start` setup!
+            tmux_bridge=None,  # Exact production `curia daemon start` setup!
             enable_event_poller=False,
         )
         info = self.daemon.start(background=True)
@@ -221,12 +221,12 @@ class TestSecretaryChatAndPtyFixes(unittest.TestCase):
             cli_calls.append((sock, args, input_text))
             cmd = args[0] if args else ""
             if cmd == "display-message" and "%0" in args:
-                out = f"agentsec\t%0\t@0\tsecretary\t{self.home}\tAGENTSEC_HOME={self.home} agentsec run\n"
+                out = f"curia\t%0\t@0\tsecretary\t{self.home}\tCURIA_HOME={self.home} curia run\n"
                 return subprocess.CompletedProcess(["tmux", *args], 0, out, "")
             if cmd == "list-panes":
                 out = (
-                    f"agentsec\t%1\t@0\tnotices\t{self.home}\tAGENTSEC_HOME={self.home} agentsec dashboard\n"
-                    f"agentsec\t%0\t@0\tsecretary\t{self.home}\tAGENTSEC_HOME={self.home} agentsec run\n"
+                    f"curia\t%1\t@0\tnotices\t{self.home}\tCURIA_HOME={self.home} curia dashboard\n"
+                    f"curia\t%0\t@0\tsecretary\t{self.home}\tCURIA_HOME={self.home} curia run\n"
                 )
                 return subprocess.CompletedProcess(["tmux", *args], 0, out, "")
             if cmd == "capture-pane":
@@ -271,7 +271,7 @@ class TestSecretaryChatAndPtyFixes(unittest.TestCase):
         def _fake_tmux_with_draft(sock: Optional[str], *args: str, timeout: float = 5.0, input_text: Optional[str] = None):
             cmd = args[0] if args else ""
             if cmd == "display-message":
-                out = f"agentsec\t%0\t@0\tsecretary\t{self.home}\tAGENTSEC_HOME={self.home} agentsec run\n"
+                out = f"curia\t%0\t@0\tsecretary\t{self.home}\tCURIA_HOME={self.home} curia run\n"
                 return subprocess.CompletedProcess(["tmux", *args], 0, out, "")
             if cmd == "capture-pane":
                 # Active user draft sitting in terminal!
@@ -285,7 +285,7 @@ class TestSecretaryChatAndPtyFixes(unittest.TestCase):
                 raise AssertionError(f"must never overwrite terminal draft via {cmd}")
             return subprocess.CompletedProcess(["tmux", *args], 0, "", "")
 
-        # Simulate an active `agentsec watch` holding `events-watch.lock` for this conversation
+        # Simulate an active `curia watch` holding `events-watch.lock` for this conversation
         watch_lock_path = self.home / "events-watch.lock"
         with open(watch_lock_path, "w", encoding="utf-8") as watch_fh:
             watch_fh.write(json.dumps({"pid": os.getpid(), "conv": self.conv_id}) + "\n")
@@ -312,14 +312,14 @@ class TestSecretaryChatAndPtyFixes(unittest.TestCase):
         self.assertTrue(ev_file.is_file())
         ev_data = json.loads(ev_file.read_text(encoding="utf-8"))
         self.assertEqual(ev_data["kind"], "message")
-        self.assertIn("[agentsec] 用户从桌面端发来的消息：\n秘书永远放在最上面", ev_data["text"])
+        self.assertIn("[curia] 用户从桌面端发来的消息：\n秘书永远放在最上面", ev_data["text"])
 
         # state_snapshot() runs sync_from_legacy_events -> must NOT duplicate row in umb.db
         snap = self.daemon.state_snapshot()
         sec_events = [e for e in snap["recent_events"] if "秘书永远放在最上面" in e.get("text", "")]
         self.assertEqual(len(sec_events), 1)
 
-        # Simulate agy waking from `agentsec watch` and writing SYSTEM_MESSAGE + PLANNER_RESPONSE
+        # Simulate agy waking from `curia watch` and writing SYSTEM_MESSAGE + PLANNER_RESPONSE
         tx_dir = self.agy_dir / "brain" / self.conv_id / ".system_generated" / "logs"
         tx_dir.mkdir(parents=True, exist_ok=True)
         tx_path = tx_dir / "transcript.jsonl"
@@ -364,7 +364,7 @@ class TestSecretaryChatAndPtyFixes(unittest.TestCase):
         def _fake_tmux_with_draft(sock: Optional[str], *args: str, timeout: float = 5.0, input_text: Optional[str] = None):
             cmd = args[0] if args else ""
             if cmd == "display-message":
-                out = f"agentsec\t%0\t@0\tsecretary\t{self.home}\tAGENTSEC_HOME={self.home} agentsec run\n"
+                out = f"curia\t%0\t@0\tsecretary\t{self.home}\tCURIA_HOME={self.home} curia run\n"
                 return subprocess.CompletedProcess(["tmux", *args], 0, out, "")
             if cmd == "capture-pane":
                 return subprocess.CompletedProcess(
@@ -394,7 +394,7 @@ class TestSecretaryChatAndPtyFixes(unittest.TestCase):
 
     def test_cross_session_and_auxiliary_direct_pane_rejected_on_default_socket(self) -> None:
         # 1. Stale direct_pane %0 and stale window @171 belonging to an unrelated tmux session "work"
-        # must NEVER be targeted even when daemon home matches default ~/.agentsec!
+        # must NEVER be targeted even when daemon home matches default ~/.curia!
         def _unrelated_session_tmux(sock: Optional[str], *args: str, timeout: float = 5.0, input_text: Optional[str] = None):
             cmd = args[0] if args else ""
             if cmd == "display-message":
@@ -411,24 +411,24 @@ class TestSecretaryChatAndPtyFixes(unittest.TestCase):
         with mock.patch("core.daemon.shutil.which", return_value="/usr/bin/tmux"), mock.patch(
             "core.daemon._tmux_cli_run", side_effect=_unrelated_session_tmux
         ), mock.patch.object(self.daemon, "_default_tmux_matches_home", return_value=True):
-            # Even when `_default_tmux_matches_home` returns True (as for real ~/.agentsec),
+            # Even when `_default_tmux_matches_home` returns True (as for real ~/.curia),
             # foreign tmux session "work" MUST be rejected for both direct_pane and window candidates.
             pane_sec, _, _ = self.daemon._resolve_cli_tmux_target("secretary", self.daemon._session_meta("secretary"))
             pane_w, _, _ = self.daemon._resolve_cli_tmux_target("my-agy-worker", self.daemon._session_meta("my-agy-worker"))
         self.assertIsNone(pane_sec)
         self.assertIsNone(pane_w)
 
-        # 2. Stale direct_pane pointing to auxiliary dashboard/notices pane in "agentsec" falls through
+        # 2. Stale direct_pane pointing to auxiliary dashboard/notices pane in "curia" falls through
         # to list-panes + _pick_agent_pane and picks the real secretary pane (%5), never %0 (notices).
         def _aux_direct_pane_tmux(sock: Optional[str], *args: str, timeout: float = 5.0, input_text: Optional[str] = None):
             cmd = args[0] if args else ""
             if cmd == "display-message":
-                out = f"agentsec\t%0\t@0\tnotices\t{self.home}\tAGENTSEC_HOME={self.home} agentsec dashboard\n"
+                out = f"curia\t%0\t@0\tnotices\t{self.home}\tCURIA_HOME={self.home} curia dashboard\n"
                 return subprocess.CompletedProcess(["tmux", *args], 0, out, "")
             if cmd == "list-panes":
                 out = (
-                    f"agentsec\t%0\t@0\tnotices\t{self.home}\tAGENTSEC_HOME={self.home} agentsec dashboard\n"
-                    f"agentsec\t%5\t@0\tsecretary\t{self.home}\tAGENTSEC_HOME={self.home} agentsec run\n"
+                    f"curia\t%0\t@0\tnotices\t{self.home}\tCURIA_HOME={self.home} curia dashboard\n"
+                    f"curia\t%5\t@0\tsecretary\t{self.home}\tCURIA_HOME={self.home} curia run\n"
                 )
                 return subprocess.CompletedProcess(["tmux", *args], 0, out, "")
             return subprocess.CompletedProcess(["tmux", *args], 0, "", "")
@@ -443,7 +443,7 @@ class TestSecretaryChatAndPtyFixes(unittest.TestCase):
         def _only_aux_tmux(sock: Optional[str], *args: str, timeout: float = 5.0, input_text: Optional[str] = None):
             cmd = args[0] if args else ""
             if cmd == "list-panes":
-                out = f"agentsec\t%8\t@171\tworker-sidebar\t{self.home}\tAGENTSEC_HOME={self.home} sidebar\n"
+                out = f"curia\t%8\t@171\tworker-sidebar\t{self.home}\tCURIA_HOME={self.home} sidebar\n"
                 return subprocess.CompletedProcess(["tmux", *args], 0, out, "")
             return subprocess.CompletedProcess(["tmux", *args], 1, "", "")
 
@@ -459,12 +459,12 @@ class TestSecretaryChatAndPtyFixes(unittest.TestCase):
         def _foreign_tmux(sock: Optional[str], *args: str, timeout: float = 5.0, input_text: Optional[str] = None):
             cmd = args[0] if args else ""
             if cmd in ("display-message", "list-panes"):
-                out = "agentsec\t%0\t@0\tsecretary\t/other/real/home\tAGENTSEC_HOME=/other/real/home agentsec run\n"
+                out = "curia\t%0\t@0\tsecretary\t/other/real/home\tCURIA_HOME=/other/real/home curia run\n"
                 if cmd == "list-panes":
-                    out = "%0\t@0\tsecretary\t/other/real/home\tAGENTSEC_HOME=/other/real/home agentsec run\n"
+                    out = "%0\t@0\tsecretary\t/other/real/home\tCURIA_HOME=/other/real/home curia run\n"
                 return subprocess.CompletedProcess(["tmux", *args], 0, out, "")
             if cmd in ("load-buffer", "paste-buffer"):
-                raise AssertionError("isolated home daemon must never paste into foreign AGENTSEC_HOME tmux")
+                raise AssertionError("isolated home daemon must never paste into foreign CURIA_HOME tmux")
             return subprocess.CompletedProcess(["tmux", *args], 0, "", "")
 
         with mock.patch("core.daemon.shutil.which", return_value="/usr/bin/tmux"), mock.patch(
@@ -499,7 +499,7 @@ class TestSecretaryChatAndPtyFixes(unittest.TestCase):
         self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
         self.assertEqual(raw, _MINIMAL_PNG)
 
-        # 2. Authorized GET via Bearer header for GIF in ~/.agentsec/attachments
+        # 2. Authorized GET via Bearer header for GIF in ~/.curia/attachments
         qs_gif = urllib.parse.urlencode({"path": str(valid_gif)})
         code, hdrs, raw_gif = _http_raw(f"{self.base}/api/files/image?{qs_gif}", token=self.token)
         self.assertEqual(code, 200)
@@ -545,8 +545,8 @@ class TestSecretaryChatAndPtyFixes(unittest.TestCase):
                 target = args[args.index("-t") + 1] if "-t" in args else ""
                 if "@169" in target or "rv-al802@syd" in target:
                     out = (
-                        f"agentsec\t%338\t@169\tworker-sidebar\t{self.home}\tAGENTSEC_HOME={self.home} sidebar\n"
-                        f"agentsec\t%337\t@169\tworker\t{self.home}\tAGENTSEC_HOME={self.home} agentsec remote-view rv-al802\n"
+                        f"curia\t%338\t@169\tworker-sidebar\t{self.home}\tCURIA_HOME={self.home} sidebar\n"
+                        f"curia\t%337\t@169\tworker\t{self.home}\tCURIA_HOME={self.home} curia remote-view rv-al802\n"
                     )
                     return subprocess.CompletedProcess(["tmux", *args], 0, out, "")
                 return subprocess.CompletedProcess(["tmux", *args], 1, "", "can't find window")
@@ -583,7 +583,7 @@ class TestSecretaryChatAndPtyFixes(unittest.TestCase):
         captured_targets: list[tuple[str, ...]] = []
         sent_inputs: list[tuple[str, str, bool]] = []
 
-        rhost = RemoteSessionHost("dev@51.161.160.169", remote_session="agentsec-remote", control_dir=self.home / "ssh")
+        rhost = RemoteSessionHost("dev@51.161.160.169", remote_session="curia-remote", control_dir=self.home / "ssh")
 
         def _fake_remote_tmux(*args: str, check: bool = True, timeout: Optional[float] = None, **kwargs: Any) -> str:
             captured_targets.append(args)
@@ -632,7 +632,7 @@ class TestSecretaryChatAndPtyFixes(unittest.TestCase):
             cmd = args[0] if args else ""
             if cmd == "list-panes":
                 out = (
-                    f"agentsec\t%337\t@169\tworker\t{self.home}\tAGENTSEC_HOME={self.home} agentsec remote-view rv-al802\n"
+                    f"curia\t%337\t@169\tworker\t{self.home}\tCURIA_HOME={self.home} curia remote-view rv-al802\n"
                 )
                 return subprocess.CompletedProcess(["tmux", *args], 0, out, "")
             if cmd == "capture-pane" and "%337" in args:
@@ -685,7 +685,7 @@ class TestSecretaryChatAndPtyFixes(unittest.TestCase):
             "screen": "● Remote TUI\n> \nstatus $17.21\n",
             "cursor_line": "0\t13\t2\t1\t110\t24\n",
         }
-        rhost = RemoteSessionHost("dev@51.161.160.169", remote_session="agentsec-remote", control_dir=self.home / "ssh")
+        rhost = RemoteSessionHost("dev@51.161.160.169", remote_session="curia-remote", control_dir=self.home / "ssh")
 
         def _fake_remote_tmux(*args: str, check: bool = True, timeout: Optional[float] = None, **kwargs: Any) -> str:
             if args and args[0] == "capture-pane":
@@ -734,7 +734,7 @@ class TestSecretaryChatAndPtyFixes(unittest.TestCase):
         # 3. Even if sync_from_legacy_events races BEFORE publish(), atomic legacy_file_id dedups cleanly
         legacy_id3 = self.daemon._write_legacy_watch_event_file(
             "secretary",
-            "[agentsec] 用户从桌面端发来的消息：\n竞态测试",
+            "[curia] 用户从桌面端发来的消息：\n竞态测试",
             watch_kind="message",
             source="user:desktop",
             target_addr="secretary",
@@ -778,7 +778,7 @@ class TestSecretaryChatAndPtyFixes(unittest.TestCase):
             cli_calls.append((sock, args, input_text))
             cmd = args[0] if args else ""
             if cmd == "display-message":
-                out = f"agentsec\t%0\t@0\tsecretary\t{self.home}\tAGENTSEC_HOME={self.home} agentsec run\n"
+                out = f"curia\t%0\t@0\tsecretary\t{self.home}\tCURIA_HOME={self.home} curia run\n"
                 return subprocess.CompletedProcess(["tmux", *args], 0, out, "")
             if cmd == "capture-pane":
                 return subprocess.CompletedProcess(["tmux", *args], 0, "────────\n> \n────────\n", "")
@@ -823,7 +823,7 @@ class TestSecretaryChatAndPtyFixes(unittest.TestCase):
         def _fake_tmux_draft(sock: Optional[str], *args: str, timeout: float = 5.0, input_text: Optional[str] = None):
             cmd = args[0] if args else ""
             if cmd == "display-message":
-                out = f"agentsec\t%0\t@0\tsecretary\t{self.home}\tAGENTSEC_HOME={self.home} agentsec run\n"
+                out = f"curia\t%0\t@0\tsecretary\t{self.home}\tCURIA_HOME={self.home} curia run\n"
                 return subprocess.CompletedProcess(["tmux", *args], 0, out, "")
             if cmd == "capture-pane":
                 return subprocess.CompletedProcess(
@@ -907,7 +907,7 @@ class TestSecretaryChatAndPtyFixes(unittest.TestCase):
         def _fake_tmux_voice(sock: Optional[str], *args: str, timeout: float = 5.0, input_text: Optional[str] = None):
             cmd = args[0] if args else ""
             if cmd == "display-message":
-                out = f"agentsec\t%0\t@0\tsecretary\t{self.home}\tAGENTSEC_HOME={self.home} agentsec run\n"
+                out = f"curia\t%0\t@0\tsecretary\t{self.home}\tCURIA_HOME={self.home} curia run\n"
                 return subprocess.CompletedProcess(["tmux", *args], 0, out, "")
             if cmd == "capture-pane":
                 return subprocess.CompletedProcess(["tmux", *args], 0, "────────\n> \n────────\n", "")

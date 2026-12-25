@@ -5,18 +5,18 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   detectLocalDaemon,
-  readLocalAgentSecConfig,
-  resolveAgentSecHome,
-  type LocalAgentSecConfig,
+  readLocalCuriaConfig,
+  resolveCuriaHome,
+  type LocalCuriaConfig,
 } from './serverStore';
 import type { BootstrapPhase, LocalBootstrapState, LocalDaemonInfo } from './types';
 
 export const BOOTSTRAP_CLEAN_ENV_KEYS = [
   'TMUX',
   'TMUX_PANE',
-  'AGENTSEC_WORKER',
-  'AGENTSEC_SECRETARY',
-  'AGENTSEC_BRIDGE_SOCK',
+  'CURIA_WORKER',
+  'CURIA_SECRETARY',
+  'CURIA_BRIDGE_SOCK',
   'ANTIGRAVITY_CONVERSATION_ID',
   'ANTIGRAVITY_ROOT_CONVERSATION_ID',
   'CLAUDE_CODE_DISABLE_AGENT_VIEW',
@@ -45,7 +45,7 @@ export interface LocalBootstrapDeps {
   secretaryTimeoutMs?: number;
   pollIntervalMs?: number;
   detectLocalDaemon?: (homeDir: string, env: NodeJS.ProcessEnv) => LocalDaemonInfo;
-  readLocalConfig?: (homeDir: string, env: NodeJS.ProcessEnv) => LocalAgentSecConfig;
+  readLocalConfig?: (homeDir: string, env: NodeJS.ProcessEnv) => LocalCuriaConfig;
   resolveBinary?: (env: NodeJS.ProcessEnv, homeDir: string, extraSearchDirs?: string[]) => string | null;
   httpGetJson?: (url: string, headers?: Record<string, string>, timeoutMs?: number) => Promise<HttpJsonResponse>;
   spawnDetached?: (
@@ -141,14 +141,14 @@ export function buildAugmentedPath(
 }
 
 /**
- * Build a clean, deterministic environment for spawning `agentsec daemon start` and
- * `agentsec start -d` so they share the exact same `AGENTSEC_HOME` and default tmux socket
- * (`TMUX_TMPDIR` preserved as-is, `TMUX` / `TMUX_PANE` stripped) as a normal terminal `agentsec`.
+ * Build a clean, deterministic environment for spawning `curia daemon start` and
+ * `curia start -d` so they share the exact same `CURIA_HOME` and default tmux socket
+ * (`TMUX_TMPDIR` preserved as-is, `TMUX` / `TMUX_PANE` stripped) as a normal terminal `curia`.
  */
 export function buildBootstrapEnv(
   baseEnv: NodeJS.ProcessEnv = process.env,
   homeDir = os.homedir(),
-  agentsecBin?: string | null,
+  curiaBin?: string | null,
   platform: NodeJS.Platform = process.platform,
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...baseEnv };
@@ -156,8 +156,8 @@ export function buildBootstrapEnv(
     delete env[key];
   }
   env.HOME = env.HOME || homeDir;
-  env.AGENTSEC_HOME = resolveAgentSecHome(homeDir, baseEnv);
-  const extraDirs = agentsecBin ? [path.dirname(agentsecBin)] : [];
+  env.CURIA_HOME = resolveCuriaHome(homeDir, baseEnv);
+  const extraDirs = curiaBin ? [path.dirname(curiaBin)] : [];
   env.PATH = buildAugmentedPath(baseEnv, homeDir, extraDirs, platform);
   return env;
 }
@@ -178,7 +178,7 @@ export function isExecutableFile(
   }
 }
 
-export function resolveAgentSecBinary(opts: {
+export function resolveCuriaBinary(opts: {
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
   moduleDir?: string;
@@ -196,24 +196,24 @@ export function resolveAgentSecBinary(opts: {
   const delimiter = platform === 'win32' ? ';' : ':';
 
   const candidates: string[] = [];
-  if (env.AGENTSEC_BIN?.trim()) {
-    candidates.push(path.resolve(env.AGENTSEC_BIN.trim()));
+  if (env.CURIA_BIN?.trim()) {
+    candidates.push(path.resolve(env.CURIA_BIN.trim()));
   }
   // Repo relative paths:
-  // - Compiled bundle lives at desktop/out/electron/main.cjs -> ../../../bin/agentsec
-  // - Source module lives at desktop/electron/localBootstrap.ts -> ../../bin/agentsec
+  // - Compiled bundle lives at desktop/out/electron/main.cjs -> ../../../bin/curia
+  // - Source module lives at desktop/electron/localBootstrap.ts -> ../../bin/curia
   candidates.push(
-    path.resolve(moduleDir, '../../../bin/agentsec'),
-    path.resolve(moduleDir, '../../bin/agentsec'),
-    path.resolve(cwd, '../bin/agentsec'),
-    path.resolve(cwd, 'bin/agentsec'),
-    path.join(homeDir, '.local', 'bin', 'agentsec'),
+    path.resolve(moduleDir, '../../../bin/curia'),
+    path.resolve(moduleDir, '../../bin/curia'),
+    path.resolve(cwd, '../bin/curia'),
+    path.resolve(cwd, 'bin/curia'),
+    path.join(homeDir, '.local', 'bin', 'curia'),
   );
 
   const augmentedPath = buildAugmentedPath(env, homeDir, opts.extraSearchDirs ?? [], platform);
   for (const dir of augmentedPath.split(delimiter)) {
     if (dir) {
-      candidates.push(path.join(dir, 'agentsec'));
+      candidates.push(path.join(dir, 'curia'));
     }
   }
 
@@ -411,7 +411,7 @@ export function defaultProbeTmuxSecretary(
         '-t',
         `=${tmuxSession}:secretary`,
         '-F',
-        '#{pane_id}|#{@agentsec-role}|#{pane_dead}|#{pane_start_command}',
+        '#{pane_id}|#{@curia-role}|#{pane_dead}|#{pane_start_command}',
       ],
       {
         env,
@@ -430,7 +430,7 @@ export function defaultProbeTmuxSecretary(
       const role = (parts[1] || '').trim();
       const dead = (parts[2] || '').trim();
       const startCmd = parts.slice(3).join('|').trim();
-      return dead === '0' && (role === 'secretary' || /\bagentsec\b/.test(startCmd));
+      return dead === '0' && (role === 'secretary' || /\bcuria\b/.test(startCmd));
     });
   } catch {
     return false;
@@ -447,10 +447,10 @@ function defaultIsProcessAlive(pid: number): boolean {
   }
 }
 
-function argvMatchesAgentSecRun(argv: string[]): boolean {
+function argvMatchesCuriaRun(argv: string[]): boolean {
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];
-    if (token === 'agentsec' || token.endsWith('/agentsec')) {
+    if (token === 'curia' || token.endsWith('/curia')) {
       return i + 1 < argv.length && argv[i + 1] === 'run';
     }
   }
@@ -458,10 +458,10 @@ function argvMatchesAgentSecRun(argv: string[]): boolean {
 }
 
 /**
- * Verify that `pid` is alive AND actually belongs to `agentsec run` (not a zombie or a
- * reused PID after machine reboot/crash), mirroring `is_agentsec_run` in `bin/agentsec`.
+ * Verify that `pid` is alive AND actually belongs to `curia run` (not a zombie or a
+ * reused PID after machine reboot/crash), mirroring `is_curia_run` in `bin/curia`.
  */
-export function isAgentSecRunProcess(
+export function isCuriaRunProcess(
   pid: number,
   platform: NodeJS.Platform = process.platform,
 ): boolean {
@@ -481,7 +481,7 @@ export function isAgentSecRunProcess(
     try {
       const cmdRaw = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8');
       const argv = cmdRaw.split('\0').filter(Boolean);
-      return argvMatchesAgentSecRun(argv);
+      return argvMatchesCuriaRun(argv);
     } catch {
       return !fs.existsSync('/proc/self');
     }
@@ -496,7 +496,7 @@ export function isAgentSecRunProcess(
       });
       if (res.status === 0 && res.stdout) {
         const argv = res.stdout.trim().split(/\s+/).filter(Boolean);
-        return argvMatchesAgentSecRun(argv);
+        return argvMatchesCuriaRun(argv);
       }
       return false;
     } catch {
@@ -508,11 +508,11 @@ export function isAgentSecRunProcess(
 }
 
 function readLiveRunPid(
-  agentsecHome: string,
+  curiaHome: string,
   isAlive: (pid: number) => boolean,
 ): boolean {
   try {
-    const runPidPath = path.join(agentsecHome, 'run.pid');
+    const runPidPath = path.join(curiaHome, 'run.pid');
     if (!fs.existsSync(runPidPath)) return false;
     const pid = Number.parseInt(fs.readFileSync(runPidPath, 'utf8').trim(), 10);
     return isAlive(pid);
@@ -531,7 +531,7 @@ export class LocalBootstrapManager {
   private readonly secretaryTimeoutMs: number;
   private readonly pollIntervalMs: number;
   private readonly detectLocal: (homeDir: string, env: NodeJS.ProcessEnv) => LocalDaemonInfo;
-  private readonly readConfig: (homeDir: string, env: NodeJS.ProcessEnv) => LocalAgentSecConfig;
+  private readonly readConfig: (homeDir: string, env: NodeJS.ProcessEnv) => LocalCuriaConfig;
   private readonly resolveBin: (
     env: NodeJS.ProcessEnv,
     homeDir: string,
@@ -567,11 +567,11 @@ export class LocalBootstrapManager {
     this.secretaryTimeoutMs = deps.secretaryTimeoutMs ?? 20_000;
     this.pollIntervalMs = deps.pollIntervalMs ?? 250;
     this.detectLocal = deps.detectLocalDaemon ?? detectLocalDaemon;
-    this.readConfig = deps.readLocalConfig ?? readLocalAgentSecConfig;
+    this.readConfig = deps.readLocalConfig ?? readLocalCuriaConfig;
     this.resolveBin =
       deps.resolveBinary ??
       ((env, homeDir, extraSearchDirs) =>
-        resolveAgentSecBinary({
+        resolveCuriaBinary({
           env,
           homeDir,
           moduleDir: this.moduleDir,
@@ -586,7 +586,7 @@ export class LocalBootstrapManager {
         defaultSpawnDetached(cmd, args, env, logFile, this.platform));
     this.probeTmux = deps.probeTmuxSecretary ?? defaultProbeTmuxSecretary;
     this.isProcessAlive =
-      deps.isProcessAlive ?? ((pid) => isAgentSecRunProcess(pid, this.platform));
+      deps.isProcessAlive ?? ((pid) => isCuriaRunProcess(pid, this.platform));
     this.sleepFn =
       deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.nowFn = deps.now ?? (() => Date.now());
@@ -600,7 +600,7 @@ export class LocalBootstrapManager {
       daemonUrl: initial.url,
       daemonPort: initial.port,
       token: initial.token,
-      agentsecHome: resolveAgentSecHome(this.homeDir, this.env),
+      curiaHome: resolveCuriaHome(this.homeDir, this.env),
       updatedAt: this.nowFn(),
     };
   }
@@ -632,7 +632,7 @@ export class LocalBootstrapManager {
   private async isSecretaryRunning(
     daemonUrl: string,
     token: string,
-    cfg: LocalAgentSecConfig,
+    cfg: LocalCuriaConfig,
     cleanEnv: NodeJS.ProcessEnv,
   ): Promise<boolean> {
     if (cfg.hostMode === 'daemon' || cfg.secretaryAgent === 'direct') {
@@ -666,14 +666,14 @@ export class LocalBootstrapManager {
     if (this.probeTmux(cfg.tmuxSession, cleanEnv)) {
       return true;
     }
-    if (readLiveRunPid(cfg.agentsecHome, this.isProcessAlive)) {
+    if (readLiveRunPid(cfg.curiaHome, this.isProcessAlive)) {
       return true;
     }
     return false;
   }
 
   /**
-   * Idempotently ensure both the local AgentSec daemon and the local secretary session are
+   * Idempotently ensure both the local Curia daemon and the local secretary session are
    * running. Concurrent callers share the same in-flight promise.
    */
   ensureReady(): Promise<LocalBootstrapState> {
@@ -699,15 +699,15 @@ export class LocalBootstrapManager {
       daemonUrl: local.url,
       daemonPort: local.port,
       token: local.token,
-      agentsecHome: cfg.agentsecHome,
+      curiaHome: cfg.curiaHome,
       startedDaemon: false,
       startedSecretary: false,
       error: undefined,
       detail: undefined,
     });
 
-    let agentsecBin = this.resolveBin(this.env, this.homeDir);
-    const cleanEnv = buildBootstrapEnv(this.env, this.homeDir, agentsecBin, this.platform);
+    let curiaBin = this.resolveBin(this.env, this.homeDir);
+    const cleanEnv = buildBootstrapEnv(this.env, this.homeDir, curiaBin, this.platform);
 
     // 1. Check / start local daemon
     let fallbackEndpoint: { url: string; port: number } | null = null;
@@ -737,14 +737,14 @@ export class LocalBootstrapManager {
     }
 
     if (!daemonHealthy) {
-      if (!agentsecBin) {
+      if (!curiaBin) {
         return this.emit({
           phase: 'error',
           daemonRunning: false,
           secretaryRunning: false,
-          error: 'Could not locate the `agentsec` CLI binary.',
+          error: 'Could not locate the `curia` CLI binary.',
           detail:
-            'Checked AGENTSEC_BIN, repository bin/agentsec, ~/.local/bin/agentsec, and PATH. Run ./install.sh or set AGENTSEC_BIN.',
+            'Checked CURIA_BIN, repository bin/curia, ~/.local/bin/curia, and PATH. Run ./install.sh or set CURIA_BIN.',
         });
       }
 
@@ -752,11 +752,11 @@ export class LocalBootstrapManager {
         phase: 'starting_daemon',
         daemonRunning: false,
         secretaryRunning: false,
-        agentsecBin,
+        curiaBin,
       });
 
-      const daemonLogPath = path.join(cfg.agentsecHome, 'desktop-bootstrap-daemon.log');
-      const handle = this.spawnDetached(agentsecBin, ['daemon', 'start'], cleanEnv, daemonLogPath);
+      const daemonLogPath = path.join(cfg.curiaHome, 'desktop-bootstrap-daemon.log');
+      const handle = this.spawnDetached(curiaBin, ['daemon', 'start'], cleanEnv, daemonLogPath);
       startedDaemon = true;
 
       const deadline = this.nowFn() + this.daemonTimeoutMs;
@@ -767,7 +767,7 @@ export class LocalBootstrapManager {
             phase: 'error',
             daemonRunning: false,
             secretaryRunning: false,
-            agentsecBin,
+            curiaBin,
             startedDaemon,
             error: `Failed to launch local daemon: ${spawnErr.message}`,
             detail: handle.readLogTail() || undefined,
@@ -793,7 +793,7 @@ export class LocalBootstrapManager {
             phase: 'error',
             daemonRunning: false,
             secretaryRunning: false,
-            agentsecBin,
+            curiaBin,
             startedDaemon,
             error: `Local daemon exited with code ${exitCode}.`,
             detail: handle.readLogTail() || undefined,
@@ -808,7 +808,7 @@ export class LocalBootstrapManager {
           phase: 'error',
           daemonRunning: false,
           secretaryRunning: false,
-          agentsecBin,
+          curiaBin,
           startedDaemon,
           error: `Timed out waiting for local daemon at ${local.url}/api/health.`,
           detail: handle.readLogTail() || undefined,
@@ -828,10 +828,10 @@ export class LocalBootstrapManager {
     );
 
     if (!secretaryRunning) {
-      if (!agentsecBin) {
-        agentsecBin = this.resolveBin(this.env, this.homeDir);
+      if (!curiaBin) {
+        curiaBin = this.resolveBin(this.env, this.homeDir);
       }
-      if (!agentsecBin) {
+      if (!curiaBin) {
         return this.emit({
           phase: 'error',
           daemonRunning: true,
@@ -840,9 +840,9 @@ export class LocalBootstrapManager {
           daemonPort: local.port,
           token: local.token,
           startedDaemon,
-          error: 'Local daemon is running, but `agentsec` CLI could not be found to start the secretary.',
+          error: 'Local daemon is running, but `curia` CLI could not be found to start the secretary.',
           detail:
-            'Checked AGENTSEC_BIN, repository bin/agentsec, ~/.local/bin/agentsec, and PATH.',
+            'Checked CURIA_BIN, repository bin/curia, ~/.local/bin/curia, and PATH.',
         });
       }
 
@@ -853,12 +853,12 @@ export class LocalBootstrapManager {
         daemonUrl: local.url,
         daemonPort: local.port,
         token: local.token,
-        agentsecBin,
+        curiaBin,
         startedDaemon,
       });
 
-      const secLogPath = path.join(cfg.agentsecHome, 'desktop-bootstrap-secretary.log');
-      const secHandle = this.spawnDetached(agentsecBin, ['start', '-d'], cleanEnv, secLogPath);
+      const secLogPath = path.join(cfg.curiaHome, 'desktop-bootstrap-secretary.log');
+      const secHandle = this.spawnDetached(curiaBin, ['start', '-d'], cleanEnv, secLogPath);
       startedSecretary = true;
 
       const secDeadline = this.nowFn() + this.secretaryTimeoutMs;
@@ -872,7 +872,7 @@ export class LocalBootstrapManager {
             daemonUrl: local.url,
             daemonPort: local.port,
             token: local.token,
-            agentsecBin,
+            curiaBin,
             startedDaemon,
             startedSecretary,
             error: `Failed to launch secretary session: ${spawnErr.message}`,
@@ -898,7 +898,7 @@ export class LocalBootstrapManager {
             daemonUrl: local.url,
             daemonPort: local.port,
             token: local.token,
-            agentsecBin,
+            curiaBin,
             startedDaemon,
             startedSecretary,
             error: `Failed to start secretary session (exit code ${exitCode}).`,
@@ -917,7 +917,7 @@ export class LocalBootstrapManager {
           daemonUrl: local.url,
           daemonPort: local.port,
           token: local.token,
-          agentsecBin,
+          curiaBin,
           startedDaemon,
           startedSecretary,
           error: 'Timed out waiting for local secretary session to become ready.',
@@ -935,8 +935,8 @@ export class LocalBootstrapManager {
       daemonUrl: local.url,
       daemonPort: local.port,
       token: local.token,
-      agentsecBin: agentsecBin ?? undefined,
-      agentsecHome: cfg.agentsecHome,
+      curiaBin: curiaBin ?? undefined,
+      curiaHome: cfg.curiaHome,
       startedDaemon,
       startedSecretary,
       error: undefined,

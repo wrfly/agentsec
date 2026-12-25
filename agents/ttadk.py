@@ -1,5 +1,5 @@
 # ttadk workers: ByteDance's ttadk launcher, which runs an agent CLI against its own endpoint (no
-# ChatGPT or claude.ai login). Loaded into bin/agentsec after codex.py (see agents/README.md).
+# ChatGPT or claude.ai login). Loaded into bin/curia after codex.py (see agents/README.md).
 # The model picks the agent it runs: gpt-*, o<N>-* and codex-* models run Codex (`ttadk codex`),
 # any other (deepseek-…, glm-…, kimi-…, claude-…) Claude Code (`ttadk claude`). A worker keeps
 # the one it started on: its conversation belongs to it. `ttadk models` lists what there is.

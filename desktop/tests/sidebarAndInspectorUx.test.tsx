@@ -33,7 +33,7 @@ function makeSession(overrides: Partial<SessionSummary>): SessionSummary {
     engine: 'claude',
     status: 'running',
     dir: '/home/dev/repo',
-    repo_name: 'agentsec',
+    repo_name: 'curia',
     ...overrides,
   };
 }
@@ -132,7 +132,7 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
               hostname: 'syd-box',
               platform: 'linux',
               version: 'v1',
-              home: '/home/dev/.agentsec',
+              home: '/home/dev/.curia',
             },
             sessions: [
               // Secretary is idle and the ONLY idle session -> must NOT create "待命 0" group
@@ -609,7 +609,7 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
     // Collapse left sidebar via sidebar header button -> persisted, and topbar now reveals single expand button
     fireEvent.click(within(sidebar).getByRole('button', { name: '收起左侧会话栏' }));
     expect(screen.queryByLabelText('项目与会话列表')).not.toBeInTheDocument();
-    expect(localStorage.getItem('agentsec.desktop.left_sidebar')).toBe('false');
+    expect(localStorage.getItem('curia.desktop.left_sidebar')).toBe('false');
     expect(screen.queryByRole('button', { name: '收起左侧会话栏' })).not.toBeInTheDocument();
     const expandLeftBtn = within(topbar).getByRole('button', { name: '展开左侧会话栏' });
     expect(expandLeftBtn).toBeInTheDocument();
@@ -617,7 +617,7 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
     // Clicking topbar expand button restores SessionSidebar and removes topbar button again (no duplicate!)
     fireEvent.click(expandLeftBtn);
     expect(screen.getByLabelText('项目与会话列表')).toBeInTheDocument();
-    expect(localStorage.getItem('agentsec.desktop.left_sidebar')).toBe('true');
+    expect(localStorage.getItem('curia.desktop.left_sidebar')).toBe('true');
     expect(screen.getAllByRole('button', { name: '收起左侧会话栏' })).toHaveLength(1);
     expect(within(topbar).queryByRole('button', { name: /左侧会话栏/ })).not.toBeInTheDocument();
 
@@ -627,12 +627,12 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
     expect(within(topbar).getByRole('button', { name: '展开左侧会话栏' })).toBeInTheDocument();
     fireEvent.keyDown(window, { key: 'b', ctrlKey: true });
     expect(screen.getByLabelText('项目与会话列表')).toBeInTheDocument();
-    expect(localStorage.getItem('agentsec.desktop.left_sidebar')).toBe('true');
+    expect(localStorage.getItem('curia.desktop.left_sidebar')).toBe('true');
 
     // Collapse right inspector via RightInspector topbar button -> persisted, topbar reveals single expand button
     fireEvent.click(within(rightInspector).getByRole('button', { name: '收起右侧信息栏' }));
     expect(screen.queryByLabelText('秘书与下钻工作台')).not.toBeInTheDocument();
-    expect(localStorage.getItem('agentsec.desktop.right_inspector')).toBe('false');
+    expect(localStorage.getItem('curia.desktop.right_inspector')).toBe('false');
     expect(screen.queryByRole('button', { name: '收起右侧信息栏' })).not.toBeInTheDocument();
     const expandRightBtn = within(topbar).getByRole('button', { name: '展开右侧信息栏' });
     expect(expandRightBtn).toBeInTheDocument();
@@ -641,7 +641,7 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
     fireEvent.click(expandRightBtn);
     const restoredInspector = screen.getByLabelText('秘书与下钻工作台');
     expect(restoredInspector).toBeInTheDocument();
-    expect(localStorage.getItem('agentsec.desktop.right_inspector')).toBe('true');
+    expect(localStorage.getItem('curia.desktop.right_inspector')).toBe('true');
     expect(within(restoredInspector).getByRole('button', { name: '收起右侧信息栏' })).toBeInTheDocument();
     expect(within(topbar).queryByRole('button', { name: /右侧信息栏/ })).not.toBeInTheDocument();
 
@@ -652,7 +652,7 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
     fireEvent.keyDown(window, { key: 'b', ctrlKey: true, shiftKey: true });
     const reexpandedInspector = screen.getByLabelText('秘书与下钻工作台');
     expect(reexpandedInspector).toBeInTheDocument();
-    expect(localStorage.getItem('agentsec.desktop.right_inspector')).toBe('true');
+    expect(localStorage.getItem('curia.desktop.right_inspector')).toBe('true');
     expect(screen.getAllByRole('button', { name: '收起右侧信息栏' })).toHaveLength(1);
     expect(within(reexpandedInspector).getByRole('button', { name: '收起右侧信息栏' })).toBeInTheDocument();
     expect(within(topbar).queryByRole('button', { name: /右侧信息栏/ })).not.toBeInTheDocument();
@@ -712,7 +712,7 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
               hostname: 'syd-box',
               platform: 'linux',
               version: 'v1',
-              home: '/home/dev/.agentsec',
+              home: '/home/dev/.curia',
             },
             sessions: [makeSession({ name: 'secretary', role: 'secretary', status: 'idle' })],
             decisions: [],
@@ -770,7 +770,7 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
               hostname: 'Ubuntu',
               platform: 'linux',
               version: 'v1',
-              home: '/home/dev/.agentsec',
+              home: '/home/dev/.curia',
             },
             sessions: [
               makeSession({ name: 'secretary', role: 'secretary', status: 'idle', repo_name: 'claudesec' }),
@@ -935,7 +935,7 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
               hostname: 'syd-box',
               platform: 'linux',
               version: 'v1',
-              home: '/home/dev/.agentsec',
+              home: '/home/dev/.curia',
             },
             sessions: [
               makeSession({ name: 'secretary', role: 'secretary', status: 'idle' }),
@@ -1025,7 +1025,7 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
               hostname: 'syd-box',
               platform: 'linux',
               version: 'v1',
-              home: '/home/dev/.agentsec',
+              home: '/home/dev/.curia',
             },
             sessions: [
               makeSession({ name: 'secretary', role: 'secretary', status: 'idle' }),

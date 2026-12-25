@@ -30,7 +30,7 @@ for _p in (str(REPO_ROOT), str(TESTS_DIR)):
         sys.path.insert(0, _p)
 
 from core.cron_expr import next_cron_time, normalize_cron, parse_cron
-from core.daemon import AgentSecDaemon
+from core.daemon import CuriaDaemon
 from core.reminder_parser import (
     _AGY_MODEL_CACHE,
     _CONV_ID_RE,
@@ -39,7 +39,7 @@ from core.reminder_parser import (
     parse_reminder_with_llm,
     validate_parsed_payload,
 )
-from test_external_sessions import load as load_agentsec
+from test_external_sessions import load as load_curia
 
 TZ_PLUS8 = dt.timezone(dt.timedelta(hours=8))
 
@@ -172,11 +172,11 @@ class CronExprTests(unittest.TestCase):
         self.assertEqual(normalize_cron("  0   9   *  *   1-5  "), "0 9 * * 1-5")
 
 
-class AgentSecCronReminderTests(unittest.TestCase):
+class CuriaCronReminderTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
-        self.cs = load_agentsec(self.home)
+        self.cs = load_curia(self.home)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -184,7 +184,7 @@ class AgentSecCronReminderTests(unittest.TestCase):
     def _run_cli(self, *argv):
         out = io.StringIO()
         saved = sys.argv
-        sys.argv = ["agentsec", *argv]
+        sys.argv = ["curia", *argv]
         try:
             with contextlib.redirect_stdout(out):
                 self.cs.main()
@@ -328,9 +328,9 @@ class ReminderParserUnitTests(unittest.TestCase):
              mock.patch.dict(
                  os.environ,
                  {
-                     "AGENTSEC_WORKER": "as-test",
-                     "AGENTSEC_HOME": "/tmp/fake",
-                     "AGENTSEC_BRIDGE_SOCK": "/tmp/fake/bridge.sock",
+                     "CURIA_WORKER": "as-test",
+                     "CURIA_HOME": "/tmp/fake",
+                     "CURIA_BRIDGE_SOCK": "/tmp/fake/bridge.sock",
                      "ANTIGRAVITY_SOURCE_METADATA": '{"conversationId":"parent"}',
                      "ANTIGRAVITY_AGENTAPI_EXE": "/usr/bin/agy",
                      "CLAUDECODE": "1",
@@ -354,16 +354,16 @@ class ReminderParserUnitTests(unittest.TestCase):
         self.assertEqual(res["source"], "llm")
         m_clean.assert_called_once_with("/usr/bin/agy", "abc12345-dead-beef-cafe-1234567890ab")
 
-        # Verify invocation security: isolated tmp cwd, AGENTSEC_*/ANTIGRAVITY_*/CLAUDE_CODE_*/TMUX* stripped, -p=<prompt>
+        # Verify invocation security: isolated tmp cwd, CURIA_*/ANTIGRAVITY_*/CLAUDE_CODE_*/TMUX* stripped, -p=<prompt>
         parse_call = next(c for c in captured_calls if any(a.startswith("-p=") for a in c[0]))
         argv, kwargs = parse_call
         self.assertIn("--model", argv)
         self.assertEqual(argv[argv.index("--model") + 1], "gemini-4-hydrogen-low")
         self.assertIn("--disable-slash-commands", argv)
         for forbidden_var in (
-            "AGENTSEC_WORKER",
-            "AGENTSEC_HOME",
-            "AGENTSEC_BRIDGE_SOCK",
+            "CURIA_WORKER",
+            "CURIA_HOME",
+            "CURIA_BRIDGE_SOCK",
             "ANTIGRAVITY_SOURCE_METADATA",
             "ANTIGRAVITY_AGENTAPI_EXE",
             "CLAUDECODE",
@@ -372,7 +372,7 @@ class ReminderParserUnitTests(unittest.TestCase):
             "TMUX_PANE",
         ):
             self.assertNotIn(forbidden_var, kwargs["env"])
-        self.assertIn("agentsec-remparse-", kwargs["cwd"])
+        self.assertIn("curia-remparse-", kwargs["cwd"])
         # User input never became a separate flag token
         self.assertFalse(any(a == "evil" for a in argv))
         # Leading-dash conversation IDs are rejected by _CONV_ID_RE
@@ -490,19 +490,19 @@ class ReminderParserUnitTests(unittest.TestCase):
         self.assertFalse(res_big["ok"])
         self.assertEqual(res_big["error_code"], "output_too_large")
 
-        # 2. Real subprocess sees clean env (no AGENTSEC_*/ANTIGRAVITY_*/CLAUDE_CODE_*/TMUX*) and empty isolated cwd
+        # 2. Real subprocess sees clean env (no CURIA_*/ANTIGRAVITY_*/CLAUDE_CODE_*/TMUX*) and empty isolated cwd
         inspect_script = (
             "import json, os; "
-            "leaked = [k for k in os.environ if k.startswith(('AGENTSEC_', 'ANTIGRAVITY_', 'CLAUDE_CODE_')) or k in ('CLAUDECODE', 'TMUX', 'TMUX_PANE')]; "
+            "leaked = [k for k in os.environ if k.startswith(('CURIA_', 'ANTIGRAVITY_', 'CLAUDE_CODE_')) or k in ('CLAUDECODE', 'TMUX', 'TMUX_PANE')]; "
             "assert not leaked, f'leaked env: {leaked}'; "
-            "assert 'agentsec-remparse-' in os.getcwd(), os.getcwd(); "
+            "assert 'curia-remparse-' in os.getcwd(), os.getcwd(); "
             "assert os.listdir('.') == [], os.listdir('.'); "
             'print(json.dumps({"ok": True, "when": "2026-12-30 09:00", "every": "", "cron": "", "target": "secretary", "text": "隔离验证通过"}))'
         )
         with mock.patch.dict(
             os.environ,
             {
-                "AGENTSEC_WORKER": "as-leak",
+                "CURIA_WORKER": "as-leak",
                 "ANTIGRAVITY_CONVERSATION_ID": "conv-leak",
                 "CLAUDECODE": "1",
                 "CLAUDE_CODE_SSE_PORT": "9999",
@@ -537,7 +537,7 @@ class DaemonSmartReminderApiTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
-        self.daemon = AgentSecDaemon(
+        self.daemon = CuriaDaemon(
             self.home, host="127.0.0.1", port=0, enable_event_poller=False
         )
         self.info = self.daemon.start(background=True)

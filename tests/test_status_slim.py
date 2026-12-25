@@ -1,10 +1,10 @@
 """Compact default outputs for high-frequency secretary CLI calls & hooks:
-- `agentsec status`: default folds shelved workers to 1-line summary, caps reminders, and
+- `curia status`: default folds shelved workers to 1-line summary, caps reminders, and
   summarizes external agents on 1 line; `--active`, `--shelved`, `--shelved-limit N`, and
   `--all` provide focused or full legacy views.
-- `agentsec queue list`: default shows only To ask / Waiting and folds Backlog / Ideas into
+- `curia queue list`: default shows only To ask / Waiting and folds Backlog / Ideas into
   a count summary; `--all` shows every open item.
-- `agentsec peek`: default drops pure TUI horizontal dividers & block-art lines while keeping
+- `curia peek`: default drops pure TUI horizontal dividers & block-art lines while keeping
   prompts, CC suggestions, status bars and errors; `--raw` keeps unfiltered lines.
 - `take_progress` / PreInvocation hooks / `cmd_shelve`: concise framing & line cap.
 
@@ -122,7 +122,7 @@ class StatusSlimTests(unittest.TestCase):
         self.assertNotIn("r4", out)
         # Compact single-line agents summary (not verbose multi-line blocks)
         self.assertIn("可用 agent：", out)
-        self.assertIn("agentsec status --all", out)
+        self.assertIn("curia status --all", out)
         self.assertNotIn("config.json 里", out)
 
     def test_status_all_prints_full_shelved_reminders_and_verbose_agents(self):
@@ -232,13 +232,13 @@ class QueueListSlimTests(unittest.TestCase):
         self.assertNotIn("#5", out)
         self.assertIn("搁置 2 条", out)
         self.assertIn("记录 3 条", out)
-        self.assertIn("agentsec queue list --all", out)
+        self.assertIn("curia queue list --all", out)
 
     def test_queue_list_all_includes_backlog_and_ideas(self):
         out = self._run_queue_list(include_all=True)
         for num in ("#1", "#2", "#3", "#4", "#5", "#6", "#7"):
             self.assertIn(num, out)
-        self.assertNotIn("agentsec queue list --all", out)
+        self.assertNotIn("curia queue list --all", out)
 
     def test_queue_list_when_only_passive_items_exist(self):
         (self.home / "queue.md").write_text(

@@ -352,8 +352,8 @@ class QueueStoreMutationAndWrapTests(unittest.TestCase):
         self.assertEqual(len(q["todo"]), 16)
         self.assertEqual(len(n["open"]), 8)
 
-    def test_interop_with_bin_agentsec_queue_doctor(self) -> None:
-        """Files created and mutated by QueueStore must pass `bin/agentsec queue doctor` cleanly."""
+    def test_interop_with_bin_curia_queue_doctor(self) -> None:
+        """Files created and mutated by QueueStore must pass `bin/curia queue doctor` cleanly."""
         from test_external_sessions import load
 
         cs = load(self.home)
@@ -365,7 +365,7 @@ class QueueStoreMutationAndWrapTests(unittest.TestCase):
         self.store.add_queue_item("先搁置", worker="w4", section="later")
         self.store.decide_item(i1["num"], "采用方案 A")
 
-        # Verify bin/agentsec's queue_items sees the exact remaining open items
+        # Verify bin/curia's queue_items sees the exact remaining open items
         open_items = cs.queue_items(cs.queue_text())
         open_nums = {num for _, num, *_ in open_items}
         self.assertEqual(open_nums, {i2["num"], 3, 4})

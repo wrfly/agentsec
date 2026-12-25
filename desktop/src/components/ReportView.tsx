@@ -18,7 +18,7 @@ import {
   type PendingSelection,
 } from './SelectionAnnotationOverlay';
 
-export const REPORT_LIST_OPEN_STORAGE_KEY = 'agentsec.desktop.report_list';
+export const REPORT_LIST_OPEN_STORAGE_KEY = 'curia.desktop.report_list';
 
 function pad2(n: number): string {
   return String(n).padStart(2, '0');

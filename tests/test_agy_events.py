@@ -1,5 +1,5 @@
-"""An agy secretary is woken by a blocking `agentsec watch` in the background, not by pasting
-"[agentsec 告警]" into its tmux pane: one unread event per watch, its heading says whether it is
+"""An agy secretary is woken by a blocking `curia watch` in the background, not by pasting
+"[curia 告警]" into its tmux pane: one unread event per watch, its heading says whether it is
 a worker's report or a real alarm, nothing is handed over twice (acked on the turn's normal end,
 requeued after an API error), and what is waiting survives a restart or a switch of
 secretary_agent. A Claude Code secretary keeps its asyncRewake watcher and alerts/ files.
@@ -27,7 +27,7 @@ class EventsBase(unittest.TestCase):
 
     def setUp(self):
         self.saved_env = {k: os.environ.get(k) for k in (
-            "AGENTSEC_WORKER", "AGENTSEC_SECRETARY", "AGENTSEC_SECRETARY_AGENT",
+            "CURIA_WORKER", "CURIA_SECRETARY", "CURIA_SECRETARY_AGENT",
             "ANTIGRAVITY_CONVERSATION_ID", "CURSOR_CONVERSATION_ID",
         )}
         for k in self.saved_env:
@@ -110,8 +110,8 @@ class EventQueue(EventsBase):
         self.cs.raise_alert(self.cs.CURSOR_REPORT.format("Cursor") + '"w":\nTYPE: DONE\nDID: x\n')
         first = self.watch_once()
         second = self.watch_once()
-        self.assertTrue(first.startswith("[agentsec error]"), first)
-        self.assertTrue(second.startswith("[agentsec notice]"), second)
+        self.assertTrue(first.startswith("[curia error]"), first)
+        self.assertTrue(second.startswith("[curia notice]"), second)
         self.assertIn("TYPE: DONE", second)
 
     def test_watch_prints_one_event_and_exits(self):
@@ -140,7 +140,7 @@ class EventQueue(EventsBase):
         self.cs.raise_alert("worker w is stuck")
         self.assertIsNotNone(self.watch_once())
         self.run_hook(self.cs.hook_agy_secretary_stop, {"terminationReason": "COMPLETED"},
-                      {"AGENTSEC_SECRETARY": "1"})
+                      {"CURIA_SECRETARY": "1"})
         self.assertEqual([e["status"] for e in self.records()], ["acked"])
         self.assertIsNone(self.watch_once(timeout=0))
 
@@ -148,7 +148,7 @@ class EventQueue(EventsBase):
         self.cs.raise_alert("worker w is stuck")
         self.watch_once()
         self.run_hook(self.cs.hook_agy_secretary_stop, {"terminationReason": "ERROR"},
-                      {"AGENTSEC_SECRETARY": "1"})
+                      {"CURIA_SECRETARY": "1"})
         ev = self.records()[0]
         self.assertEqual(ev["status"], "new")
         self.assertEqual(ev["redelivered"], 1)
@@ -181,7 +181,7 @@ class EventQueue(EventsBase):
         self.cs.raise_alert("old alarm")
         self.watch_once()
         self.run_hook(self.cs.hook_agy_secretary_stop, {"terminationReason": "COMPLETED"},
-                      {"AGENTSEC_SECRETARY": "1"})
+                      {"CURIA_SECRETARY": "1"})
         self.cs.raise_alert("owed alarm")
         self.watch_once()  # delivered, never acked
         old = time.time() - self.cs.EVENT_KEEP_SECS - 60
@@ -208,7 +208,7 @@ class EventQueue(EventsBase):
         self.assertEqual([e["status"] for e in self.records()], ["new"])
         # A subsequent normal Stop cannot ack it
         self.run_hook(self.cs.hook_agy_secretary_stop, {"terminationReason": "COMPLETED"},
-                      {"AGENTSEC_SECRETARY": "1"})
+                      {"CURIA_SECRETARY": "1"})
         self.assertEqual([e["status"] for e in self.records()], ["new"])
         # Next healthy watch delivers it
         self.assertIn("must not be lost on broken pipe", self.watch_once())
@@ -219,19 +219,19 @@ class EventQueue(EventsBase):
         self.cs.take_event(ev, conv="conv-own")
         # Stop missing conversationId must NOT ack an event bound to conv-own
         self.run_hook(self.cs.hook_agy_secretary_stop, {"terminationReason": "COMPLETED"},
-                      {"AGENTSEC_SECRETARY": "1"})
+                      {"CURIA_SECRETARY": "1"})
         self.assertEqual([e["status"] for e in self.records()], ["delivered"])
         # Matching conversationId settles it
         self.run_hook(self.cs.hook_agy_secretary_stop,
                       {"conversationId": "conv-own", "terminationReason": "COMPLETED"},
-                      {"AGENTSEC_SECRETARY": "1"})
+                      {"CURIA_SECRETARY": "1"})
         self.assertEqual([e["status"] for e in self.records()], ["acked"])
 
     def test_user_canceled_stop_requeues_instead_of_acking(self):
         self.cs.raise_alert("interrupted by ctrl-c")
         self.watch_once()
         self.run_hook(self.cs.hook_agy_secretary_stop, {"terminationReason": "USER_CANCELED"},
-                      {"AGENTSEC_SECRETARY": "1"})
+                      {"CURIA_SECRETARY": "1"})
         self.assertEqual([e["status"] for e in self.records()], ["new"])
         self.assertEqual(self.cs.event_hold_until(), 0.0)
         self.assertIn("interrupted by ctrl-c", self.watch_once())
@@ -240,7 +240,7 @@ class EventQueue(EventsBase):
         # Turn 1 starts with an empty queue
         self.run_hook(self.cs.hook_agy_secretary_prompt,
                       {"conversationId": "c1", "invocationNum": 1, "initialNumSteps": 1, "lastUserInput": "hi"},
-                      {"AGENTSEC_SECRETARY": "1"})
+                      {"CURIA_SECRETARY": "1"})
         # Before Turn 1 stops, a watch flushes a brand-new event (not seen by Turn 1)
         self.cs.raise_alert("arrived right before turn 1 stopped")
         os.environ["ANTIGRAVITY_CONVERSATION_ID"] = "c1"
@@ -251,19 +251,19 @@ class EventQueue(EventsBase):
         # Turn 1 stops normally: must NOT ack the unseen event
         self.run_hook(self.cs.hook_agy_secretary_stop,
                       {"conversationId": "c1", "terminationReason": "COMPLETED"},
-                      {"AGENTSEC_SECRETARY": "1"})
+                      {"CURIA_SECRETARY": "1"})
         self.assertEqual([e["status"] for e in self.records()], ["delivered"])
         # Turn 2 starts (woken by that watch output): claims it without re-injecting a duplicate
         out = json.loads(self.run_hook(
             self.cs.hook_agy_secretary_prompt,
             {"conversationId": "c1", "invocationNum": 1, "initialNumSteps": 2, "lastUserInput": "wake"},
-            {"AGENTSEC_SECRETARY": "1"}))
+            {"CURIA_SECRETARY": "1"}))
         msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertNotIn("arrived right before turn 1 stopped", msg)
         # Turn 2 stops normally: now it IS acked
         self.run_hook(self.cs.hook_agy_secretary_stop,
                       {"conversationId": "c1", "terminationReason": "COMPLETED"},
-                      {"AGENTSEC_SECRETARY": "1"})
+                      {"CURIA_SECRETARY": "1"})
         self.assertEqual([e["status"] for e in self.records()], ["acked"])
 
     def test_unflushed_or_dead_delivered_event_is_requeued_and_injected(self):
@@ -275,19 +275,19 @@ class EventQueue(EventsBase):
         # Normal Stop must not ack an unflushed event
         self.run_hook(self.cs.hook_agy_secretary_stop,
                       {"conversationId": "c1", "terminationReason": "COMPLETED"},
-                      {"AGENTSEC_SECRETARY": "1"})
+                      {"CURIA_SECRETARY": "1"})
         self.assertEqual([e["status"] for e in self.records()], ["delivered"])
         # Next turn's PreInvocation (no live watch) requeues and injects it
         out = json.loads(self.run_hook(
             self.cs.hook_agy_secretary_prompt,
             {"conversationId": "c1", "invocationNum": 1, "initialNumSteps": 3, "lastUserInput": "hi"},
-            {"AGENTSEC_SECRETARY": "1"}))
+            {"CURIA_SECRETARY": "1"}))
         msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn("left delivered by dead process", msg)
         # And now that this turn saw it, Stop acks it
         self.run_hook(self.cs.hook_agy_secretary_stop,
                       {"conversationId": "c1", "terminationReason": "COMPLETED"},
-                      {"AGENTSEC_SECRETARY": "1"})
+                      {"CURIA_SECRETARY": "1"})
         self.assertEqual([e["status"] for e in self.records()], ["acked"])
 
     def test_stale_flushed_dead_watch_event_is_injected_on_user_and_rescue_turns(self):
@@ -302,19 +302,19 @@ class EventQueue(EventsBase):
         # Stray Stop without a prior claim must NOT ack the stale dead-process event
         self.run_hook(self.cs.hook_agy_secretary_stop,
                       {"conversationId": "c1", "terminationReason": "COMPLETED"},
-                      {"AGENTSEC_SECRETARY": "1"})
+                      {"CURIA_SECRETARY": "1"})
         self.assertEqual([e["status"] for e in self.records()], ["delivered"])
         # User turn (no live watch): must inject the event body (not claim-without-inject)
         out = json.loads(self.run_hook(
             self.cs.hook_agy_secretary_prompt,
             {"conversationId": "c1", "invocationNum": 1, "initialNumSteps": 10, "lastUserInput": "status?"},
-            {"AGENTSEC_SECRETARY": "1"}))
+            {"CURIA_SECRETARY": "1"}))
         msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn("stale flushed alert for user turn", msg)
         # Once injected into this turn and the turn completes, Stop acks it
         self.run_hook(self.cs.hook_agy_secretary_stop,
                       {"conversationId": "c1", "terminationReason": "COMPLETED"},
-                      {"AGENTSEC_SECRETARY": "1"})
+                      {"CURIA_SECRETARY": "1"})
         self.assertEqual([e["status"] for e in self.records()], ["acked"])
 
         # 2) Rescue turn (120s AGY_WATCH_LOST): same guarantee — must inject the body
@@ -326,23 +326,23 @@ class EventQueue(EventsBase):
         self.cs.write_event(ev2)
         self.run_hook(self.cs.hook_agy_secretary_stop,
                       {"conversationId": "c1", "terminationReason": "COMPLETED"},
-                      {"AGENTSEC_SECRETARY": "1"})
+                      {"CURIA_SECRETARY": "1"})
         self.assertEqual([e["status"] for e in self.records() if e["id"] == ev2["id"]], ["delivered"])
         out2 = json.loads(self.run_hook(
             self.cs.hook_agy_secretary_prompt,
             {"conversationId": "c1", "invocationNum": 1, "initialNumSteps": 11,
              "lastUserInput": self.cs.AGY_WATCH_LOST_EN},
-            {"AGENTSEC_SECRETARY": "1"}))
+            {"CURIA_SECRETARY": "1"}))
         msg2 = out2["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn("stale flushed alert for rescue turn", msg2)
         self.assertFalse((self.home / self.cs.USER_TURN).exists())
         self.run_hook(self.cs.hook_agy_secretary_stop,
                       {"conversationId": "c1", "terminationReason": "COMPLETED"},
-                      {"AGENTSEC_SECRETARY": "1"})
+                      {"CURIA_SECRETARY": "1"})
         self.assertEqual([e["status"] for e in self.records() if e["id"] == ev2["id"]], ["acked"])
 
     def test_fresh_flushed_dead_watch_event_is_claimed_without_duplicate_injection(self):
-        # A real `agentsec watch` exits right after flushing + take_event, so delivered_pid is
+        # A real `curia watch` exits right after flushing + take_event, so delivered_pid is
         # already dead seconds later when the woken turn starts. Because delivered_at is fresh
         # (within WATCH_CLAIM_WINDOW_SECS), PreInvocation claims it without duplicating its body.
         self.cs.raise_alert("just flushed by exiting watch")
@@ -353,12 +353,12 @@ class EventQueue(EventsBase):
         out = json.loads(self.run_hook(
             self.cs.hook_agy_secretary_prompt,
             {"conversationId": "c1", "invocationNum": 1, "initialNumSteps": 20, "lastUserInput": "wake"},
-            {"AGENTSEC_SECRETARY": "1"}))
+            {"CURIA_SECRETARY": "1"}))
         msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertNotIn("just flushed by exiting watch", msg)
         self.run_hook(self.cs.hook_agy_secretary_stop,
                       {"conversationId": "c1", "terminationReason": "COMPLETED"},
-                      {"AGENTSEC_SECRETARY": "1"})
+                      {"CURIA_SECRETARY": "1"})
         self.assertEqual([e["status"] for e in self.records()], ["acked"])
 
     def test_secretary_hooks_fallback_to_recorded_session_id_when_conversation_id_omitted(self):
@@ -373,14 +373,14 @@ class EventQueue(EventsBase):
         self.run_hook(
             self.cs.hook_agy_secretary_prompt,
             {"invocationNum": 0, "initialNumSteps": 40, "lastUserInput": "wake"},
-            {"AGENTSEC_SECRETARY": "1"},
+            {"CURIA_SECRETARY": "1"},
         )
         self.assertEqual(self.cs._turn_claimed_ids("sec-recorded-9"), [ev["id"]])
 
         self.run_hook(
             self.cs.hook_agy_secretary_stop,
             {"terminationReason": "COMPLETED"},
-            {"AGENTSEC_SECRETARY": "1"},
+            {"CURIA_SECRETARY": "1"},
         )
         self.assertEqual([e["status"] for e in self.records()], ["acked"])
 
@@ -402,8 +402,8 @@ class EventQueue(EventsBase):
                    delivered_pid=999999999, delivered_at=self.cs.now())
         self.cs.write_event(ev2)
 
-        env = {**os.environ, "AGENTSEC_HOME": str(self.home), "ANTIGRAVITY_CONVERSATION_ID": "c1"}
-        env.pop("AGENTSEC_WORKER", None)
+        env = {**os.environ, "CURIA_HOME": str(self.home), "ANTIGRAVITY_CONVERSATION_ID": "c1"}
+        env.pop("CURIA_WORKER", None)
         proc = subprocess.Popen(
             [sys.executable, str(self.cs.SELF), "watch", "--timeout", "15"],
             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -422,7 +422,7 @@ class EventQueue(EventsBase):
             out = json.loads(self.run_hook(
                 self.cs.hook_agy_secretary_prompt,
                 {"conversationId": "c1", "invocationNum": 1, "initialNumSteps": 30, "lastUserInput": "hi"},
-                {"AGENTSEC_SECRETARY": "1"}))
+                {"CURIA_SECRETARY": "1"}))
             msg = "".join(s.get("systemMessage", {}).get("systemMessage", "") for s in out.get("injectSteps", []))
             self.assertNotIn("stuck from crashed turn", msg)
             self.assertNotIn("fresh wake event", msg)
@@ -464,7 +464,7 @@ class EventQueue(EventsBase):
         # USER_CANCELED with missing conversationId only requeues empty-conv and pops "" key
         self.run_hook(self.cs.hook_agy_secretary_stop,
                       {"terminationReason": "USER_CANCELED"},
-                      {"AGENTSEC_SECRETARY": "1"})
+                      {"CURIA_SECRETARY": "1"})
         by_id = {e["id"]: e for e in self.records()}
         self.assertEqual(by_id[ev1["id"]]["status"], "delivered")
         self.assertEqual(by_id[ev2["id"]]["status"], "new")
@@ -474,7 +474,7 @@ class EventQueue(EventsBase):
         out = json.loads(self.run_hook(
             self.cs.hook_agy_secretary_prompt,
             {"conversationId": "c1", "invocationNum": 1, "initialNumSteps": 40, "lastUserInput": "continue"},
-            {"AGENTSEC_SECRETARY": "1"}))
+            {"CURIA_SECRETARY": "1"}))
         msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn("belongs to c1", msg)
 
@@ -525,8 +525,8 @@ class EventQueue(EventsBase):
         self.assertEqual([r["text"] for r in self.records()], ["existing file", "new text"])
 
     def test_stop_stale_event_watches_kills_orphan_and_keeps_current_agy_child(self):
-        env = {**os.environ, "AGENTSEC_HOME": str(self.home)}
-        env.pop("AGENTSEC_WORKER", None)
+        env = {**os.environ, "CURIA_HOME": str(self.home)}
+        env.pop("CURIA_WORKER", None)
         proc = subprocess.Popen(
             [sys.executable, str(self.cs.SELF), "watch", "--timeout", "60"],
             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -554,9 +554,9 @@ class EventQueue(EventsBase):
                 proc.stderr.close()
 
     def test_watch_lock_dedupes_same_conversation_and_takes_over_foreign_conversation(self):
-        base_env = {**os.environ, "AGENTSEC_HOME": str(self.home)}
-        base_env.pop("AGENTSEC_WORKER", None)
-        base_env.pop("AGENTSEC_BRIDGE_SOCK", None)
+        base_env = {**os.environ, "CURIA_HOME": str(self.home)}
+        base_env.pop("CURIA_WORKER", None)
+        base_env.pop("CURIA_BRIDGE_SOCK", None)
         proc_old = subprocess.Popen(
             [sys.executable, str(self.cs.SELF), "watch", "--timeout", "60"],
             env={**base_env, "ANTIGRAVITY_CONVERSATION_ID": "conv-old-111"},
@@ -650,7 +650,7 @@ class EventQueue(EventsBase):
                 out_pre = json.loads(self.run_hook(
                     self.cs.hook_agy_secretary_prompt,
                     {"conversationId": "conv-new", "invocationNum": 0, "initialNumSteps": 1, "lastUserInput": "hi"},
-                    {"AGENTSEC_SECRETARY": "1"},
+                    {"CURIA_SECRETARY": "1"},
                 ))
                 pre_msg = "\n\n".join(s["systemMessage"]["systemMessage"] for s in out_pre.get("injectSteps", []))
                 self.assertIn("worker w-slash-new DONE", pre_msg)
@@ -659,7 +659,7 @@ class EventQueue(EventsBase):
                 out_stop_new = json.loads(self.run_hook(
                     self.cs.hook_agy_secretary_stop,
                     {"conversationId": "conv-new", "terminationReason": "COMPLETE", "executionNum": 0},
-                    {"AGENTSEC_SECRETARY": "1"},
+                    {"CURIA_SECRETARY": "1"},
                 ))
                 self.assertEqual(out_stop_new.get("decision"), "continue")
                 self.assertIn("watch", out_stop_new.get("reason", ""))
@@ -669,16 +669,16 @@ class EventQueue(EventsBase):
                 out_pre2 = json.loads(self.run_hook(
                     self.cs.hook_agy_secretary_prompt,
                     {"conversationId": "conv-new", "invocationNum": 0, "initialNumSteps": 3, "lastUserInput": "ok"},
-                    {"AGENTSEC_SECRETARY": "1"},
+                    {"CURIA_SECRETARY": "1"},
                 ))
                 pre_msg2 = "\n\n".join(s["systemMessage"]["systemMessage"] for s in out_pre2.get("injectSteps", []))
-                self.assertIn("agentsec watch", pre_msg2)
+                self.assertIn("curia watch", pre_msg2)
 
                 # 4) Stop hook for conv-old (the actual lock holder) sees its watch as armed -> no self-heal nag
                 out_stop_old = json.loads(self.run_hook(
                     self.cs.hook_agy_secretary_stop,
                     {"conversationId": "conv-old", "terminationReason": "COMPLETE", "executionNum": 0},
-                    {"AGENTSEC_SECRETARY": "1"},
+                    {"CURIA_SECRETARY": "1"},
                 ))
                 self.assertEqual(out_stop_old, {})
             finally:
@@ -740,8 +740,8 @@ class ModeSwitch(EventsBase):
 
 
 class AgyWorkerMessages(EventsBase):
-    """`agentsec send` to an agy worker is not pasted into its window: it is an event of its own
-    queue, which the worker's background `agentsec watch` prints into its next turn. Every other
+    """`curia send` to an agy worker is not pasted into its window: it is an event of its own
+    queue, which the worker's background `curia watch` prints into its next turn. Every other
     agent keeps the paste, and a Claude Code secretary keeps exactly what it had."""
 
     LANG = "zh"
@@ -775,7 +775,7 @@ class AgyWorkerMessages(EventsBase):
             (d / "prompt.md").write_text(self.cs.agy_worker_addendum("w"))
 
     def armed(self):
-        """As the live `agentsec watch` has it: it holds this lock for as long as it waits."""
+        """As the live `curia watch` has it: it holds this lock for as long as it waits."""
         import fcntl
         path = self.home / "workers" / "w" / self.cs.EVENT_WATCH
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -791,15 +791,15 @@ class AgyWorkerMessages(EventsBase):
 
     def watch_as(self, worker):
         out = io.StringIO()
-        saved = os.environ.get("AGENTSEC_WORKER")
-        os.environ["AGENTSEC_WORKER"] = worker
+        saved = os.environ.get("CURIA_WORKER")
+        os.environ["CURIA_WORKER"] = worker
         try:
             with contextlib.redirect_stdout(out):
                 self.cs.cmd_watch(SimpleNamespace(timeout=5, once=True))
         finally:
-            os.environ.pop("AGENTSEC_WORKER", None)
+            os.environ.pop("CURIA_WORKER", None)
             if saved is not None:
-                os.environ["AGENTSEC_WORKER"] = saved
+                os.environ["CURIA_WORKER"] = saved
         return out.getvalue()
 
     def test_send_to_an_agy_worker_is_an_event_not_a_paste(self):
@@ -822,9 +822,9 @@ class AgyWorkerMessages(EventsBase):
         self.cs.send_text("w", self.cs.read_registry()[1]["w"], "用户决策：A")
         self.disarm()
         text = self.watch_as("w")
-        self.assertTrue(text.startswith("[agentsec] 秘书转来的消息"), text)  # its own opening line
-        self.assertNotIn("[agentsec 告警]", text)
-        self.assertNotIn("[agentsec 汇报]", text)
+        self.assertTrue(text.startswith("[curia] 秘书转来的消息"), text)  # its own opening line
+        self.assertNotIn("[curia 告警]", text)
+        self.assertNotIn("[curia 汇报]", text)
         self.assertIn("用户决策：A", text)
 
     def test_a_message_is_queued_even_between_turns_when_no_watch_is_armed(self):
@@ -833,7 +833,7 @@ class AgyWorkerMessages(EventsBase):
         # a turn that is under way.
         self.worker()
         d = self.cs.prepare_worker("w", self.cs.config(), "task", str(self.home), agent=self.cs.AGENTS["agy"])
-        self.assertIn("agentsec watch", (d / "prompt.md").read_text())
+        self.assertIn("curia watch", (d / "prompt.md").read_text())
         self.assertEqual(self.cs.send_text("w", self.cs.read_registry()[1]["w"], "用户决策：A"), "queued")
         self.assertEqual(self.pasted, [])
         self.assertEqual([e["status"] for e in self.cs.all_events(who="w")], ["new"])
@@ -862,7 +862,7 @@ class AgyWorkerMessages(EventsBase):
         self.assertEqual(self.cs.all_events(who="w"), [])
 
     def test_a_subagents_stop_does_not_ack_the_workers_messages(self):
-        # An agy subagent inherits AGENTSEC_WORKER and runs the same hooks; its Stop must not settle
+        # An agy subagent inherits CURIA_WORKER and runs the same hooks; its Stop must not settle
         # what the worker's own turn has not read yet. Each event remembers the conversation it was
         # handed to, and only that turn settles it.
         self.worker(status="PROGRESS", session="conv-own")
@@ -871,17 +871,17 @@ class AgyWorkerMessages(EventsBase):
         self.cs.take_event(self.cs.pending_events(who="w")[0], who="w", conv="conv-own")
         self.run_hook(lambda: self.cs.hook_agent_stop("agy"),
                       {"conversationId": "conv-subagent", "terminationReason": "NO_TOOL_CALL",
-                       "continuationActive": False}, {"AGENTSEC_WORKER": "w"})
+                       "continuationActive": False}, {"CURIA_WORKER": "w"})
         self.assertEqual([e["status"] for e in self.cs.all_events(who="w")], ["delivered"])
         # Even a subagent Stop missing conversationId must NOT ack an event bound to conv-own
         self.run_hook(lambda: self.cs.hook_agent_stop("agy"),
                       {"terminationReason": "NO_TOOL_CALL", "continuationActive": False},
-                      {"AGENTSEC_WORKER": "w"})
+                      {"CURIA_WORKER": "w"})
         self.assertEqual([e["status"] for e in self.cs.all_events(who="w")], ["delivered"])
         # The worker's own turn then settles it.
         self.run_hook(lambda: self.cs.hook_agent_stop("agy"),
                       {"conversationId": "conv-own", "terminationReason": "NO_TOOL_CALL",
-                       "continuationActive": False}, {"AGENTSEC_WORKER": "w"})
+                       "continuationActive": False}, {"CURIA_WORKER": "w"})
         self.assertEqual([e["status"] for e in self.cs.all_events(who="w")], ["acked"])
 
     def test_the_worker_watch_records_the_conversation_it_serves(self):
@@ -906,7 +906,7 @@ class AgyWorkerMessages(EventsBase):
         self.cs.record_event("for the worker", kind=self.cs.MESSAGE_KIND, who="w")
         out = self.run_hook(lambda: self.cs.hook_agent_prompt("agy"),
                             {"conversationId": "conv-subagent", "invocationNum": 1},
-                            {"AGENTSEC_WORKER": "w"})
+                            {"CURIA_WORKER": "w"})
         self.assertEqual(out, "")
         self.assertEqual([e["status"] for e in self.cs.all_events(who="w")], ["new"])
 
@@ -917,14 +917,14 @@ class AgyWorkerMessages(EventsBase):
         self.cs.record_event("for worker conv-own only", kind=self.cs.MESSAGE_KIND, who="w")
         out = self.run_hook(lambda: self.cs.hook_agent_prompt("agy"),
                             {"invocationNum": 1},
-                            {"AGENTSEC_WORKER": "w"})
+                            {"CURIA_WORKER": "w"})
         self.assertEqual(out, "")
         self.assertEqual([e["status"] for e in self.cs.all_events(who="w")], ["new"])
         self.assertFalse((self.home / "workers" / "w" / self.cs.EVENT_TURN).exists())
         # Empty-conv Stop afterwards also leaves the event untouched
         self.run_hook(lambda: self.cs.hook_agent_stop("agy"),
                       {"terminationReason": "NO_TOOL_CALL", "continuationActive": False},
-                      {"AGENTSEC_WORKER": "w"})
+                      {"CURIA_WORKER": "w"})
         self.assertEqual([e["status"] for e in self.cs.all_events(who="w")], ["new"])
 
     def test_worker_first_turn_without_session_still_injects_unread_messages(self):
@@ -933,7 +933,7 @@ class AgyWorkerMessages(EventsBase):
         self.cs.record_event("first turn message", kind=self.cs.MESSAGE_KIND, who="w")
         out = json.loads(self.run_hook(lambda: self.cs.hook_agent_prompt("agy"),
                                        {"invocationNum": 1},
-                                       {"AGENTSEC_WORKER": "w"}))
+                                       {"CURIA_WORKER": "w"}))
         msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn("first turn message", msg)
 
@@ -949,7 +949,7 @@ class AgyWorkerMessages(EventsBase):
 
         self.run_hook(lambda: self.cs.hook_agent_stop("agy"),
                       {"terminationReason": "USER_CANCELED", "continuationActive": False},
-                      {"AGENTSEC_WORKER": "w"})
+                      {"CURIA_WORKER": "w"})
         rec = self.cs.all_events(who="w")[0]
         self.assertEqual(rec["status"], "delivered")
         self.assertEqual(rec.get("conv"), "conv-own")
@@ -961,7 +961,7 @@ class AgyWorkerMessages(EventsBase):
         self.cs.hold_events(0, who="w")
         self.run_hook(lambda: self.cs.hook_agent_stop("agy"),
                       {"terminationReason": "ERROR", "continuationActive": False},
-                      {"AGENTSEC_WORKER": "w"})
+                      {"CURIA_WORKER": "w"})
         rec = self.cs.all_events(who="w")[0]
         self.assertEqual(rec["status"], "delivered")
         self.assertEqual(json.loads(turn_path.read_text()), {"conv-own": [ev["id"]]})
@@ -973,13 +973,13 @@ class AgyWorkerMessages(EventsBase):
         self.cs.take_event(self.cs.pending_events(who="w")[0], who="w", conv="conv-1")
         self.run_hook(lambda: self.cs.hook_agent_stop("agy"),
                       {"conversationId": "conv-1", "terminationReason": "USER_CANCELED",
-                       "continuationActive": False}, {"AGENTSEC_WORKER": "w"})
+                       "continuationActive": False}, {"CURIA_WORKER": "w"})
         self.assertEqual([e["status"] for e in self.cs.all_events(who="w")], ["new"])
         self.assertEqual(self.cs.event_hold_until(who="w"), 0.0)
 
     def test_prepare_worker_stops_stale_worker_watch_before_requeue(self):
         self.worker(status="PROGRESS", session="conv-1")
-        env = {**os.environ, "AGENTSEC_HOME": str(self.home), "AGENTSEC_WORKER": "w"}
+        env = {**os.environ, "CURIA_HOME": str(self.home), "CURIA_WORKER": "w"}
         proc = subprocess.Popen(
             [sys.executable, str(self.cs.SELF), "watch", "--timeout", "60"],
             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -1010,7 +1010,7 @@ class AgyWorkerMessages(EventsBase):
         self.cs.take_event(taken, who="w")  # its watch printed it into that turn
         self.run_hook(lambda: self.cs.hook_agent_stop("agy"),
                       {"terminationReason": "NO_TOOL_CALL", "continuationActive": False},
-                      {"AGENTSEC_WORKER": "w"})
+                      {"CURIA_WORKER": "w"})
         self.assertEqual([e["status"] for e in self.cs.all_events(who="w")], ["acked"])
 
     def test_an_agy_workers_failed_turn_requeues_the_message(self):
@@ -1020,7 +1020,7 @@ class AgyWorkerMessages(EventsBase):
         self.cs.take_event(self.cs.pending_events(who="w")[0], who="w")
         self.run_hook(lambda: self.cs.hook_agent_stop("agy"),
                       {"terminationReason": "ERROR", "continuationActive": False},
-                      {"AGENTSEC_WORKER": "w"})
+                      {"CURIA_WORKER": "w"})
         self.assertEqual([e["status"] for e in self.cs.all_events(who="w")], ["new"])
         self.assertGreater(self.cs.event_hold_until(who="w"), time.time())
         self.cs.hold_events(0, who="w")
@@ -1047,13 +1047,13 @@ class AgyWorkerMessages(EventsBase):
         self.worker()
         d = self.cs.prepare_worker("w", self.cs.config(), "task", str(self.home), agent=self.cs.AGENTS["agy"])
         text = (d / "prompt.md").read_text()
-        self.assertIn("agentsec watch", text)
+        self.assertIn("curia watch", text)
         self.assertIn("再挂一次", text)
 
     def test_a_claude_workers_rules_have_no_watch_step(self):
         # Claude Code's own worker rules, as prepare_worker renders them, carry no watch step
         text = self.cs.render_prompt((self.cs.PROMPTS / "worker.md").read_text())
-        self.assertNotIn("agentsec watch", text)
+        self.assertNotIn("curia watch", text)
 
     def test_unarmed_messages_reach_the_workers_turn_by_its_prompt_hook(self):
         self.worker(status="PROGRESS", session="conv-1")
@@ -1063,19 +1063,19 @@ class AgyWorkerMessages(EventsBase):
         out = json.loads(self.run_hook(
             lambda: self.cs.hook_agent_prompt("agy"),
             {"conversationId": "conv-1", "invocationNum": 1, "lastUserInput": "hi"},
-            {"AGENTSEC_WORKER": "w"}))
+            {"CURIA_WORKER": "w"}))
         msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn("用户决策：A", msg)
-        self.assertIn("agentsec watch", msg)
+        self.assertIn("curia watch", msg)
 
     def test_a_turn_with_nothing_waiting_is_told_to_arm_the_watch(self):
         self.worker(status="PROGRESS", session="conv-1")
         out = json.loads(self.run_hook(
             lambda: self.cs.hook_agent_prompt("agy"),
             {"conversationId": "conv-1", "invocationNum": 1, "lastUserInput": "hi"},
-            {"AGENTSEC_WORKER": "w"}))
+            {"CURIA_WORKER": "w"}))
         msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
-        self.assertIn("agentsec watch", msg)
+        self.assertIn("curia watch", msg)
         self.assertIn("没有", msg)
 
 
@@ -1101,7 +1101,7 @@ class ClaudeModeUnchanged(EventsBase):
             "w": {"status": "PROGRESS", "agent": "cursor", "window": "@1", "dir": str(self.home),
                   "task": "t", "session": "c1"}}}))
         out = self.run_hook(lambda: self.cs.hook_agent_prompt("cursor"),
-                            {"conversationId": "c1", "invocationNum": 1}, {"AGENTSEC_WORKER": "w"})
+                            {"conversationId": "c1", "invocationNum": 1}, {"CURIA_WORKER": "w"})
         self.assertEqual(out, "")
         self.assertFalse((self.home / "workers" / "w" / "events").exists())
 
@@ -1112,7 +1112,7 @@ class ClaudeModeUnchanged(EventsBase):
                   "task": "t", "session": "c1"}}}))
         self.cs.secretary_alive = lambda: False  # nothing to report to: no nag, no alert
         self.run_hook(lambda: self.cs.hook_agent_stop("cursor"),
-                      {"status": "success", "conversation_id": "c1"}, {"AGENTSEC_WORKER": "w"})
+                      {"status": "success", "conversation_id": "c1"}, {"CURIA_WORKER": "w"})
         self.assertFalse((self.home / "workers" / "w" / "events").exists())
         self.assertFalse((self.home / "events").exists())
 
@@ -1143,7 +1143,7 @@ class RescuedWorker(EventsBase):
 
         self.assertEqual(self.cs.check_agy_worker_watches(time.time()), "nudged")
         # Pasted, not queued: a queued line would wait on the very watch that is missing.
-        self.assertEqual(pasted, [("agentsec", True)])
+        self.assertEqual(pasted, [("curia", True)])
 
     def age_worker_event(self, ev_id, minutes=5):
         """As if the message had arrived that long ago."""
@@ -1243,7 +1243,7 @@ class Supervision(EventsBase):
         self.assertEqual(self.cs.check_watch(now), "typed")
         typed = [k for k in keys if k[:1] == ("send-keys",) and "-l" in k]
         self.assertEqual(len(typed), 1)
-        self.assertEqual(typed[0][-1][:10], "[agentsec]")
+        self.assertEqual(typed[0][-1][:7], "[curia]")
         self.assertEqual(keys[-1], ("send-keys", "-t", "%0", "Enter"))
 
     def test_empty_prompt_box_handles_real_agy_gt_shapes_and_ignores_body_or_busy(self):
@@ -1397,7 +1397,7 @@ class Supervision(EventsBase):
         self.assertEqual(self.cs.check_watch(now), "typed")
         typed = [k for k in keys if k[:1] == ("send-keys",) and "-l" in k]
         self.assertEqual(len(typed), 1)
-        self.assertTrue(typed[0][-1].startswith("[agentsec]"))
+        self.assertTrue(typed[0][-1].startswith("[curia]"))
         self.assertEqual(keys[-1], ("send-keys", "-t", "%0", "Enter"))
 
     def test_idle_agy_secretary_does_not_type_over_draft_or_with_live_watch(self):
@@ -1494,9 +1494,9 @@ class Supervision(EventsBase):
 class Prompt(EventsBase):
     def test_the_agy_rules_tell_it_to_arm_and_rearm_the_watch(self):
         text = self.cs.secretary_prompt(agent="agy").read_text()
-        self.assertIn("agentsec watch", text)
-        self.assertIn("[agentsec 通知]", text)
-        self.assertIn("[agentsec 异常]", text)
+        self.assertIn("curia watch", text)
+        self.assertIn("[curia 通知]", text)
+        self.assertIn("[curia 异常]", text)
         self.assertIn("再挂一次", text)
 
     def test_the_claude_rules_have_no_watch_step(self):
@@ -1504,7 +1504,7 @@ class Prompt(EventsBase):
         self.cs.lang.cache_clear()
         text = self.cs.secretary_prompt(agent="claude").read_text()
         self.assertNotIn("## 你是 agy 秘书", text)
-        self.assertNotIn("agentsec watch", text)
+        self.assertNotIn("curia watch", text)
 
 
 class English(EventsBase):
@@ -1529,20 +1529,20 @@ class UnarmedTurn(EventsBase):
         out = json.loads(self.run_hook(
             self.cs.hook_agy_secretary_prompt,
             {"conversationId": "c", "invocationNum": 1, "initialNumSteps": 3, "lastUserInput": "hi"},
-            {"AGENTSEC_SECRETARY": "1"}))
+            {"CURIA_SECRETARY": "1"}))
         msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn("an alarm nobody was waiting for", msg)
-        self.assertIn("agentsec watch", msg)
+        self.assertIn("curia watch", msg)
         self.assertIsNone(self.watch_once(timeout=0))  # handed over in the turn, not again by a watch
 
     def test_a_lost_turn_requeues_what_the_turn_was_given(self):
         self.cs.raise_alert("given to a turn that then died")
         self.run_hook(self.cs.hook_agy_secretary_prompt,
                       {"conversationId": "c", "invocationNum": 1, "initialNumSteps": 3, "lastUserInput": "hi"},
-                      {"AGENTSEC_SECRETARY": "1"})
+                      {"CURIA_SECRETARY": "1"})
         self.run_hook(self.cs.hook_agy_secretary_stop,
                       {"conversationId": "c", "terminationReason": "ERROR"},
-                      {"AGENTSEC_SECRETARY": "1"})
+                      {"CURIA_SECRETARY": "1"})
         self.cs.hold_events(0)
         self.assertIn("given to a turn that then died", self.watch_once())
 
@@ -1559,13 +1559,13 @@ class UnarmedTurn(EventsBase):
             self.cs.hook_agy_secretary_prompt,
             {"conversationId": "c1", "rootConversationId": "c1",
              "invocationNum": 0, "initialNumSteps": 65, "lastUserInput": "prev"},
-            {"AGENTSEC_SECRETARY": "1"}))
+            {"CURIA_SECRETARY": "1"}))
         msg0 = "".join(s.get("systemMessage", {}).get("systemMessage", "") for s in out0.get("injectSteps", []))
         self.assertNotIn("proto DONE summary", msg0)
         self.assertEqual([e["status"] for e in self.records()], ["delivered"])
         self.assertTrue(self.records()[0].get("turn_claimed"))
 
-        # Mid-turn: secretary re-arms `agentsec watch`, then invocation 1 runs (e.g. after tool
+        # Mid-turn: secretary re-arms `curia watch`, then invocation 1 runs (e.g. after tool
         # call or exit_plan_mode) with a higher initialNumSteps.
         orig_armed = self.cs.watcher_armed
         self.cs.watcher_armed = lambda who=None: True
@@ -1574,7 +1574,7 @@ class UnarmedTurn(EventsBase):
                 self.cs.hook_agy_secretary_prompt,
                 {"conversationId": "c1", "rootConversationId": "c1",
                  "invocationNum": 1, "initialNumSteps": 69, "lastUserInput": "prev"},
-                {"AGENTSEC_SECRETARY": "1"}))
+                {"CURIA_SECRETARY": "1"}))
         finally:
             self.cs.watcher_armed = orig_armed
         self.assertEqual(out1, {})
@@ -1587,7 +1587,7 @@ class UnarmedTurn(EventsBase):
         self.run_hook(
             self.cs.hook_agy_secretary_stop,
             {"conversationId": "c1", "rootConversationId": "c1", "terminationReason": "NO_TOOL_CALL"},
-            {"AGENTSEC_SECRETARY": "1"})
+            {"CURIA_SECRETARY": "1"})
         self.assertEqual([e["status"] for e in self.records()], ["acked"])
         self.assertIsNone(self.watch_once(timeout=0))
 
@@ -1599,16 +1599,16 @@ class UnarmedTurn(EventsBase):
             self.cs.hook_agy_secretary_prompt,
             {"conversationId": "c1", "rootConversationId": "c1",
              "invocationNum": 0, "initialNumSteps": 10, "lastUserInput": "prev"},
-            {"AGENTSEC_SECRETARY": "1"})
+            {"CURIA_SECRETARY": "1"})
         self.run_hook(
             self.cs.hook_agy_secretary_prompt,
             {"conversationId": "c1", "rootConversationId": "c1",
              "invocationNum": 1, "initialNumSteps": 12, "lastUserInput": "prev"},
-            {"AGENTSEC_SECRETARY": "1"})
+            {"CURIA_SECRETARY": "1"})
         self.run_hook(
             self.cs.hook_agy_secretary_stop,
             {"conversationId": "c1", "rootConversationId": "c1", "terminationReason": "ERROR"},
-            {"AGENTSEC_SECRETARY": "1"})
+            {"CURIA_SECRETARY": "1"})
         rec = self.records()[0]
         self.assertEqual(rec["status"], "new")
         self.assertEqual(rec.get("redelivered"), 1)
@@ -1623,7 +1623,7 @@ class UnarmedTurn(EventsBase):
             self.cs.hook_agy_secretary_prompt,
             {"conversationId": "c1", "rootConversationId": "c1",
              "invocationNum": 0, "initialNumSteps": 20, "lastUserInput": "why slow?"},
-            {"AGENTSEC_SECRETARY": "1"})
+            {"CURIA_SECRETARY": "1"})
         self.cs.raise_alert("arrived during long user turn")
         ev, _ = self.cs.pending_events()
         old_ts = (dt.datetime.now().astimezone() - dt.timedelta(seconds=25)).isoformat(timespec="seconds")
@@ -1635,7 +1635,7 @@ class UnarmedTurn(EventsBase):
         self.run_hook(
             self.cs.hook_agy_secretary_stop,
             {"conversationId": "c1", "rootConversationId": "c1", "terminationReason": "NO_TOOL_CALL"},
-            {"AGENTSEC_SECRETARY": "1"})
+            {"CURIA_SECRETARY": "1"})
         rec = self.records()[0]
         self.assertEqual(rec["status"], "delivered")
         self.assertTrue(rec.get("turn_released_at"))
@@ -1645,7 +1645,7 @@ class UnarmedTurn(EventsBase):
             self.cs.hook_agy_secretary_prompt,
             {"conversationId": "c1", "rootConversationId": "c1",
              "invocationNum": 0, "initialNumSteps": 22, "lastUserInput": "why slow?"},
-            {"AGENTSEC_SECRETARY": "1"}))
+            {"CURIA_SECRETARY": "1"}))
         msg = "".join(s.get("systemMessage", {}).get("systemMessage", "") for s in out.get("injectSteps", []))
         self.assertNotIn("arrived during long user turn", msg)
         self.assertIsNone(self.records()[0].get("redelivered"))
@@ -1654,7 +1654,7 @@ class UnarmedTurn(EventsBase):
         self.run_hook(
             self.cs.hook_agy_secretary_stop,
             {"conversationId": "c1", "rootConversationId": "c1", "terminationReason": "NO_TOOL_CALL"},
-            {"AGENTSEC_SECRETARY": "1"})
+            {"CURIA_SECRETARY": "1"})
         self.assertEqual([e["status"] for e in self.records()], ["acked"])
 
         # 2) Multi-step turn with a >10s tool call: watch exits mid-turn, inv=1 claims it so Stop acks it
@@ -1662,7 +1662,7 @@ class UnarmedTurn(EventsBase):
             self.cs.hook_agy_secretary_prompt,
             {"conversationId": "c1", "rootConversationId": "c1",
              "invocationNum": 0, "initialNumSteps": 30, "lastUserInput": "run slow cmd"},
-            {"AGENTSEC_SECRETARY": "1"})
+            {"CURIA_SECRETARY": "1"})
         self.cs.raise_alert("arrived during slow tool call")
         ev2, _ = self.cs.pending_events()
         ev2.update(status="delivered", conv="c1", delivered_via="watch", flushed=True,
@@ -1672,11 +1672,11 @@ class UnarmedTurn(EventsBase):
             self.cs.hook_agy_secretary_prompt,
             {"conversationId": "c1", "rootConversationId": "c1",
              "invocationNum": 1, "initialNumSteps": 32, "lastUserInput": "run slow cmd"},
-            {"AGENTSEC_SECRETARY": "1"})
+            {"CURIA_SECRETARY": "1"})
         self.run_hook(
             self.cs.hook_agy_secretary_stop,
             {"conversationId": "c1", "rootConversationId": "c1", "terminationReason": "NO_TOOL_CALL"},
-            {"AGENTSEC_SECRETARY": "1"})
+            {"CURIA_SECRETARY": "1"})
         by_id = {e["id"]: e for e in self.records()}
         self.assertEqual(by_id[ev2["id"]]["status"], "acked")
         self.assertIsNone(by_id[ev2["id"]].get("redelivered"))
@@ -1691,13 +1691,13 @@ class UnarmedTurn(EventsBase):
         self.cs.worker_dir("w").mkdir(parents=True, exist_ok=True)
         (self.cs.worker_dir("w") / "prompt.md").write_text("WORKER RULES")
         sub_payload = {"conversationId": "sub-conv", "rootConversationId": "root-conv"}
-        start_out = json.loads(self.run_hook(lambda: self.cs.hook_agent_start("agy"), sub_payload, {"AGENTSEC_WORKER": "w"}))
+        start_out = json.loads(self.run_hook(lambda: self.cs.hook_agent_start("agy"), sub_payload, {"CURIA_WORKER": "w"}))
         self.assertEqual(start_out, {})
         self.assertEqual(self.cs.read_registry()[1]["w"]["session"], "root-conv")
         stop_out = json.loads(self.run_hook(
             lambda: self.cs.hook_agent_stop("agy"),
             {**sub_payload, "terminationReason": "NO_TOOL_CALL", "continuationActive": False},
-            {"AGENTSEC_WORKER": "w"}))
+            {"CURIA_WORKER": "w"}))
         self.assertEqual(stop_out, {})
 
         # Secretary: subagent SessionStart / Stop must not touch secretary session or ack events
@@ -1707,9 +1707,9 @@ class UnarmedTurn(EventsBase):
         self.cs.take_event(ev, conv="sec-root", via="watch", flushed=True)
         sec_sub = {"conversationId": "sec-sub", "rootConversationId": "sec-root", "terminationReason": "NO_TOOL_CALL"}
         self.assertEqual(json.loads(self.run_hook(
-            self.cs.hook_agy_secretary_session_start, sec_sub, {"AGENTSEC_SECRETARY": "1"})), {})
+            self.cs.hook_agy_secretary_session_start, sec_sub, {"CURIA_SECRETARY": "1"})), {})
         self.assertEqual(json.loads(self.run_hook(
-            self.cs.hook_agy_secretary_stop, sec_sub, {"AGENTSEC_SECRETARY": "1"})), {})
+            self.cs.hook_agy_secretary_stop, sec_sub, {"CURIA_SECRETARY": "1"})), {})
         self.assertEqual(self.cs.read_agy_secretary_state()["session_id"], "sec-root")
         self.assertEqual(self.records()[-1]["status"], "delivered")
 
@@ -1717,7 +1717,7 @@ class UnarmedTurn(EventsBase):
 class IdleBackoff(EventsBase):
     """`[闲置]` backs off 5, 15, 30 minutes on an agy secretary too.
 
-    A `agentsec watch` handing over a nudge wakes a turn that still carries the user's *last*
+    A `curia watch` handing over a nudge wakes a turn that still carries the user's *last*
     message in `lastUserInput`; taking that for the user speaking cleared idle-nudges.json every
     time, so the second nudge came 5 minutes after the first instead of 15 (12-07 10:39 then 10:45,
     #116 still waiting). Only a USER_INPUT step the user wrote, or words unlike the last turn's,
@@ -1759,7 +1759,7 @@ class IdleBackoff(EventsBase):
         self.run_hook(self.cs.hook_agy_secretary_prompt,
                       {"conversationId": conv, "invocationNum": invocation,
                        "initialNumSteps": self.step, "lastUserInput": last_user_input},
-                      {"AGENTSEC_SECRETARY": "1"})
+                      {"CURIA_SECRETARY": "1"})
 
     def say(self, text, landed=True):
         """The user typing `text`: agy appends a USER_INPUT step and starts a turn. `landed` False is
@@ -1777,14 +1777,14 @@ class IdleBackoff(EventsBase):
         self.write_transcript()
 
     def wake(self):
-        """The turn a `agentsec watch` starts: no USER_INPUT step of its own, so agy still reports
+        """The turn a `curia watch` starts: no USER_INPUT step of its own, so agy still reports
         the user's older message; it ends normally, acking what the watch handed over."""
         self.step += 1
         self.turn(self.last_input, conv=self.conv)
         self.cs.update_agy_secretary_state(status="idle")
         self.run_hook(self.cs.hook_agy_secretary_stop,
                       {"conversationId": "sec", "terminationReason": "COMPLETED"},
-                      {"AGENTSEC_SECRETARY": "1"})
+                      {"CURIA_SECRETARY": "1"})
 
     def nudge(self, minutes):
         """What check_idle raises at this many idle minutes, and the turn that hands it over."""
@@ -1831,7 +1831,7 @@ class IdleBackoff(EventsBase):
         self.add("[w] 一")
         self.say("第一句")
         self.assertEqual(len(self.nudge(5)), 1)
-        for text in (self.cs.AGY_WATCH_LOST, "[agentsec notice]\nworker w DONE"):
+        for text in (self.cs.AGY_WATCH_LOST, "[curia notice]\nworker w DONE"):
             self.turn(text)
             self.cs.update_agy_secretary_state(status="idle")
             self.assertEqual(self.nudge(6), [], text)
@@ -1879,7 +1879,7 @@ class IdleBackoff(EventsBase):
         self.flush(2)
         self.run_hook(self.cs.hook_agy_secretary_stop,
                       {"conversationId": "sec", "terminationReason": "COMPLETED"},
-                      {"AGENTSEC_SECRETARY": "1"})
+                      {"CURIA_SECRETARY": "1"})
         self.assertEqual(self.cs.read_agy_secretary_state().get("last_user_step"), 2)
         self.assertEqual(len(self.nudge(5)), 1)
         self.assertEqual(self.nudge(6), [])

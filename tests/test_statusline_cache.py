@@ -1,4 +1,4 @@
-"""Tests for `bin/agentsec-agy-statusline` fast-path shell cache, invalidation,
+"""Tests for `bin/curia-agy-statusline` fast-path shell cache, invalidation,
 and multi-process atomic cache writes."""
 import concurrent.futures
 import fcntl
@@ -13,7 +13,7 @@ from pathlib import Path
 
 from test_external_sessions import load
 
-SL_BIN = Path(__file__).resolve().parent.parent / "bin" / "agentsec-agy-statusline"
+SL_BIN = Path(__file__).resolve().parent.parent / "bin" / "curia-agy-statusline"
 
 
 class StatuslineFastCacheTests(unittest.TestCase):
@@ -30,13 +30,13 @@ class StatuslineFastCacheTests(unittest.TestCase):
             **{
                 k: v
                 for k, v in os.environ.items()
-                if k not in ("AGENTSEC_WORKER", "AGENTSEC_BRIDGE_SOCK", "AGENTSEC_CTX_WARN_TOKENS")
+                if k not in ("CURIA_WORKER", "CURIA_BRIDGE_SOCK", "CURIA_CTX_WARN_TOKENS")
             },
-            "AGENTSEC_HOME": str(self.home),
+            "CURIA_HOME": str(self.home),
             "AGY_DATA_DIR": str(self.agy),
             "TMPDIR": str(self.tmp_cache),
             "NO_COLOR": "1",
-            "AGENTSEC_STATUSLINE_TTL": "5",
+            "CURIA_STATUSLINE_TTL": "5",
         }
         self.payload = {
             "conversation_id": "conv-cache-hit",
@@ -87,8 +87,8 @@ class StatuslineFastCacheTests(unittest.TestCase):
         self.assertEqual(rd2.returncode, 0, rd2.stderr)
         self.assertEqual(rd2.stdout, rd1.stdout)
 
-        # Disabling cache via AGENTSEC_STATUSLINE_TTL=0 bypasses cache and hits python3.
-        r_nocache = self._run(env_overrides={**hit_env, "AGENTSEC_STATUSLINE_TTL": "0"})
+        # Disabling cache via CURIA_STATUSLINE_TTL=0 bypasses cache and hits python3.
+        r_nocache = self._run(env_overrides={**hit_env, "CURIA_STATUSLINE_TTL": "0"})
         self.assertEqual(r_nocache.returncode, 99)
 
     def test_cache_invalidates_on_watch_lock_quota_file_config_and_ttl_expiry(self):
@@ -126,7 +126,7 @@ class StatuslineFastCacheTests(unittest.TestCase):
         self.assertIn("85%", rq2.stdout)
 
         # 3. Backdating timestamp in cache file forces TTL expiry re-render
-        cache_files = list(self.tmp_cache.glob("agentsec-agy-sl-*/out-*.cache"))
+        cache_files = list(self.tmp_cache.glob("curia-agy-sl-*/out-*.cache"))
         self.assertTrue(cache_files)
         for cf in cache_files:
             lines = cf.read_text(encoding="utf-8").splitlines()
@@ -138,7 +138,7 @@ class StatuslineFastCacheTests(unittest.TestCase):
     def test_concurrent_invocations_atomic_cache_no_corruption_or_leftover_tmp(self):
         def invoke(i):
             p = {**self.payload, "context_window": {"used_percentage": 20.0 + (i % 3)}}
-            r = self._run(payload=p, env_overrides={"AGENTSEC_STATUSLINE_TTL": "2"})
+            r = self._run(payload=p, env_overrides={"CURIA_STATUSLINE_TTL": "2"})
             return r.returncode, r.stdout, r.stderr, 20 + (i % 3)
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
@@ -149,9 +149,9 @@ class StatuslineFastCacheTests(unittest.TestCase):
             self.assertIn(f"ctx {expected_pct}%", out)
             self.assertEqual(len(out.splitlines()), 2, out)
 
-        tmp_leftovers = list(self.tmp_cache.glob("agentsec-agy-sl-*/.*.tmp"))
+        tmp_leftovers = list(self.tmp_cache.glob("curia-agy-sl-*/.*.tmp"))
         self.assertEqual(tmp_leftovers, [])
-        cache_files = list(self.tmp_cache.glob("agentsec-agy-sl-*/out-*.cache"))
+        cache_files = list(self.tmp_cache.glob("curia-agy-sl-*/out-*.cache"))
         self.assertEqual(len(cache_files), 3)
         for cf in cache_files:
             mode = stat.S_IMODE(cf.parent.stat().st_mode)

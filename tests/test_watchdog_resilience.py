@@ -180,7 +180,7 @@ class Health(Base):
 
     def test_missing_run_never_wakes_or_shelves_workers(self):
         self.cs.current_run = lambda: None
-        self.assertIn("No live agentsec run", self.cs.ensure_reminder_checker())
+        self.assertIn("No live curia run", self.cs.ensure_reminder_checker())
         self.cs.detach.assert_not_called()
 
     def test_concurrent_supervisor_hook_does_not_start_a_second_checker(self):
@@ -199,8 +199,8 @@ class Health(Base):
         self.cs.detach.assert_not_called()
 
     def test_user_prompt_hook_passes_repair_note_even_for_non_user_turns(self):
-        self.cs.ensure_reminder_checker = lambda: "[agentsec watchdog] restarted only it"
-        self.cs.hook_input = lambda: {"prompt": "[agentsec notice] ..."}
+        self.cs.ensure_reminder_checker = lambda: "[curia watchdog] restarted only it"
+        self.cs.hook_input = lambda: {"prompt": "[curia notice] ..."}
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.cs.hook_secretary_prompt()
         payload = json.loads(out.getvalue())["hookSpecificOutput"]
@@ -478,7 +478,7 @@ cs.check_reminders(int(sys.argv[2]))
             jobs.append(job)
             self.assertEqual((job, run_pid), ("reminders", owner.pid))
             p = subprocess.Popen([sys.executable, "-c", runner, str(self.cs.SELF), str(run_pid)],
-                                 env={**os.environ, "AGENTSEC_HOME": str(self.home)},
+                                 env={**os.environ, "CURIA_HOME": str(self.home)},
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             children.append(p)
             return p

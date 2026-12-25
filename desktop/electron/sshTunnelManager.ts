@@ -42,21 +42,21 @@ export function posixSingleQuote(value: string): string {
 }
 
 /**
- * Build a POSIX-safe shell expression for remoteAgentSecHome.
+ * Build a POSIX-safe shell expression for remoteCuriaHome.
  * - Rejects NUL/CR/LF control characters.
- * - Explicitly recognizes default `$HOME/.agentsec`, `$HOME/...`, `${HOME}/...`, and `~/...`
+ * - Explicitly recognizes default `$HOME/.curia`, `$HOME/...`, `${HOME}/...`, and `~/...`
  *   prefixes, expanding only `$HOME` safely and single-quoting the suffix.
  * - Single-quotes any other literal path (e.g. absolute paths) so shell metacharacters
  *   (`;`, `$()`, backticks, pipes, redirects, backslashes, spaces) are never interpreted.
  */
 export function buildRemoteHomeShellExpr(remoteHome?: string): string {
-  const raw = remoteHome ?? '$HOME/.agentsec';
+  const raw = remoteHome ?? '$HOME/.curia';
   if (/[\0\r\n]/.test(raw)) {
-    throw new Error('Invalid remoteAgentSecHome: control characters (\\0, \\r, \\n) are not allowed');
+    throw new Error('Invalid remoteCuriaHome: control characters (\\0, \\r, \\n) are not allowed');
   }
   const trimmed = raw.trim();
   if (!trimmed) {
-    return `"$HOME"/${posixSingleQuote('.agentsec')}`;
+    return `"$HOME"/${posixSingleQuote('.curia')}`;
   }
   if (trimmed === '$HOME' || trimmed === '${HOME}' || trimmed === '~') {
     return '"$HOME"';
@@ -84,7 +84,7 @@ export function buildRemoteDaemonProbeCommand(
   return [
     `H=${homeExpr}`,
     `if [ ! -f "$H/daemon.json" ] && ${autoStartDaemon ? 'true' : 'false'}; then`,
-    '  (command -v agentsec >/dev/null 2>&1 && agentsec daemon start >/dev/null 2>&1) || true',
+    '  (command -v curia >/dev/null 2>&1 && curia daemon start >/dev/null 2>&1) || true',
     'fi',
     'PORT=""; TOKEN=""',
     'if [ -f "$H/daemon.json" ]; then PORT=$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(d.get(\'port\',\'\'))" "$H/daemon.json" 2>/dev/null || true); fi',
@@ -375,7 +375,7 @@ export class SshTunnelManager {
       const meta = await this.discoverRemoteDaemon(targetClient, {
         fallbackPort: ssh.remoteDaemonPort ?? DEFAULT_DAEMON_PORT,
         fallbackToken: profile.token ?? '',
-        remoteHome: ssh.remoteAgentSecHome ?? '$HOME/.agentsec',
+        remoteHome: ssh.remoteCuriaHome ?? '$HOME/.curia',
         autoStartDaemon: ssh.autoStartDaemon ?? true,
       });
       ensureNotSuperseded();

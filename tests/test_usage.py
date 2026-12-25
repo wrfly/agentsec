@@ -89,7 +89,7 @@ def billed(mid, ts, model="claude-opus-5-5", speed="standard", inp=0, w5=0, w1=0
 
 
 class UsageBuckets(Usage):
-    """By hour, model and speed, cache writes split by TTL, for every session agentsec ran."""
+    """By hour, model and speed, cache writes split by TTL, for every session curia ran."""
 
     def hour(self, iso):
         import datetime as dt
@@ -116,7 +116,7 @@ class UsageBuckets(Usage):
         (v,) = self.cs.session_buckets(["sid"])["sid"].values()
         self.assertEqual(v, [1, 40, 0, 0, 1])
 
-    def test_every_session_agentsec_ran_is_counted_by_owner_and_period(self):
+    def test_every_session_curia_ran_is_counted_by_owner_and_period(self):
         import datetime as dt
         home = self.root / "state"
         self.write(self.project / "s-live.jsonl", billed("a", "2026-10-26T01:00:00Z", out=10))

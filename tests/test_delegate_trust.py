@@ -48,7 +48,7 @@ class DelegateTrust(unittest.TestCase):
 
     def delegate(self, *extra, name="m1", task="数一下文件"):
         out, saved_argv, saved_stdin = io.StringIO(), sys.argv, sys.stdin
-        sys.argv = ["agentsec", "delegate", "boss", "--name", name, "--agent", "claude", *extra]
+        sys.argv = ["curia", "delegate", "boss", "--name", name, "--agent", "claude", *extra]
         sys.stdin = io.StringIO(task)
         try:
             with contextlib.redirect_stdout(out):
@@ -77,9 +77,9 @@ class DelegateTrust(unittest.TestCase):
     def test_owned_dirs(self):
         own = lambda p: self.cs.delegator_owns("boss", {"dir": str(self.boss_dir)}, p)
         self.assertTrue(own(str(self.boss_dir)))
-        self.assertTrue(own("/tmp/agentsec-boss/master-ro"))
+        self.assertTrue(own("/tmp/curia-boss/master-ro"))
         self.assertTrue(own(str((self.home / "work" / "boss" / "x").resolve())))
-        self.assertFalse(own("/tmp/agentsec-bossy"))
+        self.assertFalse(own("/tmp/curia-bossy"))
         self.assertFalse(own("/tmp"))
         self.assertFalse(own(str(Path.home())))
         self.assertFalse(self.cs.delegator_owns("boss", {"dir": str(Path.home())}, str(Path.home())))
@@ -87,6 +87,7 @@ class DelegateTrust(unittest.TestCase):
     def test_lock_held_means_no_write(self):
         lock = self.cfg.with_name(self.cfg.name + ".lock")
         lock.mkdir()
+        self.addCleanup(setattr, self.cs.time, "sleep", self.cs.time.sleep)
         self.cs.time.sleep = lambda s: None
         self.assertFalse(self.cs.trust_dir(str(self.boss_dir)))
         self.assertIsNone(self.trusted(self.boss_dir))
@@ -133,7 +134,7 @@ class SpawnDir(unittest.TestCase):
     def test_missing_dir_is_refused_and_nothing_made(self):
         missing = Path(self.tmp.name) / "nope"
         saved_argv, saved_stdin = sys.argv, sys.stdin
-        sys.argv, sys.stdin = ["agentsec", "spawn", "w1", "--dir", str(missing)], io.StringIO("do it")
+        sys.argv, sys.stdin = ["curia", "spawn", "w1", "--dir", str(missing)], io.StringIO("do it")
         try:
             with self.assertRaises(SystemExit) as e:
                 self.cs.main()

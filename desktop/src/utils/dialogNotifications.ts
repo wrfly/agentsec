@@ -20,8 +20,8 @@ const INLINE_TRUST_PATH_RE =
 const SHELL_META_RE = /(?:&&|\|\||[;|`$<>])/;
 const USER_HOME_PREFIX_RE = /^(?:\/home\/[^/]+|\/Users\/[^/]+|\/root)(?=\/|$)/;
 const BARE_USER_HOME_RE = /^\/(?:home|Users)\/[^/]+$/;
-const AGENTSEC_WORK_DIR_RE =
-  /^(?:~|\/home\/[^/]+|\/Users\/[^/]+|\/root)\/\.(?:agentsec|claudesec)\/work\/([^/]+)(?:\/(.*))?$/;
+const CURIA_WORK_DIR_RE =
+  /^(?:~|\/home\/[^/]+|\/Users\/[^/]+|\/root)\/\.(?:curia|agentsec|claudesec)\/work\/([^/]+)(?:\/(.*))?$/;
 const WIN_PATH_RE = /^[A-Za-z]:\\/;
 
 function stripBoxSideBorders(line: string): string {
@@ -321,7 +321,7 @@ export function isOwnWorkspacePath(
 
   if (!sname) return false;
 
-  for (const wdir of [`~/.agentsec/work/${sname}`, `~/.claudesec/work/${sname}`]) {
+  for (const wdir of [`~/.curia/work/${sname}`, `~/.agentsec/work/${sname}`, `~/.claudesec/work/${sname}`]) {
     if (pathMatchesTargetDir(raw, wdir, true)) {
       return true;
     }
@@ -331,7 +331,7 @@ export function isOwnWorkspacePath(
   if (isTruncated) {
     const truncPrefix = raw.endsWith('...') ? raw.slice(0, -3) : raw.slice(0, -1);
     if (!hasParentTraversal(truncPrefix)) {
-      const m = AGENTSEC_WORK_DIR_RE.exec(truncPrefix);
+      const m = CURIA_WORK_DIR_RE.exec(truncPrefix);
       if (m) {
         const wpart = m[1];
         const subpart = m[2];
@@ -348,7 +348,7 @@ export function isOwnWorkspacePath(
     }
   } else {
     const normRaw = normalizePosixPath(raw);
-    const m = AGENTSEC_WORK_DIR_RE.exec(normRaw);
+    const m = CURIA_WORK_DIR_RE.exec(normRaw);
     if (m && m[1] === sname) {
       return true;
     }
@@ -409,7 +409,7 @@ export function getDialogNotificationDebounceMs(dialog: TuiPromptDialog): number
 
 /**
  * Last-line Electron main-process guard: suppress OS notifications that are clearly
- * own-workspace startup trust flashes (e.g. `Accessing workspace: /home/.../.agentsec/work/<sessionName>`).
+ * own-workspace startup trust flashes (e.g. `Accessing workspace: /home/.../.curia/work/<sessionName>`).
  */
 export function shouldSuppressOwnWorkspaceTrustNotification(
   payload: NativeNotificationPayload | null | undefined,

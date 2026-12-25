@@ -2,7 +2,7 @@
 
 Runs completely offline with zero real CLI binaries, zero network requests, and
 zero API/subscription credentials, using an isolated temporary tmux server
-(`tmux -L agentsec-sim-test-<pid>-<rand>`).
+(`tmux -L curia-sim-test-<pid>-<rand>`).
 
 Covers:
 1. `claude` `claude_permission_gui_approve`: real-time `waiting_permission` +
@@ -16,7 +16,7 @@ Covers:
 3. `claude` `inline_batch_review_roundtrip`: initial proposal turn ->
    `POST /api/reviews/submit` with 3 inline annotations -> `TmuxControlBridge.inject_text`
    bracketed paste delivery -> single new `TurnCard` containing `#1`/`#2`/`#3` revisions
-   (plus parser coverage for `[agentsec 划词批注回复 · 共 N 处]`).
+   (plus parser coverage for `[curia 划词批注回复 · 共 N 处]`).
 4. `cursor` `normal_lifecycle` (launched via PATH shim `agent`, no JSONL):
    `capture-pane -p -e -J` -> `TuiStateProjector.extract_clean_body_blocks` fallback
    extraction through `GET /api/sessions/<name>/turns`.
@@ -46,7 +46,7 @@ REPO = Path(__file__).resolve().parent.parent
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from core.daemon import AgentSecDaemon
+from core.daemon import CuriaDaemon
 from core.sim_agents import (
     SimHarness,
     format_batch_review_reply,
@@ -121,8 +121,8 @@ class TestSimAgentsUnitAndShims(unittest.TestCase):
     """Fast non-tmux unit checks for review parsing, env scrubbing, and PATH shims."""
 
     def test_parse_both_batch_review_formats(self) -> None:
-        agentsec_fmt = (
-            "[agentsec 划词批注回复 · 共 3 处]\n\n"
+        curia_fmt = (
+            "[curia 划词批注回复 · 共 3 处]\n\n"
             "### 批注 #1 · 节「1. Control Plane」\n"
             "> Single-connection tmux -CC bridge\n"
             "请补充断线重连策略\n\n"
@@ -133,7 +133,7 @@ class TestSimAgentsUnitAndShims(unittest.TestCase):
             "> Loopback-only HTTP/WS daemon\n"
             "列出 Origin 校验规则\n"
         )
-        parsed = parse_batch_review_message(agentsec_fmt)
+        parsed = parse_batch_review_message(curia_fmt)
         self.assertIsNotNone(parsed)
         assert parsed is not None
         self.assertEqual([it.index for it in parsed.items], [1, 2, 3])
@@ -144,7 +144,7 @@ class TestSimAgentsUnitAndShims(unittest.TestCase):
             self.assertIn(marker, reply)
 
     def test_install_sim_shims_and_cli_passthrough(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="agentsec-sim-shims-") as td:
+        with tempfile.TemporaryDirectory(prefix="curia-sim-shims-") as td:
             root = Path(td)
             bin_dir = root / "bin"
             shims = install_sim_shims(bin_dir)
@@ -158,12 +158,12 @@ class TestSimAgentsUnitAndShims(unittest.TestCase):
             env = sanitize_sim_env(
                 overrides={
                     "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
-                    "AGENTSEC_SIM_SCENARIO": "normal_lifecycle",
-                    "AGENTSEC_SIM_SESSION_ID": "shim-cc-1",
-                    "AGENTSEC_SIM_CLAUDE_DIR": str(root / "claude"),
-                    "AGENTSEC_SIM_WORK_DIR": str(root / "work"),
-                    "AGENTSEC_SIM_STEP_DELAY": "0",
-                    "AGENTSEC_SIM_NON_INTERACTIVE": "1",
+                    "CURIA_SIM_SCENARIO": "normal_lifecycle",
+                    "CURIA_SIM_SESSION_ID": "shim-cc-1",
+                    "CURIA_SIM_CLAUDE_DIR": str(root / "claude"),
+                    "CURIA_SIM_WORK_DIR": str(root / "work"),
+                    "CURIA_SIM_STEP_DELAY": "0",
+                    "CURIA_SIM_NON_INTERACTIVE": "1",
                 }
             )
             (root / "work").mkdir(parents=True, exist_ok=True)
@@ -198,7 +198,7 @@ class TestSimAgentsUnitAndShims(unittest.TestCase):
             "A-B",
             "FOO`id`",
         ]
-        with tempfile.TemporaryDirectory(prefix="agentsec-sim-badkeys-") as td:
+        with tempfile.TemporaryDirectory(prefix="curia-sim-badkeys-") as td:
             bin_dir = Path(td) / "bin"
             for bad in bad_keys:
                 with self.subTest(bad_key=bad):
@@ -207,7 +207,7 @@ class TestSimAgentsUnitAndShims(unittest.TestCase):
                     self.assertFalse(bin_dir.exists(), f"bin_dir should not be created for bad key {bad!r}")
 
     def test_install_sim_shims_quotes_malicious_default_env_values(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="agentsec-sim-quote-") as td:
+        with tempfile.TemporaryDirectory(prefix="curia-sim-quote-") as td:
             root = Path(td)
             bin_dir = root / "bin"
             pwn_sub = root / "pwn_sub"
@@ -217,25 +217,25 @@ class TestSimAgentsUnitAndShims(unittest.TestCase):
             shims = install_sim_shims(
                 bin_dir,
                 default_env={
-                    "AGENTSEC_SIM_TASK": malicious_val,
-                    "AGENTSEC_SIM_MODEL": "default-model-sim",
+                    "CURIA_SIM_TASK": malicious_val,
+                    "CURIA_SIM_MODEL": "default-model-sim",
                 },
             )
             script_text = shims["claude"].read_text(encoding="utf-8")
-            self.assertIn('if [ -z "${AGENTSEC_SIM_TASK:-}" ]; then export AGENTSEC_SIM_TASK=', script_text)
+            self.assertIn('if [ -z "${CURIA_SIM_TASK:-}" ]; then export CURIA_SIM_TASK=', script_text)
 
             (root / "work").mkdir(parents=True, exist_ok=True)
             env = sanitize_sim_env(
                 overrides={
                     "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
-                    "AGENTSEC_SIM_SCENARIO": "normal_lifecycle",
-                    "AGENTSEC_SIM_SESSION_ID": "shim-quote-1",
-                    "AGENTSEC_SIM_CLAUDE_DIR": str(root / "claude"),
-                    "AGENTSEC_SIM_WORK_DIR": str(root / "work"),
-                    "AGENTSEC_SIM_STEP_DELAY": "0",
-                    "AGENTSEC_SIM_NON_INTERACTIVE": "1",
+                    "CURIA_SIM_SCENARIO": "normal_lifecycle",
+                    "CURIA_SIM_SESSION_ID": "shim-quote-1",
+                    "CURIA_SIM_CLAUDE_DIR": str(root / "claude"),
+                    "CURIA_SIM_WORK_DIR": str(root / "work"),
+                    "CURIA_SIM_STEP_DELAY": "0",
+                    "CURIA_SIM_NON_INTERACTIVE": "1",
                     # Verify caller-provided env still takes precedence over default_env
-                    "AGENTSEC_SIM_MODEL": "caller-override-model",
+                    "CURIA_SIM_MODEL": "caller-override-model",
                 }
             )
             proc = subprocess.run(
@@ -263,14 +263,14 @@ class TestSimAgentsUnitAndShims(unittest.TestCase):
             "TMUX_PANE": "%1",
             "TMUX_TMPDIR": "/tmp/custom-tmux-tmpdir",
             "ANTIGRAVITY_CONVERSATION_ID": "conv-1",
-            "AGENTSEC_HOME": "/tmp/agentsec",
+            "CURIA_HOME": "/tmp/curia",
             "AGY_DATA_DIR": "/tmp/agy",
             "CODEX_HOME": "/tmp/codex",
         }
         cleaned = sanitize_sim_env(sample_env)
         self.assertEqual(cleaned.get("TMUX_TMPDIR"), "/tmp/custom-tmux-tmpdir")
         self.assertEqual(cleaned.get("PATH"), "/usr/bin:/bin")
-        for scrubbed in ("TMUX", "TMUX_PANE", "ANTIGRAVITY_CONVERSATION_ID", "AGENTSEC_HOME", "AGY_DATA_DIR", "CODEX_HOME"):
+        for scrubbed in ("TMUX", "TMUX_PANE", "ANTIGRAVITY_CONVERSATION_ID", "CURIA_HOME", "AGY_DATA_DIR", "CODEX_HOME"):
             self.assertNotIn(scrubbed, cleaned)
 
     def test_sim_harness_rejects_invalid_socket_names(self) -> None:
@@ -302,7 +302,7 @@ class TestSimAgentsUnitAndShims(unittest.TestCase):
                     h.cleanup()
 
     def test_sim_harness_cleanup_only_unlinks_unix_sockets(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="agentsec-sim-non-sock-") as td:
+        with tempfile.TemporaryDirectory(prefix="curia-sim-non-sock-") as td:
             custom_tmp = Path(td)
             sock_dir = custom_tmp / f"tmux-{os.getuid()}"
             sock_dir.mkdir(parents=True, exist_ok=True)
@@ -336,15 +336,15 @@ class TestSimAgentsTmuxDaemonE2E(unittest.TestCase):
     """Full end-to-end integration tests wiring SimHarness + real tmux + TmuxControlBridge + Daemon v1."""
 
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory(prefix="agentsec-sim-e2e-")
+        self.tmp = tempfile.TemporaryDirectory(prefix="curia-sim-e2e-")
         self.root = Path(self.tmp.name)
         self.home = self.root / "state"
         self.home.mkdir(parents=True, exist_ok=True)
-        self.socket_name = f"agentsec-sim-test-{os.getpid()}-{secrets.token_hex(3)}"
+        self.socket_name = f"curia-sim-test-{os.getpid()}-{secrets.token_hex(3)}"
 
         self.harness = SimHarness(
             socket_name=self.socket_name,
-            session_name="agentsec-sim",
+            session_name="curia-sim",
             state_dir=self.home,
             claude_dir=self.root / "claude",
             agy_dir=self.root / "agy",
@@ -354,7 +354,7 @@ class TestSimAgentsTmuxDaemonE2E(unittest.TestCase):
         )
         self.harness.install_shims()
         self.bridge = None
-        self.daemon: Optional[AgentSecDaemon] = None
+        self.daemon: Optional[CuriaDaemon] = None
 
     def tearDown(self) -> None:
         try:
@@ -377,7 +377,7 @@ class TestSimAgentsTmuxDaemonE2E(unittest.TestCase):
                     sock_file.unlink(missing_ok=True)
                 self.tmp.cleanup()
 
-    def _start_daemon_with_bridge(self) -> tuple[AgentSecDaemon, str, str]:
+    def _start_daemon_with_bridge(self) -> tuple[CuriaDaemon, str, str]:
         self.bridge = self.harness.connect_bridge()
         streamer = TranscriptStreamer(
             state_dir=self.home,
@@ -385,7 +385,7 @@ class TestSimAgentsTmuxDaemonE2E(unittest.TestCase):
             agy_dir=self.harness.agy_dir,
             codex_dir=self.harness.codex_dir,
         )
-        self.daemon = AgentSecDaemon(
+        self.daemon = CuriaDaemon(
             self.home,
             host="127.0.0.1",
             port=0,
@@ -699,7 +699,7 @@ class TestSimAgentsTmuxDaemonE2E(unittest.TestCase):
         initial_turn_count = len(initial["turns"])
         proposal_turn_id = initial["turns"][-1]["turn_id"]
         proposal_md = "\n".join(b["raw_markdown"] for b in initial["turns"][-1]["blocks"])
-        self.assertIn("AgentSec Desktop Architecture Proposal", proposal_md)
+        self.assertIn("Curia Workbench Architecture Proposal", proposal_md)
 
         # 2. Submit 3 inline annotations via Daemon v1 POST /api/reviews/submit
         review_payload = {
@@ -909,7 +909,7 @@ class TestSimAgentsTmuxDaemonE2E(unittest.TestCase):
     # ----- E2E 6: Clean Teardown Leaves Zero Tmux Server / Socket Leftovers -----
 
     def test_harness_cleanup_leaves_zero_tmux_leftovers(self) -> None:
-        sock = f"agentsec-sim-cleanup-{os.getpid()}-{secrets.token_hex(3)}"
+        sock = f"curia-sim-cleanup-{os.getpid()}-{secrets.token_hex(3)}"
         h = SimHarness(socket_name=sock, session_name="cleanup-check")
         try:
             sim = h.launch_in_tmux("tmp-cc", engine="claude", scenario="normal_lifecycle", step_delay=0.02)
@@ -937,8 +937,8 @@ class TestSimAgentsTmuxDaemonE2E(unittest.TestCase):
         self.assertFalse(sock_file.exists())
 
     def test_custom_tmux_tmpdir_connect_bridge_and_zero_leftover_cleanup(self) -> None:
-        sock = f"agentsec-sim-tmpdir-{os.getpid()}-{secrets.token_hex(3)}"
-        with tempfile.TemporaryDirectory(prefix="agentsec-custom-tmux-tmp-") as custom_td:
+        sock = f"curia-sim-tmpdir-{os.getpid()}-{secrets.token_hex(3)}"
+        with tempfile.TemporaryDirectory(prefix="curia-custom-tmux-tmp-") as custom_td:
             custom_tmp = Path(custom_td)
             expected_sock = custom_tmp / f"tmux-{os.getuid()}" / sock
             default_tmp_sock = Path("/tmp") / f"tmux-{os.getuid()}" / sock

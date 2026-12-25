@@ -48,9 +48,9 @@ DEFAULT_MAX_SHELLS = 32
 
 # Internal agent/multiplexer environment variables stripped from user interactive shells
 INTERNAL_SHELL_ENV_EXACT = frozenset({
-    "AGENTSEC_WORKER",
-    "AGENTSEC_HOME",
-    "AGENTSEC_TOKEN",
+    "CURIA_WORKER",
+    "CURIA_HOME",
+    "CURIA_TOKEN",
     "ANTIGRAVITY",
     "CLAUDECODE",
     "CLAUDE_CODE_ENTRYPOINT",
@@ -59,7 +59,7 @@ INTERNAL_SHELL_ENV_EXACT = frozenset({
     "TMUX_PLUGIN_MANAGER_PATH",
 })
 INTERNAL_SHELL_ENV_PREFIXES = (
-    "AGENTSEC_",
+    "CURIA_",
     "ANTIGRAVITY_",
     "CLAUDECODE_",
     "CLAUDE_CODE_",

@@ -16,8 +16,8 @@ import type {
   VoiceTranscribeResult,
 } from '../types/protocol';
 
-const STORAGE_KEY = 'agentsec.desktop.servers.v1';
-const VOICE_STORAGE_KEY = 'agentsec.desktop.voice.v1';
+const STORAGE_KEY = 'curia.desktop.servers.v1';
+const VOICE_STORAGE_KEY = 'curia.desktop.voice.v1';
 
 const DEFAULT_WEB_VOICE_SETTINGS: VoiceSettingsPublic = {
   enabled: false,
@@ -147,7 +147,7 @@ function createBrowserFallbackBridge(): DesktopBridge {
     },
     async getActiveServerId() {
       try {
-        const raw = (localStorage.getItem('agentsec.desktop.active_server_id') || '').trim();
+        const raw = (localStorage.getItem('curia.desktop.active_server_id') || '').trim();
         return raw && raw !== 'all' ? raw : null;
       } catch {
         return null;

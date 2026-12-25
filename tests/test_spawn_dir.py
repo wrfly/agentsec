@@ -1,4 +1,4 @@
-"""`agentsec spawn` without --dir: the worker gets ~/.agentsec/work/<name>, made if missing.
+"""`curia spawn` without --dir: the worker gets ~/.curia/work/<name>, made if missing.
 
     python3 -m unittest discover -s tests
 """
@@ -36,7 +36,7 @@ class SpawnDir(unittest.TestCase):
 
     def spawn(self, *argv):
         saved_argv, saved_stdin = sys.argv, sys.stdin
-        sys.argv, sys.stdin = ["agentsec", "spawn", *argv], io.StringIO("do it")
+        sys.argv, sys.stdin = ["curia", "spawn", *argv], io.StringIO("do it")
         try:
             with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(Stop):
                 self.cs.main()

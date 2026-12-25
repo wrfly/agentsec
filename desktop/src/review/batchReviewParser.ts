@@ -27,7 +27,7 @@ export interface ParsedBatchReviewMessage {
   remainingCount?: number;
 }
 
-const HEADER_RE = /^\s*\[(?:BatchReview\s+[^\]]+|agentsec\s+划词批注[^\]]*)\](.*)$/i;
+const HEADER_RE = /^\s*\[(?:BatchReview\s+[^\]]+|curia\s+划词批注[^\]]*)\](.*)$/i;
 const BATCH_REVIEW_ID_RE = /\[BatchReview\s+(rev-[^\s\]]+)\]/i;
 const BATCH_REVIEW_HEADING_RE =
   /^(?:批注\s*)?#\d+\s+(?:`?(?:turn|report_file|git_diff|tmux_capture_block)`?\b|·)/i;

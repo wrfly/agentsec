@@ -1,13 +1,13 @@
 """Zero-subscription, full-fidelity interactive CLI agent simulator & test harness.
 
-Simulates all four AgentSec CLI engines (`claude`, `agy`, `codex`, `cursor`) using
+Simulates all four Curia CLI engines (`claude`, `agy`, `codex`, `cursor`) using
 only the Python standard library — zero external dependencies, zero network calls,
 and zero API/subscription usage:
 
 1. Interactive CLI (`python3 -m core.sim_agents --engine ... --scenario ...`) and
    drop-in PATH executable shims (`claude`, `agy`, `codex`, `agent`) via
-   `install_sim_shims(bin_dir)` for real `tmux` and `agentsec` execution.
-2. Realistic TUI screen rendering (matching `TuiStateProjector` & `bin/agentsec`
+   `install_sim_shims(bin_dir)` for real `tmux` and `curia` execution.
+2. Realistic TUI screen rendering (matching `TuiStateProjector` & `bin/curia`
    screen classifiers, including ANSI `\\x1b[2m` / `\\x1b[90m` ghost placeholders,
    braille spinners, streaming token counters, modal permission/trust dialogs,
    and clean Cursor terminal prose for `extract_clean_body_blocks` fallback).
@@ -16,7 +16,7 @@ and zero API/subscription usage:
      (raw Markdown, `tool_use`, cross-turn `tool_result`)
    - `agy`: `<agy_dir>/brain/<conv_id>/.system_generated/logs/transcript.jsonl`
      + `transcript_full.jsonl` (`truncated_fields` hydration + `update_steps`)
-     and optional `agentsec report` / `reports/<worker>.log` + notification protocol
+     and optional `curia report` / `reports/<worker>.log` + notification protocol
    - `codex`: `<codex_dir>/sessions/YYYY/MM/DD/rollout-<ts>-<session_id>.jsonl`
    - `cursor`: no open JSONL; clean structured terminal paragraphs for capture fallback
 4. Five deterministic scenarios (`normal_lifecycle`, `agy_trust_dialog`,
@@ -64,7 +64,7 @@ VALID_SCENARIOS: tuple[str, ...] = (
     "api_retry_recovery",
 )
 
-# Maps engine name -> executable name expected in PATH by AgentSec / tmux
+# Maps engine name -> executable name expected in PATH by Curia / tmux
 ENGINE_SHIM_NAMES: dict[str, str] = {
     "claude": "claude",
     "agy": "agy",
@@ -85,7 +85,7 @@ _RULE_LINE = "─" * 56
 # Environment variable prefixes scrubbed for clean, zero-leak subprocess/tmux launches
 _SCRUB_ENV_PREFIXES: tuple[str, ...] = (
     "ANTIGRAVITY_",
-    "AGENTSEC_",
+    "CURIA_",
     "CLAUDE_CODE_",
     "CLAUDE_CONFIG_",
     "CURSOR_",
@@ -98,7 +98,7 @@ _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
 _SOCKET_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 
 _BATCH_REVIEW_HEADER_RE = re.compile(
-    r"^\s*\[(?:BatchReview\s+[^\]]+|agentsec\s+划词批注[^\]]*)\]",
+    r"^\s*\[(?:BatchReview\s+[^\]]+|curia\s+划词批注[^\]]*)\]",
     re.I | re.M,
 )
 _BATCH_ITEM_HEAD_RE = re.compile(r"^\s*###\s+(?:批注\s*)?#(\d+)\b(.*)$")
@@ -121,7 +121,7 @@ def sanitize_sim_env(
     *,
     overrides: Optional[Mapping[str, str]] = None,
 ) -> dict[str, str]:
-    """Return a clean environment dict with inherited `ANTIGRAVITY_*`/`AGENTSEC_*`/API vars removed."""
+    """Return a clean environment dict with inherited `ANTIGRAVITY_*`/`CURIA_*`/API vars removed."""
     src = dict(os.environ if base_env is None else base_env)
     cleaned: dict[str, str] = {}
     for k, v in src.items():
@@ -158,7 +158,7 @@ class ParsedBatchReview:
 
 def parse_batch_review_message(text: str) -> Optional[ParsedBatchReview]:
     """Parse either `ReviewBundleService` (`[BatchReview ...]`, `### #1 ...`) or
-    AgentSec inline review format (`[agentsec 划词批注回复 · 共 N 处]`, `### 批注 #1 ...`).
+    Curia inline review format (`[curia 划词批注回复 · 共 N 处]`, `### 批注 #1 ...`).
 
     Returns `None` if `text` is not a batch review bundle.
     """
@@ -325,7 +325,7 @@ assert state["status"] == "idle"
 ```
 """
 
-_PROPOSAL_MARKDOWN = """# AgentSec Desktop Architecture Proposal
+_PROPOSAL_MARKDOWN = """# Curia Workbench Architecture Proposal
 
 ## 1. Control Plane
 
@@ -690,7 +690,7 @@ class _TranscriptWriter:
 
 
 class _ReportEmitter:
-    """Emits AgentSec worker reports (`agentsec report` or direct `reports/<worker>.log`)."""
+    """Emits Curia worker reports (`curia report` or direct `reports/<worker>.log`)."""
 
     def __init__(
         self,
@@ -698,13 +698,13 @@ class _ReportEmitter:
         state_dir: Optional[Path],
         worker_name: Optional[str],
         session_id: str,
-        agentsec_bin: Optional[Path] = None,
+        curia_bin: Optional[Path] = None,
         enabled: bool = False,
     ) -> None:
         self.state_dir = state_dir
         self.worker_name = worker_name
         self.session_id = session_id
-        self.agentsec_bin = agentsec_bin
+        self.curia_bin = curia_bin
         self.enabled = bool(enabled and state_dir and worker_name)
 
     def emit(self, report_type: str, did: str, *, next_step: str = "", result: str = "") -> None:
@@ -717,17 +717,17 @@ class _ReportEmitter:
             lines.append(f"RESULT: {result}")
         payload = "\n".join(lines) + "\n"
 
-        # Prefer real `agentsec report <worker>` when available & registered
-        if self.agentsec_bin and self.agentsec_bin.is_file():
+        # Prefer real `curia report <worker>` when available & registered
+        if self.curia_bin and self.curia_bin.is_file():
             env = sanitize_sim_env(
                 overrides={
-                    "AGENTSEC_HOME": str(self.state_dir),
+                    "CURIA_HOME": str(self.state_dir),
                     "ANTIGRAVITY_CONVERSATION_ID": self.session_id,
                 }
             )
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 proc = subprocess.run(
-                    [sys.executable, str(self.agentsec_bin), "report", self.worker_name],
+                    [sys.executable, str(self.curia_bin), "report", self.worker_name],
                     input=payload,
                     capture_output=True,
                     text=True,
@@ -1007,7 +1007,7 @@ class SimulatedAgentCLI:
         model: Optional[str] = None,
         task: Optional[str] = None,
         worker_name: Optional[str] = None,
-        agentsec_bin: Optional[Path] = None,
+        curia_bin: Optional[Path] = None,
         emit_reports: bool = False,
         step_delay: float = 0.05,
         retry_delay: float = 0.6,
@@ -1050,7 +1050,7 @@ class SimulatedAgentCLI:
             state_dir=self.state_dir,
             worker_name=worker_name,
             session_id=self.session_id,
-            agentsec_bin=agentsec_bin,
+            curia_bin=curia_bin,
             enabled=emit_reports,
         )
 
@@ -1462,7 +1462,7 @@ class SimulatedAgentCLI:
         return 0
 
     def _run_inline_batch_review_roundtrip(self) -> int:
-        initial = self.task or "Draft the AgentSec Desktop architecture proposal for inline review."
+        initial = self.task or "Draft the Curia Workbench architecture proposal for inline review."
         self._append_body_user(initial)
         self.transcript.write_user_message(initial)
         self._render_thinking("Drafting architecture proposal…", tokens="11.8k")
@@ -1473,7 +1473,7 @@ class SimulatedAgentCLI:
             truncate_in_compact=(self.engine == "agy"),
         )
         self._append_body_assistant([
-            "Published AgentSec Desktop Architecture Proposal (3 sections). Ready for inline review annotations.",
+            "Published Curia Workbench Architecture Proposal (3 sections). Ready for inline review annotations.",
         ])
         self._render_idle()
         return 0
@@ -1670,7 +1670,7 @@ def install_sim_shims(
 ) -> dict[str, Path]:
     """Generate executable shim scripts (`claude`, `agy`, `codex`, `agent`) in `bin_dir`.
 
-    Putting `bin_dir` at the front of `PATH` lets real `tmux` and `agentsec` launch
+    Putting `bin_dir` at the front of `PATH` lets real `tmux` and `curia` launch
     the zero-subscription simulator transparently under the real CLI binary names.
     """
     validated_default_env: list[tuple[str, str]] = []
@@ -1738,7 +1738,7 @@ class SimHarness:
         self,
         *,
         socket_name: Optional[str] = None,
-        session_name: str = "agentsec-sim",
+        session_name: str = "curia-sim",
         state_dir: Optional[str | Path] = None,
         claude_dir: Optional[str | Path] = None,
         agy_dir: Optional[str | Path] = None,
@@ -1749,7 +1749,7 @@ class SimHarness:
         python_bin: str = sys.executable,
     ) -> None:
         if socket_name is None:
-            resolved_socket = f"agentsec-sim-{os.getpid()}-{secrets.token_hex(3)}"
+            resolved_socket = f"curia-sim-{os.getpid()}-{secrets.token_hex(3)}"
         else:
             if (
                 not isinstance(socket_name, str)
@@ -1768,7 +1768,7 @@ class SimHarness:
 
         self._owned_tmpdirs: list[tempfile.TemporaryDirectory[str]] = []
         if state_dir is None:
-            td = tempfile.TemporaryDirectory(prefix="agentsec-sim-state-")
+            td = tempfile.TemporaryDirectory(prefix="curia-sim-state-")
             self._owned_tmpdirs.append(td)
             self.state_dir = Path(td.name)
         else:
@@ -1926,9 +1926,9 @@ class SimHarness:
             sim_args += ["--task", task]
         if emit_reports:
             sim_args.append("--emit-reports")
-            agentsec_bin = self.repo_root / "bin" / "agentsec"
-            if agentsec_bin.is_file():
-                sim_args += ["--agentsec-bin", str(agentsec_bin)]
+            curia_bin = self.repo_root / "bin" / "curia"
+            if curia_bin.is_file():
+                sim_args += ["--curia-bin", str(curia_bin)]
 
         env_parts: list[str] = [
             "env", "-u", "TMUX", "-u", "TMUX_PANE",
@@ -2100,50 +2100,50 @@ class SimHarness:
 def _build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="python3 -m core.sim_agents",
-        description="Zero-subscription interactive CLI agent simulator for AgentSec",
+        description="Zero-subscription interactive CLI agent simulator for Curia",
     )
     p.add_argument(
         "--engine",
-        default=os.environ.get("AGENTSEC_SIM_ENGINE", "claude"),
+        default=os.environ.get("CURIA_SIM_ENGINE", "claude"),
         choices=[*VALID_ENGINES, "agent"],
         help="Simulated CLI engine (claude|agy|codex|cursor)",
     )
     p.add_argument(
         "--scenario",
-        default=os.environ.get("AGENTSEC_SIM_SCENARIO", "normal_lifecycle"),
+        default=os.environ.get("CURIA_SIM_SCENARIO", "normal_lifecycle"),
         choices=list(VALID_SCENARIOS),
         help="Deterministic scenario to execute",
     )
-    p.add_argument("--session-id", default=os.environ.get("AGENTSEC_SIM_SESSION_ID"))
-    p.add_argument("--work-dir", "--cwd", dest="work_dir", default=os.environ.get("AGENTSEC_SIM_WORK_DIR"))
-    p.add_argument("--state-dir", default=os.environ.get("AGENTSEC_SIM_STATE_DIR") or os.environ.get("AGENTSEC_HOME"))
-    p.add_argument("--claude-dir", default=os.environ.get("AGENTSEC_SIM_CLAUDE_DIR") or os.environ.get("CLAUDE_CONFIG_DIR"))
-    p.add_argument("--agy-dir", default=os.environ.get("AGENTSEC_SIM_AGY_DIR") or os.environ.get("AGY_DATA_DIR"))
-    p.add_argument("--codex-dir", default=os.environ.get("AGENTSEC_SIM_CODEX_DIR") or os.environ.get("CODEX_HOME"))
-    p.add_argument("--slug", default=os.environ.get("AGENTSEC_SIM_SLUG"))
-    p.add_argument("--model", default=os.environ.get("AGENTSEC_SIM_MODEL"))
-    p.add_argument("--task", default=os.environ.get("AGENTSEC_SIM_TASK"))
-    p.add_argument("--worker-name", default=os.environ.get("AGENTSEC_SIM_WORKER_NAME"))
-    p.add_argument("--agentsec-bin", default=os.environ.get("AGENTSEC_SIM_AGENTSEC_BIN"))
+    p.add_argument("--session-id", default=os.environ.get("CURIA_SIM_SESSION_ID"))
+    p.add_argument("--work-dir", "--cwd", dest="work_dir", default=os.environ.get("CURIA_SIM_WORK_DIR"))
+    p.add_argument("--state-dir", default=os.environ.get("CURIA_SIM_STATE_DIR") or os.environ.get("CURIA_HOME"))
+    p.add_argument("--claude-dir", default=os.environ.get("CURIA_SIM_CLAUDE_DIR") or os.environ.get("CLAUDE_CONFIG_DIR"))
+    p.add_argument("--agy-dir", default=os.environ.get("CURIA_SIM_AGY_DIR") or os.environ.get("AGY_DATA_DIR"))
+    p.add_argument("--codex-dir", default=os.environ.get("CURIA_SIM_CODEX_DIR") or os.environ.get("CODEX_HOME"))
+    p.add_argument("--slug", default=os.environ.get("CURIA_SIM_SLUG"))
+    p.add_argument("--model", default=os.environ.get("CURIA_SIM_MODEL"))
+    p.add_argument("--task", default=os.environ.get("CURIA_SIM_TASK"))
+    p.add_argument("--worker-name", default=os.environ.get("CURIA_SIM_WORKER_NAME"))
+    p.add_argument("--curia-bin", default=os.environ.get("CURIA_SIM_CURIA_BIN"))
     p.add_argument(
         "--emit-reports",
         action="store_true",
-        default=os.environ.get("AGENTSEC_SIM_EMIT_REPORTS", "").lower() in ("1", "true", "yes"),
+        default=os.environ.get("CURIA_SIM_EMIT_REPORTS", "").lower() in ("1", "true", "yes"),
     )
     p.add_argument(
         "--step-delay",
         type=float,
-        default=float(os.environ.get("AGENTSEC_SIM_STEP_DELAY", "0.05")),
+        default=float(os.environ.get("CURIA_SIM_STEP_DELAY", "0.05")),
     )
     p.add_argument(
         "--retry-delay",
         type=float,
-        default=float(os.environ.get("AGENTSEC_SIM_RETRY_DELAY", "0.6")),
+        default=float(os.environ.get("CURIA_SIM_RETRY_DELAY", "0.6")),
     )
     p.add_argument(
         "--non-interactive",
         action="store_true",
-        default=os.environ.get("AGENTSEC_SIM_NON_INTERACTIVE", "").lower() in ("1", "true", "yes"),
+        default=os.environ.get("CURIA_SIM_NON_INTERACTIVE", "").lower() in ("1", "true", "yes"),
     )
     return p
 
@@ -2165,7 +2165,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         model=args.model,
         task=args.task,
         worker_name=args.worker_name,
-        agentsec_bin=Path(args.agentsec_bin) if args.agentsec_bin else None,
+        curia_bin=Path(args.curia_bin) if args.curia_bin else None,
         emit_reports=args.emit_reports,
         step_delay=args.step_delay,
         retry_delay=args.retry_delay,

@@ -35,7 +35,7 @@ export interface ServerProfile {
     proxyJump?: string;
     remoteDaemonPort?: number;
     remoteUdsPath?: string;
-    remoteAgentSecHome?: string;
+    remoteCuriaHome?: string;
     autoStartDaemon?: boolean;
   };
   color?: string;
@@ -104,8 +104,8 @@ export interface LocalBootstrapState {
   daemonUrl: string;
   daemonPort: number;
   token: string;
-  agentsecBin?: string;
-  agentsecHome?: string;
+  curiaBin?: string;
+  curiaHome?: string;
   startedDaemon?: boolean;
   startedSecretary?: boolean;
   error?: string;
