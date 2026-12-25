@@ -4122,6 +4122,331 @@ class TestWsPtyLowLatencyStreaming(unittest.TestCase):
             time.sleep(0.05)
         self.assertEqual(len(daemon._pty_tmux_bridges), 0)
 
+    @unittest.skipUnless(shutil.which("tmux"), "tmux binary not installed")
+    def test_ws_pty_handshake_failure_releases_on_demand_bridge(self) -> None:
+        import secrets
+        from unittest.mock import patch
+
+        sock_name = f"agentsec-pty-leak-{os.getpid()}-{secrets.token_hex(3)}"
+        tmp = tempfile.TemporaryDirectory(prefix="agentsec-pty-leak-")
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name)
+        self.addCleanup(
+            lambda: subprocess.run(["tmux", "-L", sock_name, "kill-server"], stderr=subprocess.DEVNULL, check=False)
+        )
+
+        subprocess.run(
+            ["tmux", "-L", sock_name, "new-session", "-d", "-s", "agentsec", "-n", "secretary", "cat"],
+            check=True,
+        )
+        sec_pane = subprocess.check_output(
+            ["tmux", "-L", sock_name, "display-message", "-p", "-t", "agentsec:secretary", "#{pane_id}"],
+            text=True,
+        ).strip()
+        (home / "config.json").write_text(json.dumps({"tmux_session": "agentsec"}), encoding="utf-8")
+        (home / "registry.json").write_text(
+            json.dumps({
+                "focus": None,
+                "secretary": None,
+                "workers": {
+                    "w-leak": {
+                        "agent": "claude",
+                        "dir": str(home),
+                        "pane": sec_pane,
+                        "window": "secretary",
+                        "tmux_session": "agentsec",
+                        "tmux_socket": sock_name,
+                        "status": "RUNNING",
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+
+        daemon = AgentSecDaemon(
+            home,
+            host="127.0.0.1",
+            port=0,
+            tmux_bridge=None,
+            sim_tmux_socket=sock_name,
+            enable_event_poller=False,
+        )
+        daemon.start(background=True)
+        self.addCleanup(daemon.stop)
+
+        # Case 1: Missing Sec-WebSocket-Key (_upgrade_websocket returns None) -> bridge must be released
+        status, _, _ = _http_req(f"{daemon.url}/ws/pty/w-leak", token=daemon.token)
+        self.assertEqual(status, 400)
+        self.assertEqual(len(daemon._pty_tmux_bridges), 0)
+
+        # Case 2: Client disconnects mid-101 handshake (BrokenPipeError inside sendall) -> bridge must be released
+        orig_build = daemon._build_handler_cls
+
+        class _FakeBrokenUpgrade(Exception):
+            pass
+
+        def _send_raw_ws_upgrade_and_fail() -> None:
+            s = socket.create_connection(("127.0.0.1", daemon.port), timeout=2.0)
+            try:
+                req = (
+                    f"GET /ws/pty/w-leak?token={daemon.token} HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{daemon.port}\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                    "Sec-WebSocket-Version: 13\r\n\r\n"
+                ).encode("ascii")
+                s.sendall(req)
+                s.recv(1024)
+            finally:
+                s.close()
+
+        # Patch WebSocketConnection.__init__ to simulate OSError right after 101 sendall
+        with patch("core.daemon.WebSocketConnection", side_effect=BrokenPipeError("client reset during 101")):
+            _send_raw_ws_upgrade_and_fail()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and daemon._pty_tmux_bridges:
+            time.sleep(0.02)
+        self.assertEqual(len(daemon._pty_tmux_bridges), 0, "bridge leaked after handshake BrokenPipeError")
+        _ = orig_build
+
+    def test_ws_pty_pane_gate_lock_prevents_unsubscribe_and_async_mute_races(self) -> None:
+        from core.daemon import _mute_pane_quiet
+
+        # Force deterministic race between Client A unsubscribe and Client B subscribe on the same pane
+        # AND verify `_mute_pane_quiet` re-checks `pane_subscribers` under `pane_gate_lock`.
+        a_in_disable = threading.Event()
+        allow_a_finish = threading.Event()
+        gate_calls: list[tuple[str, bool]] = []
+        gate_calls_lock = threading.Lock()
+
+        class _RacingBridge(_FakeTmuxBridge):
+            def __init__(self) -> None:
+                super().__init__()
+                self._disable_count = 0
+
+            def set_pane_output(self, pane_id: str, enabled: bool, pause_after: int = 5, *, timeout: float = 5.0) -> bool:
+                if not enabled and pane_id == "%41":
+                    self._disable_count += 1
+                    if self._disable_count == 1:
+                        a_in_disable.set()
+                        allow_a_finish.wait(timeout=2.0)
+                with gate_calls_lock:
+                    gate_calls.append((pane_id, bool(enabled)))
+                return super().set_pane_output(pane_id, enabled, pause_after=pause_after, timeout=timeout)
+
+        tmp = tempfile.TemporaryDirectory(prefix="agentsec-pty-race-")
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name)
+        (home / "registry.json").write_text(
+            json.dumps({
+                "focus": None,
+                "secretary": None,
+                "workers": {
+                    "w-race": {"agent": "claude", "dir": str(home), "window": "@41", "pane": "%41"},
+                },
+            }),
+            encoding="utf-8",
+        )
+        race_bridge = _RacingBridge()
+        race_bridge.panes["%41"] = "race pane"
+        daemon = AgentSecDaemon(
+            home,
+            host="127.0.0.1",
+            port=0,
+            tmux_bridge=race_bridge,
+            enable_event_poller=False,
+        )
+        daemon.start(background=True)
+        self.addCleanup(daemon.stop)
+
+        # 1. Client A connects and then disconnects; pause A inside set_pane_output("%41", False)
+        ws_a = _MiniWsClient("127.0.0.1", daemon.port, f"/ws/pty/w-race?token={daemon.token}")
+        self.assertEqual(ws_a.recv_json(timeout=2.0)["type"], "snapshot")
+        ws_a.close()
+        self.assertTrue(a_in_disable.wait(timeout=2.0), "Client A did not reach set_pane_output(False)")
+
+        # 2. While A is holding pane_gate_lock inside set_pane_output(False), Client B connects
+        ws_b_holder: list[_MiniWsClient] = []
+
+        def _connect_b() -> None:
+            ws_b = _MiniWsClient("127.0.0.1", daemon.port, f"/ws/pty/w-race?token={daemon.token}")
+            ws_b_holder.append(ws_b)
+            self.assertEqual(ws_b.recv_json(timeout=3.0)["type"], "snapshot")
+
+        t_b = threading.Thread(target=_connect_b, daemon=True)
+        t_b.start()
+        time.sleep(0.05)  # Let B block on pane_gate_lock behind A
+        allow_a_finish.set()
+        t_b.join(timeout=3.0)
+        self.assertEqual(len(ws_b_holder), 1)
+        try:
+            # Because pane_gate_lock serialized A's False BEFORE B's True, final state MUST be True!
+            with gate_calls_lock:
+                calls_41 = [en for pid, en in gate_calls if pid == "%41"]
+            self.assertEqual(calls_41[-1], True, f"active pane was muted by stale False: {calls_41}")
+
+            # 3. Verify `_mute_pane_quiet` refuses to mute "%41" while Client B is subscribed
+            muted_set: set[str] = {"%41"}
+            _mute_pane_quiet(
+                race_bridge,
+                "%41",
+                pane_sub_lock=daemon._pane_sub_lock,
+                pane_gate_lock=daemon._pane_gate_lock,
+                pane_subscribers=daemon._pane_subscribers,
+                muted_panes=muted_set,
+            )
+            self.assertNotIn("%41", muted_set)
+            with gate_calls_lock:
+                calls_41_after = [en for pid, en in gate_calls if pid == "%41"]
+            self.assertEqual(calls_41_after[-1], True, "async _mute_pane_quiet muted an active pane!")
+        finally:
+            ws_b_holder[0].close()
+
+    def test_ws_pty_bridge_disconnect_never_blocks_when_ws_send_lock_held(self) -> None:
+        from core.daemon import WebSocketConnection
+
+        class _DisconnectBridge(_FakeTmuxBridge):
+            def __init__(self) -> None:
+                super().__init__()
+                self._disc_cbs: list[Callable[[str], Any]] = []
+
+            def on_disconnect(self, cb: Callable[[str], Any]) -> Callable[[], None]:
+                self._disc_cbs.append(cb)
+
+                def _unsub() -> None:
+                    if cb in self._disc_cbs:
+                        self._disc_cbs.remove(cb)
+
+                return _unsub
+
+            def fire_disconnect(self, reason: str = "eof") -> None:
+                for cb in list(self._disc_cbs):
+                    cb(reason)
+
+        tmp = tempfile.TemporaryDirectory(prefix="agentsec-pty-disc-")
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name)
+        (home / "registry.json").write_text(
+            json.dumps({
+                "focus": None,
+                "secretary": None,
+                "workers": {
+                    "w-disc": {"agent": "claude", "dir": str(home), "window": "@42", "pane": "%42"},
+                },
+            }),
+            encoding="utf-8",
+        )
+        dbridge = _DisconnectBridge()
+        dbridge.panes["%42"] = "disconnect test"
+        daemon = AgentSecDaemon(
+            home,
+            host="127.0.0.1",
+            port=0,
+            tmux_bridge=dbridge,
+            enable_event_poller=False,
+        )
+        daemon.start(background=True)
+        self.addCleanup(daemon.stop)
+
+        ws_cli = _MiniWsClient("127.0.0.1", daemon.port, f"/ws/pty/w-disc?token={daemon.token}")
+        try:
+            self.assertEqual(ws_cli.recv_json(timeout=2.0)["type"], "snapshot")
+            with daemon._ws_lock:
+                srv_ws: WebSocketConnection = daemon._pty_clients[-1]
+            # Simulate a stalled client holding `srv_ws._send_lock` inside `sendall()`
+            with srv_ws._send_lock:
+                t0 = time.monotonic()
+                dbridge.fire_disconnect("tmux-exited")
+                elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.2, f"on_disconnect blocked on ws._send_lock ({elapsed:.2f}s)")
+            self.assertTrue(srv_ws.closed)
+        finally:
+            ws_cli.close()
+
+    def test_ws_pty_output_pump_frame_slicing_and_backpressure_utf8_recovery(self) -> None:
+        from core.daemon import _WS_PTY_MAX_FRAME_BYTES, _WS_PTY_MAX_PENDING_BYTES, _WsPtyOutputPump
+
+        frames: list[str] = []
+        done_ev = threading.Event()
+        target_len = 160 * 1024
+
+        class _CaptureWs:
+            def send_json(self, obj: Any) -> None:
+                data = str(obj.get("data") or "")
+                frames.append(data)
+                if sum(len(f.encode("utf-8")) for f in frames) >= target_len:
+                    done_ev.set()
+
+        pump = _WsPtyOutputPump(_CaptureWs(), name="test-slice")  # type: ignore[arg-type]
+        try:
+            pump.push(b"A" * target_len)
+            pump.start_live()
+            self.assertTrue(done_ev.wait(timeout=2.0))
+            self.assertGreaterEqual(len(frames), 3, "expected 160 KiB payload sliced into >=3 frames")
+            for f in frames:
+                self.assertLessEqual(len(f.encode("utf-8")), _WS_PTY_MAX_FRAME_BYTES)
+            self.assertEqual(sum(len(f) for f in frames), target_len)
+        finally:
+            pump.close()
+
+        # Backpressure overflow with 3-byte UTF-8 ("中" = e4 b8 ad): dropping oldest bytes mid-rune
+        # must skip orphaned continuation bytes (0x80..0xBF) and reset decoder cleanly.
+        bp_frames: list[str] = []
+        bp_ev = threading.Event()
+
+        class _BpWs:
+            def send_json(self, obj: Any) -> None:
+                bp_frames.append(str(obj.get("data") or ""))
+                if bp_frames[-1].endswith("END"):
+                    bp_ev.set()
+
+        pump2 = _WsPtyOutputPump(_BpWs(), name="test-bp")  # type: ignore[arg-type]
+        try:
+            # 2 MiB is NOT divisible by 3 -> truncating a stream of "中" lands mid-character!
+            unit = "中".encode("utf-8")
+            big = unit * ((_WS_PTY_MAX_PENDING_BYTES // 3) + 100)
+            pump2.push(b"X")  # offset by 1 byte so cut hits continuation byte 0x80..0xBF
+            pump2.push(big)
+            pump2.push(b"END")
+            pump2.start_live()
+            self.assertTrue(bp_ev.wait(timeout=3.0))
+            full_text = "".join(bp_frames)
+            self.assertTrue(full_text.startswith("中"), f"expected clean UTF-8 start, got {full_text[:10]!r}")
+            self.assertNotIn("\ufffd", full_text[:32])
+            self.assertTrue(full_text.endswith("END"))
+        finally:
+            pump2.close()
+
+    def test_acquire_pty_bridge_guards_shutdown_and_cli_input_handles_surrogates(self) -> None:
+        from unittest.mock import patch
+
+        tmp = tempfile.TemporaryDirectory(prefix="agentsec-pty-stop-")
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name)
+        daemon = AgentSecDaemon(home, host="127.0.0.1", port=0, enable_event_poller=False)
+        daemon._stop_event.set()
+        with patch("core.daemon._tmux_cli_run") as mock_cli:
+            self.assertIsNone(daemon._acquire_pty_tmux_bridge(None, "%0"))
+            mock_cli.assert_not_called()
+
+        # Lone UTF-16 surrogate in `_send_cli_tmux_pty_input` must encode safely without UnicodeEncodeError
+        recorded_args: list[tuple[Any, ...]] = []
+
+        class _OkRes:
+            returncode = 0
+            stdout = ""
+
+        def _fake_cli(*args: Any, **kwargs: Any) -> _OkRes:
+            recorded_args.append(args)
+            return _OkRes()
+
+        with patch("core.daemon._tmux_cli_run", side_effect=_fake_cli), patch("shutil.which", return_value="/usr/bin/tmux"):
+            daemon._send_cli_tmux_pty_input(None, "%0", "x\ud800y")
+        self.assertEqual(len(recorded_args), 1)
+        self.assertEqual(recorded_args[0][1:6], ("send-keys", "-H", "-t", "%0", "--"))
+        self.assertEqual(recorded_args[0][6:], ("78", "3f", "79"))
+
 
 if __name__ == "__main__":
     unittest.main()

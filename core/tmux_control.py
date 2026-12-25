@@ -822,7 +822,9 @@ class TmuxControlBridge:
                     # Unbuffered OS pipe (`bufsize=0`): read up to 64 KiB per syscall instead of
                     # `FileIO.readline()`'s 1-byte-per-syscall loop, returning immediately as soon
                     # as any bytes arrive while slashing kernel/CPU overhead during output bursts.
+                    # Track `scan_pos` so multi-chunk lines without newlines stay O(N), not O(L^2).
                     buf = bytearray()
+                    scan_pos = 0
                     while True:
                         chunk = stdout.read(_READ_CHUNK_BYTES)
                         if not chunk:
@@ -832,14 +834,17 @@ class TmuxControlBridge:
                             break
                         buf.extend(chunk)
                         start = 0
+                        search_from = scan_pos
                         while True:
-                            nl = buf.find(b"\n", start)
+                            nl = buf.find(b"\n", search_from)
                             if nl < 0:
                                 break
                             _process_line(bytes(buf[start : nl + 1]))
                             start = nl + 1
+                            search_from = start
                         if start:
                             del buf[:start]
+                        scan_pos = len(buf)
                 else:
                     while True:
                         raw_line = stdout.readline()
@@ -1139,7 +1144,7 @@ class TmuxControlBridge:
         tgt = str(target or "").strip()
         if not tgt:
             raise ValueError("send_raw_bytes target must not be empty")
-        raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+        raw = data.encode("utf-8", errors="replace") if isinstance(data, str) else bytes(data)
         if not raw:
             return
         quoted_tgt = tmux_quote(tgt)

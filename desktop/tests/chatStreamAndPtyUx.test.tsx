@@ -26,15 +26,30 @@ import type { Turn } from '../src/types/protocol';
 
 const fitCalls: number[] = [];
 const writtenChunks: string[] = [];
+const pastedChunks: string[] = [];
+let keyHandlerFn: ((ev: KeyboardEvent) => boolean) | null = null;
+let webglContextLossCb: (() => void) | null = null;
+let webglDisposeCount = 0;
+let throwOnWebglLoad = false;
 
 vi.mock('@xterm/xterm', () => ({
   Terminal: class MockTerminal {
     cols = 110;
     rows = 24;
-    loadAddon() {}
+    loadAddon(addon: unknown) {
+      if (throwOnWebglLoad && addon && typeof (addon as { onContextLoss?: unknown }).onContextLoss === 'function') {
+        throw new Error('WebGL2 init failed');
+      }
+    }
     open() {}
     write(chunk: string) {
       writtenChunks.push(chunk);
+    }
+    paste(text: string) {
+      pastedChunks.push(text);
+    }
+    attachCustomKeyEventHandler(fn: (ev: KeyboardEvent) => boolean) {
+      keyHandlerFn = fn;
     }
     onData() {
       return { dispose() {} };
@@ -60,8 +75,12 @@ vi.mock('@xterm/addon-web-links', () => ({
 
 vi.mock('@xterm/addon-webgl', () => ({
   WebglAddon: class MockWebglAddon {
-    onContextLoss() {}
-    dispose() {}
+    onContextLoss(cb: () => void) {
+      webglContextLossCb = cb;
+    }
+    dispose() {
+      webglDisposeCount += 1;
+    }
   },
 }));
 
@@ -70,6 +89,11 @@ describe('Secretary Chat Persistence, Local Time, Image Lightbox, 3-Role Bubbles
     localStorage.clear();
     fitCalls.length = 0;
     writtenChunks.length = 0;
+    pastedChunks.length = 0;
+    keyHandlerFn = null;
+    webglContextLossCb = null;
+    webglDisposeCount = 0;
+    throwOnWebglLoad = false;
     useReviewStore.getState().resetAll();
   });
 
@@ -779,6 +803,72 @@ describe('Secretary Chat Persistence, Local Time, Image Lightbox, 3-Role Bubbles
         expect(screen.getByRole('button', { name: 'CANVAS' })).toBeInTheDocument();
       });
       expect(openCount).toBe(1);
+
+      // WebGL context loss falls back to CANVAS AND resets preferWebgl so 1 click re-enables WEBGL2
+      fireEvent.click(screen.getByRole('button', { name: 'CANVAS' }));
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: 'WEBGL2' })).toBeInTheDocument();
+      });
+      act(() => {
+        webglContextLossCb?.();
+      });
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: 'CANVAS' })).toBeInTheDocument();
+      });
+      // Single click immediately attempts WebGL2 again (not stuck at preferWebgl=true)
+      fireEvent.click(screen.getByRole('button', { name: 'CANVAS' }));
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: 'WEBGL2' })).toBeInTheDocument();
+      });
+      expect(openCount).toBe(1);
+
+      // Switch back to CANVAS, then fail loadAddon -> disposes created WebglAddon and resets preferWebgl
+      fireEvent.click(screen.getByRole('button', { name: 'WEBGL2' }));
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: 'CANVAS' })).toBeInTheDocument();
+      });
+      const prevDispose = webglDisposeCount;
+      throwOnWebglLoad = true;
+      fireEvent.click(screen.getByRole('button', { name: 'CANVAS' }));
+      await waitFor(() => {
+        expect(webglDisposeCount).toBeGreaterThan(prevDispose);
+      });
+      expect(screen.getByRole('button', { name: 'CANVAS' })).toBeInTheDocument();
+      // Recovering on next click succeeds immediately in 1 click
+      throwOnWebglLoad = false;
+      fireEvent.click(screen.getByRole('button', { name: 'CANVAS' }));
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: 'WEBGL2' })).toBeInTheDocument();
+      });
+      expect(openCount).toBe(1);
+
+      // Ctrl+Shift+V uses term.paste(text) to preserve bracketed paste protection on multi-line paste
+      const origClipboard = navigator.clipboard;
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: {
+          readText: vi.fn().mockResolvedValue('line1\nline2'),
+          writeText: vi.fn().mockResolvedValue(undefined),
+        },
+      });
+      try {
+        expect(keyHandlerFn).not.toBeNull();
+        const ev = new KeyboardEvent('keydown', {
+          key: 'V',
+          ctrlKey: true,
+          shiftKey: true,
+          cancelable: true,
+        });
+        expect(keyHandlerFn?.(ev)).toBe(false);
+        await waitFor(() => {
+          expect(pastedChunks).toEqual(['line1\nline2']);
+        });
+      } finally {
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: origClipboard,
+        });
+      }
     } finally {
       spy.mockRestore();
       demoClient.openPtyStream = origOpenPty;

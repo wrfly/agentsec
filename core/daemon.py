@@ -1201,6 +1201,7 @@ class WebSocketConnection:
         self._send_lock = threading.Lock()
         self.max_message_bytes = max(1024, int(max_message_bytes))
         self.closed = False
+        self._sock_closed = False
 
     @staticmethod
     def accept_key(client_key: str) -> str:
@@ -1345,17 +1346,31 @@ class WebSocketConnection:
         _, payload = res
         return payload.decode("utf-8", errors="replace")
 
+    def abort(self) -> None:
+        """Non-blocking teardown safe to invoke from reader/event threads.
+
+        Marks the connection closed and issues `shutdown(SHUT_RDWR)` without acquiring
+        `_send_lock` or calling `sendall()`, immediately waking any blocked reader or
+        writer thread so its `finally` block can finish closing the socket descriptor.
+        """
+        self.closed = True
+        with contextlib.suppress(OSError):
+            self.sock.shutdown(socket.SHUT_RDWR)
+
     def close(self, code: Optional[int] = None) -> None:
-        if self.closed:
+        if self._sock_closed:
             return
         with self._send_lock:
-            if self.closed:
+            if self._sock_closed:
                 return
+            was_closed = self.closed
             self.closed = True
-            close_payload = struct.pack("!H", code) if code is not None else b""
-            frame = bytes([0x88, len(close_payload)]) + close_payload
-            with contextlib.suppress(OSError):
-                self.sock.sendall(frame)
+            self._sock_closed = True
+            if not was_closed:
+                close_payload = struct.pack("!H", code) if code is not None else b""
+                frame = bytes([0x88, len(close_payload)]) + close_payload
+                with contextlib.suppress(OSError):
+                    self.sock.sendall(frame)
             with contextlib.suppress(OSError):
                 self.sock.shutdown(socket.SHUT_RDWR)
             with contextlib.suppress(OSError):
@@ -1381,6 +1396,7 @@ class _EventSubscriber:
 
 
 _WS_PTY_MAX_PENDING_BYTES = 2 * 1024 * 1024  # 2 MiB safety cap per `/ws/pty` client
+_WS_PTY_MAX_FRAME_BYTES = 64 * 1024  # 64 KiB max raw payload per JSON output frame
 
 
 class _WsPtyOutputPump:
@@ -1389,9 +1405,10 @@ class _WsPtyOutputPump:
     Producers (`push()`) append raw bytes under a short lock and signal an event in O(1),
     so `tmux-cc-reader` or `pty-reader` threads never stall on slow WebSocket writes.
     The sender thread waits until `start_live()` (preserving initial `snapshot` ordering),
-    wakes immediately on the first chunk (0ms added delay for interactive typing), drains all
-    bytes accumulated during the previous write as one coalesced JSON frame, and uses an
-    incremental UTF-8 decoder so multi-byte characters split across chunks are never corrupted.
+    wakes immediately on the first chunk (0ms added delay for interactive typing), slices
+    buffered output to <= 64 KiB per JSON frame, and uses an incremental UTF-8 decoder so
+    multi-byte characters split across chunks are never corrupted (resetting cleanly and
+    skipping orphaned UTF-8 continuation bytes if backpressure drops oldest bytes).
     """
 
     def __init__(self, ws: WebSocketConnection, *, name: str = "ws-pty-pump") -> None:
@@ -1401,6 +1418,7 @@ class _WsPtyOutputPump:
         self._buf = bytearray()
         self._live = False
         self._closed = False
+        self._decoder_reset_pending = False
         self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self._thread = threading.Thread(target=self._run, name=name, daemon=True)
         self._thread.start()
@@ -1411,13 +1429,26 @@ class _WsPtyOutputPump:
         with self._lock:
             if self._closed:
                 return
+            overflowed = False
             if len(self._buf) + len(data) > _WS_PTY_MAX_PENDING_BYTES:
+                overflowed = True
                 keep = max(0, _WS_PTY_MAX_PENDING_BYTES - len(data))
                 if keep > 0:
                     del self._buf[: len(self._buf) - keep]
                 else:
                     self._buf.clear()
-            self._buf.extend(data[-_WS_PTY_MAX_PENDING_BYTES:])
+            tail = data[-_WS_PTY_MAX_PENDING_BYTES:] if len(data) > _WS_PTY_MAX_PENDING_BYTES else data
+            self._buf.extend(tail)
+            if overflowed:
+                # Skip orphaned UTF-8 continuation bytes (0x80..0xBF) at the truncated head
+                # and reset the incremental decoder on the consumer thread before decoding.
+                skip = 0
+                buf_len = len(self._buf)
+                while skip < buf_len and (self._buf[skip] & 0xC0) == 0x80:
+                    skip += 1
+                if skip:
+                    del self._buf[:skip]
+                self._decoder_reset_pending = True
             should_wake = self._live
         if should_wake:
             self._wake.set()
@@ -1426,7 +1457,7 @@ class _WsPtyOutputPump:
         """Discard pre-snapshot buffered bytes before capturing the initial screen snapshot."""
         with self._lock:
             self._buf.clear()
-            self._decoder.reset()
+            self._decoder_reset_pending = True
 
     def start_live(self) -> None:
         """Enable live forwarding after the initial snapshot has been sent on `ws`."""
@@ -1438,11 +1469,15 @@ class _WsPtyOutputPump:
         if has_data:
             self._wake.set()
 
-    def close(self) -> None:
+    def signal_close(self) -> None:
+        """Non-blocking close signal safe to call from `tmux-cc-reader` / disconnect callbacks."""
         with self._lock:
             self._closed = True
             self._buf.clear()
         self._wake.set()
+
+    def close(self) -> None:
+        self.signal_close()
         if self._thread.is_alive() and threading.current_thread() is not self._thread:
             self._thread.join(timeout=1.0)
 
@@ -1456,8 +1491,17 @@ class _WsPtyOutputPump:
                         return
                     if not self._live or not self._buf:
                         break
-                    raw = bytes(self._buf)
-                    self._buf.clear()
+                    if len(self._buf) > _WS_PTY_MAX_FRAME_BYTES:
+                        raw = bytes(self._buf[:_WS_PTY_MAX_FRAME_BYTES])
+                        del self._buf[:_WS_PTY_MAX_FRAME_BYTES]
+                    else:
+                        raw = bytes(self._buf)
+                        self._buf.clear()
+                    reset_dec = self._decoder_reset_pending
+                    if reset_dec:
+                        self._decoder_reset_pending = False
+                if reset_dec:
+                    self._decoder.reset()
                 text = self._decoder.decode(raw, final=False)
                 if not text:
                     continue
@@ -1470,10 +1514,30 @@ class _WsPtyOutputPump:
                     return
 
 
-def _mute_pane_quiet(bridge: Any, pane_id: str) -> None:
-    with contextlib.suppress(TmuxControlError, ValueError, OSError):
-        if getattr(bridge, "connected", False):
+def _mute_pane_quiet(
+    bridge: Any,
+    pane_id: str,
+    *,
+    pane_sub_lock: threading.Lock,
+    pane_gate_lock: threading.Lock,
+    pane_subscribers: dict[str, int],
+    muted_panes: Optional[set[str]] = None,
+) -> None:
+    """Safely mute an untracked sibling pane after re-verifying zero subscribers under `pane_gate_lock`."""
+    with pane_gate_lock:
+        with pane_sub_lock:
+            if pane_subscribers.get(pane_id, 0) > 0:
+                if muted_panes is not None:
+                    muted_panes.discard(pane_id)
+                return
+        if not getattr(bridge, "connected", False):
+            return
+        with contextlib.suppress(TmuxControlError, ValueError, OSError):
             bridge.set_pane_output(pane_id, False, pause_after=0, timeout=2.0)
+        if muted_panes is not None:
+            with pane_sub_lock:
+                if pane_subscribers.get(pane_id, 0) == 0:
+                    muted_panes.add(pane_id)
 
 
 # ---------- State Readers (QueueStore-backed + Legacy Phase-1 Compatibility) ----------
@@ -2665,8 +2729,11 @@ class AgentSecDaemon:
         self._event_seq = 0
         self._event_history: deque[dict[str, Any]] = deque(maxlen=500)
 
-        # Per-pane `%output` subscriber refcount for zero-overhead gating
+        # Per-pane `%output` subscriber refcount for zero-overhead gating.
+        # `_pane_gate_lock` serializes tmux `set_pane_output` transitions without ever holding
+        # `_pane_sub_lock` across `send_command` (preventing reader-thread lock inversion).
         self._pane_sub_lock = threading.Lock()
+        self._pane_gate_lock = threading.Lock()
         self._pane_subscribers: dict[str, int] = {}
 
         # On-demand refcounted local `TmuxControlBridge` pool keyed by `(socket_name, tmux_session)`
@@ -8075,13 +8142,23 @@ class AgentSecDaemon:
         sock: Optional[str],
         pane_id: str,
         fallback_window_id: str = "",
-    ) -> Optional[tuple[tuple[Optional[str], str], TmuxControlBridge, str, threading.Lock, dict[str, int]]]:
+    ) -> Optional[
+        tuple[
+            tuple[Optional[str], str],
+            TmuxControlBridge,
+            str,
+            threading.Lock,
+            threading.Lock,
+            dict[str, int],
+            set[str],
+        ]
+    ]:
         """Acquire a refcounted on-demand `TmuxControlBridge` for a local tmux pane.
 
-        Returns `(pool_key, bridge, window_id, pane_sub_lock, pane_subscribers)` or `None`
-        when Control Mode cannot attach (letting `/ws/pty` fall back cleanly to CLI polling).
+        Returns `(pool_key, bridge, window_id, pane_sub_lock, pane_gate_lock, pane_subscribers, muted_panes)`
+        or `None` when Control Mode cannot attach (letting `/ws/pty` fall back cleanly to CLI polling).
         """
-        if not pane_id or not shutil.which("tmux"):
+        if self._stop_event.is_set() or not pane_id or not shutil.which("tmux"):
             return None
         probe = _tmux_cli_run(
             sock,
@@ -8102,12 +8179,22 @@ class AgentSecDaemon:
 
         key = (sock, sess_name)
         with self._pty_bridge_lock:
+            if self._stop_event.is_set():
+                return None
             entry = self._pty_tmux_bridges.get(key)
             if entry is not None:
                 bridge: TmuxControlBridge = entry["bridge"]
                 if bridge.connected:
                     entry["refcount"] += 1
-                    return key, bridge, win_id, entry["pane_sub_lock"], entry["pane_subscribers"]
+                    return (
+                        key,
+                        bridge,
+                        win_id,
+                        entry["pane_sub_lock"],
+                        entry["pane_gate_lock"],
+                        entry["pane_subscribers"],
+                        entry["muted_panes"],
+                    )
                 self._pty_tmux_bridges.pop(key, None)
 
         new_bridge = TmuxControlBridge(
@@ -8115,6 +8202,7 @@ class AgentSecDaemon:
             socket_name=sock,
             auto_reconnect=False,
         )
+        muted_initial: set[str] = set()
         try:
             new_bridge.start()
             # Verify live control protocol and mute all sibling panes so background workers emit zero `%output`.
@@ -8123,35 +8211,53 @@ class AgentSecDaemon:
             mute_map: dict[str, bool] = {pid: False for pid in sibling_panes if pid != pane_id}
             if mute_map:
                 with contextlib.suppress(TmuxControlError, ValueError):
-                    new_bridge.set_panes_output(mute_map, pause_after=0, timeout=2.0)
+                    if new_bridge.set_panes_output(mute_map, pause_after=0, timeout=2.0):
+                        muted_initial.update(mute_map.keys())
         except Exception:
             with contextlib.suppress(Exception):
                 new_bridge.stop(timeout=0.5)
             return None
 
         duplicate_bridge: Optional[TmuxControlBridge] = None
+        chosen = None
         with self._pty_bridge_lock:
-            existing = self._pty_tmux_bridges.get(key)
-            if existing is not None and existing["bridge"].connected:
-                existing["refcount"] += 1
-                chosen = (
-                    key,
-                    existing["bridge"],
-                    win_id,
-                    existing["pane_sub_lock"],
-                    existing["pane_subscribers"],
-                )
+            if self._stop_event.is_set():
                 duplicate_bridge = new_bridge
             else:
-                pane_sub_lock = threading.Lock()
-                pane_subscribers: dict[str, int] = {}
-                self._pty_tmux_bridges[key] = {
-                    "bridge": new_bridge,
-                    "refcount": 1,
-                    "pane_sub_lock": pane_sub_lock,
-                    "pane_subscribers": pane_subscribers,
-                }
-                chosen = (key, new_bridge, win_id, pane_sub_lock, pane_subscribers)
+                existing = self._pty_tmux_bridges.get(key)
+                if existing is not None and existing["bridge"].connected:
+                    existing["refcount"] += 1
+                    chosen = (
+                        key,
+                        existing["bridge"],
+                        win_id,
+                        existing["pane_sub_lock"],
+                        existing["pane_gate_lock"],
+                        existing["pane_subscribers"],
+                        existing["muted_panes"],
+                    )
+                    duplicate_bridge = new_bridge
+                else:
+                    pane_sub_lock = threading.Lock()
+                    pane_gate_lock = threading.Lock()
+                    pane_subscribers: dict[str, int] = {}
+                    self._pty_tmux_bridges[key] = {
+                        "bridge": new_bridge,
+                        "refcount": 1,
+                        "pane_sub_lock": pane_sub_lock,
+                        "pane_gate_lock": pane_gate_lock,
+                        "pane_subscribers": pane_subscribers,
+                        "muted_panes": muted_initial,
+                    }
+                    chosen = (
+                        key,
+                        new_bridge,
+                        win_id,
+                        pane_sub_lock,
+                        pane_gate_lock,
+                        pane_subscribers,
+                        muted_initial,
+                    )
 
         if duplicate_bridge is not None:
             with contextlib.suppress(Exception):
@@ -8212,7 +8318,7 @@ class AgentSecDaemon:
         """Forward terminal keyboard bytes/text to a tmux pane via `tmux` CLI."""
         if not data or not pane_id or not shutil.which("tmux"):
             return
-        raw = data.encode("utf-8")
+        raw = data.encode("utf-8", errors="replace")
         if len(raw) <= 256:
             hex_args = [f"{b:02x}" for b in raw]
             res = _tmux_cli_run(sock, "send-keys", "-H", "-t", pane_id, "--", *hex_args, timeout=3.0)
@@ -8437,39 +8543,60 @@ class AgentSecDaemon:
                 query: dict[str, list[str]],
                 *,
                 pane_sub_lock: threading.Lock,
+                pane_gate_lock: threading.Lock,
                 pane_subscribers: dict[str, int],
+                muted_panes: Optional[set[str]] = None,
                 mute_untracked: bool = False,
             ) -> None:
                 pump = _WsPtyOutputPump(ws, name=f"ws-pty-out-{pane_id}")
-                muted_extra: set[str] = set()
 
                 def _on_tmux_output(pid: str, data: bytes) -> None:
                     if pid == pane_id:
                         pump.push(data)
                         return
-                    if mute_untracked and pid and pid not in muted_extra:
+                    if mute_untracked and pid and muted_panes is not None:
+                        should_spawn_mute = False
                         with pane_sub_lock:
-                            tracked = pane_subscribers.get(pid, 0) > 0
-                        if not tracked:
-                            muted_extra.add(pid)
+                            if pane_subscribers.get(pid, 0) == 0 and pid not in muted_panes:
+                                muted_panes.add(pid)
+                                should_spawn_mute = True
+                        if should_spawn_mute:
                             threading.Thread(
                                 target=_mute_pane_quiet,
                                 args=(bridge, pid),
+                                kwargs={
+                                    "pane_sub_lock": pane_sub_lock,
+                                    "pane_gate_lock": pane_gate_lock,
+                                    "pane_subscribers": pane_subscribers,
+                                    "muted_panes": muted_panes,
+                                },
                                 name=f"tmux-mute-{pid}",
                                 daemon=True,
                             ).start()
 
+                def _on_bridge_disconnect(_reason: str) -> None:
+                    # Non-blocking abort so `tmux-cc-reader` NEVER blocks on a slow client's
+                    # `ws._send_lock` / `sendall()`; wakes recv & pump threads immediately.
+                    ws.abort()
+                    pump.signal_close()
+
                 unsub_output = bridge.on_output(_on_tmux_output)
                 unsub_disconnect: Optional[Callable[[], None]] = None
                 if hasattr(bridge, "on_disconnect"):
-                    unsub_disconnect = bridge.on_disconnect(lambda _reason: ws.close())
+                    unsub_disconnect = bridge.on_disconnect(_on_bridge_disconnect)
 
-                with pane_sub_lock:
-                    pane_subscribers[pane_id] = pane_subscribers.get(pane_id, 0) + 1
-
+                subscribed = False
                 try:
-                    with contextlib.suppress(TmuxControlError, ValueError):
-                        bridge.set_pane_output(pane_id, True)
+                    # Serialize subscribe + `set_pane_output(True)` under `pane_gate_lock` so a
+                    # concurrent unsubscribe or async sibling mute can never overwrite ON with OFF.
+                    with pane_gate_lock:
+                        with pane_sub_lock:
+                            pane_subscribers[pane_id] = pane_subscribers.get(pane_id, 0) + 1
+                            if muted_panes is not None:
+                                muted_panes.discard(pane_id)
+                            subscribed = True
+                        with contextlib.suppress(TmuxControlError, ValueError):
+                            bridge.set_pane_output(pane_id, True)
 
                     cols_q = (query.get("cols") or [None])[0]
                     rows_q = (query.get("rows") or [None])[0]
@@ -8540,17 +8667,23 @@ class AgentSecDaemon:
                         with contextlib.suppress(Exception):
                             unsub_disconnect()
                     pump.close()
-                    should_disable = False
-                    with pane_sub_lock:
-                        rem = pane_subscribers.get(pane_id, 1) - 1
-                        if rem <= 0:
-                            pane_subscribers.pop(pane_id, None)
-                            should_disable = True
-                        else:
-                            pane_subscribers[pane_id] = rem
-                    if should_disable and bridge.connected:
-                        with contextlib.suppress(TmuxControlError, ValueError):
-                            bridge.set_pane_output(pane_id, False)
+                    if subscribed:
+                        with pane_gate_lock:
+                            with pane_sub_lock:
+                                rem = pane_subscribers.get(pane_id, 1) - 1
+                                if rem <= 0:
+                                    pane_subscribers.pop(pane_id, None)
+                                    should_disable = True
+                                else:
+                                    pane_subscribers[pane_id] = rem
+                                    should_disable = False
+                            if should_disable and bridge.connected:
+                                with contextlib.suppress(TmuxControlError, ValueError):
+                                    bridge.set_pane_output(pane_id, False)
+                                if muted_panes is not None:
+                                    with pane_sub_lock:
+                                        if pane_subscribers.get(pane_id, 0) == 0:
+                                            muted_panes.add(pane_id)
 
             def _handle_ws_pty(self, session_ref: str, query: dict[str, list[str]]) -> None:
                 # Priority 1: Local PtyDaemonHost session (Phase 1 compatibility)
@@ -8650,7 +8783,9 @@ class AgentSecDaemon:
                             window_id,
                             query,
                             pane_sub_lock=daemon._pane_sub_lock,
+                            pane_gate_lock=daemon._pane_gate_lock,
                             pane_subscribers=daemon._pane_subscribers,
+                            muted_panes=None,
                             mute_untracked=False,
                         )
                     finally:
@@ -8665,14 +8800,24 @@ class AgentSecDaemon:
                 if cli_pane:
                     acquired = daemon._acquire_pty_tmux_bridge(cli_sock, cli_pane, fallback_window_id=cli_win)
                     if acquired is not None:
-                        pool_key, on_demand_bridge, eff_win, pool_sub_lock, pool_subs = acquired
-                        ws = self._upgrade_websocket()
-                        if ws is None:
-                            daemon._release_pty_tmux_bridge(pool_key, on_demand_bridge)
-                            return
-                        with daemon._ws_lock:
-                            daemon._pty_clients.append(ws)
+                        (
+                            pool_key,
+                            on_demand_bridge,
+                            eff_win,
+                            pool_sub_lock,
+                            pool_gate_lock,
+                            pool_subs,
+                            pool_muted,
+                        ) = acquired
+                        ws: Optional[WebSocketConnection] = None
+                        registered_ws = False
                         try:
+                            ws = self._upgrade_websocket()
+                            if ws is None:
+                                return
+                            with daemon._ws_lock:
+                                daemon._pty_clients.append(ws)
+                                registered_ws = True
                             self._serve_ws_tmux_pty(
                                 ws,
                                 on_demand_bridge,
@@ -8681,15 +8826,19 @@ class AgentSecDaemon:
                                 eff_win,
                                 query,
                                 pane_sub_lock=pool_sub_lock,
+                                pane_gate_lock=pool_gate_lock,
                                 pane_subscribers=pool_subs,
+                                muted_panes=pool_muted,
                                 mute_untracked=True,
                             )
                         finally:
                             daemon._release_pty_tmux_bridge(pool_key, on_demand_bridge)
-                            ws.close()
-                            with daemon._ws_lock:
-                                with contextlib.suppress(ValueError):
-                                    daemon._pty_clients.remove(ws)
+                            if ws is not None:
+                                ws.close()
+                                if registered_ws:
+                                    with daemon._ws_lock:
+                                        with contextlib.suppress(ValueError):
+                                            daemon._pty_clients.remove(ws)
                         return
 
                 # Priority 3: Fallback CLI snapshot polling or remote SSH `--host` pane stream

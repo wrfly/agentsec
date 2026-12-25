@@ -199,7 +199,11 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = React.memo(({
                   .readText()
                   .then((text) => {
                     if (text && !cancelled) {
-                      pty.sendInput(text);
+                      if (typeof term.paste === 'function') {
+                        term.paste(text);
+                      } else {
+                        pty.sendInput(text);
+                      }
                     }
                   })
                   .catch(() => {});
@@ -391,24 +395,36 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = React.memo(({
     }
     let cancelled = false;
     void (async () => {
+      let createdWebgl: { dispose(): void } | null = null;
       try {
         const { WebglAddon } = await import('@xterm/addon-webgl');
         if (cancelled || termRef.current !== term) return;
         webglRef.current?.dispose();
+        webglRef.current = null;
         const webgl = new WebglAddon();
+        createdWebgl = webgl;
         webgl.onContextLoss(() => {
           webgl.dispose();
           if (webglRef.current === webgl) {
             webglRef.current = null;
           }
           setRendererKind('canvas');
+          setPreferWebgl(false);
         });
         term.loadAddon(webgl);
         webglRef.current = webgl;
         setRendererKind('webgl2');
       } catch {
+        if (createdWebgl) {
+          try {
+            createdWebgl.dispose();
+          } catch {
+            // ignore dispose errors
+          }
+        }
         if (!cancelled) {
           setRendererKind('canvas');
+          setPreferWebgl(false);
         }
       }
     })();
