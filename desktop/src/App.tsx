@@ -15,7 +15,11 @@ import { isShellToggleShortcut } from './components/ShellDrawer';
 import { SimSandboxModal } from './components/SimSandboxModal';
 import { WindowTitleBar } from './components/WindowTitleBar';
 import { useI18nStore } from './i18n';
-import { sessionCacheKey, useWorkbenchStore } from './store/workbenchStore';
+import {
+  clearAllPendingDialogNotifications,
+  sessionCacheKey,
+  useWorkbenchStore,
+} from './store/workbenchStore';
 
 export const App: React.FC = () => {
   const [windowMaximized, setWindowMaximized] = useState(false);
@@ -52,6 +56,9 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     void bootstrap();
+    return () => {
+      clearAllPendingDialogNotifications();
+    };
   }, [bootstrap]);
 
   useEffect(() => {
