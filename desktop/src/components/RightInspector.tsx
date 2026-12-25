@@ -200,7 +200,7 @@ interface AiParseState {
   reason?: string;
 }
 
-export const RightInspector: React.FC = () => {
+export const RightInspector: React.FC = React.memo(() => {
   const { t } = useI18n();
   const isElectron = getDesktopBridge().isElectron;
   const {
@@ -1674,4 +1674,5 @@ export const RightInspector: React.FC = () => {
       </div>
     </aside>
   );
-};
+});
+RightInspector.displayName = 'RightInspector';

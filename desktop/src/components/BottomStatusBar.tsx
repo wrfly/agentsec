@@ -40,18 +40,19 @@ function getServerDotColor(entry?: ServerRuntimeEntry): string {
   return 'var(--red)';
 }
 
-export const BottomStatusBar: React.FC = () => {
+export const BottomStatusBar: React.FC = React.memo(() => {
   const { t } = useI18n();
   const {
     mode,
     activeEntry,
-    activeServerId,
-    turnsCache,
+    workerCount,
+    runningCount,
+    attentionCount,
     theme,
     memoryInsightsOpen,
     settingsModalOpen,
     shellDrawerOpen,
-    shellTabs,
+    shellTabsLength,
     openMemoryInsights,
     setMemoryInsightsOpen,
     openSettingsModal,
@@ -65,16 +66,38 @@ export const BottomStatusBar: React.FC = () => {
         s.selectedServerId ||
         s.serverOrder[0] ||
         '';
+      const entry = sid ? s.servers[sid] : undefined;
+      let totalWorkers = 0;
+      let running = 0;
+      let attention = 0;
+      const sessions = entry?.state?.sessions ?? [];
+      for (const sess of sessions) {
+        if (sess.role === 'secretary' || sess.name === 'secretary') continue;
+        totalWorkers += 1;
+        const effStatus = resolveEffectiveSessionStatus(
+          sess,
+          s.turnsCache[sessionCacheKey(sid, sess.name)],
+        );
+        if (effStatus === 'running') running += 1;
+        if (
+          effStatus === 'waiting_permission' ||
+          effStatus === 'blocked' ||
+          effStatus === 'needs_attention'
+        ) {
+          attention += 1;
+        }
+      }
       return {
         mode: s.mode,
-        activeEntry: sid ? s.servers[sid] : undefined,
-        activeServerId: sid,
-        turnsCache: s.turnsCache,
+        activeEntry: entry,
+        workerCount: totalWorkers,
+        runningCount: running,
+        attentionCount: attention,
         theme: s.theme,
         memoryInsightsOpen: s.memoryInsightsOpen,
         settingsModalOpen: s.settingsModalOpen,
         shellDrawerOpen: s.shellDrawerOpen,
-        shellTabs: s.shellTabs,
+        shellTabsLength: s.shellTabs.length,
         openMemoryInsights: s.openMemoryInsights,
         setMemoryInsightsOpen: s.setMemoryInsightsOpen,
         openSettingsModal: s.openSettingsModal,
@@ -107,30 +130,6 @@ export const BottomStatusBar: React.FC = () => {
   const connStatusClass = activeEntry?.connectionStatus ?? 'disconnected';
   const connStatusText = connStatusLabel(activeEntry?.connectionStatus);
   const connErrorTooltip = activeEntry?.error || undefined;
-
-  const { workerCount, runningCount, attentionCount } = useMemo(() => {
-    let totalWorkers = 0;
-    let running = 0;
-    let attention = 0;
-    const sessions = activeEntry?.state?.sessions ?? [];
-    for (const s of sessions) {
-      if (s.role === 'secretary' || s.name === 'secretary') continue;
-      totalWorkers += 1;
-      const effStatus = resolveEffectiveSessionStatus(
-        s,
-        turnsCache[sessionCacheKey(activeServerId, s.name)],
-      );
-      if (effStatus === 'running') running += 1;
-      if (
-        effStatus === 'waiting_permission' ||
-        effStatus === 'blocked' ||
-        effStatus === 'needs_attention'
-      ) {
-        attention += 1;
-      }
-    }
-    return { workerCount: totalWorkers, runningCount: running, attentionCount: attention };
-  }, [activeEntry?.state?.sessions, activeServerId, turnsCache]);
 
   const cost = activeEntry?.state?.cost;
 
@@ -396,8 +395,8 @@ export const BottomStatusBar: React.FC = () => {
         >
           <TerminalSquare size={13} aria-hidden="true" />
           <span className="statusbar-btn-label">{t('statusbar.shellLabel')}</span>
-          {shellTabs.length > 0 && (
-            <span className="statusbar-shell-count mono">{shellTabs.length}</span>
+          {shellTabsLength > 0 && (
+            <span className="statusbar-shell-count mono">{shellTabsLength}</span>
           )}
         </button>
 
@@ -465,4 +464,5 @@ export const BottomStatusBar: React.FC = () => {
       </div>
     </footer>
   );
-};
+});
+BottomStatusBar.displayName = 'BottomStatusBar';

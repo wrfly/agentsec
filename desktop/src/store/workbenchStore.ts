@@ -328,6 +328,95 @@ function areWorkerChildrenEqual(
   return true;
 }
 
+function areJsonValuesEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || a === undefined || b === undefined) {
+    return a === b;
+  }
+  if (typeof a !== typeof b) return false;
+  if (typeof a !== 'object') return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+      return false;
+    }
+    for (let i = 0; i < a.length; i += 1) {
+      if (!areJsonValuesEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const aObj = a as Record<string, unknown>;
+  const bObj = b as Record<string, unknown>;
+  const aKeys = Object.keys(aObj);
+  const bKeys = Object.keys(bObj);
+  if (aKeys.length !== bKeys.length) return false;
+  for (let i = 0; i < aKeys.length; i += 1) {
+    const k = aKeys[i];
+    if (!Object.prototype.hasOwnProperty.call(bObj, k)) return false;
+    if (!areJsonValuesEqual(aObj[k], bObj[k])) return false;
+  }
+  return true;
+}
+
+/**
+ * Reconcile an incoming `DaemonState` snapshot against the previous snapshot using structural
+ * sharing and semantic equality (ignoring volatile `updated_at`). Returns the exact `prev`
+ * reference when nothing substantive changed so Zustand skips notifying all subscribers.
+ */
+function reconcileDaemonState(
+  prev: DaemonState | undefined,
+  next: DaemonState,
+): DaemonState {
+  if (!prev) return next;
+  if (prev === next) return prev;
+
+  const prevByName = new Map(prev.sessions.map((s) => [s.name, s]));
+  let sessionsChanged = prev.sessions.length !== next.sessions.length;
+  const reconciledSessions = next.sessions.map((ns, idx) => {
+    const ps = prevByName.get(ns.name);
+    if (ps && areJsonValuesEqual(ps, ns)) {
+      if (prev.sessions[idx] !== ps) {
+        sessionsChanged = true;
+      }
+      return ps;
+    }
+    sessionsChanged = true;
+    return ns;
+  });
+
+  const serverSame = areJsonValuesEqual(prev.server, next.server);
+  const costSame = areJsonValuesEqual(prev.cost, next.cost);
+  const costTodaySame = areJsonValuesEqual(prev.cost_today, next.cost_today);
+  const remoteHostsSame = areJsonValuesEqual(prev.remote_hosts, next.remote_hosts);
+  const decisionsSame = areJsonValuesEqual(prev.decisions, next.decisions);
+  const todosSame = areJsonValuesEqual(prev.todos, next.todos);
+  const remindersSame = areJsonValuesEqual(prev.reminders, next.reminders);
+
+  if (
+    !sessionsChanged &&
+    serverSame &&
+    costSame &&
+    costTodaySame &&
+    remoteHostsSame &&
+    decisionsSame &&
+    todosSame &&
+    remindersSame
+  ) {
+    return prev;
+  }
+
+  return {
+    ...next,
+    server: serverSame ? prev.server : next.server,
+    cost: costSame ? prev.cost : next.cost,
+    cost_today: costTodaySame ? prev.cost_today : next.cost_today,
+    remote_hosts: remoteHostsSame ? prev.remote_hosts : next.remote_hosts,
+    sessions: sessionsChanged ? reconciledSessions : prev.sessions,
+    decisions: decisionsSame ? prev.decisions : next.decisions,
+    todos: todosSame ? prev.todos : next.todos,
+    reminders: remindersSame ? prev.reminders : next.reminders,
+  };
+}
+
 function clearPendingReplyTimer(key: string): void {
   const timer = pendingReplyTimers.get(key);
   if (timer !== undefined) {
@@ -4396,10 +4485,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       set((s) => {
         const entry = s.servers[serverId];
         if (!entry) return s;
+        const reconciledState = reconcileDaemonState(entry.state, nextState);
         // Keep cached inspector children in sync when new delegated sub-workers appear/update
         let nextInspectorCache = s.inspectorCache;
         let nextPendingReplyBySession = s.pendingReplyBySession;
-        const sessions = nextState.sessions ?? [];
+        const sessions = reconciledState.sessions ?? [];
         for (const sess of sessions) {
           const skey = sessionCacheKey(serverId, sess.name);
           const sessStatus = String(sess.status ?? '').trim().toLowerCase();
@@ -4445,11 +4535,21 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             };
           }
         }
+        if (
+          reconciledState === entry.state &&
+          nextInspectorCache === s.inspectorCache &&
+          nextPendingReplyBySession === s.pendingReplyBySession
+        ) {
+          return s;
+        }
         return {
-          servers: {
-            ...s.servers,
-            [serverId]: { ...entry, state: nextState },
-          },
+          servers:
+            reconciledState === entry.state
+              ? s.servers
+              : {
+                  ...s.servers,
+                  [serverId]: { ...entry, state: reconciledState },
+                },
           inspectorCache: nextInspectorCache,
           pendingReplyBySession: nextPendingReplyBySession,
         };
@@ -4518,11 +4618,28 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           reports: [],
           leftovers: [],
         };
+        const stepsSame =
+          nextSteps === undefined || areJsonValuesEqual(existing.steps, nextSteps);
+        const subtasksSame =
+          nextSubtasks === undefined ||
+          areJsonValuesEqual(existing.subtasks, nextSubtasks);
+        const childrenSame =
+          nextChildren === undefined ||
+          areWorkerChildrenEqual(existing.children, nextChildren);
+        if (existingInCache && stepsSame && subtasksSame && childrenSame) {
+          return s;
+        }
         const updatedInspector: SessionInspector = {
           ...existing,
-          steps: nextSteps !== undefined ? nextSteps : existing.steps,
-          subtasks: nextSubtasks !== undefined ? nextSubtasks : existing.subtasks,
-          children: nextChildren !== undefined ? nextChildren : existing.children,
+          steps: nextSteps !== undefined && !stepsSame ? nextSteps : existing.steps,
+          subtasks:
+            nextSubtasks !== undefined && !subtasksSame
+              ? nextSubtasks
+              : existing.subtasks,
+          children:
+            nextChildren !== undefined && !childrenSame
+              ? nextChildren
+              : existing.children,
         };
         const existingTurns = s.turnsCache[key];
         const nextTurnsCache = existingTurns
@@ -4573,9 +4690,21 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
 
     if (event.type === 'queue.updated' && Array.isArray(payload.decisions)) {
+      const incomingDecisions = payload.decisions as DaemonState['decisions'];
+      const incomingTodos = Array.isArray(payload.todos)
+        ? (payload.todos as DaemonState['todos'])
+        : undefined;
       set((s) => {
         const entry = s.servers[serverId];
         if (!entry?.state) return s;
+        const decisionsSame = areJsonValuesEqual(
+          entry.state.decisions,
+          incomingDecisions,
+        );
+        const todosSame =
+          incomingTodos === undefined ||
+          areJsonValuesEqual(entry.state.todos, incomingTodos);
+        if (decisionsSame && todosSame) return s;
         return {
           servers: {
             ...s.servers,
@@ -4583,7 +4712,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
               ...entry,
               state: {
                 ...entry.state,
-                decisions: payload.decisions as DaemonState['decisions'],
+                decisions: decisionsSame ? entry.state.decisions : incomingDecisions,
+                ...(incomingTodos !== undefined && !todosSame
+                  ? { todos: incomingTodos }
+                  : {}),
               },
             },
           },
@@ -4648,7 +4780,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           tui_state: { status: 'idle' as const },
         };
         let baseTurns = existing.turns;
-        if (turn.role === 'user' && !turn.turn_id.startsWith(OPTIMISTIC_TURN_PREFIX)) {
+        if (
+          turn.role === 'user' &&
+          !turn.turn_id.startsWith(OPTIMISTIC_TURN_PREFIX) &&
+          baseTurns.some((t) => t.turn_id.startsWith(OPTIMISTIC_TURN_PREFIX))
+        ) {
           const incomingCore = normalizeTurnCoreText(turn);
           let removedOne = false;
           baseTurns = baseTurns.filter((t) => {
@@ -4662,6 +4798,15 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           });
         }
         const idx = baseTurns.findIndex((t) => t.turn_id === turn.turn_id);
+        if (
+          idx >= 0 &&
+          baseTurns === existing.turns &&
+          areJsonValuesEqual(baseTurns[idx], turn) &&
+          nextPendingReplyBySession === s.pendingReplyBySession &&
+          !(key in s.pendingOutgoingBySession)
+        ) {
+          return s;
+        }
         const nextTurns =
           idx >= 0
             ? baseTurns.map((t, i) => (i === idx ? turn : t))

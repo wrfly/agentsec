@@ -169,6 +169,12 @@ export interface VoiceTranscribeResult {
   hint?: string;
 }
 
+export interface WindowActivityState {
+  focused: boolean;
+  minimized: boolean;
+  visible: boolean;
+}
+
 export interface DesktopBridge {
   isElectron: boolean;
   /** Synchronous OS platform string exposed by preload (`process.platform`), eliminating first-frame layout flash. */
@@ -196,6 +202,7 @@ export interface DesktopBridge {
   closeWindow(): Promise<{ ok: boolean }>;
   isWindowMaximized(): Promise<boolean>;
   onWindowMaximizedChange(listener: (maximized: boolean) => void): () => void;
+  onWindowActivityChange?(listener: (state: WindowActivityState) => void): () => void;
   getVoiceSettings?(): Promise<VoiceSettingsPublic>;
   saveVoiceSettings?(update: VoiceSettingsUpdate): Promise<VoiceSettingsPublic>;
   detectLocalVoice?(): Promise<LocalVoiceDetection>;

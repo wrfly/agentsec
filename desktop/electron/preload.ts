@@ -7,6 +7,7 @@ import type {
   ServerProfile,
   VoiceSettingsUpdate,
   VoiceTranscribeRequest,
+  WindowActivityState,
 } from './types';
 
 const desktopBridge: DesktopBridge = {
@@ -58,6 +59,19 @@ const desktopBridge: DesktopBridge = {
     ipcRenderer.on('window:maximized-changed', handler);
     return () => {
       ipcRenderer.removeListener('window:maximized-changed', handler);
+    };
+  },
+  onWindowActivityChange: (listener: (state: WindowActivityState) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, state: WindowActivityState) => {
+      listener({
+        focused: Boolean(state?.focused),
+        minimized: Boolean(state?.minimized),
+        visible: Boolean(state?.visible),
+      });
+    };
+    ipcRenderer.on('window:activity-changed', handler);
+    return () => {
+      ipcRenderer.removeListener('window:activity-changed', handler);
     };
   },
   getVoiceSettings: () => ipcRenderer.invoke('voice:getSettings'),

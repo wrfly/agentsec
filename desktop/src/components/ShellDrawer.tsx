@@ -299,17 +299,28 @@ const ShellTabPane: React.FC<ShellTabPaneProps> = React.memo(({
       const onWindowResize = () => safeFit();
       window.addEventListener('resize', onWindowResize);
 
+      let windowFocused = true;
       const syncCursorBlink = () => {
         if (cancelled || !term.options) return;
         const docHidden =
           typeof document !== 'undefined' &&
           (document.visibilityState === 'hidden' || Boolean(document.hidden));
-        term.options.cursorBlink = !docHidden && isVisibleRef.current;
+        term.options.cursorBlink = !docHidden && windowFocused && isVisibleRef.current;
+      };
+      const onWindowBlur = () => {
+        windowFocused = false;
+        syncCursorBlink();
+      };
+      const onWindowFocus = () => {
+        windowFocused = true;
+        syncCursorBlink();
       };
       syncBlinkRef.current = syncCursorBlink;
       if (typeof document !== 'undefined') {
         document.addEventListener('visibilitychange', syncCursorBlink);
       }
+      window.addEventListener('blur', onWindowBlur);
+      window.addEventListener('focus', onWindowFocus);
 
       cleanupFn = () => {
         fitRef.current = null;
@@ -320,6 +331,8 @@ const ShellTabPane: React.FC<ShellTabPaneProps> = React.memo(({
         }
         clearTimeout(settleTimer);
         window.removeEventListener('resize', onWindowResize);
+        window.removeEventListener('blur', onWindowBlur);
+        window.removeEventListener('focus', onWindowFocus);
         if (typeof document !== 'undefined') {
           document.removeEventListener('visibilitychange', syncCursorBlink);
         }

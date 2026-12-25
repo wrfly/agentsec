@@ -30,7 +30,7 @@ const RestoreIcon: React.FC = () => (
   </svg>
 );
 
-export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
+export const WindowTitleBar: React.FC<WindowTitleBarProps> = React.memo(({
   onMaximizedChange,
 }) => {
   const bridge = getDesktopBridge();
@@ -227,4 +227,5 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
       </div>
     </div>
   );
-};
+});
+WindowTitleBar.displayName = 'WindowTitleBar';
