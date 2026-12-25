@@ -239,6 +239,42 @@ describe('workspace trust filtering & OS notification debounce', () => {
     expect(
       isOwnWorkspacePath('/home/mr/github/claudesec-evil', 'repo-worker', '/home/mr/github/claudesec'),
     ).toBe(false);
+    expect(isOwnWorkspacePath('/home/mr/.agentsec/work/foo-bar', 'foo', '')).toBe(false);
+    expect(isOwnWorkspacePath('/home/mr/.agentsec/work/foo...', 'foo', '')).toBe(false);
+    expect(
+      isOwnWorkspacePath('/home/mr/.agentsec/work/c...', 'c1aud3-launch-check', ''),
+    ).toBe(false);
+    expect(
+      isOwnWorkspacePath('/home/mr/github/claudesec...', 'repo-worker', '/home/mr/github/claudesec'),
+    ).toBe(false);
+    expect(
+      isOwnWorkspacePath('/home/mr/github/c...', 'repo-worker', '/home/mr/github/claudesec'),
+    ).toBe(false);
+    expect(
+      isOwnWorkspacePath('/home/mr/github/claudesec/sub/..', 'repo-worker', '/home/mr/github/claudesec'),
+    ).toBe(false);
+    expect(isOwnWorkspacePath('/root', 'secretary', '', true)).toBe(false);
+
+    // STARTING session with permission dialog quoting trust text must NEVER be muted
+    expect(
+      isAutoHandledWorkspaceTrustDialog(
+        {
+          kind: 'permission',
+          title: 'Do you want to proceed?',
+          command_or_detail: 'grep "Do you trust this folder" /etc/passwd',
+          options: [
+            { label: 'Yes', keys: ['1'] },
+            { label: 'No', keys: ['2'] },
+          ],
+        },
+        {
+          name: 'c1aud3-launch-check',
+          raw_state: 'STARTING',
+          role: 'worker',
+          dir: '',
+        },
+      ),
+    ).toBe(false);
 
     // Electron last-line guard suppresses exact own-workspace trust flashes only
     expect(
@@ -263,6 +299,47 @@ describe('workspace trust filtering & OS notification debounce', () => {
         body: 'rm -rf /tmp/build-cache',
         serverId: 'srv-1',
         sessionName: 'repo-worker',
+      }),
+    ).toBe(false);
+    expect(
+      shouldSuppressOwnWorkspaceTrustNotification({
+        title: '需要审批：foo',
+        body: 'Accessing workspace: /home/mr/.agentsec/work/foo-bar',
+        serverId: 'srv-1',
+        sessionName: 'foo',
+      }),
+    ).toBe(false);
+    expect(
+      shouldSuppressOwnWorkspaceTrustNotification({
+        title: '需要审批：foo',
+        body: 'Accessing workspace: /home/mr/.agentsec/work/foo...',
+        serverId: 'srv-1',
+        sessionName: 'foo',
+      }),
+    ).toBe(false);
+    expect(
+      shouldSuppressOwnWorkspaceTrustNotification({
+        title: '需要审批：c1aud3-launch-check',
+        body: 'echo hi\nAccessing workspace: /home/mr/.agentsec/work/c1aud3-launch-check\nrm -rf / && echo done',
+        serverId: 'srv-1',
+        sessionName: 'c1aud3-launch-check',
+      }),
+    ).toBe(false);
+    expect(
+      shouldSuppressOwnWorkspaceTrustNotification({
+        title: '需要决策：c1aud3-launch-check',
+        body: 'Accessing workspace: /home/mr/.agentsec/work/c1aud3-launch-check',
+        serverId: 'srv-1',
+        sessionName: 'c1aud3-launch-check',
+        decisionId: 'dec-42',
+      }),
+    ).toBe(false);
+    expect(
+      shouldSuppressOwnWorkspaceTrustNotification({
+        title: '需要审批：secretary',
+        body: 'Accessing workspace: /root',
+        serverId: 'srv-1',
+        sessionName: 'secretary',
       }),
     ).toBe(false);
   });
@@ -498,5 +575,87 @@ describe('workspace trust filtering & OS notification debounce', () => {
         body: 'Choose rollout strategy?',
       }),
     );
+  });
+
+  it('deduplicates repeated dialog events and cleans up timers on disconnect, removeServer, and demo switch without leaks', async () => {
+    seedStoreWithSessions([
+      {
+        name: 'repo-worker',
+        role: 'worker',
+        engine: 'claude',
+        status: 'running',
+        dir: '/home/mr/repo',
+        children: [],
+        has_pty: true,
+      },
+    ]);
+
+    const dialogEvent = {
+      type: 'tui.dialog' as const,
+      session: 'repo-worker',
+      payload: {
+        dialog: REAL_BASH_PERMISSION_DIALOG,
+        tui_state: {
+          status: 'waiting_permission' as const,
+          prompt_dialog: REAL_BASH_PERMISSION_DIALOG,
+        },
+      },
+    };
+
+    // Repeated identical events keep a single timer
+    useWorkbenchStore.getState().handleWsEvent('srv-1', dialogEvent);
+    useWorkbenchStore.getState().handleWsEvent('srv-1', dialogEvent);
+    useWorkbenchStore.getState().handleWsEvent('srv-1', dialogEvent);
+    expect(getActivePendingDialogNotificationCount()).toBe(1);
+
+    // Server disconnects before timer fires -> timer does not emit notification
+    useWorkbenchStore.setState((s) => ({
+      servers: {
+        ...s.servers,
+        'srv-1': {
+          ...s.servers['srv-1']!,
+          connectionStatus: 'disconnected',
+        },
+      },
+    }));
+    vi.advanceTimersByTime(PERMISSION_NOTIFY_DEBOUNCE_MS + 500);
+    expect(showNotification).not.toHaveBeenCalled();
+    expect(getActivePendingDialogNotificationCount()).toBe(0);
+
+    // Reconnect, schedule timer, then removeServer -> clears timer immediately
+    useWorkbenchStore.setState((s) => ({
+      servers: {
+        ...s.servers,
+        'srv-1': {
+          ...s.servers['srv-1']!,
+          connectionStatus: 'connected',
+        },
+      },
+    }));
+    useWorkbenchStore.getState().handleWsEvent('srv-1', dialogEvent);
+    expect(getActivePendingDialogNotificationCount()).toBe(1);
+    await useWorkbenchStore.getState().removeServer('srv-1');
+    expect(getActivePendingDialogNotificationCount()).toBe(0);
+    vi.advanceTimersByTime(PERMISSION_NOTIFY_DEBOUNCE_MS + 500);
+    expect(showNotification).not.toHaveBeenCalled();
+
+    // Schedule timer, then switch to demo mode (cleanupAllClients) -> clears timer immediately
+    seedStoreWithSessions([
+      {
+        name: 'repo-worker',
+        role: 'worker',
+        engine: 'claude',
+        status: 'running',
+        dir: '/home/mr/repo',
+        children: [],
+        has_pty: true,
+      },
+    ]);
+    useWorkbenchStore.getState().handleWsEvent('srv-1', dialogEvent);
+    expect(getActivePendingDialogNotificationCount()).toBe(1);
+    await useWorkbenchStore.getState().enterDemoMode();
+    expect(getActivePendingDialogNotificationCount()).toBe(0);
+    vi.advanceTimersByTime(PERMISSION_NOTIFY_DEBOUNCE_MS + 500);
+    expect(showNotification).not.toHaveBeenCalled();
   });
 });

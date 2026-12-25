@@ -1233,10 +1233,10 @@ def _detect_prompt_dialog(
                 options.append({"label": label, "keys": keys})
 
     joined_window = "\n".join(window)
-    if TRUST_DIALOG_RE.search(joined_window):
-        kind = "trust"
-    elif PERMISSION_DIALOG_RE.search(joined_window):
+    if PERMISSION_DIALOG_RE.search(joined_window) and not _HOOKS_REVIEW_RE.search(joined_window):
         kind = "permission"
+    elif TRUST_DIALOG_RE.search(joined_window):
+        kind = "trust"
     else:
         kind = "choice"
 
@@ -1356,30 +1356,45 @@ def extract_workspace_trust_path(lines: Sequence[str] | str) -> str:
 
 
 def is_workspace_trust_dialog(dialog: Optional[Mapping[str, Any]]) -> bool:
-    """True when `dialog` is a workspace/folder trust prompt (excluding `Hooks need review` & `question`)."""
+    """True when `dialog` is a workspace/folder trust prompt (excluding `Hooks need review`,
+    permission approvals, and `question` dialogs)."""
     if not isinstance(dialog, Mapping):
         return False
     kind = str(dialog.get("kind") or "").strip().lower()
-    if kind == "question":
+    if kind not in ("trust", ""):
         return False
     title = str(dialog.get("title") or "")
     detail = str(dialog.get("command_or_detail") or "")
+    opt_labels = " ".join(
+        str(o.get("label") or "")
+        for o in (dialog.get("options") or [])
+        if isinstance(o, Mapping)
+    )
     combined = f"{title}\n{detail}"
-    if _HOOKS_REVIEW_RE.search(combined):
+    if _HOOKS_REVIEW_RE.search(combined) or _HOOKS_REVIEW_RE.search(opt_labels):
+        return False
+    if PERMISSION_DIALOG_RE.search(combined) or PERMISSION_DIALOG_RE.search(opt_labels):
         return False
     if bool(dialog.get("workspace_trust")):
         return True
     if _WORKSPACE_TRUST_RE.search(combined):
         return True
     if kind == "trust" and re.search(r"Do\s+you\s+trust", combined, re.I):
-        opt_labels = " ".join(
-            str(o.get("label") or "")
-            for o in (dialog.get("options") or [])
-            if isinstance(o, Mapping)
-        )
         if _WORKSPACE_TRUST_OPT_RE.search(opt_labels):
             return True
     return False
+
+
+def _has_parent_traversal(path_str: str) -> bool:
+    return ".." in re.split(r"[/\\]", path_str)
+
+
+def _canonical_local_path(path_str: str) -> str:
+    expanded = os.path.expanduser(path_str.strip())
+    try:
+        return os.path.normpath(os.path.realpath(expanded))
+    except OSError:
+        return os.path.normpath(expanded)
 
 
 def _is_bare_root_or_home(path_str: str) -> bool:
@@ -1399,45 +1414,63 @@ def _is_bare_root_or_home(path_str: str) -> bool:
 
 
 def _home_relative_suffix(path_str: str) -> Optional[str]:
+    """Return the home-relative suffix after resolving local symlinks so symlink escapes
+    inside `~` or `/home/<user>` can never masquerade as in-workspace paths."""
     s = path_str.strip()
-    if s == "~":
-        return ""
-    if s.startswith("~/"):
-        rel = os.path.normpath(s[2:])
-        return "" if rel == "." else rel.strip("/")
+    if not s or _has_parent_traversal(s):
+        return None
+    if s == "~" or s.startswith("~/"):
+        real_home = _canonical_local_path("~").rstrip("/")
+        real_path = _canonical_local_path(s)
+        if real_path == real_home:
+            return ""
+        if real_path.startswith(real_home + "/"):
+            return real_path[len(real_home) + 1:].strip("/")
+        return None
     norm = os.path.normpath(s)
     m = _USER_HOME_PREFIX_RE.match(norm)
     if m:
-        rest = norm[m.end():].strip("/")
-        return rest
-    try:
-        home_norm = os.path.normpath(str(Path.home())).rstrip("/")
-        if norm == home_norm:
+        real_prefix = _canonical_local_path(m.group(0)).rstrip("/")
+        real_path = _canonical_local_path(norm)
+        if real_path == real_prefix:
             return ""
-        if norm.startswith(home_norm + "/"):
-            return norm[len(home_norm) + 1:].strip("/")
+        if real_path.startswith(real_prefix + "/"):
+            return real_path[len(real_prefix) + 1:].strip("/")
+        return None
+    try:
+        real_home = _canonical_local_path(str(Path.home())).rstrip("/")
+        real_path = _canonical_local_path(norm)
+        if real_path == real_home:
+            return ""
+        if real_path.startswith(real_home + "/"):
+            return real_path[len(real_home) + 1:].strip("/")
     except Exception:
         pass
     return None
 
 
-def _path_variants(path_str: str) -> set[str]:
-    raw = path_str.strip()
-    if not raw:
-        return set()
-    out: set[str] = set()
-    if raw == "~" or raw.startswith("~/"):
-        out.add(os.path.normpath(raw))
-    expanded = os.path.expanduser(raw)
-    norm_exp = os.path.normpath(expanded)
-    out.add(norm_exp)
-    try:
-        real_exp = os.path.realpath(expanded)
-        if real_exp:
-            out.add(os.path.normpath(real_exp))
-    except OSError:
-        pass
-    return out
+def _truncated_matches_target(
+    trunc_prefix: str,
+    target_clean: str,
+    *,
+    allow_subdir: bool,
+) -> bool:
+    if not trunc_prefix or not target_clean:
+        return False
+    if allow_subdir and not _is_bare_root_or_home(target_clean):
+        prefix_with_slash = target_clean.rstrip("/") + "/"
+        if trunc_prefix.startswith(prefix_with_slash):
+            return True
+    if len(target_clean) <= len(trunc_prefix) or not target_clean.startswith(trunc_prefix):
+        return False
+    parent = os.path.dirname(target_clean)
+    if not parent or parent == "/":
+        return False
+    parent_prefix = parent.rstrip("/") + "/"
+    if not trunc_prefix.startswith(parent_prefix):
+        return False
+    matched_base = trunc_prefix[len(parent_prefix):]
+    return len(matched_base) >= 4
 
 
 def _path_matches_target_dir(
@@ -1450,6 +1483,8 @@ def _path_matches_target_dir(
     raw_target = target_dir.strip()
     if not raw_cand or not raw_target:
         return False
+    if _has_parent_traversal(raw_cand) or _has_parent_traversal(raw_target):
+        return False
 
     is_truncated = raw_cand.endswith(("...", "…"))
     trunc_prefix = (
@@ -1457,32 +1492,37 @@ def _path_matches_target_dir(
         else (raw_cand[:-1] if raw_cand.endswith("…") else "")
     )
 
-    target_vars = _path_variants(raw_target)
+    real_target = _canonical_local_path(raw_target).rstrip("/") or "/"
+
     if is_truncated:
-        if not trunc_prefix or ".." in trunc_prefix.split("/"):
+        if not trunc_prefix or _has_parent_traversal(trunc_prefix):
             return False
-        pfx_vars = {trunc_prefix}
-        if trunc_prefix.startswith("~/"):
-            pfx_vars.add(os.path.expanduser(trunc_prefix))
-        for t in target_vars:
-            t_clean = t.rstrip("/") or "/"
-            parent = os.path.dirname(t_clean)
-            min_len = len(parent.rstrip("/")) + 2 if parent != "/" else 2
-            for pfx in pfx_vars:
-                if len(pfx) >= min_len and t_clean.startswith(pfx):
-                    return True
+        had_trailing_slash = trunc_prefix.endswith("/")
+        real_trunc = _canonical_local_path(trunc_prefix)
+        if had_trailing_slash and not real_trunc.endswith("/"):
+            real_trunc += "/"
+        if _truncated_matches_target(real_trunc, real_target, allow_subdir=allow_subdir):
+            return True
         if raw_cand.startswith("~/") or raw_target.startswith("~/"):
             cand_rel = _home_relative_suffix(trunc_prefix)
             tgt_rel = _home_relative_suffix(raw_target)
-            if cand_rel is not None and tgt_rel is not None and "/" in tgt_rel:
-                parent_rel = os.path.dirname(tgt_rel)
-                if len(cand_rel) >= len(parent_rel) + 2 and tgt_rel.startswith(cand_rel):
+            if cand_rel is not None and tgt_rel:
+                cand_rel_check = cand_rel + ("/" if had_trailing_slash and not cand_rel.endswith("/") else "")
+                if _truncated_matches_target(
+                    f"/~/{cand_rel_check}",
+                    f"/~/{tgt_rel}",
+                    allow_subdir=allow_subdir,
+                ):
                     return True
         return False
 
-    cand_vars = _path_variants(raw_cand)
-    if cand_vars & target_vars:
+    real_cand = _canonical_local_path(raw_cand).rstrip("/") or "/"
+    if real_cand == real_target:
         return True
+
+    if allow_subdir and not _is_bare_root_or_home(real_target):
+        if real_cand.startswith(real_target + "/"):
+            return True
 
     # Cross-user `~` comparison only when at least one side explicitly used `~`
     if raw_cand == "~" or raw_cand.startswith("~/") or raw_target == "~" or raw_target.startswith("~/"):
@@ -1494,14 +1534,6 @@ def _path_matches_target_dir(
             if allow_subdir and t_rel and c_rel.startswith(t_rel + "/"):
                 return True
 
-    if allow_subdir:
-        for t in target_vars:
-            if _is_bare_root_or_home(t):
-                continue
-            t_prefix = t.rstrip("/") + "/"
-            for c in cand_vars:
-                if c.startswith(t_prefix):
-                    return True
     return False
 
 
@@ -1516,10 +1548,10 @@ def is_own_workspace_path(
     """Return True iff `trust_path` belongs to the session's own registered or standard work dir.
 
     Never matches unexpected directories (e.g. `/etc`, other workers' work dirs, parent dirs,
-    or path traversal escapes).
+    sibling prefix collisions, symlink escapes, or `..` path traversals).
     """
     raw = _clean_candidate_path(trust_path)
-    if not raw:
+    if not raw or _has_parent_traversal(raw):
         return False
 
     sname = str(session_name or "").strip()
@@ -1535,10 +1567,18 @@ def is_own_workspace_path(
             st_str = str(state_home)
             if _path_matches_target_dir(raw, st_str, allow_subdir=not _is_bare_root_or_home(st_str)):
                 return True
-        # Secretary auto-accepts bare home dir (`~`, `/home/<user>`, `/Users/<user>`, `/root`) only (no subdirs)
+        # Secretary auto-accepts its own bare home dir (`~`, current user's home, or parent of
+        # `~/.agentsec` / `~/.claudesec`) — never `/root` or another user's home.
         if not raw.endswith(("...", "…")):
-            norm_raw = os.path.normpath(raw)
-            if _is_bare_root_or_home(norm_raw) and norm_raw != "/":
+            real_raw = _canonical_local_path(raw).rstrip("/") or "/"
+            allowed_homes = {_canonical_local_path("~").rstrip("/") or "/"}
+            if state_home:
+                real_st = _canonical_local_path(str(state_home)).rstrip("/") or "/"
+                if os.path.basename(real_st) in (".agentsec", ".claudesec"):
+                    st_parent = os.path.dirname(real_st).rstrip("/") or "/"
+                    if st_parent != "/":
+                        allowed_homes.add(st_parent)
+            if real_raw != "/" and real_raw in allowed_homes:
                 return True
         return False
 
@@ -1566,21 +1606,39 @@ def is_own_workspace_path(
     is_truncated = raw.endswith(("...", "…"))
     if is_truncated:
         trunc_prefix = raw[:-3] if raw.endswith("...") else raw[:-1]
-        if ".." not in trunc_prefix.split("/"):
+        if not _has_parent_traversal(trunc_prefix):
+            had_trailing_slash = trunc_prefix.endswith("/")
             m = _AGENTSEC_WORK_DIR_RE.match(trunc_prefix)
             if m:
                 wpart = m.group(1)
                 subpart = m.group(2)
-                if wpart == sname:
-                    return True
-                min_pfx = min(4, len(sname))
-                if subpart is None and len(wpart) >= min_pfx and sname.startswith(wpart):
-                    return True
+                work_base = trunc_prefix[: m.start(1)] + sname
+                real_work_base = _canonical_local_path(work_base).rstrip("/") or "/"
+                real_trunc = _canonical_local_path(trunc_prefix)
+                if had_trailing_slash and not real_trunc.endswith("/"):
+                    real_trunc += "/"
+                if subpart is not None:
+                    # Must be a strict subdirectory of the exact worker name, verified via realpath
+                    if wpart == sname and real_trunc.startswith(real_work_base + "/"):
+                        return True
+                else:
+                    # Truncated worker name itself: strictly shorter than sname (so `foo...` never
+                    # matches `foo`) and at least 4 characters of sname.
+                    if (
+                        len(sname) > len(wpart) >= 4
+                        and sname.startswith(wpart)
+                        and real_work_base.startswith(real_trunc)
+                    ):
+                        return True
     else:
         norm_raw = os.path.normpath(raw)
         m = _AGENTSEC_WORK_DIR_RE.match(norm_raw)
         if m and m.group(1) == sname:
-            return True
+            work_base = norm_raw[: m.start(1)] + sname
+            real_work_base = _canonical_local_path(work_base).rstrip("/") or "/"
+            real_raw = _canonical_local_path(norm_raw).rstrip("/") or "/"
+            if real_raw == real_work_base or real_raw.startswith(real_work_base + "/"):
+                return True
 
     return False
 

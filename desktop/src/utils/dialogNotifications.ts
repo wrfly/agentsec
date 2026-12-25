@@ -8,6 +8,8 @@ export const PERMISSION_NOTIFY_DEBOUNCE_MS = 2800;
 export const QUESTION_NOTIFY_DEBOUNCE_MS = 600;
 
 const HOOKS_REVIEW_RE = /hooks\s+need\s+review/i;
+const PERMISSION_DIALOG_RE =
+  /Do you want to|Overwrite file|Allow\s+(?:once|all|this)|Always allow|Would you like to run|Run (?:shell )?command\?|Execute command|Approve|allow all edits|don't ask again|Bash command|tool call/i;
 const WORKSPACE_TRUST_RE =
   /^\s*Accessing workspace:(?:\s+\S.*)?$|Trust\s+this\s+(?:folder|workspace|directory|project)|Do\s+you\s+trust\s+(?:the\s+(?:contents|files)\s+(?:of|in)\s+this\s+(?:project|folder|workspace|directory)|this\s+(?:folder|workspace|directory|project))|Is\s+this\s+a\s+project\s+you\s+(?:created\s+or\s+one\s+you\s+)?trust/im;
 const WORKSPACE_TRUST_OPT_RE =
@@ -126,6 +128,37 @@ function dirnamePosix(normPath: string): string {
   return clean.slice(0, idx);
 }
 
+function hasParentTraversal(rawPath: string): boolean {
+  return rawPath.split(/[/\\]/).includes('..');
+}
+
+function truncatedMatchesTarget(
+  truncPrefix: string,
+  targetClean: string,
+  allowSubdir: boolean,
+): boolean {
+  if (!truncPrefix || !targetClean) return false;
+  if (allowSubdir && !isBareRootOrHome(targetClean)) {
+    const prefixWithSlash = targetClean.replace(/\/+$/, '') + '/';
+    if (truncPrefix.startsWith(prefixWithSlash)) {
+      return true;
+    }
+  }
+  if (targetClean.length <= truncPrefix.length || !targetClean.startsWith(truncPrefix)) {
+    return false;
+  }
+  const parent = dirnamePosix(targetClean);
+  if (!parent || parent === '/' || parent === '.') {
+    return false;
+  }
+  const parentPrefix = parent.replace(/\/+$/, '') + '/';
+  if (!truncPrefix.startsWith(parentPrefix)) {
+    return false;
+  }
+  const matchedBase = truncPrefix.slice(parentPrefix.length);
+  return matchedBase.length >= 4;
+}
+
 function pathMatchesTargetDir(
   candPath: string,
   targetDir: string,
@@ -134,6 +167,7 @@ function pathMatchesTargetDir(
   const rawCand = candPath.trim();
   const rawTarget = targetDir.trim();
   if (!rawCand || !rawTarget) return false;
+  if (hasParentTraversal(rawCand) || hasParentTraversal(rawTarget)) return false;
 
   const isTruncated = rawCand.endsWith('...') || rawCand.endsWith('…');
   const truncPrefix = rawCand.endsWith('...')
@@ -146,19 +180,19 @@ function pathMatchesTargetDir(
   if (!normTarget) return false;
 
   if (isTruncated) {
-    if (!truncPrefix || truncPrefix.split('/').includes('..')) return false;
+    if (!truncPrefix || hasParentTraversal(truncPrefix)) return false;
+    const hadTrailingSlash = truncPrefix.endsWith('/');
     const cleanTarget = normTarget.length > 1 ? normTarget.replace(/\/+$/, '') : normTarget;
-    const parent = dirnamePosix(cleanTarget);
-    const minLen = parent === '/' ? 2 : parent.replace(/\/+$/, '').length + 2;
-    if (truncPrefix.length >= minLen && cleanTarget.startsWith(truncPrefix)) {
+    if (truncatedMatchesTarget(truncPrefix, cleanTarget, allowSubdir)) {
       return true;
     }
     if (rawCand.startsWith('~/') || rawTarget.startsWith('~/')) {
       const candRel = homeRelativeSuffix(truncPrefix);
       const tgtRel = homeRelativeSuffix(rawTarget);
-      if (candRel !== null && tgtRel !== null && tgtRel.includes('/')) {
-        const parentRel = dirnamePosix(tgtRel);
-        if (candRel.length >= parentRel.length + 2 && tgtRel.startsWith(candRel)) {
+      if (candRel !== null && tgtRel) {
+        const candRelCheck =
+          hadTrailingSlash && !candRel.endsWith('/') ? `${candRel}/` : candRel;
+        if (truncatedMatchesTarget(`/~/${candRelCheck}`, `/~/${tgtRel}`, allowSubdir)) {
           return true;
         }
       }
@@ -242,13 +276,14 @@ export function isWorkspaceTrustDialog(
 ): boolean {
   if (!dialog) return false;
   const kind = String(dialog.kind || '').trim().toLowerCase();
-  if (kind === 'question') return false;
+  if (kind !== 'trust' && kind !== '') return false;
   const combined = `${dialog.title || ''}\n${dialog.command_or_detail || ''}`;
-  if (HOOKS_REVIEW_RE.test(combined)) return false;
+  const optLabels = (dialog.options ?? []).map((o) => o.label || '').join(' ');
+  if (HOOKS_REVIEW_RE.test(combined) || HOOKS_REVIEW_RE.test(optLabels)) return false;
+  if (PERMISSION_DIALOG_RE.test(combined) || PERMISSION_DIALOG_RE.test(optLabels)) return false;
   if (dialog.workspace_trust === true) return true;
   if (WORKSPACE_TRUST_RE.test(combined)) return true;
   if (kind === 'trust' && /Do\s+you\s+trust/i.test(combined)) {
-    const optLabels = (dialog.options ?? []).map((o) => o.label || '').join(' ');
     if (WORKSPACE_TRUST_OPT_RE.test(optLabels)) return true;
   }
   return false;
@@ -261,7 +296,7 @@ export function isOwnWorkspacePath(
   isSecretary = false,
 ): boolean {
   const raw = cleanCandidatePath(trustPath);
-  if (!raw) return false;
+  if (!raw || hasParentTraversal(raw)) return false;
 
   const sname = String(sessionName || '').trim();
   const sec = Boolean(isSecretary || sname === 'secretary');
@@ -273,7 +308,7 @@ export function isOwnWorkspacePath(
     }
     if (!raw.endsWith('...') && !raw.endsWith('…')) {
       const normRaw = normalizePosixPath(raw);
-      if (isBareRootOrHome(normRaw) && normRaw !== '/') {
+      if (normRaw === '~' || BARE_USER_HOME_RE.test(normRaw)) {
         return true;
       }
     }
@@ -295,14 +330,18 @@ export function isOwnWorkspacePath(
   const isTruncated = raw.endsWith('...') || raw.endsWith('…');
   if (isTruncated) {
     const truncPrefix = raw.endsWith('...') ? raw.slice(0, -3) : raw.slice(0, -1);
-    if (!truncPrefix.split('/').includes('..')) {
+    if (!hasParentTraversal(truncPrefix)) {
       const m = AGENTSEC_WORK_DIR_RE.exec(truncPrefix);
       if (m) {
         const wpart = m[1];
         const subpart = m[2];
-        if (wpart === sname) return true;
-        const minPfx = Math.min(4, sname.length);
-        if (subpart === undefined && wpart.length >= minPfx && sname.startsWith(wpart)) {
+        if (subpart !== undefined) {
+          if (wpart === sname) return true;
+        } else if (
+          sname.length > wpart.length &&
+          wpart.length >= 4 &&
+          sname.startsWith(wpart)
+        ) {
           return true;
         }
       }
@@ -326,6 +365,12 @@ export function isAutoHandledWorkspaceTrustDialog(
   > | null,
 ): boolean {
   if (!dialog) return false;
+  const kind = String(dialog.kind || '').trim().toLowerCase();
+  if (kind !== 'trust' && kind !== '') return false;
+  const combined = `${dialog.title || ''}\n${dialog.command_or_detail || ''}`;
+  const optLabels = (dialog.options ?? []).map((o) => o.label || '').join(' ');
+  if (HOOKS_REVIEW_RE.test(combined) || HOOKS_REVIEW_RE.test(optLabels)) return false;
+  if (PERMISSION_DIALOG_RE.test(combined) || PERMISSION_DIALOG_RE.test(optLabels)) return false;
   if (session?.simulated && session?.sim_scenario === 'agy_trust_dialog') {
     return false;
   }
@@ -370,12 +415,19 @@ export function shouldSuppressOwnWorkspaceTrustNotification(
   payload: NativeNotificationPayload | null | undefined,
 ): boolean {
   if (!payload) return false;
+  if (payload.decisionId) return false;
   const sessionName = String(payload.sessionName || '').trim();
   const body = String(payload.body || '');
   const title = String(payload.title || '');
   const combined = `${title}\n${body}`;
   if (HOOKS_REVIEW_RE.test(combined)) return false;
+  if (PERMISSION_DIALOG_RE.test(combined)) return false;
   if (!WORKSPACE_TRUST_RE.test(combined)) return false;
+  const bodyLines = body
+    .split(/\r?\n/)
+    .map((l) => stripBoxSideBorders(l))
+    .filter(Boolean);
+  if (bodyLines.some((line) => SHELL_META_RE.test(line))) return false;
   const trustPath = extractWorkspaceTrustPath(body);
   if (!trustPath || !sessionName) return false;
   return isOwnWorkspacePath(trustPath, sessionName, '', sessionName === 'secretary');

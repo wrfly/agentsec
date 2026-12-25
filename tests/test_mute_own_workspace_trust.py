@@ -231,6 +231,120 @@ class WorkspaceTrustProjectorTests(unittest.TestCase):
                     registered_dir="/home/mr",
                 )
             )
+            # Prefix collision: foo-bar / foo... / single-char c... must NOT match
+            self.assertFalse(
+                is_own_workspace_path(
+                    "/home/mr/.agentsec/work/foo-bar",
+                    session_name="foo",
+                )
+            )
+            self.assertFalse(
+                is_own_workspace_path(
+                    "/home/mr/.agentsec/work/foo...",
+                    session_name="foo",
+                )
+            )
+            self.assertFalse(
+                is_own_workspace_path(
+                    "/home/mr/.agentsec/work/c...",
+                    session_name="c1aud3-launch-check",
+                )
+            )
+            self.assertFalse(
+                is_own_workspace_path(
+                    f"{real_repo}...",
+                    session_name="worker-a",
+                    registered_dir=str(real_repo),
+                )
+            )
+            self.assertFalse(
+                is_own_workspace_path(
+                    f"{Path(td)}/r...",
+                    session_name="worker-a",
+                    registered_dir=str(real_repo),
+                )
+            )
+            # Any `..` traversal segment is rejected even if lexically staying inside
+            self.assertFalse(
+                is_own_workspace_path(
+                    f"{real_repo}/sub/..",
+                    session_name="worker-a",
+                    registered_dir=str(real_repo),
+                )
+            )
+            # Symlink escape inside registered_dir or work dir MUST return False
+            escape_in_repo = real_repo / "escape-etc"
+            os.symlink("/etc", escape_in_repo)
+            self.assertFalse(
+                is_own_workspace_path(
+                    str(escape_in_repo),
+                    session_name="worker-a",
+                    registered_dir=str(real_repo),
+                )
+            )
+            self.assertFalse(
+                is_own_workspace_path(
+                    str(escape_in_repo / "sub"),
+                    session_name="worker-a",
+                    registered_dir=str(real_repo),
+                )
+            )
+            self.assertFalse(
+                is_own_workspace_path(
+                    f"{escape_in_repo}/sub...",
+                    session_name="worker-a",
+                    registered_dir=str(real_repo),
+                )
+            )
+            escape_in_work = state_home / "work" / "c1aud3-launch-check" / "escape-etc"
+            os.symlink("/etc", escape_in_work)
+            self.assertFalse(
+                is_own_workspace_path(
+                    str(escape_in_work),
+                    session_name="c1aud3-launch-check",
+                    state_home=state_home,
+                )
+            )
+            # Secretary must never auto-trust /root or another user's home dir
+            self.assertFalse(
+                is_own_workspace_path(
+                    "/root",
+                    session_name="secretary",
+                    state_home=state_home,
+                    is_secretary=True,
+                )
+            )
+            self.assertFalse(
+                is_own_workspace_path(
+                    "/home/some-other-user-never-exists",
+                    session_name="secretary",
+                    state_home=state_home,
+                    is_secretary=True,
+                )
+            )
+
+    def test_starting_worker_permission_with_trust_text_is_never_muted(self) -> None:
+        bash_quoting_trust = (
+            "● Bash(grep 'Do you trust this folder' /etc/passwd)\n\n"
+            " Bash command\n"
+            "   grep 'Do you trust this folder' /etc/passwd\n"
+            " Do you want to proceed?\n"
+            " ❯ 1. Yes\n"
+            "   2. Yes, and don't ask again\n"
+            "   3. No\n\n"
+            " Esc to cancel · Tab to amend\n"
+        )
+        st = self.proj.project(bash_quoting_trust, engine="claude")
+        dlg = st["prompt_dialog"]
+        assert dlg is not None
+        self.assertEqual(dlg["kind"], "permission")
+        self.assertFalse(is_workspace_trust_dialog(dlg))
+        classified = classify_workspace_trust_dialog(
+            dlg,
+            session_name="c1aud3-launch-check",
+            raw_status="STARTING",
+        )
+        self.assertFalse(classified.get("auto_handled", False))
 
 
 class DaemonOwnWorkspaceTrustSuppressionTests(unittest.TestCase):
@@ -392,6 +506,23 @@ class DaemonOwnWorkspaceTrustSuppressionTests(unittest.TestCase):
         sessions = {s["name"]: s for s in self.daemon.list_sessions()}
         self.assertFalse(sessions["c1aud3-launch-check"]["pending_dialog"])
         self.assertTrue(sessions["repo-worker"]["pending_dialog"])
+
+    def test_starting_worker_real_permission_and_hooks_review_still_escalate(self) -> None:
+        events = self._poll_with_screens({
+            "c1aud3-launch-check": CLAUDE_BASH_PERMISSION_SCREEN,
+        })
+        dialog_events = [e for e in events if e[0] == "tui.dialog"]
+        self.assertEqual(len(dialog_events), 1)
+        self.assertEqual(dialog_events[0][1]["dialog"]["kind"], "permission")
+        self.assertFalse(dialog_events[0][1]["dialog"].get("auto_handled", False))
+
+        # Hooks need review during STARTING must also escalate
+        events2 = self._poll_with_screens({
+            "c1aud3-launch-check": HOOKS_REVIEW_SCREEN,
+        })
+        dialog_events2 = [e for e in events2 if e[0] == "tui.dialog"]
+        self.assertEqual(len(dialog_events2), 1)
+        self.assertFalse(dialog_events2[0][1]["dialog"].get("auto_handled", False))
 
     def test_simulated_agy_trust_dialog_scenario_stays_interactive(self) -> None:
         events = self._poll_with_screens({

@@ -748,6 +748,7 @@ function cleanupAllClients(): void {
   wsUnsubs.clear();
   clientsRegistry.clear();
   clearAllPendingReplyTimers();
+  clearAllPendingDialogNotifications();
 }
 
 export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
@@ -1226,6 +1227,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const unsub = client.subscribeEvents(
         (ev) => get().handleWsEvent(sid, ev),
         (connected) => {
+          if (!connected) {
+            clearPendingDialogNotificationsForServer(sid);
+          }
           set((s) => {
             const cur = s.servers[sid];
             if (!cur) return s;
@@ -1356,6 +1360,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const unsub = client.subscribeEvents(
         (ev) => get().handleWsEvent(profile.id, ev),
         (connected) => {
+          if (!connected) {
+            clearPendingDialogNotificationsForServer(profile.id);
+          }
           set((s) => {
             const cur = s.servers[profile.id];
             if (!cur) return s;
@@ -3235,7 +3242,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             pendingDialogNotifTimers.delete(key);
             const liveState = get();
             const liveEntry = liveState.servers[serverId];
-            if (!liveEntry?.state) return;
+            if (
+              !liveEntry?.state ||
+              liveEntry.connectionStatus === 'disconnected' ||
+              liveEntry.connectionStatus === 'error'
+            ) {
+              return;
+            }
             const liveSession = liveEntry.state.sessions.find(
               (sess) => sess.name === sessionName,
             );
