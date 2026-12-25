@@ -10,7 +10,9 @@ import { buildCommentAnchor } from '../src/review/anchoring';
 import { useReviewStore } from '../src/review/reviewStore';
 import {
   PENDING_OUTGOING_STALE_MS,
+  clearAllPendingOutgoingTimers,
   clearAllPendingReplyTimers,
+  getActivePendingOutgoingTimerCount,
   getDaemonClient,
   isPureSlashControlCommand,
   normalizeOutgoingComparisonText,
@@ -19,6 +21,11 @@ import {
   useWorkbenchStore,
   type PendingOutgoingMessage,
 } from '../src/store/workbenchStore';
+import {
+  clearReplySourceHints,
+  formatReplyQuoteMessage,
+  rememberReplySourceHint,
+} from '../src/review/replyQuote';
 import type { Turn, UploadedAttachment } from '../src/types/protocol';
 
 function createDeferred<T>() {
@@ -35,6 +42,8 @@ describe('Optimistic sending / queued user bubble UX', () => {
   beforeEach(async () => {
     localStorage.clear();
     clearAllPendingReplyTimers();
+    clearAllPendingOutgoingTimers();
+    clearReplySourceHints();
     useReviewStore.getState().resetAll();
     useI18nStore.getState().resetI18nState();
     await useWorkbenchStore.getState().enterDemoMode();
@@ -42,6 +51,8 @@ describe('Optimistic sending / queued user bubble UX', () => {
 
   afterEach(() => {
     clearAllPendingReplyTimers();
+    clearAllPendingOutgoingTimers();
+    clearReplySourceHints();
     vi.restoreAllMocks();
     vi.useRealTimers();
   });
@@ -704,5 +715,323 @@ describe('Optimistic sending / queued user bubble UX', () => {
     expect(css).toContain('--chat-user-pending-bg:');
     expect(css).toContain('--chat-user-pending-border:');
     expect(css).toMatch(/\[data-theme='light'\]\s+\.chat-scroll-pane\s*\{[^}]*--chat-user-pending-bg:/);
+    expect(css).toContain('.turn-card.user.turn-card-pending .reply-quote-ref');
+  });
+
+  it('does not mis-reconcile back-to-back identical phrases ("继续" x2) or subsequent queued messages when the first turn + reply arrives', async () => {
+    const baseMs = Date.parse('2026-12-25T06:40:00Z');
+    const u0: Turn = {
+      turn_id: 'u-hist-0',
+      role: 'user',
+      timestamp: new Date(baseMs - 60_000).toISOString(),
+      blocks: [{ block_index: 0, type: 'markdown', raw_markdown: '继续' }],
+    };
+
+    // 1. User sends "继续" twice back-to-back while both are queued
+    const p1: PendingOutgoingMessage = {
+      clientId: 'p-cont-1',
+      text: '继续',
+      attachments: [],
+      createdAt: baseMs,
+      status: 'queued',
+      baselineTurnIds: ['u-hist-0'],
+      baselineTurnCount: 1,
+    };
+    const p2: PendingOutgoingMessage = {
+      clientId: 'p-cont-2',
+      text: '继续',
+      attachments: [],
+      createdAt: baseMs + 400,
+      status: 'queued',
+      baselineTurnIds: ['u-hist-0'],
+      baselineTurnCount: 1,
+    };
+
+    const u1: Turn = {
+      turn_id: 'u-real-1',
+      role: 'user',
+      timestamp: new Date(baseMs + 1_000).toISOString(),
+      blocks: [{ block_index: 0, type: 'markdown', raw_markdown: '继续' }],
+    };
+    const a1: Turn = {
+      turn_id: 'a-real-1',
+      role: 'assistant',
+      timestamp: new Date(baseMs + 2_000).toISOString(),
+      blocks: [{ block_index: 0, type: 'markdown', raw_markdown: '好的，第一步完成。' }],
+    };
+
+    // First "继续" arrives -> ONLY p1 is reconciled; p2 survives AND records u-real-1 as consumed
+    const afterU1 = reconcilePendingOutgoing([u0, u1], [p1, p2], baseMs + 1_200);
+    expect(afterU1).toHaveLength(1);
+    expect(afterU1[0].clientId).toBe('p-cont-2');
+    expect(afterU1[0].baselineTurnIds).toContain('u-real-1');
+
+    // Subsequent poll / assistant reply for u1 MUST NOT falsely reconcile p2!
+    const afterPoll = reconcilePendingOutgoing([u0, u1], afterU1, baseMs + 1_800);
+    expect(afterPoll).toHaveLength(1);
+    expect(afterPoll[0].clientId).toBe('p-cont-2');
+
+    const afterA1 = reconcilePendingOutgoing([u0, u1, a1], afterPoll, baseMs + 2_200);
+    expect(afterA1).toHaveLength(1);
+    expect(afterA1[0].clientId).toBe('p-cont-2');
+
+    // Second real "继续" arrives -> p2 cleanly reconciled
+    const u2: Turn = {
+      turn_id: 'u-real-2',
+      role: 'user',
+      timestamp: new Date(baseMs + 3_000).toISOString(),
+      blocks: [{ block_index: 0, type: 'markdown', raw_markdown: '继续' }],
+    };
+    const afterU2 = reconcilePendingOutgoing([u0, u1, a1, u2], afterA1, baseMs + 3_200);
+    expect(afterU2).toHaveLength(0);
+
+    // 2. Two different queued messages: assistant reply to #1 must NOT trigger Fallback A on #2
+    const q1: PendingOutgoingMessage = {
+      clientId: 'p-msg-1',
+      text: '第一条任务',
+      attachments: [],
+      createdAt: baseMs,
+      status: 'queued',
+      baselineTurnIds: ['u-hist-0'],
+      baselineTurnCount: 1,
+    };
+    const q2: PendingOutgoingMessage = {
+      clientId: 'p-msg-2',
+      text: '第二条任务',
+      attachments: [],
+      createdAt: baseMs + 500,
+      status: 'queued',
+      baselineTurnIds: ['u-hist-0'],
+      baselineTurnCount: 1,
+    };
+    const uFirst: Turn = {
+      turn_id: 'u-first',
+      role: 'user',
+      timestamp: new Date(baseMs + 1_000).toISOString(),
+      blocks: [{ block_index: 0, type: 'markdown', raw_markdown: '第一条任务' }],
+    };
+    const aFirst: Turn = {
+      turn_id: 'a-first',
+      role: 'assistant',
+      timestamp: new Date(baseMs + 2_000).toISOString(),
+      blocks: [{ block_index: 0, type: 'markdown', raw_markdown: '第一条处理完了' }],
+    };
+    const afterQ1 = reconcilePendingOutgoing([u0, uFirst], [q1, q2], baseMs + 1_100);
+    expect(afterQ1.map((x) => x.clientId)).toEqual(['p-msg-2']);
+    const afterQ1Reply = reconcilePendingOutgoing(
+      [u0, uFirst, aFirst],
+      afterQ1,
+      baseMs + 2_100,
+    );
+    expect(afterQ1Reply.map((x) => x.clientId)).toEqual(['p-msg-2']);
+
+    // 3. BatchReview exact rev-... mismatch guard: different rev IDs never cross-reconcile
+    const revPending: PendingOutgoingMessage = {
+      clientId: 'p-rev-b',
+      text: '[BatchReview pending] 划词批注反馈（目标：`secretary`，共 1 条）\n\n### #1 `turn`\n> 相同引用\n\n**批注/指令**：相同批注',
+      attachments: [],
+      createdAt: baseMs,
+      status: 'queued',
+      reviewId: 'rev-20261225T064000Z-bbbbbbbb',
+    };
+    const revOtherServerTurn: Turn = {
+      turn_id: 'u-rev-a',
+      role: 'user',
+      timestamp: new Date(baseMs + 1_000).toISOString(),
+      blocks: [
+        {
+          block_index: 0,
+          type: 'markdown',
+          raw_markdown:
+            '[BatchReview rev-20261225T064000Z-aaaaaaaa] 划词批注反馈（目标：`secretary`，共 1 条）\n\n### #1 `turn`\n> 相同引用\n\n**批注/指令**：相同批注',
+        },
+      ],
+    };
+    expect(
+      reconcilePendingOutgoing([revOtherServerTurn], [revPending], baseMs + 1_500),
+    ).toHaveLength(1);
+  });
+
+  it('renders optimistic ReplyQuote bubble with jump-to-source & attachments and reconciles without duplicate bubbles', async () => {
+    const serverId = useWorkbenchStore.getState().selectedServerId;
+    const sessionName = 'secretary';
+    const key = sessionCacheKey(serverId, sessionName);
+    const client = getDaemonClient(serverId)!;
+
+    const existingTurns: Turn[] = [
+      {
+        turn_id: 'src-a1',
+        role: 'assistant',
+        timestamp: new Date(Date.now() - 5_000).toISOString(),
+        blocks: [
+          {
+            block_index: 0,
+            type: 'markdown',
+            raw_markdown: '建议优先合并 ReplyQuote 与乐观发送气泡。',
+          },
+        ],
+      },
+    ];
+    useWorkbenchStore.setState((s) => ({
+      turnsCache: {
+        ...s.turnsCache,
+        [key]: {
+          session: sessionName,
+          engine: 'agy',
+          turns: existingTurns,
+          tui_state: { status: 'idle' },
+        },
+      },
+    }));
+
+    const deferred = createDeferred<{ ok: boolean; via?: string }>();
+    vi.spyOn(client, 'sendMessage').mockReturnValueOnce(deferred.promise);
+    vi.spyOn(client, 'getSessionTurns').mockImplementation(async () => ({
+      ...(useWorkbenchStore.getState().turnsCache[key] ?? {
+        session: sessionName,
+        engine: 'agy',
+        turns: existingTurns,
+        tui_state: { status: 'idle' },
+      }),
+    }));
+
+    const replyText = formatReplyQuoteMessage(
+      {
+        turnId: 'src-a1',
+        role: 'assistant',
+        excerpt: '建议优先合并 ReplyQuote 与乐观发送气泡。',
+      },
+      '同意，顺便看下附件日志',
+    );
+    rememberReplySourceHint(
+      key,
+      '建议优先合并 ReplyQuote 与乐观发送气泡。',
+      'src-a1',
+    );
+    const replyAttachments: UploadedAttachment[] = [
+      {
+        id: 'att-reply-1',
+        filename: 'reply-shot.png',
+        mime_type: 'image/png',
+        remote_path: '/tmp/.user_uploaded/reply-shot.png',
+        preview_data_url: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB',
+      },
+      {
+        id: 'att-reply-2',
+        filename: 'diff.patch',
+        mime_type: 'text/plain',
+        remote_path: '/tmp/diff.patch',
+      },
+    ];
+
+    const { rerender } = render(
+      <StreamView serverId={serverId} sessionName={sessionName} turns={existingTurns} />,
+    );
+
+    let sendPromise!: Promise<void>;
+    act(() => {
+      sendPromise = useWorkbenchStore
+        .getState()
+        .sendMessage(replyText, replyAttachments);
+    });
+
+    const pendingBubble = screen.getByTestId('pending-outgoing-bubble');
+    expect(pendingBubble).toHaveAttribute('data-pending-status', 'sending');
+    expect(pendingBubble.querySelector('.turn-card-reply-quote')).not.toBeNull();
+    const replyQuoteCard = within(pendingBubble).getByTestId('reply-quote-bubble');
+    expect(within(replyQuoteCard).getByTestId('reply-quote-ref')).toHaveTextContent(
+      '建议优先合并 ReplyQuote 与乐观发送气泡。',
+    );
+    expect(within(replyQuoteCard).getByTestId('reply-quote-ref').tagName).toBe('BUTTON');
+    expect(within(replyQuoteCard).getByTestId('reply-quote-body')).toHaveTextContent(
+      '同意，顺便看下附件日志',
+    );
+    expect(within(replyQuoteCard).getByAltText('reply-shot.png')).toBeInTheDocument();
+    expect(replyQuoteCard).toHaveTextContent('diff.patch');
+
+    await act(async () => {
+      deferred.resolve({ ok: true, via: 'tmux' });
+      await sendPromise;
+    });
+    expect(screen.getByTestId('pending-outgoing-bubble')).toHaveAttribute(
+      'data-pending-status',
+      'queued',
+    );
+
+    // Real ReplyQuote turn arrives (split across blocks + [Attachments]) -> zero duplicates
+    const realReplyTurn: Turn = {
+      turn_id: 'u-reply-real-1',
+      role: 'user',
+      timestamp: new Date().toISOString(),
+      blocks: [
+        {
+          block_index: 0,
+          type: 'markdown',
+          raw_markdown: '> ↩ 回复：建议优先合并 ReplyQuote 与乐观发送气泡。',
+        },
+        {
+          block_index: 1,
+          type: 'markdown',
+          raw_markdown:
+            '同意，顺便看下附件日志\n\n[Attachments]\n- /tmp/.user_uploaded/reply-shot.png\n- /tmp/diff.patch',
+        },
+      ],
+    };
+    act(() => {
+      useWorkbenchStore.getState().handleWsEvent(serverId, {
+        type: 'turn.appended',
+        session: sessionName,
+        payload: { turn: realReplyTurn },
+      });
+    });
+
+    const nextTurns = useWorkbenchStore.getState().turnsCache[key]?.turns ?? [];
+    rerender(
+      <StreamView serverId={serverId} sessionName={sessionName} turns={nextTurns} />,
+    );
+
+    expect(screen.queryByTestId('pending-outgoing-bubble')).not.toBeInTheDocument();
+    expect(screen.getAllByTestId('reply-quote-bubble')).toHaveLength(1);
+    expect(screen.getAllByText('同意，顺便看下附件日志')).toHaveLength(1);
+  });
+
+  it('auto-cleans stale queued bubbles after 120s via timer even when no new turns ever arrive', async () => {
+    vi.useFakeTimers();
+    const serverId = useWorkbenchStore.getState().selectedServerId;
+    const sessionName = 'secretary';
+    const key = sessionCacheKey(serverId, sessionName);
+    const client = getDaemonClient(serverId)!;
+
+    vi.spyOn(client, 'sendMessage').mockResolvedValueOnce({ ok: true, via: 'tmux' });
+    vi.spyOn(client, 'getSessionTurns').mockImplementation(async () => ({
+      ...(useWorkbenchStore.getState().turnsCache[key] ?? {
+        session: sessionName,
+        engine: 'agy',
+        turns: [],
+        tui_state: { status: 'idle' },
+      }),
+    }));
+
+    await act(async () => {
+      await useWorkbenchStore
+        .getState()
+        .sendMessage('永远不会出现在 transcript 中的测试消息');
+    });
+
+    expect(useWorkbenchStore.getState().pendingOutgoingBySession[key]).toHaveLength(1);
+    expect(getActivePendingOutgoingTimerCount()).toBe(1);
+
+    // Still present just before 120s
+    await act(async () => {
+      vi.advanceTimersByTime(PENDING_OUTGOING_STALE_MS - 1_000);
+    });
+    expect(useWorkbenchStore.getState().pendingOutgoingBySession[key]).toHaveLength(1);
+
+    // Automatically cleaned up at 120s with zero dangling timers
+    await act(async () => {
+      vi.advanceTimersByTime(1_500);
+    });
+    expect(useWorkbenchStore.getState().pendingOutgoingBySession[key]).toBeUndefined();
+    expect(getActivePendingOutgoingTimerCount()).toBe(0);
   });
 });

@@ -12,6 +12,7 @@ import {
   extractBatchReviewId,
   parseBatchReviewText,
 } from '../review/batchReviewParser';
+import type { ReplyTarget } from '../review/replyQuote';
 import { useReviewStore } from '../review/reviewStore';
 import type {
   AttachmentUploadRequest,
@@ -25,6 +26,7 @@ import type {
   MemoryBriefResponse,
   MemoryListResponse,
   MemoryQueryParams,
+  NativeNotificationPayload,
   ParseReminderRequest,
   ParseReminderResponse,
   ServerProfile,
@@ -50,6 +52,11 @@ import type {
   WorkerSubtask,
   WsEventMessage,
 } from '../types/protocol';
+import {
+  dialogNotificationSignature,
+  getDialogNotificationDebounceMs,
+  isAutoHandledWorkspaceTrustDialog,
+} from '../utils/dialogNotifications';
 
 export type GroupByMode = 'project' | 'server' | 'status';
 export type ViewTab = 'stream' | 'report' | 'diff';
@@ -104,9 +111,18 @@ export interface PendingOutgoingMessage {
   baselineTurnCount?: number;
 }
 
+interface PendingDialogNotificationEntry {
+  timer: ReturnType<typeof setTimeout>;
+  signature: string;
+  serverId: string;
+  sessionName: string;
+}
+
 const clientsRegistry = new Map<string, DaemonClient>();
 const wsUnsubs = new Map<string, () => void>();
 const pendingReplyTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const pendingOutgoingTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const pendingDialogNotifTimers = new Map<string, PendingDialogNotificationEntry>();
 const attachmentPreviewRegistry = new Map<string, string>();
 let pendingOutgoingCounter = 0;
 let lastPendingReplySentAt = 0;
@@ -145,6 +161,89 @@ export function clearAllPendingReplyTimers(): void {
 
 export function getActivePendingReplyTimerCount(): number {
   return pendingReplyTimers.size;
+}
+
+function clearPendingOutgoingTimer(clientId: string): void {
+  const timer = pendingOutgoingTimers.get(clientId);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    pendingOutgoingTimers.delete(clientId);
+  }
+}
+
+function clearPendingOutgoingTimersForList(
+  list: PendingOutgoingMessage[] | undefined,
+): void {
+  if (!list) return;
+  for (const item of list) {
+    clearPendingOutgoingTimer(item.clientId);
+  }
+}
+
+export function clearAllPendingOutgoingTimers(): void {
+  for (const timer of pendingOutgoingTimers.values()) {
+    clearTimeout(timer);
+  }
+  pendingOutgoingTimers.clear();
+}
+
+export function getActivePendingOutgoingTimerCount(): number {
+  return pendingOutgoingTimers.size;
+}
+
+function schedulePendingOutgoingStaleTimer(
+  key: string,
+  clientId: string,
+  createdAt: number,
+): void {
+  clearPendingOutgoingTimer(clientId);
+  const remainingMs = Math.max(0, PENDING_OUTGOING_STALE_MS - (Date.now() - createdAt));
+  const timer = setTimeout(() => {
+    pendingOutgoingTimers.delete(clientId);
+    useWorkbenchStore.setState((s) => {
+      const cur = s.pendingOutgoingBySession[key];
+      if (!cur || !cur.some((item) => item.clientId === clientId)) {
+        return s;
+      }
+      const nextMap = reconcilePendingOutgoingMap(
+        s.pendingOutgoingBySession,
+        key,
+        s.turnsCache[key]?.turns ?? [],
+        Date.now(),
+      );
+      if (nextMap === s.pendingOutgoingBySession) return s;
+      return { pendingOutgoingBySession: nextMap };
+    });
+  }, remainingMs);
+  pendingOutgoingTimers.set(clientId, timer);
+}
+
+function cancelPendingDialogNotification(key: string): void {
+  const existing = pendingDialogNotifTimers.get(key);
+  if (existing !== undefined) {
+    clearTimeout(existing.timer);
+    pendingDialogNotifTimers.delete(key);
+  }
+}
+
+function clearPendingDialogNotificationsForServer(serverId: string): void {
+  const prefix = `${serverId}::`;
+  for (const key of Array.from(pendingDialogNotifTimers.keys())) {
+    if (key.startsWith(prefix)) {
+      cancelPendingDialogNotification(key);
+    }
+  }
+}
+
+export function clearAllPendingDialogNotifications(): void {
+  for (const entry of pendingDialogNotifTimers.values()) {
+    clearTimeout(entry.timer);
+  }
+  pendingDialogNotifTimers.clear();
+}
+
+export function getActivePendingDialogNotificationCount(): number {
+  return pendingDialogNotifTimers.size;
 }
 
 const NON_THINKING_SESSION_STATUSES = new Set([
@@ -369,7 +468,7 @@ export function isPureSlashControlCommand(
   if (attachments && attachments.length > 0) return false;
   const clean = String(text || '').trim();
   if (!clean || !clean.startsWith('/') || /[\r\n]/.test(clean)) return false;
-  return /^\/[a-z][a-z0-9_-]*(?:$|\s)/i.test(clean);
+  return /^\/[a-z][a-z0-9_:-]*(?:$|\s)/i.test(clean);
 }
 
 /**
@@ -528,13 +627,9 @@ export function reconcilePendingOutgoing(
       if (cand.turn.role !== 'user') return false;
       if (consumedServerIds.has(cand.turn.turn_id)) return false;
 
-      // 1. Exact BatchReview rev-... ID match
-      if (
-        pendingReviewId &&
-        cand.reviewId &&
-        cand.reviewId.toLowerCase() === pendingReviewId
-      ) {
-        return true;
+      // 1. Exact BatchReview rev-... ID match (and explicit mismatch guard)
+      if (pendingReviewId && cand.reviewId) {
+        return cand.reviewId.toLowerCase() === pendingReviewId;
       }
 
       // Guard against falsely matching historical turns that already existed before send
@@ -561,6 +656,7 @@ export function reconcilePendingOutgoing(
 
   // 3. Safety fallbacks for queued entries
   const kept: PendingOutgoingMessage[] = [];
+  let mutated = afterDirectMatch.length !== pendingList.length;
   for (const pending of afterDirectMatch) {
     if (pending.status !== 'queued') {
       kept.push(pending);
@@ -591,29 +687,39 @@ export function reconcilePendingOutgoing(
     });
     if (fallbackUser) {
       consumedServerIds.add(fallbackUser.turn.turn_id);
+      mutated = true;
       continue;
     }
 
-    // Fallback B: stale timeout (>= 120s) and stream has progressed
+    // Fallback B: stale timeout (>= 120s) unconditionally cleans up queued entries so they never hang forever
     if (nowMs - pending.createdAt >= PENDING_OUTGOING_STALE_MS) {
-      const streamProgressed =
-        realTurns.some(
-          (rt) =>
-            (!baselineSet || !baselineSet.has(rt.turn.turn_id)) &&
-            (rt.isoTsMs === null ||
-              rt.isoTsMs >= pending.createdAt - PENDING_OUTGOING_TIME_SKEW_MS),
-        ) ||
-        (pending.baselineTurnCount !== undefined &&
-          realTurns.length > pending.baselineTurnCount);
-      if (streamProgressed) {
-        continue;
-      }
+      mutated = true;
+      continue;
     }
 
     kept.push(pending);
   }
 
-  if (kept.length === pendingList.length) {
+  // Propagate any server turn IDs consumed by reconciled earlier items into remaining
+  // pending items' baselineTurnIds so consecutive identical sends (e.g. "继续" x2) or
+  // queued follow-ups are never falsely reconciled against an already-consumed turn.
+  if (consumedServerIds.size > 0 && kept.length > 0) {
+    const consumedList = Array.from(consumedServerIds);
+    const updatedKept = kept.map((item) => {
+      const existing = item.baselineTurnIds ?? [];
+      const existingSet = new Set(existing);
+      const additions = consumedList.filter((id) => !existingSet.has(id));
+      if (additions.length === 0) return item;
+      mutated = true;
+      return {
+        ...item,
+        baselineTurnIds: [...existing, ...additions],
+      };
+    });
+    return mutated ? updatedKept : pendingList;
+  }
+
+  if (!mutated) {
     return pendingList;
   }
   return kept;
@@ -629,6 +735,12 @@ function reconcilePendingOutgoingMap(
   if (!cur || cur.length === 0) return map;
   const kept = reconcilePendingOutgoing(serverTurns, cur, nowMs);
   if (kept === cur) return map;
+  const keptIds = new Set(kept.map((item) => item.clientId));
+  for (const prevItem of cur) {
+    if (!keptIds.has(prevItem.clientId)) {
+      clearPendingOutgoingTimer(prevItem.clientId);
+    }
+  }
   const next = { ...map };
   if (kept.length === 0) {
     delete next[key];
@@ -643,6 +755,7 @@ function omitPendingOutgoingKey(
   key: string,
 ): Record<string, PendingOutgoingMessage[]> {
   if (!(key in map)) return map;
+  clearPendingOutgoingTimersForList(map[key]);
   const next = { ...map };
   delete next[key];
   return next;
@@ -653,6 +766,7 @@ function removePendingOutgoingItem(
   key: string,
   clientId: string,
 ): Record<string, PendingOutgoingMessage[]> {
+  clearPendingOutgoingTimer(clientId);
   const cur = map[key];
   if (!cur || cur.length === 0) return map;
   const filtered = cur.filter((item) => item.clientId !== clientId);
@@ -914,6 +1028,8 @@ interface WorkbenchState {
   turnsCache: Record<string, SessionTurnsResponse>;
   pendingReplyBySession: Record<string, PendingReplyEntry>;
   pendingOutgoingBySession: Record<string, PendingOutgoingMessage[]>;
+  replyTargetBySession: Record<string, ReplyTarget>;
+  composerFocusNonce: number;
   inspectorCache: Record<string, SessionInspector>;
   fileCache: Record<string, FileContentResponse>;
   modelsCatalogCache: Record<string, EngineModelCatalog>;
@@ -977,6 +1093,13 @@ interface WorkbenchState {
   refreshAllServers: () => Promise<void>;
   showToast: (message: string, kind?: ToastMessage['kind']) => void;
   clearToast: () => void;
+  setReplyTarget: (
+    serverId: string,
+    sessionName: string,
+    target: ReplyTarget | null,
+  ) => void;
+  clearReplyTarget: (serverId?: string, sessionName?: string) => void;
+  requestComposerFocus: () => void;
 
   // Domain actions
   sendMessage: (
@@ -1061,6 +1184,8 @@ function cleanupAllClients(): void {
   wsUnsubs.clear();
   clientsRegistry.clear();
   clearAllPendingReplyTimers();
+  clearAllPendingOutgoingTimers();
+  clearAllPendingDialogNotifications();
 }
 
 export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
@@ -1097,6 +1222,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   turnsCache: {},
   pendingReplyBySession: {},
   pendingOutgoingBySession: {},
+  replyTargetBySession: {},
+  composerFocusNonce: 0,
   inspectorCache: {},
   fileCache: {},
   modelsCatalogCache: {},
@@ -1120,6 +1247,43 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   clearToast() {
     set({ toast: null });
+  },
+
+  setReplyTarget(serverId, sessionName, target) {
+    if (!serverId || !sessionName) return;
+    const key = sessionCacheKey(serverId, sessionName);
+    set((state) => {
+      if (!target) {
+        if (!(key in state.replyTargetBySession)) return state;
+        const next = { ...state.replyTargetBySession };
+        delete next[key];
+        return { replyTargetBySession: next };
+      }
+      return {
+        replyTargetBySession: {
+          ...state.replyTargetBySession,
+          [key]: target,
+        },
+        composerFocusNonce: state.composerFocusNonce + 1,
+      };
+    });
+  },
+
+  clearReplyTarget(serverId, sessionName) {
+    const sId = serverId ?? get().selectedServerId;
+    const sName = sessionName ?? get().activeSessionName;
+    if (!sId || !sName) return;
+    const key = sessionCacheKey(sId, sName);
+    set((state) => {
+      if (!(key in state.replyTargetBySession)) return state;
+      const next = { ...state.replyTargetBySession };
+      delete next[key];
+      return { replyTargetBySession: next };
+    });
+  },
+
+  requestComposerFocus() {
+    set((state) => ({ composerFocusNonce: state.composerFocusNonce + 1 }));
   },
 
   async bootstrap(opts) {
@@ -1436,6 +1600,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       turnsCache: {},
       pendingReplyBySession: {},
       pendingOutgoingBySession: {},
+      replyTargetBySession: {},
       inspectorCache: {},
       fileCache: {},
       modelsCatalogCache: {},
@@ -1541,6 +1706,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const unsub = client.subscribeEvents(
         (ev) => get().handleWsEvent(sid, ev),
         (connected) => {
+          if (!connected) {
+            clearPendingDialogNotificationsForServer(sid);
+          }
           set((s) => {
             const cur = s.servers[sid];
             if (!cur) return s;
@@ -1595,6 +1763,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       turnsCache: {},
       pendingReplyBySession: {},
       pendingOutgoingBySession: {},
+      replyTargetBySession: {},
       inspectorCache: {},
       fileCache: {},
       modelsCatalogCache: {},
@@ -1631,6 +1800,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         turnsCache: {},
         pendingReplyBySession: {},
         pendingOutgoingBySession: {},
+        replyTargetBySession: {},
         inspectorCache: {},
         fileCache: {},
       });
@@ -1673,6 +1843,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const unsub = client.subscribeEvents(
         (ev) => get().handleWsEvent(profile.id, ev),
         (connected) => {
+          if (!connected) {
+            clearPendingDialogNotificationsForServer(profile.id);
+          }
           set((s) => {
             const cur = s.servers[profile.id];
             if (!cur) return s;
@@ -1815,6 +1988,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     wsUnsubs.delete(serverId);
     clientsRegistry.delete(serverId);
     clearPendingReplyTimersForServer(serverId);
+    clearPendingDialogNotificationsForServer(serverId);
     await bridge.disconnectServer(serverId);
     await bridge.removeServer(serverId);
 
@@ -1835,11 +2009,21 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           nextPendingOutgoing = omitPendingOutgoingKey(nextPendingOutgoing, k);
         }
       }
+      let nextReplyTargets = state.replyTargetBySession;
+      for (const k of Object.keys(state.replyTargetBySession)) {
+        if (k.startsWith(prefix)) {
+          if (nextReplyTargets === state.replyTargetBySession) {
+            nextReplyTargets = { ...state.replyTargetBySession };
+          }
+          delete nextReplyTargets[k];
+        }
+      }
       return {
         servers: nextServers,
         serverOrder: nextOrder,
         pendingReplyBySession: nextPending,
         pendingOutgoingBySession: nextPendingOutgoing,
+        replyTargetBySession: nextReplyTargets,
         activeServerId:
           state.activeServerId === serverId ? 'all' : state.activeServerId,
       };
@@ -2503,9 +2687,15 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     });
 
     if (clientId) {
+      const queuedItem = get().pendingOutgoingBySession[key]?.find(
+        (p) => p.clientId === clientId,
+      );
+      if (queuedItem) {
+        schedulePendingOutgoingStaleTimer(key, clientId, queuedItem.createdAt);
+      }
       setTimeout(() => {
         const activeClient = clientsRegistry.get(targetServerId);
-        if (!activeClient) return;
+        if (!activeClient || activeClient !== client) return;
         void activeClient
           .getSessionTurns(targetSessionName)
           .then((fresh) => {
@@ -2677,9 +2867,16 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       return { pendingOutgoingBySession: nextMap };
     });
 
+    const queuedReviewItem = get().pendingOutgoingBySession[finalKey]?.find(
+      (p) => p.clientId === clientId,
+    );
+    if (queuedReviewItem) {
+      schedulePendingOutgoingStaleTimer(finalKey, clientId, queuedReviewItem.createdAt);
+    }
+
     setTimeout(() => {
       const activeClient = clientsRegistry.get(targetServerId);
-      if (!activeClient) return;
+      if (!activeClient || activeClient !== client) return;
       void activeClient
         .getSessionTurns(finalSession)
         .then((fresh) => {
@@ -2726,6 +2923,16 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         const key = sessionCacheKey(serverId, sessionName);
         const nextTui = res.tui_state;
         const effectiveDialog = nextTui.prompt_dialog ?? null;
+        const curSess = get().servers[serverId]?.state?.sessions.find(
+          (s) => s.name === sessionName,
+        );
+        const actionableDialog =
+          effectiveDialog && !isAutoHandledWorkspaceTrustDialog(effectiveDialog, curSess)
+            ? effectiveDialog
+            : null;
+        if (!actionableDialog) {
+          cancelPendingDialogNotification(key);
+        }
         set((s) => {
           const existing = s.turnsCache[key];
           const nextTurnsCache = existing
@@ -2743,25 +2950,28 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
                 ...entry,
                 state: {
                   ...entry.state,
-                  sessions: entry.state.sessions.map((sess) =>
-                    sess.name !== sessionName
-                      ? sess
-                      : {
-                          ...sess,
-                          pending_dialog: Boolean(effectiveDialog),
-                          prompt_dialog: effectiveDialog,
-                          ...(effectiveDialog
-                            ? { needs_user: true }
-                            : sess.status === 'waiting_permission'
-                              ? { needs_user: false }
-                              : {}),
-                          status: effectiveDialog
-                            ? ('waiting_permission' as const)
-                            : sess.status === 'waiting_permission'
-                              ? ('running' as const)
-                              : sess.status,
-                        },
-                  ),
+                  sessions: entry.state.sessions.map((sess) => {
+                    if (sess.name !== sessionName) return sess;
+                    const sessActionable =
+                      effectiveDialog && !isAutoHandledWorkspaceTrustDialog(effectiveDialog, sess)
+                        ? effectiveDialog
+                        : null;
+                    return {
+                      ...sess,
+                      pending_dialog: Boolean(sessActionable),
+                      prompt_dialog: effectiveDialog,
+                      ...(sessActionable
+                        ? { needs_user: true }
+                        : sess.status === 'waiting_permission'
+                          ? { needs_user: false }
+                          : {}),
+                      status: sessActionable
+                        ? ('waiting_permission' as const)
+                        : sess.status === 'waiting_permission'
+                          ? ('running' as const)
+                          : sess.status,
+                    };
+                  }),
                 },
               },
             };
@@ -2820,6 +3030,16 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       if (nextTui) {
         const key = sessionCacheKey(serverId, sessionName);
         const effectiveDialog = nextTui.prompt_dialog ?? null;
+        const curSess = get().servers[serverId]?.state?.sessions.find(
+          (s) => s.name === sessionName,
+        );
+        const actionableDialog =
+          effectiveDialog && !isAutoHandledWorkspaceTrustDialog(effectiveDialog, curSess)
+            ? effectiveDialog
+            : null;
+        if (!actionableDialog) {
+          cancelPendingDialogNotification(key);
+        }
         set((s) => {
           const existing = s.turnsCache[key];
           const nextTurnsCache = existing
@@ -2837,25 +3057,28 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
                 ...entry,
                 state: {
                   ...entry.state,
-                  sessions: entry.state.sessions.map((sess) =>
-                    sess.name !== sessionName
-                      ? sess
-                      : {
-                          ...sess,
-                          pending_dialog: Boolean(effectiveDialog),
-                          prompt_dialog: effectiveDialog,
-                          ...(effectiveDialog
-                            ? { needs_user: true }
-                            : sess.status === 'waiting_permission'
-                              ? { needs_user: false }
-                              : {}),
-                          status: effectiveDialog
-                            ? ('waiting_permission' as const)
-                            : sess.status === 'waiting_permission'
-                              ? ('running' as const)
-                              : sess.status,
-                        },
-                  ),
+                  sessions: entry.state.sessions.map((sess) => {
+                    if (sess.name !== sessionName) return sess;
+                    const sessActionable =
+                      effectiveDialog && !isAutoHandledWorkspaceTrustDialog(effectiveDialog, sess)
+                        ? effectiveDialog
+                        : null;
+                    return {
+                      ...sess,
+                      pending_dialog: Boolean(sessActionable),
+                      prompt_dialog: effectiveDialog,
+                      ...(sessActionable
+                        ? { needs_user: true }
+                        : sess.status === 'waiting_permission'
+                          ? { needs_user: false }
+                          : {}),
+                      status: sessActionable
+                        ? ('waiting_permission' as const)
+                        : sess.status === 'waiting_permission'
+                          ? ('running' as const)
+                          : sess.status,
+                    };
+                  }),
                 },
               },
             };
@@ -3455,6 +3678,24 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           pendingReplyBySession: nextPendingReplyBySession,
         };
       });
+      // Cancel any debounced OS dialog notifications whose session or dialog disappeared
+      const nextSessionsByName = new Map(
+        (nextState.sessions ?? []).map((sess) => [sess.name, sess]),
+      );
+      const serverPrefix = `${serverId}::`;
+      for (const [pendingKey, pendingEntry] of Array.from(pendingDialogNotifTimers.entries())) {
+        if (!pendingKey.startsWith(serverPrefix)) continue;
+        const sess = nextSessionsByName.get(pendingEntry.sessionName);
+        if (!sess) {
+          cancelPendingDialogNotification(pendingKey);
+          continue;
+        }
+        const rawDlg = sess.prompt_dialog ?? null;
+        const isAutoHandled = Boolean(rawDlg && isAutoHandledWorkspaceTrustDialog(rawDlg, sess));
+        if (isAutoHandled || (!rawDlg && !sess.pending_dialog)) {
+          cancelPendingDialogNotification(pendingKey);
+        }
+      }
       return;
     }
 
@@ -3633,16 +3874,20 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             nextTui !== undefined ? nextTui.prompt_dialog ?? null : dialog ?? null;
           const updatedSessions = entry.state.sessions.map((sess) => {
             if (sess.name !== sessionName) return sess;
+            const actionableDialog =
+              effectiveDialog && !isAutoHandledWorkspaceTrustDialog(effectiveDialog, sess)
+                ? effectiveDialog
+                : null;
             return {
               ...sess,
-              pending_dialog: Boolean(effectiveDialog),
+              pending_dialog: Boolean(actionableDialog),
               prompt_dialog: effectiveDialog,
-              ...(effectiveDialog
+              ...(actionableDialog
                 ? { needs_user: true }
                 : sess.status === 'waiting_permission'
                   ? { needs_user: false }
                   : {}),
-              status: effectiveDialog
+              status: actionableDialog
                 ? ('waiting_permission' as const)
                 : sess.status === 'waiting_permission'
                   ? ('running' as const)
@@ -3695,17 +3940,64 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           pendingReplyBySession: nextPendingReplyBySession,
         };
       });
-      if (event.type === 'tui.dialog' && dialog) {
-        const notifyTitle =
-          dialog.kind === 'question'
-            ? t('notify.questionTitle', { session: sessionName })
-            : t('notify.approvalTitle', { session: sessionName });
-        void getDesktopBridge().showNotification({
-          title: notifyTitle,
-          body: dialog.command_or_detail || dialog.title,
-          serverId,
-          sessionName,
-        });
+
+      const currentSession = get().servers[serverId]?.state?.sessions.find(
+        (sess) => sess.name === sessionName,
+      );
+      const effectiveDialogNow =
+        nextTui !== undefined ? nextTui.prompt_dialog ?? null : dialog ?? null;
+      const isActionableNow = Boolean(
+        effectiveDialogNow &&
+          !isAutoHandledWorkspaceTrustDialog(effectiveDialogNow, currentSession),
+      );
+
+      if (!isActionableNow) {
+        cancelPendingDialogNotification(key);
+      } else if (event.type === 'tui.dialog' && dialog && !isAutoHandledWorkspaceTrustDialog(dialog, currentSession)) {
+        const signature = dialogNotificationSignature(dialog);
+        const existingPending = pendingDialogNotifTimers.get(key);
+        if (!existingPending || existingPending.signature !== signature) {
+          cancelPendingDialogNotification(key);
+          const notifyTitle =
+            dialog.kind === 'question'
+              ? t('notify.questionTitle', { session: sessionName })
+              : t('notify.approvalTitle', { session: sessionName });
+          const notifPayload: NativeNotificationPayload = {
+            title: notifyTitle,
+            body: dialog.command_or_detail || dialog.title,
+            serverId,
+            sessionName,
+          };
+          const delayMs = getDialogNotificationDebounceMs(dialog);
+          const timer = setTimeout(() => {
+            pendingDialogNotifTimers.delete(key);
+            const liveState = get();
+            const liveEntry = liveState.servers[serverId];
+            if (
+              !liveEntry?.state ||
+              liveEntry.connectionStatus === 'disconnected' ||
+              liveEntry.connectionStatus === 'error'
+            ) {
+              return;
+            }
+            const liveSession = liveEntry.state.sessions.find(
+              (sess) => sess.name === sessionName,
+            );
+            const liveTurns = liveState.turnsCache[key];
+            const liveDialog =
+              liveTurns?.tui_state?.prompt_dialog ?? liveSession?.prompt_dialog ?? null;
+            if (!liveDialog) return;
+            if (isAutoHandledWorkspaceTrustDialog(liveDialog, liveSession)) return;
+            if (dialogNotificationSignature(liveDialog) !== signature) return;
+            void getDesktopBridge().showNotification(notifPayload);
+          }, delayMs);
+          pendingDialogNotifTimers.set(key, {
+            timer,
+            signature,
+            serverId,
+            sessionName,
+          });
+        }
       }
       return;
     }
@@ -3757,7 +4049,11 @@ export function getSessionPromptDialog(
   session: SessionSummary,
   turnsResp?: SessionTurnsResponse,
 ): TuiPromptDialog | null {
-  return turnsResp?.tui_state?.prompt_dialog ?? session.prompt_dialog ?? null;
+  const raw = turnsResp?.tui_state?.prompt_dialog ?? session.prompt_dialog ?? null;
+  if (!raw || isAutoHandledWorkspaceTrustDialog(raw, session)) {
+    return null;
+  }
+  return raw;
 }
 
 /**
@@ -3772,12 +4068,15 @@ export function resolveEffectiveSessionStatus(
 ): SessionStatus {
   const statusStr = String(session.status || '').trim().toLowerCase();
   const rawUpper = String(session.raw_state || '').trim().toUpperCase();
+  const rawDialog = turnsResp?.tui_state?.prompt_dialog ?? session.prompt_dialog ?? null;
+  const isAutoHandled = Boolean(rawDialog && isAutoHandledWorkspaceTrustDialog(rawDialog, session));
+  const actionableDialog = isAutoHandled ? null : rawDialog;
+  const tuiWaitingPerm =
+    turnsResp?.tui_state?.status === 'waiting_permission' && !isAutoHandled;
   const hasDialog = Boolean(
-    getSessionPromptDialog(session, turnsResp) ||
-      session.pending_dialog ||
-      turnsResp?.tui_state?.status === 'waiting_permission',
+    actionableDialog || (!isAutoHandled && session.pending_dialog) || tuiWaitingPerm,
   );
-  const needsUser = Boolean(session.needs_user);
+  const needsUser = isAutoHandled ? false : Boolean(session.needs_user);
 
   if (
     (statusStr === 'waiting' ||
@@ -3802,8 +4101,10 @@ export function isSessionBlockedOrPermission(
   session: SessionSummary,
   turnsResp?: SessionTurnsResponse,
 ): boolean {
-  if (getSessionPromptDialog(session, turnsResp)) return true;
-  if (session.pending_dialog) return true;
+  const rawDialog = turnsResp?.tui_state?.prompt_dialog ?? session.prompt_dialog ?? null;
+  const isAutoHandled = Boolean(rawDialog && isAutoHandledWorkspaceTrustDialog(rawDialog, session));
+  if (rawDialog && !isAutoHandled) return true;
+  if (!isAutoHandled && session.pending_dialog) return true;
   const status = String(resolveEffectiveSessionStatus(session, turnsResp) || '').toLowerCase();
   const raw = String(session.raw_state || '').toUpperCase();
   if (
@@ -3814,7 +4115,7 @@ export function isSessionBlockedOrPermission(
   ) {
     return true;
   }
-  return turnsResp?.tui_state?.status === 'waiting_permission';
+  return turnsResp?.tui_state?.status === 'waiting_permission' && !isAutoHandled;
 }
 
 const UNRESOLVED_DECISION_STATUSES = new Set(['pending', 'todo', 'doing']);
