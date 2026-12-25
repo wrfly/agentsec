@@ -16,6 +16,7 @@ import {
   isSafeExternalHttpUrl,
   LoopbackPortRegistry,
   resolveDevServerOrigin,
+  shouldSuppressOwnWorkspaceTrustNotification,
 } from './security';
 import { detectLocalDaemon, ServerConfigStore } from './serverStore';
 import { SshTunnelManager } from './sshTunnelManager';
@@ -323,6 +324,9 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('notify:show', (_event, payload: NativeNotificationPayload) => {
+    if (shouldSuppressOwnWorkspaceTrustNotification(payload)) {
+      return { ok: true };
+    }
     if (!Notification.isSupported()) {
       return { ok: false };
     }
