@@ -13,35 +13,34 @@ import {
 export const AttentionTriageBar: React.FC = () => {
   const { t } = useI18n();
   const {
-    servers,
-    serverOrder,
+    activeEntry,
+    activeSid,
     selectedServerId,
     activeSessionName,
     turnsCache,
     selectSession,
     sendTuiActionForSession,
   } = useWorkbenchStore(
-    useShallow((s) => ({
-      servers: s.servers,
-      serverOrder: s.serverOrder,
-      selectedServerId: s.selectedServerId,
-      activeSessionName: s.activeSessionName,
-      turnsCache: s.turnsCache,
-      selectSession: s.selectSession,
-      sendTuiActionForSession: s.sendTuiActionForSession,
-    })),
+    useShallow((s) => {
+      const sid =
+        (s.activeServerId && s.activeServerId !== 'all' ? s.activeServerId : '') ||
+        s.selectedServerId ||
+        s.serverOrder[0] ||
+        '';
+      return {
+        activeEntry: sid ? s.servers[sid] : undefined,
+        activeSid: sid,
+        selectedServerId: s.selectedServerId,
+        activeSessionName: s.activeSessionName,
+        turnsCache: s.turnsCache,
+        selectSession: s.selectSession,
+        sendTuiActionForSession: s.sendTuiActionForSession,
+      };
+    }),
   );
 
   const [expanded, setExpanded] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
-
-  const connectedIds = useMemo(
-    () =>
-      serverOrder.filter(
-        (id) => servers[id]?.connectionStatus === 'connected' && Boolean(servers[id]?.state),
-      ),
-    [servers, serverOrder],
-  );
 
   const blockedSessions = useMemo(() => {
     const list: Array<{
@@ -54,19 +53,17 @@ export const AttentionTriageBar: React.FC = () => {
       hasDialog: boolean;
     }> = [];
 
-    for (const sid of connectedIds) {
-      const entry = servers[sid];
-      if (!entry?.state) continue;
-      const serverLabel = formatShortServerName(entry.profile.name) || sid;
-      for (const sess of entry.state.sessions) {
-        const key = sessionCacheKey(sid, sess.name);
+    if (activeEntry?.connectionStatus === 'connected' && activeEntry.state && activeSid) {
+      const serverLabel = formatShortServerName(activeEntry.profile.name) || activeSid;
+      for (const sess of activeEntry.state.sessions) {
+        const key = sessionCacheKey(activeSid, sess.name);
         const turnsResp = turnsCache[key];
         if (!isSessionBlockedOrPermission(sess, turnsResp)) continue;
         const dialog = getSessionPromptDialog(sess, turnsResp);
         const isQuestionDialog = dialog?.kind === 'question';
         const primaryOpt = dialog?.options?.[0];
         list.push({
-          serverId: sid,
+          serverId: activeSid,
           serverLabel,
           sessionName: sess.name,
           title: dialog?.title || sess.summary || t('triage.defaultTitle'),
@@ -89,7 +86,7 @@ export const AttentionTriageBar: React.FC = () => {
     });
 
     return list;
-  }, [connectedIds, servers, turnsCache, selectedServerId, activeSessionName, t]);
+  }, [activeEntry, activeSid, turnsCache, selectedServerId, activeSessionName, t]);
 
   // Completely hidden (0px height) when no session is blocked on approval
   if (blockedSessions.length === 0) {

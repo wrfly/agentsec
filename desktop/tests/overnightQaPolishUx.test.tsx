@@ -245,27 +245,28 @@ describe('Desktop Overnight QA Polish Regression Suite (15 fixes)', () => {
   it('[P1-3][P2-6] enforces ModelPickerPopover mutual exclusion with BottomStatusBar/MoreMenu and adds .bottom class to bottom TerminalDrawer', async () => {
     const { container } = render(<App />);
     await waitFor(() => {
-      expect(screen.getByTestId('statusbar-server-trigger')).toBeInTheDocument();
+      expect(screen.getByTestId('bottom-statusbar')).toBeInTheDocument();
     });
 
-    // Open ModelPickerPopover, then click BottomStatusBar server switcher -> mutually exclusive
+    // Open ModelPickerPopover, then click BottomStatusBar Settings -> mutually exclusive
     const modelTrigger = screen.getByRole('button', { name: '切换模型' });
     fireEvent.click(modelTrigger);
     expect(await screen.findByRole('menu', { name: '切换模型菜单' })).toBeInTheDocument();
 
-    const serverTrigger = screen.getByTestId('statusbar-server-trigger');
-    fireEvent.mouseDown(serverTrigger);
-    fireEvent.click(serverTrigger);
+    const settingsBtn = within(screen.getByTestId('bottom-statusbar')).getByRole('button', {
+      name: '设置',
+    });
+    fireEvent.click(settingsBtn);
     await waitFor(() => {
       expect(screen.queryByRole('menu', { name: '切换模型菜单' })).not.toBeInTheDocument();
-      expect(screen.getByTestId('statusbar-server-popover')).toBeInTheDocument();
+      expect(screen.getByRole('dialog', { name: '设置中心' })).toBeInTheDocument();
     });
 
-    // Clicking ModelPickerPopover trigger closes server popover and opens model picker
+    // Clicking ModelPickerPopover trigger closes Settings and opens model picker
     fireEvent.mouseDown(modelTrigger);
     fireEvent.click(modelTrigger);
     await waitFor(() => {
-      expect(screen.queryByTestId('statusbar-server-popover')).not.toBeInTheDocument();
+      expect(screen.queryByRole('dialog', { name: '设置中心' })).not.toBeInTheDocument();
       expect(screen.getByRole('menu', { name: '切换模型菜单' })).toBeInTheDocument();
     });
 

@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Circle,
+  Link2,
   Loader2,
   RefreshCw,
   Sparkles,
@@ -45,18 +46,24 @@ function resolveStepStates(
 
 export const BootstrapStatusOverlay: React.FC = () => {
   const { t } = useI18n();
-  const { localBootstrap, hasConnectedLiveServer, retryLocalBootstrap, enterDemoMode } =
-    useWorkbenchStore(
-      useShallow((s) => ({
-        localBootstrap: s.localBootstrap,
-        hasConnectedLiveServer: Object.values(s.servers).some(
-          (entry) =>
-            entry.profile.kind !== 'demo' && entry.connectionStatus === 'connected',
-        ),
-        retryLocalBootstrap: s.retryLocalBootstrap,
-        enterDemoMode: s.enterDemoMode,
-      })),
-    );
+  const {
+    localBootstrap,
+    hasConnectedLiveServer,
+    retryLocalBootstrap,
+    openSettingsModal,
+    enterDemoMode,
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      localBootstrap: s.localBootstrap,
+      hasConnectedLiveServer: Object.values(s.servers).some(
+        (entry) =>
+          entry.profile.kind !== 'demo' && entry.connectionStatus === 'connected',
+      ),
+      retryLocalBootstrap: s.retryLocalBootstrap,
+      openSettingsModal: s.openSettingsModal,
+      enterDemoMode: s.enterDemoMode,
+    })),
+  );
 
   if (
     !localBootstrap ||
@@ -156,6 +163,14 @@ export const BootstrapStatusOverlay: React.FC = () => {
             >
               <RefreshCw size={14} />
               <span>{t('bootstrap.retry')}</span>
+            </button>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => openSettingsModal('servers')}
+            >
+              <Link2 size={14} />
+              <span>{t('bootstrap.connectRemote')}</span>
             </button>
             <button
               type="button"

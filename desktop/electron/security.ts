@@ -101,6 +101,10 @@ export class LoopbackPortRegistry {
     return prev;
   }
 
+  clearServers(): void {
+    this.serverPorts.clear();
+  }
+
   has(port: number): boolean {
     if (this.pinnedPorts.has(port)) return true;
     for (const p of this.serverPorts.values()) {

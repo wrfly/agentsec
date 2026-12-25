@@ -14,6 +14,7 @@ const desktopBridge: DesktopBridge = {
   platform: process.platform,
   getAppInfo: () => ipcRenderer.invoke('app:info'),
   listServers: () => ipcRenderer.invoke('servers:list'),
+  getActiveServerId: () => ipcRenderer.invoke('servers:getActiveServerId'),
   saveServer: (profile: ServerProfile) => ipcRenderer.invoke('servers:save', profile),
   removeServer: (serverId: string) => ipcRenderer.invoke('servers:remove', serverId),
   detectLocalDaemon: () => ipcRenderer.invoke('servers:detectLocal'),

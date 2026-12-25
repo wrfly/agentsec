@@ -455,13 +455,19 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
     const { unmount } = render(<App />);
     await waitFor(() => {
       expect(useWorkbenchStore.getState().mode).toBe('live');
-      expect(useWorkbenchStore.getState().serverOrder).toEqual(['local', 'ssh-tokyo']);
+      // Single active secretary invariant: only local connects on startup while ssh-tokyo stays in savedProfiles
+      expect(useWorkbenchStore.getState().serverOrder).toEqual(['local']);
+      expect(useWorkbenchStore.getState().activeServerId).toBe('local');
+      expect(useWorkbenchStore.getState().savedProfiles.map((p) => p.id)).toEqual([
+        'local',
+        'ssh-tokyo',
+      ]);
     });
 
-    // Open Settings -> 服务器管理
+    // Open Settings -> 连接
     fireEvent.keyDown(window, { key: ',', ctrlKey: true });
     const dialog = await screen.findByRole('dialog', { name: '设置中心' });
-    fireEvent.click(within(dialog).getByRole('tab', { name: '服务器管理' }));
+    fireEvent.click(within(dialog).getByRole('tab', { name: '连接' }));
 
     // Press Esc during rename -> cancels rename WITHOUT closing Settings dialog
     fireEvent.click(within(dialog).getByRole('button', { name: '重命名服务器 Local Daemon' }));
@@ -488,39 +494,21 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
       JSON.parse(localStorage.getItem(SERVER_ALIASES_STORAGE_KEY) || '{}'),
     ).toMatchObject({ local: '我的主力本' });
 
-    // Rename SSH server tokyo-gpu -> "东京训练机"
+    // Rename saved inactive SSH profile tokyo-gpu -> "东京训练机"
     fireEvent.click(within(dialog).getByRole('button', { name: '重命名服务器 tokyo-gpu' }));
     const sshInput = within(dialog).getByLabelText('编辑服务器名称');
     fireEvent.change(sshInput, { target: { value: '东京训练机' } });
     fireEvent.click(within(dialog).getByRole('button', { name: '保存服务器名称' }));
 
     await waitFor(() => {
-      expect(useWorkbenchStore.getState().servers['ssh-tokyo'].profile.name).toBe(
-        '东京训练机',
-      );
+      expect(
+        useWorkbenchStore.getState().savedProfiles.find((p) => p.id === 'ssh-tokyo')?.name,
+      ).toBe('东京训练机');
     });
 
-    // BottomStatusBar server popover, Sidebar, and Topbar reflect renamed servers immediately
-    const serverTrigger = screen.getByTestId('statusbar-server-trigger');
-    fireEvent.click(serverTrigger);
-    const serverPopover = screen.getByTestId('statusbar-server-popover');
-    expect(within(serverPopover).getByRole('button', { name: '服务器 我的主力本' })).toBeInTheDocument();
-    expect(within(serverPopover).getByRole('button', { name: '服务器 东京训练机' })).toBeInTheDocument();
-
-    // Select "我的主力本" -> sidebar title, topbar breadcrumb & bottom status bar capsule sync live
-    fireEvent.click(within(serverPopover).getByRole('button', { name: '服务器 我的主力本' }));
-    expect(screen.getByTestId('statusbar-server-trigger')).toHaveTextContent('我的主力本');
-    const sidebar = screen.getByLabelText('项目与会话列表');
-    expect(within(sidebar).getByText('我的主力本')).toBeInTheDocument();
-    const topbar = document.querySelector('header.topbar') as HTMLElement;
-    expect(within(topbar).getByText('我的主力本')).toBeInTheDocument();
-
-    // Reopen Settings -> Servers and clear rename input -> restores default name ("Local Daemon")
-    fireEvent.click(within(screen.getByTestId('bottom-statusbar')).getByRole('button', { name: '设置' }));
-    const reopenedDialog = await screen.findByRole('dialog', { name: '设置中心' });
-    fireEvent.click(within(reopenedDialog).getByRole('tab', { name: '服务器管理' }));
-    fireEvent.click(within(reopenedDialog).getByRole('button', { name: '重命名服务器 我的主力本' }));
-    const resetInput = within(reopenedDialog).getByLabelText('编辑服务器名称');
+    // Clear rename on Local Daemon -> restores default name ("Local Daemon")
+    fireEvent.click(within(dialog).getByRole('button', { name: '重命名服务器 我的主力本' }));
+    const resetInput = within(dialog).getByLabelText('编辑服务器名称');
     fireEvent.change(resetInput, { target: { value: '   ' } });
     fireEvent.keyDown(resetInput, { key: 'Enter' });
 
@@ -531,7 +519,16 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
       JSON.parse(localStorage.getItem(SERVER_ALIASES_STORAGE_KEY) || '{}'),
     ).toEqual({ 'ssh-tokyo': '东京训练机' });
 
-    // Unmount and remount -> alias for ssh-tokyo persists from localStorage
+    // Switch to renamed SSH server "东京训练机" -> topbar, sidebar & statusbar remote badge sync live
+    fireEvent.click(within(dialog).getByRole('button', { name: /东京训练机.*切换/ }));
+    await waitFor(() => {
+      expect(useWorkbenchStore.getState().activeServerId).toBe('ssh-tokyo');
+      expect(useWorkbenchStore.getState().serverOrder).toEqual(['ssh-tokyo']);
+      expect(screen.getByTestId('statusbar-remote-badge')).toHaveTextContent('东京训练机');
+      expect(screen.getByTestId('topbar-remote-badge')).toHaveTextContent('东京训练机');
+    });
+
+    // Unmount and remount -> remembers last active ssh-tokyo & persists alias from localStorage
     unmount();
     render(<App />);
     await waitFor(() => {
@@ -698,16 +695,16 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
     unmount();
   });
 
-  it('localizes the SessionSidebar "All Servers" heading across all 4 built-in locales', () => {
+  it('localizes the SessionSidebar Workspace heading across all 4 built-in locales when connected locally', () => {
     useWorkbenchStore.setState({
       mode: 'live',
-      activeServerId: 'all',
+      activeServerId: 'srv-1',
       selectedServerId: 'srv-1',
       activeSessionName: 'secretary',
       serverOrder: ['srv-1'],
       servers: {
         'srv-1': {
-          profile: { id: 'srv-1', name: 'syd', kind: 'local' },
+          profile: { id: 'srv-1', name: 'Local Daemon', kind: 'local' },
           connectionStatus: 'connected',
           state: {
             server: {
@@ -730,37 +727,42 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
     const { container } = render(<SessionSidebar />);
     const titleEl = () => container.querySelector('.sidebar-title') as HTMLElement;
 
-    // Default zh-CN renders localized Chinese instead of hardcoded English "All Servers"
-    expect(titleEl()).toHaveTextContent('全部服务器');
-    expect(titleEl().textContent).not.toContain('All Servers');
+    // Local mode renders localized Workspace heading (never "All Servers" or "Local Daemon")
+    expect(titleEl()).toHaveTextContent('工作区');
+    expect(titleEl().textContent).not.toContain('Local Daemon');
 
     act(() => {
       useI18nStore.getState().setLocale('en');
     });
-    expect(titleEl()).toHaveTextContent('All Servers');
+    expect(titleEl()).toHaveTextContent('Workspace');
 
     act(() => {
       useI18nStore.getState().setLocale('fr');
     });
-    expect(titleEl()).toHaveTextContent('Tous les serveurs');
+    expect(titleEl()).toHaveTextContent('Espace de travail');
 
     act(() => {
       useI18nStore.getState().setLocale('ru');
     });
-    expect(titleEl()).toHaveTextContent('Все серверы');
+    expect(titleEl()).toHaveTextContent('Рабочая область');
   });
 
-  it('preserves original case for server/project/session names and keeps subtask kind badge single-line without uppercase CSS transforms', () => {
+  it('preserves original case for remote server/project/session names and keeps subtask kind badge single-line without uppercase CSS transforms', () => {
     useWorkbenchStore.setState({
       mode: 'live',
-      activeServerId: 'all',
+      activeServerId: 'srv-ubuntu',
       selectedServerId: 'srv-ubuntu',
       activeSessionName: 'w-AgentLodge',
       serverOrder: ['srv-ubuntu'],
-      groupBy: 'server',
+      groupBy: 'project',
       servers: {
         'srv-ubuntu': {
-          profile: { id: 'srv-ubuntu', name: 'Ubuntu', kind: 'local' },
+          profile: {
+            id: 'srv-ubuntu',
+            name: 'Ubuntu',
+            kind: 'ssh',
+            ssh: { hostName: '10.0.0.5' },
+          },
           connectionStatus: 'connected',
           state: {
             server: {
@@ -804,15 +806,12 @@ describe('Sidebar Status Collapse, Pinned Secretary, Server Rename & Non-Secreta
       },
     });
 
-    // 1. Sidebar server & project group headings preserve exact case (Ubuntu / AgentLodge / claudesec / ipad)
+    // 1. Sidebar remote title & project group headings preserve exact case (Ubuntu / AgentLodge / claudesec / ipad)
     const { container: sidebarContainer } = render(<SessionSidebar />);
-    const serverHeadings = Array.from(
-      sidebarContainer.querySelectorAll('.group-heading'),
-    ).map((el) => el.textContent || '');
-    expect(serverHeadings.some((t) => t.includes('Ubuntu'))).toBe(true);
-    expect(serverHeadings.some((t) => t.includes('UBUNTU'))).toBe(false);
+    const sidebarTitle = sidebarContainer.querySelector('.sidebar-title')?.textContent || '';
+    expect(sidebarTitle).toContain('Ubuntu');
+    expect(sidebarTitle).not.toContain('UBUNTU');
 
-    fireEvent.click(within(sidebarContainer).getByRole('tab', { name: '项目仓库' }));
     const projectHeadings = Array.from(
       sidebarContainer.querySelectorAll('.group-heading'),
     ).map((el) => el.textContent || '');

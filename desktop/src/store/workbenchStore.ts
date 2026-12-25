@@ -59,7 +59,7 @@ import {
   isAutoHandledWorkspaceTrustDialog,
 } from '../utils/dialogNotifications';
 
-export type GroupByMode = 'project' | 'server' | 'status';
+export type GroupByMode = 'project' | 'status';
 export type ViewTab = 'stream' | 'report' | 'diff';
 export type TerminalMode = 'closed' | 'bottom' | 'split';
 export type ThemeMode = 'dark' | 'light';
@@ -132,8 +132,10 @@ interface PendingDialogNotificationEntry {
   sessionName: string;
 }
 
-const clientsRegistry = new Map<string, DaemonClient>();
-const wsUnsubs = new Map<string, () => void>();
+let singleActiveClient: DaemonClient | null = null;
+let singleActiveServerId = '';
+let singleActiveWsUnsub: (() => void) | null = null;
+let singleActiveConnectionGen = 0;
 const pendingReplyTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const pendingOutgoingTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const pendingDialogNotifTimers = new Map<string, PendingDialogNotificationEntry>();
@@ -1020,16 +1022,77 @@ export function reconcileOptimisticTurns(
 }
 
 interface LiveModeSnapshot {
-  profiles: ServerProfile[];
+  savedProfiles: ServerProfile[];
+  activeProfile: ServerProfile | null;
   activeServerId: string;
-  selectedServerId: string;
   activeSessionName: string;
 }
 
 let previousLiveSnapshot: LiveModeSnapshot | null = null;
 
-export function getDaemonClient(serverId: string): DaemonClient | undefined {
-  return clientsRegistry.get(serverId);
+export function getDaemonClient(serverId?: string): DaemonClient | undefined {
+  if (!singleActiveClient) return undefined;
+  if (serverId && serverId !== singleActiveServerId) return undefined;
+  return singleActiveClient;
+}
+
+export function isRemoteServerProfile(profile?: ServerProfile | null): boolean {
+  return Boolean(profile && (profile.kind === 'ssh' || profile.kind === 'direct_url'));
+}
+
+export const ACTIVE_SERVER_STORAGE_KEY = 'agentsec.desktop.active_server_id';
+
+export function loadSavedActiveServerId(): string | null {
+  try {
+    const raw = (localStorage.getItem(ACTIVE_SERVER_STORAGE_KEY) || '').trim();
+    if (raw && raw !== 'all') return raw;
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+export function saveActiveServerId(serverId: string | null): void {
+  try {
+    const clean = (serverId || '').trim();
+    if (!clean || clean === 'all') {
+      localStorage.removeItem(ACTIVE_SERVER_STORAGE_KEY);
+    } else {
+      localStorage.setItem(ACTIVE_SERVER_STORAGE_KEY, clean);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function resolveStartupProfile(
+  profiles: ServerProfile[],
+  preferredId?: string | null,
+): ServerProfile | null {
+  if (profiles.length === 0) return null;
+  const cleanPreferred = (preferredId || '').trim();
+  if (cleanPreferred && cleanPreferred !== 'all') {
+    const exact = profiles.find((p) => p.id === cleanPreferred);
+    if (exact) return exact;
+  }
+  const autoLocal = profiles.find((p) => p.kind === 'local' && p.autoConnect !== false);
+  if (autoLocal) return autoLocal;
+  const autoAny = profiles.find((p) => p.autoConnect !== false);
+  if (autoAny) return autoAny;
+  return profiles[0] ?? null;
+}
+
+function upsertProfileList(
+  profiles: ServerProfile[],
+  profile: ServerProfile,
+): ServerProfile[] {
+  const idx = profiles.findIndex((p) => p.id === profile.id);
+  if (idx >= 0) {
+    const next = profiles.slice();
+    next[idx] = profile;
+    return next;
+  }
+  return [...profiles, profile];
 }
 
 export function sessionCacheKey(serverId: string, sessionName: string): string {
@@ -1187,9 +1250,15 @@ export function getInitialSendShortcut(): SendShortcutMode {
 
 interface WorkbenchState {
   mode: 'demo' | 'live';
+  /** Saved connection profiles (local daemon, remote SSH hosts, direct URLs). */
+  savedProfiles: ServerProfile[];
+  /** Runtime entry map containing at most the single active secretary connection. */
   servers: Record<string, ServerRuntimeEntry>;
+  /** At most 1 active server ID (kept as array for selector compatibility). */
   serverOrder: string[];
-  activeServerId: string; // 'all' or a specific serverId
+  /** ID of the single active server (or '' when disconnected). Never 'all'. */
+  activeServerId: string;
+  /** Mirrors activeServerId for the currently active connection. */
   selectedServerId: string;
   activeSessionName: string;
   navStack: BreadcrumbItem[];
@@ -1243,9 +1312,14 @@ interface WorkbenchState {
   exitDemoMode: () => Promise<boolean>;
   toggleDemoMode: () => Promise<void>;
   addAndConnectServer: (profile: ServerProfile) => Promise<void>;
+  switchServer: (
+    profileOrId: string | ServerProfile,
+    opts?: { skipAutoBootstrap?: boolean },
+  ) => Promise<void>;
+  disconnectActiveServer: () => Promise<void>;
   renameServer: (serverId: string, nextName: string) => Promise<void>;
   removeServer: (serverId: string) => Promise<void>;
-  selectServer: (serverIdOrAll: string) => void;
+  selectServer: (serverId: string) => void;
   selectSession: (
     serverId: string,
     sessionName: string,
@@ -1301,6 +1375,7 @@ interface WorkbenchState {
   openHelpModal: (tab?: HelpModalTab) => void;
   setHelpModalOpen: (open: boolean) => void;
   setHelpModalTab: (tab: HelpModalTab) => void;
+  refreshActiveServer: () => Promise<void>;
   refreshAllServers: () => Promise<void>;
   showToast: (message: string, kind?: ToastMessage['kind']) => void;
   clearToast: () => void;
@@ -1384,26 +1459,53 @@ interface WorkbenchState {
   refreshActiveSession: () => Promise<void>;
 }
 
-function cleanupAllClients(): void {
-  for (const unsub of wsUnsubs.values()) {
+function cleanupActiveConnection(): number {
+  singleActiveConnectionGen += 1;
+  if (singleActiveWsUnsub) {
     try {
-      unsub();
+      singleActiveWsUnsub();
     } catch {
       // ignore
     }
+    singleActiveWsUnsub = null;
   }
-  wsUnsubs.clear();
-  clientsRegistry.clear();
+  singleActiveClient = null;
+  singleActiveServerId = '';
   clearAllPendingReplyTimers();
   clearAllPendingOutgoingTimers();
   clearAllPendingDialogNotifications();
+  return singleActiveConnectionGen;
 }
+
+const EMPTY_PER_SERVER_STATE = {
+  navStack: [] as BreadcrumbItem[],
+  viewTab: 'stream' as ViewTab,
+  selectedReportPath: null as string | null,
+  terminalMode: 'closed' as TerminalMode,
+  shellDrawerOpen: false,
+  shellDrawerMaximized: false,
+  shellTabs: [] as ShellTabItem[],
+  activeShellTabId: null as string | null,
+  creatingShell: false,
+  turnsCache: {} as Record<string, SessionTurnsResponse>,
+  pendingReplyBySession: {} as Record<string, PendingReplyEntry>,
+  pendingOutgoingBySession: {} as Record<string, PendingOutgoingMessage[]>,
+  replyTargetBySession: {} as Record<string, ReplyTarget>,
+  inspectorCache: {} as Record<string, SessionInspector>,
+  fileCache: {} as Record<string, FileContentResponse>,
+  modelsCatalogCache: {} as Record<string, EngineModelCatalog>,
+  commandsCache: {} as Record<string, SessionCommandsResponse>,
+  voiceActiveBySession: {} as Record<string, boolean>,
+  loadingModels: false,
+  loadingSession: false,
+};
 
 export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   mode: 'demo',
+  savedProfiles: [],
   servers: {},
   serverOrder: [],
-  activeServerId: 'all',
+  activeServerId: '',
   selectedServerId: '',
   activeSessionName: 'secretary',
   navStack: [],
@@ -1523,21 +1625,46 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     if (bridge.isElectron && typeof bridge.onBootstrapStateChange === 'function') {
       bootstrapBridgeUnsub?.();
       bootstrapBridgeUnsub = bridge.onBootstrapStateChange((bs) => {
+        const cur = get();
+        if (cur.mode === 'demo') return;
+        const activeProf = cur.activeServerId
+          ? cur.servers[cur.activeServerId]?.profile
+          : undefined;
+        if (activeProf && activeProf.kind !== 'local') return;
         set({ localBootstrap: bs });
       });
     }
 
     try {
-      const saved = await bridge.listServers();
+      const aliases = loadServerAliases();
+      const rawSaved = await bridge.listServers();
+      const saved = (rawSaved ?? [])
+        .filter((p) => p && typeof p.id === 'string' && p.kind !== 'demo')
+        .map((p) => applyServerAlias(p, aliases));
+
+      if (saved.length > 0) {
+        set({ savedProfiles: saved });
+      }
 
       if (bridge.isElectron) {
-        const hasLocalProfile = saved.some((p) => p.kind === 'local');
-        const wantsLocalAutoConnect =
+        let preferredId = loadSavedActiveServerId();
+        if (!preferredId && typeof bridge.getActiveServerId === 'function') {
+          try {
+            const persistedId = await bridge.getActiveServerId();
+            if (persistedId && persistedId !== 'all') {
+              preferredId = persistedId;
+            }
+          } catch {
+            // ignore IPC fallback error
+          }
+        }
+        const initialTarget = resolveStartupProfile(saved, preferredId);
+        const wantsLocalBootstrap =
           saved.length === 0 ||
-          saved.some((p) => p.kind === 'local' && p.autoConnect !== false);
+          (initialTarget?.kind === 'local' && initialTarget.autoConnect !== false);
 
         let localBoot: LocalBootstrapState | null = null;
-        if (wantsLocalAutoConnect && typeof bridge.bootstrapLocal === 'function') {
+        if (wantsLocalBootstrap && typeof bridge.bootstrapLocal === 'function') {
           let initialBoot: LocalBootstrapState | null = null;
           if (typeof bridge.getBootstrapState === 'function') {
             try {
@@ -1587,79 +1714,67 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
               )
             : localBoot?.phase === 'ready' || localInfo.found
               ? [
-                  {
-                    id: 'local',
-                    name: 'Local Daemon',
-                    kind: 'local' as const,
-                    url: freshLocalUrl,
-                    token: freshLocalToken,
-                    color: '#22c55e',
-                    autoConnect: true,
-                  },
+                  applyServerAlias(
+                    {
+                      id: 'local',
+                      name: 'Local Daemon',
+                      kind: 'local' as const,
+                      url: freshLocalUrl,
+                      token: freshLocalToken,
+                      color: '#22c55e',
+                      autoConnect: true,
+                    },
+                    aliases,
+                  ),
                 ]
               : [];
 
-        const connectTargets = profiles.filter((p) => {
-          if (p.autoConnect === false) return false;
-          if (p.kind === 'local' && localBoot && localBoot.phase === 'error') {
-            return false;
-          }
-          return true;
-        });
+        set({ savedProfiles: profiles });
 
-        let anyConnected = false;
-        let connectedLocalId: string | null = null;
-        for (const p of connectTargets) {
+        // Single active secretary invariant: connect ONLY the single resolved startup target
+        const startupTarget = resolveStartupProfile(profiles, preferredId);
+
+        if (startupTarget) {
+          if (startupTarget.kind === 'local' && localBoot?.phase === 'error') {
+            // Keep calm local bootstrap recovery panel visible (with Retry / Connection Settings / Demo)
+            return;
+          }
+
           try {
-            await get().addAndConnectServer(p);
-            anyConnected = true;
-            if (p.kind === 'local' && !connectedLocalId) {
-              connectedLocalId = p.id;
-            }
-          } catch {
-            // Keep going to other profiles
-          }
-        }
-
-        if (anyConnected) {
-          set({ localBootstrap: null });
-          if (connectedLocalId) {
-            const localEntry = get().servers[connectedLocalId];
-            const secSess =
-              localEntry?.state?.sessions.find((s) => s.name === 'secretary')?.name ||
-              localEntry?.state?.sessions[0]?.name ||
-              'secretary';
-            await get().selectSession(connectedLocalId, secSess, {
-              resetBreadcrumbs: true,
+            await get().switchServer(startupTarget, {
+              skipAutoBootstrap: wantsLocalBootstrap,
             });
+            set({ localBootstrap: null });
+            return;
+          } catch {
+            // If local bootstrap reported ready yet HTTP connect failed, show recovery panel
+            if (startupTarget.kind === 'local' && localBoot && wantsLocalBootstrap) {
+              set({
+                mode: 'live',
+                localBootstrap: {
+                  phase: 'error',
+                  daemonRunning: Boolean(localBoot?.daemonRunning),
+                  secretaryRunning: Boolean(localBoot?.secretaryRunning),
+                  daemonUrl: freshLocalUrl,
+                  daemonPort: localBoot?.daemonPort || localInfo.port,
+                  token: freshLocalToken,
+                  error:
+                    localBoot?.error ||
+                    t('bootstrap.connectAfterReadyFailed'),
+                  detail: localBoot?.detail,
+                  updatedAt: Date.now(),
+                },
+              });
+              return;
+            }
+            // Remote startup target failed to connect: stay in live mode showing clear error state
+            // so the user can retry or switch connection in Settings -> Connection.
+            return;
           }
-          return;
         }
 
-        // Local bootstrap failed and no other server connected: keep calm recovery panel visible
-        // with error details + Retry button instead of silently dumping into offline Demo Mode.
+        // Local bootstrap failed on a fresh install with no saved profiles
         if (localBoot?.phase === 'error') {
-          return;
-        }
-
-        // Local bootstrap reported ready, yet HTTP/state connect failed (e.g. race/token issue)
-        if (localBoot && wantsLocalAutoConnect && (hasLocalProfile || saved.length === 0)) {
-          set({
-            mode: 'live',
-            localBootstrap: {
-              phase: 'error',
-              daemonRunning: Boolean(localBoot?.daemonRunning),
-              secretaryRunning: Boolean(localBoot?.secretaryRunning),
-              daemonUrl: freshLocalUrl,
-              daemonPort: localBoot?.daemonPort || localInfo.port,
-              token: freshLocalToken,
-              error:
-                localBoot?.error ||
-                t('bootstrap.connectAfterReadyFailed'),
-              detail: localBoot?.detail,
-              updatedAt: Date.now(),
-            },
-          });
           return;
         }
       }
@@ -1733,15 +1848,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             autoConnect: true,
           };
 
-      await get().addAndConnectServer(localProfile);
-      const localEntry = get().servers[localProfile.id];
-      const secSess =
-        localEntry?.state?.sessions.find((s) => s.name === 'secretary')?.name ||
-        localEntry?.state?.sessions[0]?.name ||
-        'secretary';
-      await get().selectSession(localProfile.id, secSess, {
-        resetBreadcrumbs: true,
-      });
+      await get().switchServer(localProfile);
       return true;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1764,85 +1871,87 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   async enterDemoMode() {
     const prev = get();
-    if (prev.mode === 'live' && prev.serverOrder.length > 0) {
-      const liveProfiles = prev.serverOrder
-        .map((id) => prev.servers[id]?.profile)
-        .filter((p): p is ServerProfile => Boolean(p && p.kind !== 'demo'));
-      if (liveProfiles.length > 0) {
-        previousLiveSnapshot = {
-          profiles: liveProfiles,
-          activeServerId: prev.activeServerId,
-          selectedServerId: prev.selectedServerId,
-          activeSessionName: prev.activeSessionName,
-        };
-      }
-    }
-
-    cleanupAllClients();
-    const servers: Record<string, ServerRuntimeEntry> = {};
-    const serverOrder: string[] = [];
-    const aliases = loadServerAliases();
-
-    for (const rawProfile of DEMO_SERVER_PROFILES) {
-      const profile = applyServerAlias(rawProfile, aliases);
-      const adapter = new MockServerAdapter(profile.id);
-      clientsRegistry.set(profile.id, adapter);
-      const state = await adapter.getState();
-      servers[profile.id] = {
-        profile,
-        connectionStatus: 'connected',
-        state,
+    const prevActiveEntry = prev.activeServerId
+      ? prev.servers[prev.activeServerId]
+      : undefined;
+    if (prev.mode === 'live' && (prevActiveEntry || prev.savedProfiles.length > 0)) {
+      const activeProfile =
+        prevActiveEntry?.profile && prevActiveEntry.profile.kind !== 'demo'
+          ? prevActiveEntry.profile
+          : prev.savedProfiles.find((p) => p.id === prev.activeServerId) ?? null;
+      previousLiveSnapshot = {
+        savedProfiles: prev.savedProfiles.filter((p) => p.kind !== 'demo'),
+        activeProfile,
+        activeServerId: prev.activeServerId,
+        activeSessionName: prev.activeSessionName,
       };
-      serverOrder.push(profile.id);
-
-      const unsub = adapter.subscribeEvents((ev) => {
-        get().handleWsEvent(profile.id, ev);
-      });
-      wsUnsubs.set(profile.id, unsub);
     }
 
-    const firstServerId = serverOrder[0] || 'demo-syd';
-    set({
-      mode: 'demo',
-      localBootstrap: null,
-      servers,
-      serverOrder,
-      activeServerId: 'all',
-      selectedServerId: firstServerId,
-      activeSessionName: 'secretary',
-      navStack: [{ serverId: firstServerId, sessionName: 'secretary' }],
-      viewTab: 'stream',
-      selectedReportPath: null,
-      shellDrawerOpen: false,
-      shellDrawerMaximized: false,
-      shellTabs: [],
-      activeShellTabId: null,
-      creatingShell: false,
-      turnsCache: {},
-      pendingReplyBySession: {},
-      pendingOutgoingBySession: {},
-      replyTargetBySession: {},
-      inspectorCache: {},
-      fileCache: {},
-      modelsCatalogCache: {},
+    const prevLiveServerId =
+      prev.mode === 'live' && prevActiveEntry?.profile.kind !== 'demo'
+        ? prev.activeServerId
+        : '';
+
+    const myGen = cleanupActiveConnection();
+    if (prevLiveServerId) {
+      void getDesktopBridge().disconnectServer(prevLiveServerId).catch(() => {});
+    }
+
+    const aliases = loadServerAliases();
+    const rawDemo = DEMO_SERVER_PROFILES[0];
+    const profile = applyServerAlias(rawDemo, aliases);
+    const adapter = new MockServerAdapter(profile.id);
+    const state = await adapter.getState();
+    if (singleActiveConnectionGen !== myGen) {
+      return;
+    }
+
+    singleActiveClient = adapter;
+    singleActiveServerId = profile.id;
+    singleActiveWsUnsub = adapter.subscribeEvents((ev) => {
+      if (singleActiveConnectionGen !== myGen) return;
+      get().handleWsEvent(profile.id, ev);
     });
 
-    await get().selectSession(firstServerId, 'secretary', { resetBreadcrumbs: true });
+    set({
+      ...EMPTY_PER_SERVER_STATE,
+      mode: 'demo',
+      localBootstrap: null,
+      servers: {
+        [profile.id]: {
+          profile,
+          connectionStatus: 'connected',
+          state,
+        },
+      },
+      serverOrder: [profile.id],
+      activeServerId: profile.id,
+      selectedServerId: profile.id,
+      activeSessionName: 'secretary',
+      navStack: [{ serverId: profile.id, sessionName: 'secretary' }],
+    });
+
+    await get().selectSession(profile.id, 'secretary', { resetBreadcrumbs: true });
   },
 
   async exitDemoMode() {
     if (get().mode !== 'demo') return false;
     const bridge = getDesktopBridge();
     const snapshot = previousLiveSnapshot;
+    const aliases = loadServerAliases();
 
-    let profiles: ServerProfile[] = (snapshot?.profiles ?? []).filter(
-      (p) => p.kind !== 'demo',
-    );
+    let profiles: ServerProfile[] = (
+      snapshot?.savedProfiles?.length
+        ? snapshot.savedProfiles
+        : get().savedProfiles
+    ).filter((p) => p.kind !== 'demo');
 
     if (profiles.length === 0) {
       try {
         const saved = await bridge.listServers();
-        profiles = (saved ?? []).filter((p) => p.kind !== 'demo');
+        profiles = (saved ?? [])
+          .filter((p) => p.kind !== 'demo')
+          .map((p) => applyServerAlias(p, aliases));
       } catch {
         // ignore
       }
@@ -1853,15 +1962,18 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         const localInfo = await bridge.detectLocalDaemon();
         if (localInfo?.found) {
           profiles = [
-            {
-              id: 'local',
-              name: 'Local Daemon',
-              kind: 'local',
-              url: localInfo.url,
-              token: localInfo.token,
-              color: '#22c55e',
-              autoConnect: true,
-            },
+            applyServerAlias(
+              {
+                id: 'local',
+                name: 'Local Daemon',
+                kind: 'local',
+                url: localInfo.url,
+                token: localInfo.token,
+                color: '#22c55e',
+                autoConnect: true,
+              },
+              aliases,
+            ),
           ];
         }
       } catch {
@@ -1869,74 +1981,69 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       }
     }
 
-    if (profiles.length === 0) {
+    const targetProfile =
+      (snapshot?.activeProfile && snapshot.activeProfile.kind !== 'demo'
+        ? applyServerAlias(snapshot.activeProfile, aliases)
+        : null) ?? resolveStartupProfile(profiles, loadSavedActiveServerId());
+
+    if (!targetProfile) {
       get().showToast(t('toast.exitDemoNoServer'), 'info');
       return false;
     }
 
-    const nextClients = new Map<string, DaemonClient>();
-    const nextServers: Record<string, ServerRuntimeEntry> = {};
-    const nextOrder: string[] = [];
-    let anyConnected = false;
-    const aliases = loadServerAliases();
+    const mergedProfiles = upsertProfileList(profiles, targetProfile);
+    set({ savedProfiles: mergedProfiles });
 
-    for (const rawProfile of profiles) {
-      const p = applyServerAlias(rawProfile, aliases);
-      try {
-        const conn = await bridge.connectServer(p);
-        if (!conn.connected) {
-          throw new Error(conn.error || 'Connection failed');
-        }
-        const client = new HttpDaemonClient({
-          serverId: p.id,
-          baseUrl: conn.localUrl,
-          wsBaseUrl: conn.wsBaseUrl,
-          token: conn.token,
-        });
-        const daemonState = await client.getState();
-        nextClients.set(p.id, client);
-        nextServers[p.id] = {
-          profile: p,
-          connectionStatus: 'connected',
-          localUrl: conn.localUrl,
-          wsBaseUrl: conn.wsBaseUrl,
-          token: conn.token,
-          state: daemonState,
-        };
-        nextOrder.push(p.id);
-        anyConnected = true;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        nextServers[p.id] = {
-          profile: p,
-          connectionStatus: 'error',
-          error: msg,
-        };
-        nextOrder.push(p.id);
+    const startGen = singleActiveConnectionGen;
+    let openedConnection = false;
+    try {
+      const conn = await bridge.connectServer(targetProfile);
+      if (conn.connected) {
+        openedConnection = true;
       }
-    }
+      if (singleActiveConnectionGen !== startGen) {
+        if (openedConnection && singleActiveServerId !== targetProfile.id) {
+          void bridge.disconnectServer(targetProfile.id).catch(() => {});
+        }
+        return false;
+      }
+      if (!conn.connected) {
+        throw new Error(conn.error || 'Connection failed');
+      }
+      const client = new HttpDaemonClient({
+        serverId: targetProfile.id,
+        baseUrl: conn.localUrl,
+        wsBaseUrl: conn.wsBaseUrl,
+        token: conn.token,
+      });
+      const daemonState = await client.getState();
+      if (singleActiveConnectionGen !== startGen) {
+        if (openedConnection && singleActiveServerId !== targetProfile.id) {
+          void bridge.disconnectServer(targetProfile.id).catch(() => {});
+        }
+        return false;
+      }
 
-    if (!anyConnected) {
-      get().showToast(t('toast.exitDemoFailed'), 'error');
-      return false;
-    }
-
-    cleanupAllClients();
-    for (const [sid, client] of nextClients.entries()) {
-      clientsRegistry.set(sid, client);
-      const unsub = client.subscribeEvents(
-        (ev) => get().handleWsEvent(sid, ev),
+      const myGen = cleanupActiveConnection();
+      singleActiveClient = client;
+      singleActiveServerId = targetProfile.id;
+      singleActiveWsUnsub = client.subscribeEvents(
+        (ev) => {
+          if (singleActiveConnectionGen !== myGen) return;
+          get().handleWsEvent(targetProfile.id, ev);
+        },
         (connected) => {
+          if (singleActiveConnectionGen !== myGen) return;
           if (!connected) {
-            clearPendingDialogNotificationsForServer(sid);
+            clearPendingDialogNotificationsForServer(targetProfile.id);
           }
           set((s) => {
-            const cur = s.servers[sid];
+            const cur = s.servers[targetProfile.id];
             if (!cur) return s;
             return {
               servers: {
                 ...s.servers,
-                [sid]: {
+                [targetProfile.id]: {
                   ...cur,
                   connectionStatus: connected ? 'connected' : 'disconnected',
                 },
@@ -1945,65 +2052,61 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           });
         },
       );
-      wsUnsubs.set(sid, unsub);
+
+      const resolvedProfile: ServerProfile =
+        targetProfile.kind === 'local'
+          ? {
+              ...targetProfile,
+              url: conn.localUrl || targetProfile.url,
+              token: conn.token || targetProfile.token,
+            }
+          : targetProfile;
+
+      const targetSessions = daemonState.sessions ?? [];
+      const targetSessionName =
+        snapshot?.activeSessionName &&
+        targetSessions.some((s) => s.name === snapshot.activeSessionName)
+          ? snapshot.activeSessionName
+          : targetSessions.find((s) => s.name === 'secretary')?.name ||
+            targetSessions[0]?.name ||
+            'secretary';
+
+      saveActiveServerId(resolvedProfile.id);
+      set({
+        ...EMPTY_PER_SERVER_STATE,
+        mode: 'live',
+        localBootstrap: null,
+        savedProfiles: upsertProfileList(mergedProfiles, resolvedProfile),
+        servers: {
+          [resolvedProfile.id]: {
+            profile: resolvedProfile,
+            connectionStatus: 'connected',
+            localUrl: conn.localUrl,
+            wsBaseUrl: conn.wsBaseUrl,
+            token: conn.token,
+            state: daemonState,
+          },
+        },
+        serverOrder: [resolvedProfile.id],
+        activeServerId: resolvedProfile.id,
+        selectedServerId: resolvedProfile.id,
+        activeSessionName: targetSessionName,
+        navStack: [{ serverId: resolvedProfile.id, sessionName: targetSessionName }],
+      });
+
+      await get().selectSession(resolvedProfile.id, targetSessionName, {
+        resetBreadcrumbs: true,
+      });
+      void useI18nStore.getState().hydrateFromDaemon(client);
+      get().showToast(t('toast.exitDemoSuccess'), 'success');
+      return true;
+    } catch {
+      if (openedConnection && singleActiveServerId !== targetProfile.id) {
+        void bridge.disconnectServer(targetProfile.id).catch(() => {});
+      }
+      get().showToast(t('toast.exitDemoFailed'), 'error');
+      return false;
     }
-
-    const firstConnectedId =
-      (snapshot?.selectedServerId &&
-      nextServers[snapshot.selectedServerId]?.connectionStatus === 'connected'
-        ? snapshot.selectedServerId
-        : nextOrder.find((id) => nextServers[id]?.connectionStatus === 'connected')) ||
-      nextOrder[0];
-
-    const targetActiveServerId =
-      snapshot?.activeServerId &&
-      (snapshot.activeServerId === 'all' || nextServers[snapshot.activeServerId])
-        ? snapshot.activeServerId
-        : nextOrder.length === 1
-          ? firstConnectedId
-          : 'all';
-
-    const targetSessions = nextServers[firstConnectedId]?.state?.sessions ?? [];
-    const targetSessionName =
-      snapshot?.activeSessionName &&
-      targetSessions.some((s) => s.name === snapshot.activeSessionName)
-        ? snapshot.activeSessionName
-        : targetSessions[0]?.name || 'secretary';
-
-    set({
-      mode: 'live',
-      localBootstrap: null,
-      servers: nextServers,
-      serverOrder: nextOrder,
-      activeServerId: targetActiveServerId,
-      selectedServerId: firstConnectedId,
-      activeSessionName: targetSessionName,
-      navStack: [{ serverId: firstConnectedId, sessionName: targetSessionName }],
-      viewTab: 'stream',
-      selectedReportPath: null,
-      shellDrawerOpen: false,
-      shellDrawerMaximized: false,
-      shellTabs: [],
-      activeShellTabId: null,
-      creatingShell: false,
-      turnsCache: {},
-      pendingReplyBySession: {},
-      pendingOutgoingBySession: {},
-      replyTargetBySession: {},
-      inspectorCache: {},
-      fileCache: {},
-      modelsCatalogCache: {},
-    });
-
-    await get().selectSession(firstConnectedId, targetSessionName, {
-      resetBreadcrumbs: true,
-    });
-    const firstClient = clientsRegistry.get(firstConnectedId);
-    if (firstClient) {
-      void useI18nStore.getState().hydrateFromDaemon(firstClient);
-    }
-    get().showToast(t('toast.exitDemoSuccess'), 'success');
-    return true;
   },
 
   async toggleDemoMode() {
@@ -2014,71 +2117,205 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
   },
 
-  async addAndConnectServer(rawProfile) {
+  async switchServer(profileOrId, opts) {
+    const rawProfile =
+      typeof profileOrId === 'string'
+        ? get().savedProfiles.find((p) => p.id === profileOrId) ??
+          get().servers[profileOrId]?.profile
+        : profileOrId;
+
+    if (!rawProfile) {
+      return;
+    }
+
     const profile = applyServerAlias(rawProfile);
     const bridge = getDesktopBridge();
-    if (get().mode === 'demo' && profile.kind !== 'demo') {
-      cleanupAllClients();
-      set({
-        mode: 'live',
-        servers: {},
-        serverOrder: [],
-        turnsCache: {},
-        pendingReplyBySession: {},
-        pendingOutgoingBySession: {},
-        replyTargetBySession: {},
-        inspectorCache: {},
-        fileCache: {},
-      });
+    const prev = get();
+    const prevActiveId = prev.activeServerId;
+    const prevWasLive = prev.mode === 'live' && Boolean(prevActiveId);
+
+    // Tear down any previous WebSocket, client, and timers immediately
+    const myGen = cleanupActiveConnection();
+
+    // Cleanly disconnect old server/SSH tunnel in Electron main process when changing targets
+    if (prevWasLive && prevActiveId !== profile.id) {
+      await bridge.disconnectServer(prevActiveId).catch(() => {});
     }
 
     if (profile.kind !== 'demo') {
       await bridge.saveServer(profile);
     }
 
+    // Atomically reset all per-server caches, shells, nav stack, and active runtime map
+    // so zero ghost workers/turns from the previous server can linger.
     set((state) => ({
+      ...EMPTY_PER_SERVER_STATE,
+      mode: profile.kind === 'demo' ? 'demo' : 'live',
+      localBootstrap:
+        profile.kind !== 'local'
+          ? null
+          : state.localBootstrap &&
+              (state.localBootstrap.phase === 'error' ||
+                state.localBootstrap.phase === 'ready')
+            ? null
+            : state.localBootstrap,
+      savedProfiles:
+        profile.kind === 'demo'
+          ? state.savedProfiles
+          : upsertProfileList(state.savedProfiles, profile),
       servers: {
-        ...state.servers,
         [profile.id]: {
           profile,
           connectionStatus: 'connecting',
         },
       },
-      serverOrder: state.serverOrder.includes(profile.id)
-        ? state.serverOrder
-        : [...state.serverOrder, profile.id],
+      serverOrder: [profile.id],
+      activeServerId: profile.id,
+      selectedServerId: profile.id,
+      activeSessionName: 'secretary',
     }));
 
+    let connectProfile = profile;
+    let openedConnection = false;
+    let didAutoBootstrap = false;
+
+    const runLocalAutoBootstrap = async (): Promise<ServerProfile> => {
+      didAutoBootstrap = true;
+      set({
+        mode: 'live',
+        localBootstrap: {
+          phase: 'checking',
+          daemonRunning: false,
+          secretaryRunning: false,
+          daemonUrl: connectProfile.url || 'http://127.0.0.1:17830',
+          daemonPort: 17830,
+          token: connectProfile.token || '',
+          updatedAt: Date.now(),
+        },
+      });
+      const bootRes = await bridge.bootstrapLocal!();
+      if (singleActiveConnectionGen !== myGen) {
+        throw new Error('Server switch was superseded');
+      }
+      set({ localBootstrap: bootRes });
+      if (bootRes.phase !== 'ready') {
+        throw new Error(bootRes.error || t('bootstrap.errorFallback'));
+      }
+      return {
+        ...connectProfile,
+        url: bootRes.daemonUrl || connectProfile.url,
+        token: bootRes.token || connectProfile.token,
+      };
+    };
+
     try {
-      const conn = await bridge.connectServer(profile);
+      const canAutoBootstrapLocal =
+        profile.kind === 'local' &&
+        bridge.isElectron &&
+        typeof bridge.bootstrapLocal === 'function' &&
+        !opts?.skipAutoBootstrap;
+
+      if (profile.kind === 'local' && bridge.isElectron) {
+        let localFound = false;
+        try {
+          const localInfo = await bridge.detectLocalDaemon();
+          if (localInfo.found) {
+            localFound = true;
+            connectProfile = {
+              ...profile,
+              url: localInfo.url || profile.url,
+              token: localInfo.token || profile.token,
+            };
+          }
+        } catch {
+          // fall back to profile URL/token or local auto-bootstrap
+        }
+        if (singleActiveConnectionGen !== myGen) {
+          return;
+        }
+        if (!localFound && canAutoBootstrapLocal) {
+          connectProfile = await runLocalAutoBootstrap();
+        }
+      }
+
+      let conn = await bridge.connectServer(connectProfile);
+      if (conn.connected) {
+        openedConnection = true;
+      }
+      if (singleActiveConnectionGen !== myGen) {
+        if (openedConnection && singleActiveServerId !== connectProfile.id) {
+          void bridge.disconnectServer(connectProfile.id).catch(() => {});
+        }
+        return;
+      }
       if (!conn.connected) {
         throw new Error(conn.error || 'Connection failed');
       }
 
-      const client = new HttpDaemonClient({
-        serverId: profile.id,
+      let client = new HttpDaemonClient({
+        serverId: connectProfile.id,
         baseUrl: conn.localUrl,
         wsBaseUrl: conn.wsBaseUrl,
         token: conn.token,
       });
 
-      const daemonState = await client.getState();
-      clientsRegistry.set(profile.id, client);
+      let daemonState: DaemonState;
+      try {
+        daemonState = await client.getState();
+      } catch (firstStateErr) {
+        if (canAutoBootstrapLocal && !didAutoBootstrap) {
+          connectProfile = await runLocalAutoBootstrap();
+          conn = await bridge.connectServer(connectProfile);
+          if (conn.connected) {
+            openedConnection = true;
+          }
+          if (singleActiveConnectionGen !== myGen) {
+            if (openedConnection && singleActiveServerId !== connectProfile.id) {
+              void bridge.disconnectServer(connectProfile.id).catch(() => {});
+            }
+            return;
+          }
+          if (!conn.connected) {
+            throw new Error(conn.error || 'Connection failed');
+          }
+          client = new HttpDaemonClient({
+            serverId: connectProfile.id,
+            baseUrl: conn.localUrl,
+            wsBaseUrl: conn.wsBaseUrl,
+            token: conn.token,
+          });
+          daemonState = await client.getState();
+        } else {
+          throw firstStateErr;
+        }
+      }
 
-      wsUnsubs.get(profile.id)?.();
-      const unsub = client.subscribeEvents(
-        (ev) => get().handleWsEvent(profile.id, ev),
+      if (singleActiveConnectionGen !== myGen) {
+        if (openedConnection && singleActiveServerId !== connectProfile.id) {
+          void bridge.disconnectServer(connectProfile.id).catch(() => {});
+        }
+        return;
+      }
+
+      singleActiveClient = client;
+      singleActiveServerId = connectProfile.id;
+      singleActiveWsUnsub = client.subscribeEvents(
+        (ev) => {
+          if (singleActiveConnectionGen !== myGen) return;
+          get().handleWsEvent(connectProfile.id, ev);
+        },
         (connected) => {
+          if (singleActiveConnectionGen !== myGen) return;
           if (!connected) {
-            clearPendingDialogNotificationsForServer(profile.id);
+            clearPendingDialogNotificationsForServer(connectProfile.id);
           }
           set((s) => {
-            const cur = s.servers[profile.id];
+            const cur = s.servers[connectProfile.id];
             if (!cur) return s;
             return {
               servers: {
                 ...s.servers,
-                [profile.id]: {
+                [connectProfile.id]: {
                   ...cur,
                   connectionStatus: connected ? 'connected' : 'disconnected',
                 },
@@ -2087,7 +2324,19 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           });
         },
       );
-      wsUnsubs.set(profile.id, unsub);
+
+      const resolvedProfile: ServerProfile =
+        connectProfile.kind === 'local'
+          ? {
+              ...connectProfile,
+              url: conn.localUrl || connectProfile.url,
+              token: conn.token || connectProfile.token,
+            }
+          : connectProfile;
+
+      if (resolvedProfile.kind !== 'demo') {
+        saveActiveServerId(resolvedProfile.id);
+      }
 
       set((state) => ({
         mode: 'live',
@@ -2097,17 +2346,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             state.localBootstrap.phase === 'ready')
             ? null
             : state.localBootstrap,
+        savedProfiles:
+          resolvedProfile.kind === 'demo'
+            ? state.savedProfiles
+            : upsertProfileList(state.savedProfiles, resolvedProfile),
         servers: {
-          ...state.servers,
-          [profile.id]: {
-            profile:
-              profile.kind === 'local'
-                ? {
-                    ...profile,
-                    url: conn.localUrl || profile.url,
-                    token: conn.token || profile.token,
-                  }
-                : profile,
+          [resolvedProfile.id]: {
+            profile: resolvedProfile,
             connectionStatus: 'connected',
             localUrl: conn.localUrl,
             wsBaseUrl: conn.wsBaseUrl,
@@ -2115,27 +2360,43 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             state: daemonState,
           },
         },
+        serverOrder: [resolvedProfile.id],
+        activeServerId: resolvedProfile.id,
+        selectedServerId: resolvedProfile.id,
       }));
 
       const defaultSess =
         daemonState.sessions.find((s) => s.name === 'secretary')?.name ||
         daemonState.sessions[0]?.name ||
         'secretary';
-      await get().selectSession(profile.id, defaultSess, { resetBreadcrumbs: true });
+      await get().selectSession(resolvedProfile.id, defaultSess, {
+        resetBreadcrumbs: true,
+      });
       void useI18nStore.getState().hydrateFromDaemon(client);
-      get().showToast(t('toast.serverConnected', { name: profile.name }), 'success');
+      get().showToast(
+        t('toast.serverConnected', { name: resolvedProfile.name }),
+        'success',
+      );
     } catch (err) {
+      if (openedConnection && singleActiveServerId !== connectProfile.id) {
+        void bridge.disconnectServer(connectProfile.id).catch(() => {});
+      }
+      if (singleActiveConnectionGen !== myGen) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
-      set((state) => ({
+      set({
         servers: {
-          ...state.servers,
           [profile.id]: {
             profile,
             connectionStatus: 'error',
             error: msg,
           },
         },
-      }));
+        serverOrder: [profile.id],
+        activeServerId: profile.id,
+        selectedServerId: profile.id,
+      });
       get().showToast(
         t('toast.serverConnectFailed', { name: profile.name, error: msg }),
         'error',
@@ -2144,9 +2405,31 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
   },
 
+  async addAndConnectServer(rawProfile) {
+    await get().switchServer(rawProfile);
+  },
+
+  async disconnectActiveServer() {
+    const activeId = get().activeServerId;
+    cleanupActiveConnection();
+    if (activeId) {
+      await getDesktopBridge().disconnectServer(activeId).catch(() => {});
+    }
+    set({
+      ...EMPTY_PER_SERVER_STATE,
+      servers: {},
+      serverOrder: [],
+      activeServerId: '',
+      selectedServerId: '',
+      activeSessionName: 'secretary',
+    });
+  },
+
   async renameServer(serverId, nextName) {
-    const entry = get().servers[serverId];
-    if (!entry) return;
+    const activeEntry = get().servers[serverId];
+    const savedProfile = get().savedProfiles.find((p) => p.id === serverId);
+    const targetProfile = activeEntry?.profile ?? savedProfile;
+    if (!targetProfile) return;
 
     const trimmed = nextName.trim();
     const aliases = loadServerAliases();
@@ -2155,7 +2438,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
     if (!trimmed) {
       delete aliases[serverId];
-      resolvedName = getDefaultServerName(entry.profile);
+      resolvedName = getDefaultServerName(targetProfile);
       restoredDefault = true;
     } else {
       aliases[serverId] = trimmed;
@@ -2165,30 +2448,40 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     saveServerAliases(aliases);
 
     const updatedProfile: ServerProfile = {
-      ...entry.profile,
+      ...targetProfile,
       name: resolvedName,
     };
 
     set((state) => {
       const cur = state.servers[serverId];
-      if (!cur) return state;
       return {
-        servers: {
-          ...state.servers,
-          [serverId]: {
-            ...cur,
-            profile: updatedProfile,
-          },
-        },
+        savedProfiles: state.savedProfiles.map((p) =>
+          p.id === serverId ? updatedProfile : p,
+        ),
+        ...(cur
+          ? {
+              servers: {
+                ...state.servers,
+                [serverId]: {
+                  ...cur,
+                  profile: updatedProfile,
+                },
+              },
+            }
+          : {}),
       };
     });
 
     if (previousLiveSnapshot) {
       previousLiveSnapshot = {
         ...previousLiveSnapshot,
-        profiles: previousLiveSnapshot.profiles.map((p) =>
+        savedProfiles: previousLiveSnapshot.savedProfiles.map((p) =>
           p.id === serverId ? updatedProfile : p,
         ),
+        activeProfile:
+          previousLiveSnapshot.activeProfile?.id === serverId
+            ? updatedProfile
+            : previousLiveSnapshot.activeProfile,
       };
     }
 
@@ -2210,15 +2503,25 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   async removeServer(serverId) {
     const bridge = getDesktopBridge();
-    wsUnsubs.get(serverId)?.();
-    wsUnsubs.delete(serverId);
-    clientsRegistry.delete(serverId);
-    clearPendingReplyTimersForServer(serverId);
-    clearPendingDialogNotificationsForServer(serverId);
+    const wasActive =
+      get().activeServerId === serverId || get().selectedServerId === serverId;
+    if (wasActive || singleActiveServerId === serverId) {
+      cleanupActiveConnection();
+    } else {
+      clearPendingReplyTimersForServer(serverId);
+      clearPendingDialogNotificationsForServer(serverId);
+    }
     await bridge.disconnectServer(serverId);
     await bridge.removeServer(serverId);
+    if (loadSavedActiveServerId() === serverId) {
+      saveActiveServerId(null);
+    }
 
     set((state) => {
+      const nextSaved = state.savedProfiles.filter((p) => p.id !== serverId);
+      if (!wasActive && !state.servers[serverId]) {
+        return { savedProfiles: nextSaved };
+      }
       const nextServers = { ...state.servers };
       delete nextServers[serverId];
       const nextOrder = state.serverOrder.filter((id) => id !== serverId);
@@ -2244,7 +2547,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           delete nextReplyTargets[k];
         }
       }
+      const nextActiveId = nextOrder[0] || '';
       return {
+        savedProfiles: nextSaved,
         servers: nextServers,
         serverOrder: nextOrder,
         turnsCache: omitServerPrefix(state.turnsCache, serverId),
@@ -2255,25 +2560,42 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         pendingReplyBySession: nextPending,
         pendingOutgoingBySession: nextPendingOutgoing,
         replyTargetBySession: nextReplyTargets,
-        activeServerId:
-          state.activeServerId === serverId ? 'all' : state.activeServerId,
+        ...(wasActive
+          ? {
+              navStack: [],
+              shellTabs: [],
+              activeShellTabId: null,
+              shellDrawerOpen: false,
+              terminalMode: 'closed' as TerminalMode,
+              activeServerId: nextActiveId,
+              selectedServerId: nextActiveId,
+            }
+          : {}),
       };
     });
   },
 
-  selectServer(serverIdOrAll) {
-    set({ activeServerId: serverIdOrAll });
-    if (serverIdOrAll !== 'all') {
-      const entry = get().servers[serverIdOrAll];
-      const firstSession = entry?.state?.sessions[0]?.name;
+  selectServer(serverId) {
+    if (!serverId || serverId === 'all') return;
+    const state = get();
+    if (
+      state.activeServerId === serverId &&
+      state.servers[serverId]?.connectionStatus === 'connected'
+    ) {
+      const firstSession =
+        state.servers[serverId]?.state?.sessions.find((s) => s.name === 'secretary')
+          ?.name || state.servers[serverId]?.state?.sessions[0]?.name;
       if (firstSession) {
-        void get().selectSession(serverIdOrAll, firstSession, { resetBreadcrumbs: true });
+        void get().selectSession(serverId, firstSession, { resetBreadcrumbs: true });
       }
+      return;
     }
+    void get().switchServer(serverId).catch(() => {});
   },
 
   async selectSession(serverId, sessionName, opts) {
-    const client = clientsRegistry.get(serverId);
+    const client = getDaemonClient(serverId);
+    const reqGen = singleActiveConnectionGen;
     const shouldReset = opts?.resetBreadcrumbs ?? true;
 
     const selectedKey = sessionCacheKey(serverId, sessionName);
@@ -2301,6 +2623,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         client.getSessionTurns(sessionName),
         client.getSessionInspector(sessionName),
       ]);
+      if (singleActiveConnectionGen !== reqGen) {
+        return;
+      }
       const key = sessionCacheKey(serverId, sessionName);
       const mergedInspector: SessionInspector = {
         ...inspector,
@@ -2352,7 +2677,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       });
       void useReviewStore.getState().hydrateFromServer(client, serverId, sessionName);
     } catch {
-      set({ loadingSession: false });
+      if (singleActiveConnectionGen === reqGen) {
+        set({ loadingSession: false });
+      }
     }
   },
 
@@ -2392,7 +2719,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   setGroupBy(mode) {
-    set({ groupBy: mode });
+    const normalized: GroupByMode = mode === 'status' ? 'status' : 'project';
+    set({ groupBy: normalized });
   },
 
   setViewTab(tab) {
@@ -2410,15 +2738,18 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   async selectReport(filePath) {
     const { selectedServerId } = get();
     set({ selectedReportPath: filePath, viewTab: 'report' });
-    const client = clientsRegistry.get(selectedServerId);
+    const client = getDaemonClient(selectedServerId);
     if (!client) return;
+    const reqGen = singleActiveConnectionGen;
     const cacheKey = `${selectedServerId}::${filePath}`;
     try {
       const content = await client.getFileContent(filePath);
+      if (singleActiveConnectionGen !== reqGen) return;
       set((state) => ({
         fileCache: { ...state.fileCache, [cacheKey]: content },
       }));
     } catch (err) {
+      if (singleActiveConnectionGen !== reqGen) return;
       get().showToast(
         t('toast.reportLoadFailed', {
           error: err instanceof Error ? err.message : String(err),
@@ -2497,6 +2828,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const resolvedHost =
       opts?.host !== undefined ? opts.host : sessionMeta?.host || '';
 
+    const reqGen = singleActiveConnectionGen;
     set({ creatingShell: true });
     try {
       const resp = await client.createShell({
@@ -2507,6 +2839,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         rows: opts?.rows ?? 36,
       });
       const sh = resp.shell;
+      if (singleActiveConnectionGen !== reqGen) {
+        if (typeof client.deleteShell === 'function') {
+          void client.deleteShell(sh.id).catch(() => {});
+        }
+        return null;
+      }
       const tab: ShellTabItem = {
         id: sh.id,
         serverId: targetServerId,
@@ -2808,12 +3146,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     set({ helpModalTab: tab });
   },
 
-  async refreshAllServers() {
-    const { serverOrder } = get();
-    await Promise.all(
-      serverOrder.map(async (sid) => {
-        const client = clientsRegistry.get(sid);
-        if (!client) return;
+  async refreshActiveServer() {
+    const sid = get().activeServerId || get().selectedServerId;
+    if (sid) {
+      const client = getDaemonClient(sid);
+      if (client) {
         const fresh = await client.getState().catch(() => null);
         if (fresh) {
           set((s) => {
@@ -2827,16 +3164,20 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             };
           });
         }
-      }),
-    );
+      }
+    }
     await get().refreshActiveSession();
     get().showToast(t('toast.refreshedAll'), 'info');
+  },
+
+  async refreshAllServers() {
+    await get().refreshActiveServer();
   },
 
   async sendMessage(text, attachments, opts) {
     const targetServerId = get().selectedServerId;
     const targetSessionName = get().activeSessionName;
-    const client = clientsRegistry.get(targetServerId);
+    const client = getDaemonClient(targetServerId);
     const cleanText = text.trim();
     const attList = attachments ?? [];
     if (!client || (!cleanText && attList.length === 0)) return;
@@ -3097,7 +3438,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         schedulePendingOutgoingStaleTimer(key, clientId, queuedItem.createdAt);
       }
       setTimeout(() => {
-        const activeClient = clientsRegistry.get(targetServerId);
+        const activeClient = getDaemonClient(targetServerId);
         if (!activeClient || activeClient !== client) return;
         void activeClient
           .getSessionTurns(targetSessionName)
@@ -3140,7 +3481,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   async submitReview(serverIdArg, sessionNameArg) {
     const targetServerId = serverIdArg ?? get().selectedServerId;
     const targetSessionName = sessionNameArg ?? get().activeSessionName;
-    const client = clientsRegistry.get(targetServerId);
+    const client = getDaemonClient(targetServerId);
     const draft = useReviewStore.getState().getDraft(targetServerId, targetSessionName);
     if (!client || !draft || draft.items.length === 0) {
       return { ok: false };
@@ -3285,7 +3626,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
 
     setTimeout(() => {
-      const activeClient = clientsRegistry.get(targetServerId);
+      const activeClient = getDaemonClient(targetServerId);
       if (!activeClient || activeClient !== client) return;
       void activeClient
         .getSessionTurns(finalSession)
@@ -3332,7 +3673,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   async sendTuiActionForSession(serverId, sessionName, keys) {
-    const client = clientsRegistry.get(serverId);
+    const client = getDaemonClient(serverId);
     if (!client) return;
     try {
       const res = await client.sendTuiAction(sessionName, keys);
@@ -3427,7 +3768,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   async answerDialogForSession(serverId, sessionName, payload) {
-    const client = clientsRegistry.get(serverId);
+    const client = getDaemonClient(serverId);
     if (!client) return;
     try {
       let nextTui: TuiState | undefined;
@@ -3526,7 +3867,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   async controlSession(action, extra) {
     const { selectedServerId, activeSessionName } = get();
-    const client = clientsRegistry.get(selectedServerId);
+    const client = getDaemonClient(selectedServerId);
     if (!client) return;
     await client.controlSession(activeSessionName, action, extra);
     if (action === 'interrupt' || action === 'shelve' || action === 'close') {
@@ -3550,7 +3891,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const cleanModel = model.trim();
     if (!cleanModel) return;
     const { selectedServerId, activeSessionName } = get();
-    const client = clientsRegistry.get(selectedServerId);
+    const client = getDaemonClient(selectedServerId);
     if (!client) return;
     try {
       const res = await client.controlSession(activeSessionName, 'model', {
@@ -3626,7 +3967,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     if (cached && !opts?.refresh) {
       return cached;
     }
-    const client = clientsRegistry.get(serverId);
+    const client = getDaemonClient(serverId);
     if (!client || typeof client.getModels !== 'function') {
       return cached ?? null;
     }
@@ -3666,7 +4007,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   async fetchSessionCommands(serverId, sessionName) {
-    const client = clientsRegistry.get(serverId);
+    const client = getDaemonClient(serverId);
     const key = sessionCacheKey(serverId, sessionName);
     if (!client || typeof client.getSessionCommands !== 'function') {
       return get().commandsCache[key] ?? null;
@@ -3730,7 +4071,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   async toggleCliVoice(opts) {
     const { selectedServerId, activeSessionName } = get();
-    const client = clientsRegistry.get(selectedServerId);
+    const client = getDaemonClient(selectedServerId);
     if (!client || typeof client.triggerSessionVoice !== 'function') {
       return null;
     }
@@ -3756,7 +4097,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       activeSessionName,
       turnsCache,
     } = get();
-    const visibleIds = activeServerId === 'all' ? serverOrder : [activeServerId];
+    const targetSid =
+      (activeServerId && activeServerId !== 'all' ? activeServerId : '') ||
+      selectedServerId ||
+      serverOrder[0] ||
+      '';
+    const visibleIds = targetSid ? [targetSid] : [];
     const targets: Array<{ serverId: string; sessionName: string }> = [];
 
     for (const sid of visibleIds) {
@@ -3785,7 +4131,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const touchedServers = new Set<string>();
     await Promise.all(
       targets.map(async ({ serverId, sessionName }) => {
-        const client = clientsRegistry.get(serverId);
+        const client = getDaemonClient(serverId);
         if (!client) return;
         try {
           await client.controlSession(sessionName, 'close');
@@ -3809,7 +4155,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     );
 
     for (const sid of touchedServers) {
-      const client = clientsRegistry.get(sid);
+      const client = getDaemonClient(sid);
       if (!client) continue;
       const fresh = await client.getState().catch(() => null);
       if (fresh) {
@@ -3843,7 +4189,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   async spawnSession(req) {
     const { selectedServerId } = get();
-    const client = clientsRegistry.get(selectedServerId);
+    const client = getDaemonClient(selectedServerId);
     if (!client) return;
     const res = await client.spawnSession(req);
     if (res.ok) {
@@ -3855,7 +4201,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   async decideQueueItem(serverId, num, answer) {
-    const client = clientsRegistry.get(serverId);
+    const client = getDaemonClient(serverId);
     if (!client) return;
     try {
       await client.decideQueueItem(num, answer);
@@ -3868,7 +4214,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   async completeNotice(serverId, num) {
-    const client = clientsRegistry.get(serverId);
+    const client = getDaemonClient(serverId);
     if (!client) return;
     try {
       await client.completeNotice(num);
@@ -3881,7 +4227,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   async createReminder(serverId, req) {
-    const client = clientsRegistry.get(serverId);
+    const client = getDaemonClient(serverId);
     if (!client) return;
     try {
       const res = await client.createReminder(req);
@@ -3910,7 +4256,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   async parseReminder(serverId, req, opts) {
-    const client = clientsRegistry.get(serverId);
+    const client = getDaemonClient(serverId);
     if (!client || typeof client.parseReminder !== 'function') {
       return {
         ok: false,
@@ -3922,7 +4268,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   async cancelReminder(serverId, rid) {
-    const client = clientsRegistry.get(serverId);
+    const client = getDaemonClient(serverId);
     if (!client) return;
     try {
       await client.cancelReminder(rid);
@@ -3947,7 +4293,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   async uploadAttachment(req) {
     const { selectedServerId } = get();
-    const client = clientsRegistry.get(selectedServerId);
+    const client = getDaemonClient(selectedServerId);
     if (!client) {
       throw new Error(t('toast.noServerConnected'));
     }
@@ -3955,7 +4301,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   async fetchMemory(serverId, params) {
-    const client = clientsRegistry.get(serverId);
+    const client = getDaemonClient(serverId);
     if (!client) {
       throw new Error(t('toast.noServerConnected'));
     }
@@ -3963,7 +4309,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   async fetchMemoryBrief(serverId, req) {
-    const client = clientsRegistry.get(serverId);
+    const client = getDaemonClient(serverId);
     if (!client) {
       throw new Error(t('toast.noServerConnected'));
     }
@@ -3971,7 +4317,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   async fetchInsights(serverId) {
-    const client = clientsRegistry.get(serverId);
+    const client = getDaemonClient(serverId);
     if (!client) {
       throw new Error(t('toast.noServerConnected'));
     }
@@ -3979,7 +4325,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   async runSimulation(serverId, req) {
-    const client = clientsRegistry.get(serverId);
+    const client = getDaemonClient(serverId);
     if (!client) {
       throw new Error(t('toast.noServerConnected'));
     }
@@ -4026,6 +4372,16 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   handleWsEvent(serverId, event) {
+    // Ignore stale events from disconnected/non-active servers
+    const live = get();
+    if (
+      live.activeServerId &&
+      live.activeServerId !== 'all' &&
+      live.activeServerId !== serverId &&
+      !live.servers[serverId]
+    ) {
+      return;
+    }
     const payload = (event.payload ?? {}) as Record<string, unknown>;
     const sessionName = event.session || String(payload.session || '');
 
@@ -4560,9 +4916,14 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 export function getAllVisibleSessions(
   servers: Record<string, ServerRuntimeEntry>,
   serverOrder: string[],
-  activeServerId: string,
+  activeServerId?: string,
 ): Array<{ serverId: string; serverName: string; session: SessionSummary }> {
-  const ids = activeServerId === 'all' ? serverOrder : [activeServerId];
+  const ids =
+    activeServerId && activeServerId !== 'all'
+      ? [activeServerId]
+      : serverOrder.length > 0
+        ? [serverOrder[0]]
+        : Object.keys(servers).slice(0, 1);
   const result: Array<{ serverId: string; serverName: string; session: SessionSummary }> = [];
   for (const id of ids) {
     const entry = servers[id];

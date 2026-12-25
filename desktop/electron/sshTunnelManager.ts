@@ -132,11 +132,15 @@ function connectSingleClient(config: ConnectConfig): Promise<Client> {
     const onReady = () => {
       if (settled) return;
       settled = true;
+      client.removeListener('error', onError);
+      // Keep a persistent no-op error listener so post-handshake socket errors never crash main
+      client.on('error', () => {});
       resolve(client);
     };
     const onError = (err: Error) => {
       if (settled) return;
       settled = true;
+      client.removeListener('ready', onReady);
       client.end();
       reject(err);
     };
@@ -233,19 +237,27 @@ function buildSshConnectConfig(params: {
 }
 
 export class SshTunnelManager {
-  private tunnels = new Map<string, ActiveTunnel>();
+  private activeTunnel: ActiveTunnel | null = null;
+  private connectingServerId: string | null = null;
+  private connectSeq = 0;
   private readonly onTunnelClosed?: (serverId: string, localPort: number) => void;
 
   constructor(options: SshTunnelManagerOptions = {}) {
     this.onTunnelClosed = options.onTunnelClosed;
   }
 
-  listActiveServerIds(): string[] {
-    return Array.from(this.tunnels.keys());
+  getActiveServerId(): string | null {
+    return this.activeTunnel?.serverId ?? null;
   }
 
-  getLocalPort(serverId: string): number | undefined {
-    return this.tunnels.get(serverId)?.localPort;
+  listActiveServerIds(): string[] {
+    return this.activeTunnel ? [this.activeTunnel.serverId] : [];
+  }
+
+  getLocalPort(serverId?: string): number | undefined {
+    if (!this.activeTunnel) return undefined;
+    if (serverId && this.activeTunnel.serverId !== serverId) return undefined;
+    return this.activeTunnel.localPort;
   }
 
   async connect(profile: ServerProfile): Promise<ServerConnectionResult> {
@@ -253,9 +265,9 @@ export class SshTunnelManager {
       throw new Error(`Profile ${profile.id} is not an SSH server profile`);
     }
 
-    // Reuse existing tunnel if still listening
-    const existing = this.tunnels.get(profile.id);
-    if (existing && existing.localServer.listening) {
+    // Reuse existing active tunnel if it already targets this server and is listening
+    const existing = this.activeTunnel;
+    if (existing && existing.serverId === profile.id && existing.localServer.listening) {
       return {
         serverId: profile.id,
         connected: true,
@@ -266,6 +278,17 @@ export class SshTunnelManager {
       };
     }
 
+    // Single active secretary invariant: tear down any previous SSH tunnel before opening a new one
+    const mySeq = ++this.connectSeq;
+    this.connectingServerId = profile.id;
+    this.teardownActiveTunnel();
+
+    const ensureNotSuperseded = () => {
+      if (this.connectSeq !== mySeq) {
+        throw new Error('SSH tunnel connection was superseded');
+      }
+    };
+
     const sshConfigRaw = readSshConfigRaw();
     const ssh = profile.ssh;
     const resolvedTarget = ssh.alias && sshConfigRaw
@@ -274,6 +297,9 @@ export class SshTunnelManager {
 
     const targetHost = ssh.hostName || resolvedTarget?.hostName;
     if (!targetHost) {
+      if (this.connectSeq === mySeq) {
+        this.connectingServerId = null;
+      }
       throw new Error(`SSH hostName is required for server ${profile.name}`);
     }
     const targetPort = ssh.port ?? resolvedTarget?.port ?? 22;
@@ -295,6 +321,7 @@ export class SshTunnelManager {
 
       // Establish ProxyJump chain hop-by-hop using pure JS ssh2
       for (const hop of jumpHops) {
+        ensureNotSuperseded();
         const resolvedHop = sshConfigRaw
           ? resolveHostFromConfig(hop.host, sshConfigRaw)
           : undefined;
@@ -313,6 +340,7 @@ export class SshTunnelManager {
           }),
         );
         clients.push(hopClient);
+        ensureNotSuperseded();
 
         // Next hop target
         const nextIdx = jumpHops.indexOf(hop) + 1;
@@ -329,6 +357,7 @@ export class SshTunnelManager {
         } else {
           currentSock = await openForwardOut(hopClient, targetHost, targetPort);
         }
+        ensureNotSuperseded();
       }
 
       const targetClient = await connectSingleClient(
@@ -341,6 +370,7 @@ export class SshTunnelManager {
         }),
       );
       clients.push(targetClient);
+      ensureNotSuperseded();
 
       const meta = await this.discoverRemoteDaemon(targetClient, {
         fallbackPort: ssh.remoteDaemonPort ?? DEFAULT_DAEMON_PORT,
@@ -348,6 +378,7 @@ export class SshTunnelManager {
         remoteHome: ssh.remoteAgentSecHome ?? '$HOME/.agentsec',
         autoStartDaemon: ssh.autoStartDaemon ?? true,
       });
+      ensureNotSuperseded();
 
       const forwarder = await this.createLoopbackForwarder(
         targetClient,
@@ -361,6 +392,9 @@ export class SshTunnelManager {
         throw new Error('Failed to obtain loopback port for SSH tunnel');
       }
 
+      // If another connect() or disconnectAll() happened while we were handshaking, abort cleanly
+      ensureNotSuperseded();
+
       const tunnel: ActiveTunnel = {
         serverId: profile.id,
         clients,
@@ -370,13 +404,18 @@ export class SshTunnelManager {
         remotePort: meta.port,
         token: meta.token,
       };
-      this.tunnels.set(profile.id, tunnel);
+      this.activeTunnel = tunnel;
+      this.connectingServerId = null;
 
-      targetClient.on('close', () => {
-        if (this.tunnels.get(profile.id) === tunnel) {
+      const handleClientClosed = () => {
+        if (this.activeTunnel === tunnel) {
           this.disconnect(profile.id);
         }
-      });
+      };
+      for (const client of clients) {
+        client.on('close', handleClientClosed);
+        client.on('error', handleClientClosed);
+      }
 
       return {
         serverId: profile.id,
@@ -387,6 +426,9 @@ export class SshTunnelManager {
         remotePort: meta.port,
       };
     } catch (err) {
+      if (this.connectSeq === mySeq) {
+        this.connectingServerId = null;
+      }
       if (activeSockets) {
         for (const sock of activeSockets) {
           try {
@@ -503,10 +545,10 @@ export class SshTunnelManager {
     });
   }
 
-  disconnect(serverId: string): void {
-    const tunnel = this.tunnels.get(serverId);
+  private teardownActiveTunnel(): void {
+    const tunnel = this.activeTunnel;
     if (!tunnel) return;
-    this.tunnels.delete(serverId);
+    this.activeTunnel = null;
     for (const sock of tunnel.sockets) {
       try {
         sock.destroy();
@@ -527,13 +569,30 @@ export class SshTunnelManager {
         // ignore
       }
     }
-    this.onTunnelClosed?.(serverId, tunnel.localPort);
+    this.onTunnelClosed?.(tunnel.serverId, tunnel.localPort);
+  }
+
+  disconnect(serverId?: string): void {
+    if (serverId) {
+      const matchesActive = this.activeTunnel?.serverId === serverId;
+      const matchesConnecting = this.connectingServerId === serverId;
+      if (!matchesActive && !matchesConnecting) {
+        return;
+      }
+      if (matchesConnecting) {
+        this.connectingServerId = null;
+      }
+    } else {
+      this.connectingServerId = null;
+    }
+    this.connectSeq += 1;
+    this.teardownActiveTunnel();
   }
 
   disconnectAll(): void {
-    for (const id of this.listActiveServerIds()) {
-      this.disconnect(id);
-    }
+    this.connectingServerId = null;
+    this.connectSeq += 1;
+    this.teardownActiveTunnel();
   }
 
   static listImportedSshHosts() {

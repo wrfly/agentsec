@@ -324,7 +324,7 @@ describe('Configurable Send Shortcut (Default Enter + IME Guard) & Worker Sub-Ta
     expect(groupBlock).toHaveTextContent('invoke_subagent: Codebase Researcher (research)');
   });
 
-  it('falls back to enter on invalid localStorage send_shortcut and renders delegated sub-workers cleanly across project/server/status groupings', async () => {
+  it('falls back to enter on invalid localStorage send_shortcut and renders delegated sub-workers cleanly across project/status groupings', async () => {
     localStorage.setItem(SEND_SHORTCUT_STORAGE_KEY, 'invalid_mode_xyz');
     expect(getInitialSendShortcut()).toBe('enter');
     localStorage.setItem(SEND_SHORTCUT_STORAGE_KEY, 'mod_enter');
@@ -340,20 +340,17 @@ describe('Configurable Send Shortcut (Default Enter + IME Guard) & Worker Sub-Ta
     const sidebar = screen.getByLabelText('项目与会话列表');
 
     // 1. Project grouping: delegated child appears once, indented under parent
-    expect(
-      within(sidebar).getAllByRole('button', { name: /^as-tmux-cc-parser\b/ }),
-    ).toHaveLength(1);
-
-    // 2. Server grouping: delegated child appears once, still nested under parent
-    fireEvent.click(within(sidebar).getByRole('tab', { name: '服务器' }));
-    const serverChildCards = within(sidebar).getAllByRole('button', {
+    const projectChildCards = within(sidebar).getAllByRole('button', {
       name: /^as-tmux-cc-parser\b/,
     });
-    expect(serverChildCards).toHaveLength(1);
-    expect(serverChildCards[0]).toHaveClass('is-subtask');
-    expect(serverChildCards[0]).toHaveTextContent('为 as-tmux-core');
+    expect(projectChildCards).toHaveLength(1);
+    expect(projectChildCards[0]).toHaveClass('is-subtask');
+    expect(projectChildCards[0]).toHaveTextContent('为 as-tmux-core');
 
-    // 3. Status grouping: delegated child appears once with parent tag, click navigates cleanly, and group collapse/expand works
+    // Multi-server grouping tab is removed in single-secretary mode
+    expect(within(sidebar).queryByRole('tab', { name: '服务器' })).not.toBeInTheDocument();
+
+    // 2. Status grouping: delegated child appears once with parent tag, click navigates cleanly, and group collapse/expand works
     fireEvent.click(within(sidebar).getByRole('tab', { name: '状态' }));
     const statusChildCards = within(sidebar).getAllByRole('button', {
       name: /^as-tmux-cc-parser\b/,

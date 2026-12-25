@@ -120,23 +120,20 @@ describe('SshTunnelManager remote daemon probe escaping & socket lifecycle', () 
     expect(addr && typeof addr !== 'string').toBe(true);
     const port = (addr as net.AddressInfo).port;
 
-    // Register into internal tunnels map to exercise disconnect() cleanup path
+    // Register into single activeTunnel slot to exercise disconnect() cleanup path
     (
       manager as unknown as {
-        tunnels: Map<
-          string,
-          {
-            serverId: string;
-            clients: Array<{ end: () => void }>;
-            localServer: net.Server;
-            sockets: Set<net.Socket>;
-            localPort: number;
-            remotePort: number;
-            token: string;
-          }
-        >;
+        activeTunnel: {
+          serverId: string;
+          clients: Array<{ end: () => void }>;
+          localServer: net.Server;
+          sockets: Set<net.Socket>;
+          localPort: number;
+          remotePort: number;
+          token: string;
+        } | null;
       }
-    ).tunnels.set('srv-test', {
+    ).activeTunnel = {
       serverId: 'srv-test',
       clients: [fakeClient],
       localServer: server,
@@ -144,7 +141,17 @@ describe('SshTunnelManager remote daemon probe escaping & socket lifecycle', () 
       localPort: port,
       remotePort: 17830,
       token: 'tok',
-    });
+    };
+
+    expect(manager.getActiveServerId()).toBe('srv-test');
+    expect(manager.listActiveServerIds()).toEqual(['srv-test']);
+    expect(manager.getLocalPort('srv-test')).toBe(port);
+    expect(manager.getLocalPort('other-srv')).toBeUndefined();
+
+    // Disconnecting an unrelated serverId must NOT tear down the active tunnel
+    manager.disconnect('other-srv');
+    expect(manager.getActiveServerId()).toBe('srv-test');
+    expect(onTunnelClosed).not.toHaveBeenCalled();
 
     // Connection 1: closing remote stream closes local client socket bidirectionally
     const client1 = net.createConnection({ host: '127.0.0.1', port });
@@ -170,7 +177,81 @@ describe('SshTunnelManager remote daemon probe escaping & socket lifecycle', () 
     await client2Closed;
 
     expect(sockets.size).toBe(0);
+    expect(manager.getActiveServerId()).toBeNull();
+    expect(manager.listActiveServerIds()).toEqual([]);
     expect(fakeClient.end).toHaveBeenCalledTimes(1);
     expect(onTunnelClosed).toHaveBeenCalledWith('srv-test', port);
+  });
+
+  it('tears down previous active tunnel when connecting a different SSH server profile', async () => {
+    const onTunnelClosed = vi.fn();
+    const manager = new SshTunnelManager({ onTunnelClosed });
+    const fakeClientA = {
+      forwardOut: vi.fn(),
+      openssh_forwardOutStreamLocal: vi.fn(),
+      end: vi.fn(),
+    };
+    const { server: serverA, sockets: socketsA } = await manager.createLoopbackForwarder(
+      fakeClientA as unknown as Parameters<SshTunnelManager['createLoopbackForwarder']>[0],
+      17830,
+    );
+    const portA = (serverA.address() as net.AddressInfo).port;
+    (
+      manager as unknown as {
+        activeTunnel: {
+          serverId: string;
+          clients: Array<{ end: () => void }>;
+          localServer: net.Server;
+          sockets: Set<net.Socket>;
+          localPort: number;
+          remotePort: number;
+          token: string;
+        } | null;
+      }
+    ).activeTunnel = {
+      serverId: 'srv-a',
+      clients: [fakeClientA],
+      localServer: serverA,
+      sockets: socketsA,
+      localPort: portA,
+      remotePort: 17830,
+      token: 'tok-a',
+    };
+
+    // Attempting to connect srv-b (even if SSH fails fast due to missing hostName) immediately tears down srv-a
+    await expect(
+      manager.connect({
+        id: 'srv-b',
+        name: 'Server B',
+        kind: 'ssh',
+        ssh: { hostName: '' },
+      }),
+    ).rejects.toThrow(/hostName is required/i);
+
+    expect(fakeClientA.end).toHaveBeenCalledTimes(1);
+    expect(onTunnelClosed).toHaveBeenCalledWith('srv-a', portA);
+    expect(manager.getActiveServerId()).toBeNull();
+  });
+
+  it('guards in-flight connectSeq against unrelated disconnect(otherId) while allowing disconnect(targetId) to cancel', () => {
+    const manager = new SshTunnelManager();
+    const internal = manager as unknown as {
+      connectingServerId: string | null;
+      connectSeq: number;
+    };
+
+    // Simulate an in-flight connection for srv-new
+    internal.connectSeq = 5;
+    internal.connectingServerId = 'srv-new';
+
+    // Disconnecting an unrelated old server must NOT bump connectSeq or cancel srv-new
+    manager.disconnect('srv-old');
+    expect(internal.connectSeq).toBe(5);
+    expect(internal.connectingServerId).toBe('srv-new');
+
+    // Disconnecting the matching in-flight server MUST bump connectSeq and clear connectingServerId
+    manager.disconnect('srv-new');
+    expect(internal.connectSeq).toBe(6);
+    expect(internal.connectingServerId).toBeNull();
   });
 });

@@ -175,6 +175,7 @@ export interface DesktopBridge {
   platform?: string;
   getAppInfo(): Promise<{ platform: string; version: string; electronVersion: string }>;
   listServers(): Promise<ServerProfile[]>;
+  getActiveServerId?(): Promise<string | null>;
   saveServer(profile: ServerProfile): Promise<ServerProfile[]>;
   removeServer(serverId: string): Promise<ServerProfile[]>;
   detectLocalDaemon(): Promise<LocalDaemonInfo>;

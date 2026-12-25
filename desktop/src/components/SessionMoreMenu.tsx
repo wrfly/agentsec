@@ -10,6 +10,7 @@ import {
   FileText,
   Info,
   Keyboard,
+  Link2,
   MessageSquare,
   MoreVertical,
   PauseCircle,
@@ -22,6 +23,8 @@ import {
 import { getDesktopBridge } from '../api/bridge';
 import { useI18n } from '../i18n';
 import {
+  formatShortServerName,
+  isRemoteServerProfile,
   sessionCacheKey,
   useWorkbenchStore,
   type ThemePreference,
@@ -42,6 +45,7 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
     focusOnly,
     anyOtherOverlayOpen,
     sshAttachCmd,
+    remoteServerName,
     sessionDiscuss,
     sessionStatus,
     setTerminalMode,
@@ -60,9 +64,11 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
     useShallow((s) => {
       const cacheKey = sessionCacheKey(s.selectedServerId, s.activeSessionName);
       const inspector = s.inspectorCache[cacheKey];
-      const sessionMeta = s.servers[s.selectedServerId]?.state?.sessions.find(
+      const serverEntry = s.servers[s.selectedServerId];
+      const sessionMeta = serverEntry?.state?.sessions.find(
         (sess) => sess.name === s.activeSessionName,
       );
+      const isRemote = isRemoteServerProfile(serverEntry?.profile);
       return {
         terminalMode: s.terminalMode,
         themePreference: s.themePreference,
@@ -81,6 +87,12 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
           inspector?.worker_meta.ssh_attach_cmd ||
           sessionMeta?.ssh_attach_cmd ||
           `tmux attach -t agentsec:${s.activeSessionName}`,
+        remoteServerName: isRemote
+          ? formatShortServerName(serverEntry?.profile.name) ||
+            serverEntry?.profile.ssh?.alias ||
+            serverEntry?.profile.ssh?.hostName ||
+            ''
+          : '',
         sessionDiscuss: Boolean(sessionMeta?.discuss),
         sessionStatus: sessionMeta?.status,
         setTerminalMode: s.setTerminalMode,
@@ -394,6 +406,23 @@ export const SessionMoreMenu: React.FC<SessionMoreMenuProps> = ({
           </button>
 
           <div className="chrome-menu-divider" />
+
+          <button
+            type="button"
+            role="menuitem"
+            className="chrome-menu-item"
+            onClick={() => runMenuAction(() => openSettingsModal('servers'))}
+          >
+            <span className="chrome-menu-left">
+              <Link2 size={13} />
+              <span>{t('topbar.menuConnection')}</span>
+            </span>
+            {remoteServerName && (
+              <span className="chrome-menu-right">
+                <span className="tag mono">{remoteServerName}</span>
+              </span>
+            )}
+          </button>
 
           <button
             type="button"

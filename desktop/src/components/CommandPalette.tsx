@@ -2,7 +2,11 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { Command, CornerDownLeft, Server, Terminal } from 'lucide-react';
 import { useI18n } from '../i18n';
-import { getAllVisibleSessions, useWorkbenchStore } from '../store/workbenchStore';
+import {
+  getAllVisibleSessions,
+  isRemoteServerProfile,
+  useWorkbenchStore,
+} from '../store/workbenchStore';
 import type { ServerRuntimeEntry } from '../types/protocol';
 
 const EMPTY_SERVERS: Record<string, ServerRuntimeEntry> = {};
@@ -35,6 +39,7 @@ export const CommandPalette: React.FC = () => {
     setCommandPaletteOpen,
     servers,
     serverOrder,
+    activeServerId,
     selectSession,
     toggleTerminalDrawer,
     toggleShellDrawer,
@@ -44,6 +49,7 @@ export const CommandPalette: React.FC = () => {
     setSimModalOpen,
     setModelPickerOpen,
     setViewTab,
+    openSettingsModal,
     setAddServerModalOpen,
     toggleTheme,
   } = useWorkbenchStore(
@@ -52,6 +58,7 @@ export const CommandPalette: React.FC = () => {
       setCommandPaletteOpen: s.setCommandPaletteOpen,
       servers: s.commandPaletteOpen ? s.servers : EMPTY_SERVERS,
       serverOrder: s.commandPaletteOpen ? s.serverOrder : EMPTY_SERVER_ORDER,
+      activeServerId: s.activeServerId,
       selectSession: s.selectSession,
       toggleTerminalDrawer: s.toggleTerminalDrawer,
       toggleShellDrawer: s.toggleShellDrawer,
@@ -61,6 +68,7 @@ export const CommandPalette: React.FC = () => {
       setSimModalOpen: s.setSimModalOpen,
       setModelPickerOpen: s.setModelPickerOpen,
       setViewTab: s.setViewTab,
+      openSettingsModal: s.openSettingsModal,
       setAddServerModalOpen: s.setAddServerModalOpen,
       toggleTheme: s.toggleTheme,
     })),
@@ -79,17 +87,21 @@ export const CommandPalette: React.FC = () => {
   }, [commandPaletteOpen]);
 
   const actions = useMemo<PaletteAction[]>(() => {
-    const sessions = getAllVisibleSessions(servers, serverOrder, 'all').map(
-      ({ serverId, serverName, session }): PaletteAction => ({
-        id: `sess-${serverId}-${session.name}`,
-        label: `${session.name}${session.host ? ` (--host ${session.host})` : ''}`,
-        sublabel: `${serverName} · ${session.repo_name || ''} · ${session.summary || session.status}`,
-        kind: 'session',
-        run: () => {
-          void selectSession(serverId, session.name, { resetBreadcrumbs: true });
-          setCommandPaletteOpen(false);
-        },
-      }),
+    const sessions = getAllVisibleSessions(servers, serverOrder, activeServerId).map(
+      ({ serverId, serverName, session }): PaletteAction => {
+        const entry = servers[serverId];
+        const prefix = isRemoteServerProfile(entry?.profile) ? `${serverName} · ` : '';
+        return {
+          id: `sess-${serverId}-${session.name}`,
+          label: `${session.name}${session.host ? ` (--host ${session.host})` : ''}`,
+          sublabel: `${prefix}${session.repo_name ? `${session.repo_name} · ` : ''}${session.summary || session.status}`,
+          kind: 'session',
+          run: () => {
+            void selectSession(serverId, session.name, { resetBreadcrumbs: true });
+            setCommandPaletteOpen(false);
+          },
+        };
+      },
     );
 
     const commands: PaletteAction[] = [
@@ -184,6 +196,16 @@ export const CommandPalette: React.FC = () => {
         },
       },
       {
+        id: 'cmd-connection-settings',
+        label: t('palette.cmdConnectionLabel'),
+        sublabel: t('palette.cmdConnectionSub'),
+        kind: 'command',
+        run: () => {
+          setCommandPaletteOpen(false);
+          openSettingsModal('servers');
+        },
+      },
+      {
         id: 'cmd-add-server',
         label: t('palette.cmdAddServerLabel'),
         sublabel: t('palette.cmdAddServerSub'),
@@ -221,6 +243,7 @@ export const CommandPalette: React.FC = () => {
   }, [
     servers,
     serverOrder,
+    activeServerId,
     query,
     t,
     selectSession,
@@ -233,6 +256,7 @@ export const CommandPalette: React.FC = () => {
     setSimModalOpen,
     setModelPickerOpen,
     setViewTab,
+    openSettingsModal,
     setAddServerModalOpen,
     toggleTheme,
   ]);

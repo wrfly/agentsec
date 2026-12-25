@@ -55,13 +55,6 @@ export const DEMO_SERVER_PROFILES: ServerProfile[] = [
     color: '#3b82f6',
     autoConnect: true,
   },
-  {
-    id: 'demo-local',
-    name: 'macbook-pro (Local)',
-    kind: 'demo',
-    color: '#22c55e',
-    autoConnect: true,
-  },
 ];
 
 interface MockDataset {

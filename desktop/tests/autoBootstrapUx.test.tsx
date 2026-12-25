@@ -402,7 +402,7 @@ describe('Desktop auto-bootstrap zero-friction renderer UX', () => {
     });
   });
 
-  it('skips local bootstrap for remote-only configs and clears bootstrap state once a remote server connects', async () => {
+  it('skips local bootstrap for remote-only configs and keeps bootstrap state cleared on transient remote disconnect', async () => {
     const remoteProfile: ServerProfile = {
       id: 'remote-prod',
       name: 'Prod Box',
@@ -411,28 +411,11 @@ describe('Desktop auto-bootstrap zero-friction renderer UX', () => {
       token: 'remote-tok',
       autoConnect: true,
     };
-    const localProfile: ServerProfile = {
-      id: 'local',
-      name: 'Local Daemon',
-      kind: 'local',
-      url: 'http://127.0.0.1:17830',
-      token: '',
-      autoConnect: true,
-    };
 
-    // Case 1: local fails, remote connects -> localBootstrap cleared so later disconnect doesn't resurrect overlay
+    const bootstrapLocalSpy = vi.fn();
     const { bridge } = createFakeElectronBridge({
-      listServers: vi.fn(async () => [localProfile, remoteProfile]),
-      bootstrapLocal: vi.fn(async (): Promise<LocalBootstrapState> => ({
-        phase: 'error',
-        daemonRunning: false,
-        secretaryRunning: false,
-        daemonUrl: 'http://127.0.0.1:17830',
-        daemonPort: 17830,
-        token: '',
-        error: 'local unavailable',
-        updatedAt: Date.now(),
-      })),
+      listServers: vi.fn(async () => [remoteProfile]),
+      bootstrapLocal: bootstrapLocalSpy,
       connectServer: vi.fn(async (profile) => ({
         serverId: profile.id,
         connected: true,
@@ -449,10 +432,14 @@ describe('Desktop auto-bootstrap zero-friction renderer UX', () => {
     await waitFor(() => {
       const s = useWorkbenchStore.getState();
       expect(s.servers['remote-prod']?.connectionStatus).toBe('connected');
+      expect(s.activeServerId).toBe('remote-prod');
+      expect(s.serverOrder).toEqual(['remote-prod']);
       expect(s.localBootstrap).toBeNull();
     });
+    // Remote-only startup must NOT waste work running local daemon bootstrap
+    expect(bootstrapLocalSpy).not.toHaveBeenCalled();
 
-    // Simulate transient WS disconnect on remote server: stale local error overlay must NOT reappear
+    // Simulate transient WS disconnect on remote server: stale local error overlay must NOT appear
     useWorkbenchStore.setState((s) => ({
       servers: {
         ...s.servers,
