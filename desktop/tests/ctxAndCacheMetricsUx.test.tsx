@@ -63,6 +63,10 @@ describe('Context & Cache Hit Rate formatting helpers', () => {
     expect(formatExactPct(97.4)).toBe('97.4%');
     expect(formatExactPct(68.0)).toBe('68%');
     expect(formatExactPct(2.6)).toBe('2.6%');
+    expect(formatExactPct(-5)).toBe('0%');
+    expect(formatExactPct(150)).toBe('100%');
+    expect(formatExactPct(Number.NaN)).toBe('0%');
+    expect(formatExactPct(Number.POSITIVE_INFINITY)).toBe('0%');
 
     expect(getQuotaRemainingSeverity(97.4)).toBe('good');
     expect(getQuotaRemainingSeverity(30.1)).toBe('good');
@@ -324,6 +328,26 @@ describe('Desktop Context & Cache Hit Rate UI', () => {
     expect(screen.getByTestId('statusbar-quota-5h')).toHaveAttribute('data-severity', 'warn');
     expect(screen.getByTestId('statusbar-quota-7d-pct')).toHaveTextContent('15%');
     expect(screen.getByTestId('statusbar-quota-7d')).toHaveAttribute('data-severity', 'warn');
+
+    // Out-of-range used% (<0 or >100) clamps cleanly to 100% remaining (good) / 0% remaining (low)
+    seedLiveState({
+      agy5hUsedPct: -12,
+      agy7dUsedPct: 125,
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('statusbar-quota-5h-pct')).toHaveTextContent('100%');
+    });
+    expect(screen.getByTestId('statusbar-quota-5h')).toHaveAttribute('data-severity', 'good');
+    expect(screen.getByTestId('statusbar-quota-5h-fill')).toHaveStyle({ width: '100%' });
+    expect(screen.getByTestId('statusbar-quota-5h').getAttribute('title')).toBe(
+      '5h 额度剩余 100%（已用 0%）',
+    );
+    expect(screen.getByTestId('statusbar-quota-7d-pct')).toHaveTextContent('0%');
+    expect(screen.getByTestId('statusbar-quota-7d')).toHaveAttribute('data-severity', 'low');
+    expect(screen.getByTestId('statusbar-quota-7d-fill')).toHaveStyle({ width: '0%' });
+    expect(screen.getByTestId('statusbar-quota-7d').getAttribute('title')).toBe(
+      '7d 额度剩余 0%（已用 100%）',
+    );
 
     // CSS invariants: mini battery track geometry & theme contrast variables for dark and light modes
     expect(THEME_CSS).toMatch(/\.statusbar-quota-track\s*\{[^}]*width:\s*32px;[^}]*height:\s*5px;[^}]*border-radius:\s*99px;/s);

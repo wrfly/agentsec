@@ -1286,7 +1286,7 @@ button {
   align-items: center;
   gap: 4px;
   font-size: 12.5px;
-  min-width: 0;
+  min-width: 56px;
   flex: 0 1 auto;
   overflow: hidden;
   white-space: nowrap;
@@ -1401,35 +1401,6 @@ button {
   white-space: nowrap;
 }
 
-@container topbar-left (max-width: 380px) {
-  .breadcrumbs .crumb-text,
-  .breadcrumbs .crumb-text + .crumb-sep {
-    display: none;
-  }
-
-  .topbar-session-metrics {
-    gap: 3px;
-  }
-
-  .topbar-metric-pill {
-    height: 20px;
-    padding: 0 5px;
-    font-size: 10.5px;
-  }
-}
-
-@container topbar-left (max-width: 260px) {
-  .topbar-session-metrics {
-    display: none;
-  }
-}
-
-@media (max-width: 720px) {
-  .topbar-session-metrics {
-    display: none;
-  }
-}
-
 .topbar-metric-pill {
   display: inline-flex;
   align-items: center;
@@ -1471,6 +1442,55 @@ button {
   border-color: var(--red);
   background: var(--red-soft);
   color: var(--red);
+}
+
+@container topbar-left (max-width: 380px) {
+  .breadcrumbs .crumb-text,
+  .breadcrumbs .crumb-text + .crumb-sep,
+  .breadcrumbs .crumb-btn:not(.current),
+  .breadcrumbs .crumb-btn:not(.current) + .crumb-sep {
+    display: none;
+  }
+
+  .topbar-back-btn span {
+    display: none;
+  }
+
+  .tui-capsule {
+    height: 21px;
+    padding: 0 6px;
+    gap: 4px;
+    font-size: 10.5px;
+    max-width: 82px;
+    overflow: hidden;
+  }
+
+  .tui-capsule > span:last-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .topbar-session-metrics {
+    gap: 3px;
+  }
+
+  .topbar-metric-pill {
+    height: 20px;
+    padding: 0 5px;
+    font-size: 10.5px;
+  }
+}
+
+@container topbar-left (max-width: 300px) {
+  .topbar-session-metrics {
+    display: none;
+  }
+}
+
+@media (max-width: 720px) {
+  .topbar-session-metrics {
+    display: none;
+  }
 }
 
 .inspector-cache-value {

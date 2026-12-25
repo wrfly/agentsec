@@ -65,6 +65,7 @@ export function getQuotaRemainingSeverity(remainingPct: number): QuotaRemainingS
 
 /** Exact percentage string with at most 1 decimal place (`2.6%`, `97.4%`, `68%`). */
 export function formatExactPct(pct: number): string {
+  if (!Number.isFinite(pct)) return '0%';
   const clamped = Math.max(0, Math.min(100, pct));
   return `${(Math.round(clamped * 10) / 10).toFixed(1).replace(/\.0$/, '')}%`;
 }
