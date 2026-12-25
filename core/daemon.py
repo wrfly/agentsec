@@ -80,7 +80,14 @@ from core.sim_agents import (
     _slugify_path as _sim_slugify_path,
     sanitize_sim_env,
 )
-from core.tmux_control import TmuxControlBridge, TmuxControlError, tmux_quote
+from core.tmux_control import (
+    PANE_CURSOR_FORMAT,
+    TmuxControlBridge,
+    TmuxControlError,
+    compose_tmux_pty_snapshot,
+    parse_pane_cursor_state,
+    tmux_quote,
+)
 from core.transcript_streamer import (
     PathAccessError,
     SessionInspector,
@@ -7649,10 +7656,15 @@ class AgentSecDaemon:
                         if cols_q and rows_q:
                             with contextlib.suppress(Exception):
                                 sess.resize(int(cols_q), int(rows_q))
+                        cursor_state = sess.cursor_state()
+                        snap_text = sess.snapshot_text()
+                        if not cursor_state["visible"] and not snap_text.endswith("\x1b[?25l"):
+                            snap_text = f"{snap_text}\x1b[?25l"
                         ws.send_json({
                             "type": "snapshot",
                             "session": sess.to_dict(),
-                            "data": sess.snapshot_text(),
+                            "cursor": cursor_state,
+                            "data": snap_text,
                         })
                         while not ws.closed:
                             try:
@@ -7735,11 +7747,24 @@ class AgentSecDaemon:
                         snap = ""
                         with contextlib.suppress(TmuxControlError, ValueError):
                             snap = daemon.tmux_bridge.capture_pane(pane_id, join_wrapped=False, keep_ansi=True)
-                        ws.send_json({
+                        cursor_state: Optional[dict[str, Any]] = None
+                        with contextlib.suppress(TmuxControlError, ValueError):
+                            if hasattr(daemon.tmux_bridge, "get_pane_cursor_state"):
+                                cursor_state = daemon.tmux_bridge.get_pane_cursor_state(pane_id)
+                            elif hasattr(daemon.tmux_bridge, "send_command"):
+                                raw_cur = daemon.tmux_bridge.send_command(
+                                    f"display-message -p -t {tmux_quote(pane_id)} {tmux_quote(PANE_CURSOR_FORMAT)}",
+                                    timeout=2.0,
+                                )
+                                cursor_state = parse_pane_cursor_state(raw_cur)
+                        snap_payload: dict[str, Any] = {
                             "type": "snapshot",
                             "session": {"name": session_ref, "pane_id": pane_id, "window_id": window_id},
-                            "data": snap,
-                        })
+                            "data": compose_tmux_pty_snapshot(snap, cursor_state),
+                        }
+                        if cursor_state is not None:
+                            snap_payload["cursor"] = cursor_state
+                        ws.send_json(snap_payload)
 
                         while not ws.closed:
                             try:
@@ -7815,16 +7840,31 @@ class AgentSecDaemon:
                         if resolved:
                             remote_target = resolved
 
-                def _capture_live_snap() -> str:
+                def _capture_live_snap() -> tuple[str, Optional[dict[str, Any]]]:
                     if cli_pane:
                         cap = _tmux_cli_run(cli_sock, "capture-pane", "-p", "-e", "-t", cli_pane, timeout=3.0)
-                        return cap.stdout if cap.returncode == 0 else ""
+                        screen_text = cap.stdout if cap.returncode == 0 else ""
+                        cur_state: Optional[dict[str, Any]] = None
+                        cur_res = _tmux_cli_run(
+                            cli_sock, "display-message", "-p", "-t", cli_pane, PANE_CURSOR_FORMAT, timeout=2.0
+                        )
+                        if cur_res.returncode == 0 and cur_res.stdout:
+                            cur_state = parse_pane_cursor_state(cur_res.stdout)
+                        return screen_text, cur_state
                     if rhost_pair is not None:
+                        screen_text = ""
+                        cur_state = None
                         with contextlib.suppress(Exception):
-                            return rhost_pair[0]._remote_tmux(
+                            screen_text = rhost_pair[0]._remote_tmux(
                                 "capture-pane", "-p", "-e", "-t", remote_target, check=False, timeout=4.0
                             )
-                    return ""
+                        with contextlib.suppress(Exception):
+                            cur_raw = rhost_pair[0]._remote_tmux(
+                                "display-message", "-p", "-t", remote_target, PANE_CURSOR_FORMAT, check=False, timeout=3.0
+                            )
+                            cur_state = parse_pane_cursor_state(cur_raw)
+                        return screen_text, cur_state
+                    return "", None
 
                 def _forward_live_input(data_str: str) -> None:
                     if not data_str:
@@ -7846,18 +7886,22 @@ class AgentSecDaemon:
                                 rhost.send_input(remote_target, body_s, bracketed_paste=True, submit=sub, submit_delay=0.05)
 
                 try:
-                    last_snap = _capture_live_snap()
-                    ws.send_json({
+                    last_snap, last_cursor = _capture_live_snap()
+                    init_payload: dict[str, Any] = {
                         "type": "snapshot",
                         "session": {
                             "name": session_ref,
                             "pane_id": cli_pane or remote_target,
                             "window_id": cli_win or (rhost_pair[1] if rhost_pair else ""),
                         },
-                        "data": last_snap,
-                    })
+                        "data": compose_tmux_pty_snapshot(last_snap, last_cursor),
+                    }
+                    if last_cursor is not None:
+                        init_payload["cursor"] = last_cursor
+                    ws.send_json(init_payload)
                     poll_interval = 0.25 if cli_pane else 0.8
                     next_poll = time.monotonic() + poll_interval
+                    force_snap = False
                     while not ws.closed and not daemon._stop_event.is_set():
                         wait_s = max(0.05, min(0.25, next_poll - time.monotonic()))
                         try:
@@ -7885,11 +7929,27 @@ class AgentSecDaemon:
                                                 with contextlib.suppress(Exception):
                                                     rhost_pair[0].send_key(remote_target, k)
                                             next_poll = 0.0
+                                    elif ctype == "resize":
+                                        force_snap = True
+                                        next_poll = 0.0
                         if time.monotonic() >= next_poll:
-                            cur_snap = _capture_live_snap()
-                            if cur_snap and cur_snap != last_snap:
-                                last_snap = cur_snap
-                                ws.send_json({"type": "snapshot", "data": cur_snap})
+                            cur_snap, cur_cursor = _capture_live_snap()
+                            changed = (cur_snap and cur_snap != last_snap) or (
+                                cur_cursor is not None and cur_cursor != last_cursor
+                            )
+                            if changed or force_snap:
+                                if cur_snap:
+                                    last_snap = cur_snap
+                                if cur_cursor is not None:
+                                    last_cursor = cur_cursor
+                                force_snap = False
+                                upd_payload: dict[str, Any] = {
+                                    "type": "snapshot",
+                                    "data": compose_tmux_pty_snapshot(last_snap, last_cursor),
+                                }
+                                if last_cursor is not None:
+                                    upd_payload["cursor"] = last_cursor
+                                ws.send_json(upd_payload)
                             next_poll = time.monotonic() + poll_interval
                 finally:
                     ws.close()

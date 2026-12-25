@@ -213,6 +213,16 @@
   "askDialog.submitAll": "Submit",
   "askDialog.submitNext": "Confirm & Next",
 
+  "quickChoice.chatGroupAria": "Quick choices",
+  "quickChoice.decisionGroupAria": "Quick decision choices",
+  "quickChoice.recommended": "Recommended",
+  "quickChoice.sending": "Sending {reply}...",
+  "quickChoice.sent": "Sent {reply}",
+  "quickChoice.chatBtnAria": "Choose {key}: {label} (sends {reply})",
+  "quickChoice.chatBtnRecommendedAria": "Choose {key} (Recommended): {label} (sends {reply})",
+  "quickChoice.decisionBtnAria": "Decide {key}: {label}",
+  "quickChoice.decisionBtnRecommendedAria": "Decide {key} (Recommended): {label}",
+
   "stream.emptyBeforeKbd": "No structured conversation yet. Send a message below or press",
   "stream.emptyAfterKbd": "to open the native terminal drawer.",
   "stream.authorSystem": "System",

@@ -198,6 +198,7 @@ class _FakeTmuxBridge:
         self.resize_calls: list[tuple[str, int, int]] = []
         self.send_keys_calls: list[tuple[str, tuple[str, ...]]] = []
         self.inject_calls: list[tuple[str, str, bool]] = []
+        self.pane_cursors: dict[str, dict[str, Any]] = {}
         self._output_listeners: list[Callable[[str, bytes], Any]] = []
         self._event_listeners: dict[str, list[Callable[[dict[str, Any]], Any]]] = {}
         self._lock = threading.Lock()
@@ -265,6 +266,10 @@ class _FakeTmuxBridge:
         timeout: float = 5.0,
     ) -> str:
         return self.panes.get(target, "")
+
+    def get_pane_cursor_state(self, target: str, *, timeout: float = 5.0) -> Optional[dict[str, Any]]:
+        cur = self.pane_cursors.get(target)
+        return dict(cur) if cur is not None else None
 
     def send_keys(self, target: str, *keys: str, timeout: float = 5.0) -> None:
         with self._lock:
@@ -1579,6 +1584,72 @@ class TestDaemonV1WebSockets(unittest.TestCase):
             self.assertEqual(snap["session"]["pane_id"], "%41")
         finally:
             ws.close()
+
+    def test_ws_pty_syncs_tmux_cursor_visibility_and_position(self) -> None:
+        # 1. TUI pane with cursor_flag=0 (DECTCEM hidden) + alternate_on=1 -> snapshot emits \x1b[?25l
+        self.fake_tmux.panes["%41"] = "● Ran check\n> \nGemini Neon (High)\nstatus $17.21\n"
+        self.fake_tmux.pane_cursors["%41"] = {
+            "visible": False,
+            "cursor_flag": 0,
+            "x": 13,
+            "y": 3,
+            "alternate_on": True,
+            "pane_width": 110,
+            "pane_height": 24,
+        }
+        ws_hidden = _MiniWsClient("127.0.0.1", self.daemon.port, f"/ws/pty/w-stream?token={self.token}&cols=110&rows=24")
+        try:
+            snap = ws_hidden.recv_json(timeout=3.0)
+            self.assertEqual(snap["type"], "snapshot")
+            self.assertEqual(snap["cursor"]["cursor_flag"], 0)
+            self.assertFalse(snap["cursor"]["visible"])
+            self.assertTrue(snap["cursor"]["alternate_on"])
+            self.assertTrue(snap["data"].startswith("\x1b[?1049h"))
+            self.assertIn("\x1b[?25l", snap["data"])
+            self.assertNotIn("\x1b[?25h", snap["data"])
+        finally:
+            ws_hidden.close()
+
+        # 2. Visible cursor (cursor_flag=1) at `> ` above bottom status bar -> emits CUP + \x1b[?25h
+        self.fake_tmux.pane_cursors["%41"] = {
+            "visible": True,
+            "cursor_flag": 1,
+            "x": 2,
+            "y": 1,
+            "alternate_on": True,
+            "pane_width": 110,
+            "pane_height": 24,
+        }
+        ws_vis = _MiniWsClient("127.0.0.1", self.daemon.port, f"/ws/pty/w-stream?token={self.token}&cols=110&rows=24")
+        try:
+            snap2 = ws_vis.recv_json(timeout=3.0)
+            self.assertEqual(snap2["type"], "snapshot")
+            self.assertEqual(snap2["cursor"]["cursor_flag"], 1)
+            self.assertTrue(snap2["cursor"]["visible"])
+            self.assertTrue(snap2["data"].endswith("\x1b[2;3H\x1b[?25h"))
+        finally:
+            ws_vis.close()
+
+        # 3. Normal shell prompt (cursor_flag=1, alternate_on=0) -> keeps cursor visible at prompt
+        self.fake_tmux.panes["%41"] = "dev@host:~/repo$ \n\n\n"
+        self.fake_tmux.pane_cursors["%41"] = {
+            "visible": True,
+            "cursor_flag": 1,
+            "x": 17,
+            "y": 0,
+            "alternate_on": False,
+            "pane_width": 110,
+            "pane_height": 24,
+        }
+        ws_sh = _MiniWsClient("127.0.0.1", self.daemon.port, f"/ws/pty/w-stream?token={self.token}&cols=110&rows=24")
+        try:
+            snap3 = ws_sh.recv_json(timeout=3.0)
+            self.assertEqual(snap3["type"], "snapshot")
+            self.assertFalse(snap3["cursor"]["alternate_on"])
+            self.assertTrue(snap3["cursor"]["visible"])
+            self.assertEqual(snap3["data"], "dev@host:~/repo$ \x1b[1;18H\x1b[?25h")
+        finally:
+            ws_sh.close()
 
     def test_ws_pty_graceful_404_without_tmux(self) -> None:
         d_notmux = AgentSecDaemon(self.home, host="127.0.0.1", port=0, tmux_bridge=None, enable_event_poller=False)

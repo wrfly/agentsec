@@ -213,6 +213,16 @@
   "askDialog.submitAll": "Valider",
   "askDialog.submitNext": "Valider et continuer",
 
+  "quickChoice.chatGroupAria": "Choix rapides",
+  "quickChoice.decisionGroupAria": "Choix rapides de décision",
+  "quickChoice.recommended": "Recommandé",
+  "quickChoice.sending": "Envoi de {reply}...",
+  "quickChoice.sent": "Envoyé : {reply}",
+  "quickChoice.chatBtnAria": "Choisir {key} : {label} (envoie {reply})",
+  "quickChoice.chatBtnRecommendedAria": "Choisir {key} (Recommandé) : {label} (envoie {reply})",
+  "quickChoice.decisionBtnAria": "Valider {key} : {label}",
+  "quickChoice.decisionBtnRecommendedAria": "Valider {key} (Recommandé) : {label}",
+
   "stream.emptyBeforeKbd": "Aucun historique structuré. Envoyez un message ci-dessous ou appuyez sur",
   "stream.emptyAfterKbd": "pour ouvrir le tiroir terminal natif.",
   "stream.authorSystem": "Système",

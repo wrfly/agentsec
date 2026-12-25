@@ -213,6 +213,16 @@
   "askDialog.submitAll": "Подтвердить",
   "askDialog.submitNext": "Далее",
 
+  "quickChoice.chatGroupAria": "Быстрый выбор",
+  "quickChoice.decisionGroupAria": "Быстрые варианты решения",
+  "quickChoice.recommended": "Рекомендуется",
+  "quickChoice.sending": "Отправка {reply}...",
+  "quickChoice.sent": "Отправлено: {reply}",
+  "quickChoice.chatBtnAria": "Выбрать {key}: {label} (отправит {reply})",
+  "quickChoice.chatBtnRecommendedAria": "Выбрать {key} (Рекомендуется): {label} (отправит {reply})",
+  "quickChoice.decisionBtnAria": "Утвердить {key}: {label}",
+  "quickChoice.decisionBtnRecommendedAria": "Утвердить {key} (Рекомендуется): {label}",
+
   "stream.emptyBeforeKbd": "Структурированной переписки пока нет. Напишите ниже или нажмите",
   "stream.emptyAfterKbd": "чтобы открыть встроенный терминал.",
   "stream.authorSystem": "Система",
