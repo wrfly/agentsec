@@ -209,6 +209,16 @@
   "askDialog.submitAll": "确认提交",
   "askDialog.submitNext": "确认并继续",
 
+  "quickChoice.chatGroupAria": "快捷选项",
+  "quickChoice.decisionGroupAria": "快捷拍板选项",
+  "quickChoice.recommended": "推荐",
+  "quickChoice.sending": "正在发送 {reply}...",
+  "quickChoice.sent": "已发送 {reply}",
+  "quickChoice.chatBtnAria": "选择 {key}：{label}（发送 {reply}）",
+  "quickChoice.chatBtnRecommendedAria": "选择 {key}（推荐）：{label}（发送 {reply}）",
+  "quickChoice.decisionBtnAria": "拍板选择 {key}：{label}",
+  "quickChoice.decisionBtnRecommendedAria": "拍板选择 {key}（推荐）：{label}",
+
   "stream.emptyBeforeKbd": "暂无结构化对话记录。可以直接在下方输入框发消息，或按",
   "stream.emptyAfterKbd": "打开原生终端抽屉。",
   "stream.authorSystem": "System",

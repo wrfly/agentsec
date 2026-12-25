@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowDown,
   Bot,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -15,6 +16,7 @@ import {
   Loader2,
   Maximize2,
   Paperclip,
+  Sparkles,
   Wrench,
   X,
   XCircle,
@@ -48,12 +50,18 @@ import { formatCircledNumber, makeDraftKey, useReviewStore } from '../review/rev
 import {
   getCachedAttachmentPreview,
   getDaemonClient,
+  getSessionPromptDialog,
   sessionCacheKey,
   shouldShowThinkingBubble,
   useWorkbenchStore,
   type PendingOutgoingMessage,
 } from '../store/workbenchStore';
 import type { Turn, TurnBlock, UploadedAttachment } from '../types/protocol';
+import {
+  extractChatChoices,
+  formatQuickChoiceReply,
+  type ExtractedChoiceSet,
+} from '../utils/choiceExtractor';
 import { HighlightedCodeBlock, MarkdownRenderer, parseFencedCodeBlock } from './MarkdownRenderer';
 import {
   SelectionAnnotationOverlay,
@@ -938,7 +946,12 @@ export const StreamView: React.FC<StreamViewProps> = ({
   const sessionMeta = useWorkbenchStore((s) =>
     s.servers[serverId]?.state?.sessions.find((sess) => sess.name === sessionName),
   );
-  const tuiState = useWorkbenchStore((s) => s.turnsCache[sessionKey]?.tui_state);
+  const turnsResp = useWorkbenchStore((s) => s.turnsCache[sessionKey]);
+  const tuiState = turnsResp?.tui_state;
+  const activeDialog = sessionMeta
+    ? getSessionPromptDialog(sessionMeta, turnsResp)
+    : (tuiState?.prompt_dialog ?? null);
+  const hasActiveQuestionDialog = activeDialog?.kind === 'question';
   const hasPendingReply = useWorkbenchStore((s) =>
     Boolean(s.pendingReplyBySession[sessionKey]),
   );
@@ -984,10 +997,97 @@ export const StreamView: React.FC<StreamViewProps> = ({
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [highlightedTurnId, setHighlightedTurnId] = useState<string | null>(null);
   const [pendingSelection, setPendingSelection] = useState<PendingSelection | null>(null);
+  const [quickChoiceState, setQuickChoiceState] = useState<{
+    turnId: string;
+    key: string;
+    reply: string;
+    status: 'submitting' | 'submitted';
+  } | null>(null);
+  const quickChoiceLockRef = useRef(false);
+  const quickChoiceReqIdRef = useRef(0);
 
   const visibleTurns = useMemo(
     () => turns.filter((turn) => !isInternalBackgroundSystemTurn(turn)),
     [turns],
+  );
+
+  const latestQuickChoices = useMemo<{
+    turnId: string;
+    extracted: ExtractedChoiceSet;
+  } | null>(() => {
+    if (hasActiveQuestionDialog) return null;
+    let lastDialogueTurn: Turn | null = null;
+    for (let i = visibleTurns.length - 1; i >= 0; i -= 1) {
+      const turn = visibleTurns[i];
+      if (turn.role === 'user' || turn.role === 'assistant') {
+        lastDialogueTurn = turn;
+        break;
+      }
+    }
+    if (!lastDialogueTurn || lastDialogueTurn.role !== 'assistant') {
+      return null;
+    }
+    const markdownParts: string[] = [];
+    for (const block of lastDialogueTurn.blocks) {
+      if (
+        block.type === 'tool_group' ||
+        block.type === 'code' ||
+        block.type === 'report'
+      ) {
+        continue;
+      }
+      const { cleanMarkdown } = extractBlockImages(block.raw_markdown);
+      if (cleanMarkdown) {
+        markdownParts.push(cleanMarkdown);
+      }
+    }
+    const joined = markdownParts.join('\n\n').trim();
+    if (!joined) return null;
+    const extracted = extractChatChoices(joined);
+    if (!extracted) return null;
+    return {
+      turnId: lastDialogueTurn.turn_id,
+      extracted,
+    };
+  }, [hasActiveQuestionDialog, visibleTurns]);
+
+  const handleQuickChoiceClick = useCallback(
+    async (
+      turnId: string,
+      decisionNumber: number | undefined,
+      choiceKey: string,
+    ) => {
+      if (quickChoiceLockRef.current) return;
+      if (quickChoiceState && quickChoiceState.turnId === turnId) return;
+      const reply = formatQuickChoiceReply(decisionNumber, choiceKey);
+      const reqId = ++quickChoiceReqIdRef.current;
+      quickChoiceLockRef.current = true;
+      setQuickChoiceState({
+        turnId,
+        key: choiceKey,
+        reply,
+        status: 'submitting',
+      });
+      try {
+        await sendMessage(reply);
+        if (quickChoiceReqIdRef.current !== reqId) return;
+        setQuickChoiceState((prev) =>
+          prev && prev.turnId === turnId && prev.key === choiceKey
+            ? { ...prev, status: 'submitted' }
+            : prev,
+        );
+      } catch {
+        if (quickChoiceReqIdRef.current !== reqId) return;
+        setQuickChoiceState((prev) =>
+          prev && prev.turnId === turnId && prev.key === choiceKey ? null : prev,
+        );
+      } finally {
+        if (quickChoiceReqIdRef.current === reqId) {
+          quickChoiceLockRef.current = false;
+        }
+      }
+    },
+    [quickChoiceState, sendMessage],
   );
   const setBlockRef = useCallback((key: string, el: HTMLElement | null) => {
     if (el) blockElsRef.current.set(key, el);
@@ -1073,6 +1173,9 @@ export const StreamView: React.FC<StreamViewProps> = ({
     setShowJumpBottom(false);
     setPendingSelection(null);
     setLightbox(null);
+    quickChoiceReqIdRef.current += 1;
+    setQuickChoiceState(null);
+    quickChoiceLockRef.current = false;
     setHighlightedTurnId(null);
     if (highlightTimerRef.current !== null) {
       clearTimeout(highlightTimerRef.current);
@@ -1085,6 +1188,16 @@ export const StreamView: React.FC<StreamViewProps> = ({
       initialScrolledSessionRef.current = null;
     }
   }, [sessionKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    setQuickChoiceState((prev) => {
+      if (!prev) return null;
+      if (!latestQuickChoices || prev.turnId !== latestQuickChoices.turnId) {
+        return null;
+      }
+      return prev;
+    });
+  }, [latestQuickChoices?.turnId]);
 
   // Auto-scroll to bottom on initial session load / switch, immediate scroll on new
   // optimistic outgoing bubble, smart follow-scroll on new turns, and smooth
@@ -1255,6 +1368,12 @@ export const StreamView: React.FC<StreamViewProps> = ({
             );
             const parsedBatchReview =
               turn.role === 'user' ? parseBatchReviewTurn(turn) : null;
+            const turnQuickChoices =
+              !isToolOnly &&
+              latestQuickChoices &&
+              latestQuickChoices.turnId === turn.turn_id
+                ? latestQuickChoices.extracted
+                : null;
             const parsedReplyQuote =
               turn.role === 'user' && !parsedBatchReview
                 ? parseReplyQuoteTurn(turn)
@@ -1443,6 +1562,138 @@ export const StreamView: React.FC<StreamViewProps> = ({
                       </div>
                     );
                     })}
+
+                    {turnQuickChoices && (
+                      <div
+                        className="quick-choice-bar"
+                        role="group"
+                        aria-label={t('quickChoice.chatGroupAria')}
+                        data-testid="chat-quick-choices"
+                        data-decision-number={
+                          turnQuickChoices.decisionNumber !== undefined
+                            ? String(turnQuickChoices.decisionNumber)
+                            : undefined
+                        }
+                      >
+                        <div className="quick-choice-list">
+                          {turnQuickChoices.choices.map((choice) => {
+                            const reply = formatQuickChoiceReply(
+                              turnQuickChoices.decisionNumber,
+                              choice.key,
+                            );
+                            const isLocked = Boolean(
+                              quickChoiceState &&
+                                quickChoiceState.turnId === turn.turn_id,
+                            );
+                            const isThisActive = Boolean(
+                              quickChoiceState &&
+                                quickChoiceState.turnId === turn.turn_id &&
+                                quickChoiceState.key === choice.key,
+                            );
+                            const isThisSubmitting =
+                              isThisActive &&
+                              quickChoiceState?.status === 'submitting';
+                            const isThisSubmitted =
+                              isThisActive &&
+                              quickChoiceState?.status === 'submitted';
+
+                            return (
+                              <button
+                                key={choice.key}
+                                type="button"
+                                className={`quick-choice-btn${
+                                  choice.recommended ? ' recommended' : ''
+                                }${isThisSubmitted ? ' submitted' : ''}${
+                                  isThisSubmitting ? ' submitting' : ''
+                                }`}
+                                disabled={isLocked}
+                                title={choice.fullText}
+                                data-choice-key={choice.key}
+                                data-recommended={
+                                  choice.recommended ? 'true' : undefined
+                                }
+                                aria-label={
+                                  choice.recommended
+                                    ? t('quickChoice.chatBtnRecommendedAria', {
+                                        key: choice.key,
+                                        label: choice.label,
+                                        reply,
+                                      })
+                                    : t('quickChoice.chatBtnAria', {
+                                        key: choice.key,
+                                        label: choice.label,
+                                        reply,
+                                      })
+                                }
+                                onClick={() =>
+                                  void handleQuickChoiceClick(
+                                    turn.turn_id,
+                                    turnQuickChoices.decisionNumber,
+                                    choice.key,
+                                  )
+                                }
+                              >
+                                <span
+                                  className="quick-choice-key mono"
+                                  aria-hidden="true"
+                                >
+                                  {isThisSubmitting ? (
+                                    <Loader2 size={11} className="spin" />
+                                  ) : isThisSubmitted ? (
+                                    <Check size={11} />
+                                  ) : (
+                                    choice.key
+                                  )}
+                                </span>
+                                <span className="quick-choice-label">
+                                  {choice.label}
+                                </span>
+                                {choice.recommended && (
+                                  <span className="quick-choice-rec-badge">
+                                    <Sparkles size={10} aria-hidden="true" />
+                                    <span>{t('quickChoice.recommended')}</span>
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        {quickChoiceState &&
+                          quickChoiceState.turnId === turn.turn_id && (
+                            <div
+                              className="quick-choice-status"
+                              role="status"
+                              aria-live="polite"
+                              data-testid="chat-quick-choice-status"
+                            >
+                              {quickChoiceState.status === 'submitting' ? (
+                                <>
+                                  <Loader2
+                                    size={11}
+                                    className="spin"
+                                    aria-hidden="true"
+                                  />
+                                  <span>
+                                    {t('quickChoice.sending', {
+                                      reply: quickChoiceState.reply,
+                                    })}
+                                  </span>
+                                </>
+                              ) : (
+                                <>
+                                  <Check size={11} aria-hidden="true" />
+                                  <span>
+                                    {t('quickChoice.sent', {
+                                      reply: quickChoiceState.reply,
+                                    })}
+                                  </span>
+                                </>
+                              )}
+                            </div>
+                          )}
+                      </div>
+                    )}
                   </article>
 
                   {replyTarget && (
