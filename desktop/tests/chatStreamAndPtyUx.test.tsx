@@ -566,7 +566,33 @@ describe('Secretary Chat Persistence, Local Time, Image Lightbox, 3-Role Bubbles
       });
       expect(chunks[1].endsWith('\x1b[13;3H\x1b[?25h')).toBe(true);
 
+      // Invalid sendResize(0, 0) / NaN must be ignored without corrupting cached dimensions or sending frames
+      handle.sendResize(0, 0);
+      handle.sendResize(Number.NaN, 16);
+      expect(sentFrames).toHaveLength(1);
+
+      // Cursor above scrolled viewport hides cursor instead of drawing phantom block on row 1
+      latestWs!.onmessage?.({
+        data: JSON.stringify({
+          type: 'snapshot',
+          data: `\x1b[?1049h${tallLines.join('\n')}\x1b[6;3H\x1b[?25h`,
+          cursor: { visible: true, cursor_flag: 1, x: 2, y: 5, alternate_on: true },
+        }),
+      });
+      expect(chunks[2].endsWith('\x1b[1;3H\x1b[?25l')).toBe(true);
+
+      let closedCount = 0;
+      handle.onClose(() => {
+        closedCount += 1;
+      });
       handle.close();
+      expect(closedCount).toBe(1);
+      // Handlers cleared on close so subsequent messages/resizes neither leak nor throw
+      expect(latestWs!.onopen).toBeNull();
+      expect(latestWs!.onmessage).toBeNull();
+      expect(latestWs!.onclose).toBeNull();
+      handle.sendResize(100, 20);
+      expect(sentFrames).toHaveLength(1);
     } finally {
       globalThis.WebSocket = origWs;
     }

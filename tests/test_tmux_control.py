@@ -611,6 +611,11 @@ class TestPaneCursorSyncHelpers(unittest.TestCase):
         self.assertIn("#{cursor_flag}", PANE_CURSOR_FORMAT)
         self.assertIn("#{alternate_on}", PANE_CURSOR_FORMAT)
 
+        # Ensure type annotations resolve cleanly (e.g. Mapping import present)
+        import typing
+        hints = typing.get_type_hints(compose_tmux_pty_snapshot)
+        self.assertIn("cursor_state", hints)
+
 
 if __name__ == "__main__":
     unittest.main()

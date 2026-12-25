@@ -230,6 +230,21 @@ class TestPtyDaemonHost(unittest.TestCase):
         buf.append(b"\x1b[!p")
         self.assertTrue(buf.cursor_visible)
 
+        # Long (>32 byte) compound DECSET/DECRST split across chunk boundary right before final byte
+        buf.append(b"prefix\x1b[?1000;1002;1003;1004;1006;1049;2004;2026;025")
+        self.assertTrue(buf.cursor_visible)
+        buf.append(b"l")
+        self.assertFalse(buf.cursor_visible)
+        self.assertFalse(buf.alternate_screen)
+
+        # Enter alt screen, then RIS full reset (\x1bc) split across chunks
+        buf.append(b"\x1b[?1049h\x1b[?25l\x1b")
+        self.assertFalse(buf.cursor_visible)
+        self.assertTrue(buf.alternate_screen)
+        buf.append(b"c")
+        self.assertTrue(buf.cursor_visible)
+        self.assertFalse(buf.alternate_screen)
+
     @unittest.skipIf(sys.platform == "win32", "POSIX PTY test")
     def test_real_pty_spawn_io_resize_attach_and_kill(self) -> None:
         chunks: list[bytes] = []

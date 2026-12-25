@@ -129,7 +129,7 @@ class RingTerminalBuffer:
 
     def _scan_modes_locked(self, data: bytes) -> None:
         buf = self._mode_tail + data
-        tail_m = _TRAILING_INCOMPLETE_ESC_RE.search(buf[-32:])
+        tail_m = _TRAILING_INCOMPLETE_ESC_RE.search(buf[-128:])
         if tail_m is not None:
             split_at = len(buf) - len(tail_m.group(0))
             processable = buf[:split_at]
@@ -144,9 +144,10 @@ class RingTerminalBuffer:
             if params is not None and action is not None:
                 is_set = action == b"h"
                 for tok in params.split(b";"):
-                    if tok == b"25":
+                    norm = tok.lstrip(b"0") or b"0"
+                    if norm == b"25":
                         self._cursor_visible = is_set
-                    elif tok in (b"1049", b"1047", b"47"):
+                    elif norm in (b"1049", b"1047", b"47"):
                         self._alternate_screen = is_set
             elif m.group(3) is not None:
                 # DECSTR soft reset restores cursor visibility

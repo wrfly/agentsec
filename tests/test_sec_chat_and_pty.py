@@ -666,6 +666,17 @@ class TestSecretaryChatAndPtyFixes(unittest.TestCase):
                 self.assertEqual(snap3["type"], "snapshot")
                 self.assertEqual(snap3["cursor"]["x"], 2)
                 self.assertEqual(snap3["cursor"]["y"], 1)
+
+                # Transient display-message failure preserves last known cursor state instead of clobbering it
+                cli_state["cursor_line"] = "0\t27\t2\t1\t110\t24\n"
+                snap4 = ws.recv_json(timeout=3.0)
+                self.assertFalse(snap4["cursor"]["visible"])
+                cli_state["cursor_line"] = ""
+                cli_state["screen"] = "● Done 2\n> \nGemini Neon (High) │ $17.22\n"
+                snap5 = ws.recv_json(timeout=3.0)
+                self.assertEqual(snap5["type"], "snapshot")
+                self.assertFalse(snap5["cursor"]["visible"])
+                self.assertIn("\x1b[?25l", snap5["data"])
             finally:
                 ws.close()
 

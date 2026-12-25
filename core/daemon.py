@@ -7753,7 +7753,8 @@ class AgentSecDaemon:
                             if changed or force_snap:
                                 if cur_snap:
                                     last_snap = cur_snap
-                                last_cursor = cur_cursor
+                                if cur_cursor is not None:
+                                    last_cursor = cur_cursor
                                 force_snap = False
                                 upd_payload: dict[str, Any] = {
                                     "type": "snapshot",

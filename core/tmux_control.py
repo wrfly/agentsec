@@ -23,7 +23,7 @@ import shlex
 import subprocess
 import threading
 import time
-from typing import Any, Callable, Optional, Sequence, Union
+from typing import Any, Callable, Mapping, Optional, Sequence, Union
 
 
 class TmuxControlError(Exception):

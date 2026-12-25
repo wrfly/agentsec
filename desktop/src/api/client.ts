@@ -906,13 +906,13 @@ export class HttpDaemonClient implements DaemonClient {
   }
 
   openPtyStream(sessionName: string, cols: number, rows: number): PtyStreamHandle {
-    let currentCols = cols;
-    let currentRows = rows;
+    let currentCols = Number.isFinite(cols) && cols > 0 ? Math.floor(cols) : 110;
+    let currentRows = Number.isFinite(rows) && rows > 0 ? Math.floor(rows) : 24;
     let pendingResize = false;
 
     const qs = new URLSearchParams({
-      cols: String(cols),
-      rows: String(rows),
+      cols: String(currentCols),
+      rows: String(currentRows),
     });
     if (this.token) qs.set('token', this.token);
     const url = `${this.wsBaseUrl}/ws/pty/${encodeURIComponent(sessionName)}?${qs.toString()}`;
@@ -961,7 +961,15 @@ export class HttpDaemonClient implements DaemonClient {
     };
 
     ws.onclose = () => {
-      for (const l of closeListeners) l();
+      pendingResize = false;
+      const toNotify = Array.from(closeListeners);
+      outListeners.clear();
+      openListeners.clear();
+      closeListeners.clear();
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onclose = null;
+      for (const l of toNotify) l();
     };
 
     return {
@@ -971,16 +979,27 @@ export class HttpDaemonClient implements DaemonClient {
         }
       },
       sendResize(nextCols: number, nextRows: number) {
-        currentCols = nextCols;
-        currentRows = nextRows;
+        if (
+          !Number.isFinite(nextCols) ||
+          !Number.isFinite(nextRows) ||
+          nextCols <= 0 ||
+          nextRows <= 0
+        ) {
+          return;
+        }
+        const safeCols = Math.floor(nextCols);
+        const safeRows = Math.floor(nextRows);
+        currentCols = safeCols;
+        currentRows = safeRows;
         if (ws.readyState === WebSocket.OPEN) {
           pendingResize = false;
-          ws.send(JSON.stringify({ type: 'resize', cols: nextCols, rows: nextRows }));
-        } else {
+          ws.send(JSON.stringify({ type: 'resize', cols: safeCols, rows: safeRows }));
+        } else if (ws.readyState === WebSocket.CONNECTING) {
           pendingResize = true;
         }
       },
       close() {
+        pendingResize = false;
         ws.close();
       },
       onOutput(listener) {
