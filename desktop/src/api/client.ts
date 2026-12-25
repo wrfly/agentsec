@@ -43,12 +43,32 @@ import { isAutoHandledWorkspaceTrustDialog } from '../utils/dialogNotifications'
 export class DaemonHttpError extends Error {
   readonly status: number;
   readonly path: string;
+  readonly body: string;
+  readonly payload?: Record<string, unknown>;
+  readonly reason?: string;
+  readonly errorDetail?: string;
 
   constructor(status: number, path: string, body: string) {
     super(`HTTP ${status} ${path}: ${body}`);
     this.name = 'DaemonHttpError';
     this.status = status;
     this.path = path;
+    this.body = body;
+    try {
+      const parsed: unknown = JSON.parse(body);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const rec = parsed as Record<string, unknown>;
+        this.payload = rec;
+        if (typeof rec.reason === 'string' && rec.reason.trim()) {
+          this.reason = rec.reason.trim();
+        }
+        if (typeof rec.error === 'string' && rec.error.trim()) {
+          this.errorDetail = rec.error.trim();
+        }
+      }
+    } catch {
+      // non-JSON response body
+    }
   }
 }
 

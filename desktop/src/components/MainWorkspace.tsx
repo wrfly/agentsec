@@ -379,7 +379,10 @@ export const MainWorkspace: React.FC = () => {
             sessionName={activeSessionName}
           />
 
-          <ComposerBar sessionName={activeSessionName} />
+          <ComposerBar
+            sessionName={activeSessionName}
+            activeDialog={activeDialog}
+          />
 
           {terminalMode === 'bottom' && selectedServerId && (
             <TerminalDrawer
