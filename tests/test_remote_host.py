@@ -45,7 +45,9 @@ from core.remote_bridge import (
     deploy_remote_worker_files,
     ensure_bridge_token,
     remote_host_check,
+    remote_shim_bin,
     remote_sidebar_probe,
+    remote_worker_paths,
     start_remote_bridge,
     validate_worker_name,
 )
@@ -660,6 +662,32 @@ class TestRemoteBridgeAndShimE2E(unittest.TestCase):
         self.assertEqual(reg["workers"]["r1"]["status"], "FAILED")
         self.assertIn("rc 137", reg["workers"]["r1"]["last_summary"])
 
+    def test_shim_agent_stop_hint_uses_remote_shim_never_host_self(self):
+        # Simulate secretary alive via delegation (so hook_agent_stop requires a report)
+        reg = json.loads((self.home / "registry.json").read_text())
+        reg["workers"]["r1"]["delegated_by"] = "boss"
+        (self.home / "registry.json").write_text(json.dumps(reg))
+        host_self = str((REPO / "bin" / "agentsec").resolve())
+
+        # Case 1: legacy remote worker without recorded remote_agentsec_bin -> ~/.agentsec-remote/bin/agentsec
+        stop_payload = json.dumps({"conversationId": "conv-r1", "terminationReason": "NO_TOOL_CALL"})
+        proc = self._run_shim(["hook", "agent-stop", "agy"], stdin_text=stop_payload)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        reply = json.loads(proc.stdout)
+        self.assertEqual(reply.get("decision"), "continue")
+        self.assertIn("~/.agentsec-remote/bin/agentsec report r1", reply.get("reason", ""))
+        self.assertNotIn(host_self, reply.get("reason", ""))
+
+        # Case 2: remote worker with recorded remote_agentsec_bin -> uses exact remote shim path
+        reg["workers"]["r1"]["remote_agentsec_bin"] = "/home/ubuntu/.agentsec-remote/bin/agentsec"
+        (self.home / "registry.json").write_text(json.dumps(reg))
+        proc2 = self._run_shim(["hook", "agent-stop", "agy"], stdin_text=stop_payload)
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        reply2 = json.loads(proc2.stdout)
+        self.assertEqual(reply2.get("decision"), "continue")
+        self.assertIn("/home/ubuntu/.agentsec-remote/bin/agentsec report r1", reply2.get("reason", ""))
+        self.assertNotIn(host_self, reply2.get("reason", ""))
+
     def test_remote_hooks_installer_preserves_existing_hooks(self):
         fake_cfg = self.root / "gemini-config"
         fake_cfg.mkdir()
@@ -1225,7 +1253,7 @@ class TestAgentSecRemoteIntegration(unittest.TestCase):
         self.assertIn(("stop_bridge", "rw2"), actions)
         self.assertIn(("cleanup_remote", "rw2"), actions)
 
-        # Wake respawns on remote host with --resume conv-90
+        # Wake respawns on remote host with --resume conv-90 and records remote_agentsec_bin
         with contextlib.redirect_stdout(io.StringIO()):
             self.cs.cmd_wake(SimpleNamespace(
                 name="rw2", model=None, dir=None, brief=None, effort=None, quiet=True, instruction=""
@@ -1235,6 +1263,11 @@ class TestAgentSecRemoteIntegration(unittest.TestCase):
         self.assertIn("--resume conv-90", spawns[0][3])
         self.assertIn("--settings /home/ubuntu/.agentsec-remote/rw2/agy-settings.json", spawns[0][3])
         self.assertNotIn("AGENTSEC_BRIDGE_TOKEN", spawns[0][3])
+        reg_after_wake = json.loads((self.home / "registry.json").read_text())
+        self.assertEqual(
+            reg_after_wake["workers"]["rw2"].get("remote_agentsec_bin"),
+            "/home/ubuntu/.agentsec-remote/bin/agentsec",
+        )
 
         # Rename refuses remote worker cleanly
         with self.assertRaises(SystemExit) as ctx:
@@ -1996,6 +2029,249 @@ class TestAgentSecRemoteIntegration(unittest.TestCase):
         host3 = RemoteSessionHost("dev@51.161.160.169", control_dir=self.home / "ssh")
         host3.ensure_remote_dir = lambda *a, **kw: None
         self.assertFalse(_host_uses_default_upload(host3))
+
+
+class TestRemoteHookHints(unittest.TestCase):
+    """Verify stop/prompt/send/compact hooks never leak host SELF/HOME paths to remote workers,
+    while preserving exact behavior for local workers."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        (self.home / "config.json").write_text(json.dumps({"language": "zh"}))
+        self.cs = load(self.home)
+        self.cs.secretary_alive = lambda: True
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _set_lang(self, language):
+        (self.home / "config.json").write_text(json.dumps({"language": language}))
+
+    def _register(self, workers):
+        (self.home / "registry.json").write_text(json.dumps({"focus": None, "workers": workers}))
+        for name in workers:
+            d = self.cs.worker_dir(name)
+            d.mkdir(parents=True, exist_ok=True)
+
+    def _run_hook(self, fn, stdin_obj, env=None):
+        buf = io.StringIO()
+        old_in = sys.stdin
+        old_env = {}
+        env = env or {}
+        for k in set(env) | {"AGENTSEC_WORKER", "AGENTSEC_REMOTE_BRIDGE"}:
+            old_env[k] = os.environ.get(k)
+            if k in env:
+                os.environ[k] = env[k]
+            else:
+                os.environ.pop(k, None)
+        sys.stdin = io.StringIO(json.dumps(stdin_obj))
+        try:
+            with contextlib.redirect_stdout(buf):
+                fn()
+        finally:
+            sys.stdin = old_in
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        return buf.getvalue().strip()
+
+    def test_remote_shim_bin_single_source_of_truth(self):
+        self.assertEqual(remote_shim_bin(), "~/.agentsec-remote/bin/agentsec")
+        self.assertEqual(remote_shim_bin("/home/dev"), "/home/dev/.agentsec-remote/bin/agentsec")
+        self.assertEqual(remote_shim_bin("/home/dev/"), "/home/dev/.agentsec-remote/bin/agentsec")
+        self.assertEqual(
+            remote_worker_paths("/home/dev", "w1")["agentsec_bin"],
+            remote_shim_bin("/home/dev"),
+        )
+
+    def test_hook_agent_stop_report_and_watch_hints_local_vs_remote(self):
+        host_self = str(self.cs.SELF)
+        self._register({
+            "loc-agy": {
+                "status": "PROGRESS", "agent": "agy", "window": "@1",
+                "dir": str(self.home), "task": "t", "session": "c-loc",
+            },
+            "rem-host-only": {
+                "status": "PROGRESS", "agent": "agy", "window": "@2",
+                "dir": "/srv/app", "task": "t", "session": "c-r1",
+                "host": "ubuntu@51.161.160.169",
+            },
+            "rem-recorded": {
+                "status": "PROGRESS", "agent": "agy", "window": "@3",
+                "dir": "/srv/app", "task": "t", "session": "c-r2",
+                "host": "dev@gce-dev",
+                "remote_agentsec_bin": "/home/dev/.agentsec-remote/bin/agentsec",
+            },
+            "rem-bridge-only": {
+                "status": "PROGRESS", "agent": "agy", "window": "@4",
+                "dir": "/srv/app", "task": "t", "session": "c-r3",
+            },
+        })
+        for n in ("loc-agy", "rem-host-only", "rem-recorded", "rem-bridge-only"):
+            (self.cs.worker_dir(n) / "prompt.md").write_text("rules with agentsec watch\n")
+
+        for lang_code in ("zh", "en"):
+            self._set_lang(lang_code)
+            # 1. Unreported turn -> report hint
+            loc_out = json.loads(self._run_hook(
+                lambda: self.cs.hook_agent_stop("agy"),
+                {"conversationId": "c-loc", "terminationReason": "NO_TOOL_CALL"},
+                {"AGENTSEC_WORKER": "loc-agy"},
+            ))
+            self.assertEqual(loc_out["decision"], "continue")
+            self.assertIn(f"`{host_self} report loc-agy`", loc_out["reason"])
+
+            r1_out = json.loads(self._run_hook(
+                lambda: self.cs.hook_agent_stop("agy"),
+                {"conversationId": "c-r1", "terminationReason": "NO_TOOL_CALL"},
+                {"AGENTSEC_WORKER": "rem-host-only"},
+            ))
+            self.assertEqual(r1_out["decision"], "continue")
+            self.assertIn("`~/.agentsec-remote/bin/agentsec report rem-host-only`", r1_out["reason"])
+            self.assertNotIn(host_self, r1_out["reason"])
+
+            r2_out = json.loads(self._run_hook(
+                lambda: self.cs.hook_agent_stop("agy"),
+                {"conversationId": "c-r2", "terminationReason": "NO_TOOL_CALL"},
+                {"AGENTSEC_WORKER": "rem-recorded"},
+            ))
+            self.assertEqual(r2_out["decision"], "continue")
+            self.assertIn("`/home/dev/.agentsec-remote/bin/agentsec report rem-recorded`", r2_out["reason"])
+            self.assertNotIn(host_self, r2_out["reason"])
+
+            r3_out = json.loads(self._run_hook(
+                lambda: self.cs.hook_agent_stop("agy"),
+                {"conversationId": "c-r3", "terminationReason": "NO_TOOL_CALL"},
+                {"AGENTSEC_WORKER": "rem-bridge-only", "AGENTSEC_REMOTE_BRIDGE": "1"},
+            ))
+            self.assertEqual(r3_out["decision"], "continue")
+            self.assertIn("`~/.agentsec-remote/bin/agentsec report rem-bridge-only`", r3_out["reason"])
+            self.assertNotIn(host_self, r3_out["reason"])
+
+            # 2. Reported turn with unarmed watch -> watch self-heal hint
+            self.cs._watcher_armed_for = lambda who, conv=None: False
+            for n, cid, expected_cmd, should_contain_host in (
+                ("loc-agy", "c-loc", host_self, True),
+                ("rem-host-only", "c-r1", "~/.agentsec-remote/bin/agentsec", False),
+                ("rem-recorded", "c-r2", "/home/dev/.agentsec-remote/bin/agentsec", False),
+            ):
+                (self.cs.worker_dir(n) / "reported").write_text("DONE")
+                out = json.loads(self._run_hook(
+                    lambda: self.cs.hook_agent_stop("agy"),
+                    {"conversationId": cid, "terminationReason": "NO_TOOL_CALL"},
+                    {"AGENTSEC_WORKER": n},
+                ))
+                (self.cs.worker_dir(n) / "reported").unlink(missing_ok=True)
+                self.assertEqual(out["decision"], "continue", (lang_code, n))
+                self.assertIn(f"`{expected_cmd} watch`", out["reason"], (lang_code, n))
+                if not should_contain_host:
+                    self.assertNotIn(host_self, out["reason"], (lang_code, n))
+
+    def test_hook_worker_stop_hints_local_vs_remote(self):
+        host_self = str(self.cs.SELF)
+        self._register({
+            "loc-sub": {
+                "status": "PROGRESS", "model": "claude-opus-5-5",
+                "delegated_by": "boss", "window": "@1", "dir": str(self.home), "task": "t",
+            },
+            "loc-cc": {
+                "status": "PROGRESS", "model": "claude-opus-5-5",
+                "window": "@2", "dir": str(self.home), "task": "t",
+            },
+            "rem-sub": {
+                "status": "PROGRESS", "model": "claude-opus-5-5",
+                "delegated_by": "boss", "window": "@3", "dir": "/srv/app", "task": "t",
+                "host": "ubuntu@51.161.160.169",
+                "remote_agentsec_bin": "/home/ubuntu/.agentsec-remote/bin/agentsec",
+            },
+            "rem-cc": {
+                "status": "PROGRESS", "model": "claude-opus-5-5",
+                "window": "@4", "dir": "/srv/app", "task": "t",
+                "host": "ubuntu@51.161.160.169",
+            },
+        })
+
+        for lang_code in ("zh", "en"):
+            self._set_lang(lang_code)
+            loc_sub = json.loads(self._run_hook(lambda: self.cs.hook_worker_stop("loc-sub"), {}))
+            self.assertEqual(loc_sub["decision"], "block")
+            self.assertIn(f"`{host_self} report loc-sub`", loc_sub["reason"])
+
+            loc_cc = json.loads(self._run_hook(lambda: self.cs.hook_worker_stop("loc-cc"), {}))
+            self.assertEqual(loc_cc["decision"], "block")
+            self.assertIn(f"`{host_self} report loc-cc`", loc_cc["reason"])
+
+            rem_sub = json.loads(self._run_hook(lambda: self.cs.hook_worker_stop("rem-sub"), {}))
+            self.assertEqual(rem_sub["decision"], "block")
+            self.assertIn("`/home/ubuntu/.agentsec-remote/bin/agentsec report rem-sub`", rem_sub["reason"])
+            self.assertNotIn(host_self, rem_sub["reason"])
+
+            rem_cc = json.loads(self._run_hook(lambda: self.cs.hook_worker_stop("rem-cc"), {}))
+            self.assertEqual(rem_cc["decision"], "block")
+            self.assertIn("`~/.agentsec-remote/bin/agentsec report rem-cc`", rem_cc["reason"])
+            self.assertNotIn(host_self, rem_cc["reason"])
+
+    def test_hook_worker_send_watch_parts_compact_and_handoff_no_host_leak(self):
+        host_self = str(self.cs.SELF)
+        host_home = str(self.home)
+        self._register({
+            "loc-w": {
+                "status": "PROGRESS", "agent": "agy", "model": "claude-opus-5-5",
+                "delegated_by": "boss", "window": "@1", "dir": str(self.home), "task": "t",
+            },
+            "rem-w": {
+                "status": "PROGRESS", "agent": "agy", "model": "claude-opus-5-5",
+                "delegated_by": "boss", "window": "@2", "dir": "/srv/app", "task": "t",
+                "host": "dev@gce-dev",
+                "remote_agentsec_bin": "/home/dev/.agentsec-remote/bin/agentsec",
+            },
+        })
+
+        # 1. hook_worker_send
+        send_payload = {"tool_input": {"to": "secretary", "message": "TYPE: PROGRESS\nDID: step 1\nNEXT: step 2\n"}}
+        loc_send = json.loads(self._run_hook(lambda: self.cs.hook_worker_send("loc-w"), send_payload))
+        self.assertIn(host_self, loc_send["hookSpecificOutput"]["permissionDecisionReason"])
+
+        rem_send = json.loads(self._run_hook(lambda: self.cs.hook_worker_send("rem-w"), send_payload))
+        rem_reason = rem_send["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("/home/dev/.agentsec-remote/bin/agentsec report rem-w", rem_reason)
+        self.assertNotIn(host_self, rem_reason)
+        self.assertNotIn(host_home, rem_reason)
+
+        # 2. agy_worker_watch_parts (first_turn unarmed & leaked events)
+        loc_parts = self.cs.agy_worker_watch_parts("loc-w", first_turn=True)
+        self.assertTrue(loc_parts and "`agentsec watch`" in loc_parts[0])
+
+        rem_parts = self.cs.agy_worker_watch_parts("rem-w", first_turn=True)
+        self.assertTrue(rem_parts and "`/home/dev/.agentsec-remote/bin/agentsec watch`" in rem_parts[0])
+        self.assertNotIn(host_self, rem_parts[0])
+
+        self.cs.record_event("ping remote", kind=self.cs.MESSAGE_KIND, who="rem-w")
+        rem_leaked = self.cs.agy_worker_watch_parts("rem-w", first_turn=True)
+        self.assertTrue(rem_leaked and "`/home/dev/.agentsec-remote/bin/agentsec watch`" in rem_leaked[0])
+        self.assertNotIn(host_self, rem_leaked[0])
+
+        # 3. after_compact
+        loc_compact = self.cs.after_compact("loc-w")
+        self.assertIn(host_self, loc_compact)
+
+        rem_compact = self.cs.after_compact("rem-w")
+        self.assertIn("/home/dev/.agentsec-remote/bin/agentsec report rem-w", rem_compact)
+        self.assertIn("/home/dev/.agentsec-remote/rem-w/initial.md", rem_compact)
+        self.assertNotIn(host_self, rem_compact)
+        self.assertNotIn(host_home, rem_compact)
+
+        # 4. write_handoff
+        reg = self.cs.read_registry()[1]
+        loc_handoff = self.cs.write_handoff("loc-w", reg["loc-w"]).read_text()
+        self.assertIn(host_self, loc_handoff)
+
+        rem_handoff = self.cs.write_handoff("rem-w", reg["rem-w"]).read_text()
+        self.assertNotIn(host_self, rem_handoff)
+        self.assertNotIn(host_home, rem_handoff)
 
 
 if __name__ == "__main__":
